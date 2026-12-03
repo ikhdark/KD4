@@ -10,6 +10,7 @@ use codex_protocol::permissions::FileSystemSandboxKind;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::permissions::NetworkSandboxPolicy;
+use codex_protocol::permissions::PreparedFileSystemAccess;
 use codex_protocol::permissions::ReadDenyMatcher;
 use codex_protocol::permissions::escape_glob_literal_path;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
@@ -201,20 +202,28 @@ pub fn intersect_uri_permission_profiles(
         .and_then(|(requested_file_system, granted_file_system)| {
             let mut entries = Vec::new();
             let mut seen = HashSet::new();
-            for entry in granted_file_system
-                .entries
-                .iter()
-                .filter(|entry| uri_grant_is_within_request(&requested_file_system, entry, cwd))
-            {
-                let entry = materialize_uri_cwd_dependent_entry(entry, cwd)?;
+            let requested_rules = requested_file_system.entries.iter().map(|entry| {
+                let path = resolve_uri_permission_path(&entry.path, cwd);
+                let depth = path.as_ref().map_or(0, |path| path.ancestors().count());
+                (entry, path, depth)
+            }).collect::<Vec<_>>();
+            let mut write_paths = Vec::new();
+            for rule in &granted_file_system.entries {
+                let path = resolve_uri_permission_path(&rule.path, cwd);
+                if !uri_grant_is_within_request(&requested_rules, rule, path.as_ref()) {
+                    continue;
+                }
+                let entry = materialize_uri_cwd_dependent_entry(rule, cwd)?;
                 if seen.insert(entry.clone()) {
+                    if entry.access == FileSystemAccessMode::Write {
+                        write_paths.extend(path);
+                    }
                     entries.push(entry);
                 }
             }
             if entries.is_empty() {
                 return None;
             }
-            let accepted_count = entries.len();
             for entry in requested_file_system
                 .entries
                 .iter()
@@ -224,11 +233,8 @@ pub fn intersect_uri_permission_profiles(
                 let Some(read_path) = resolve_uri_permission_path(&entry.path, cwd) else {
                     continue;
                 };
-                if entries[..accepted_count].iter().any(|grant| {
-                    grant.access == FileSystemAccessMode::Write
-                        && resolve_uri_permission_path(&grant.path, cwd).is_some_and(|write_path| {
-                            read_path != write_path && read_path.starts_with(&write_path)
-                        })
+                if write_paths.iter().any(|write_path| {
+                    &read_path != write_path && read_path.starts_with(write_path)
                 }) {
                     let entry = materialize_uri_cwd_dependent_entry(entry, cwd)?;
                     if seen.insert(entry.clone()) {
@@ -312,45 +318,34 @@ fn materialize_uri_cwd_dependent_entry(
 }
 
 fn uri_grant_is_within_request(
-    requested: &FileSystemPermissions<PathUri>,
+    requested: &[(&FileSystemSandboxEntry<PathUri>, Option<PathUri>, usize)],
     granted: &FileSystemSandboxEntry<PathUri>,
-    cwd: &PathUri,
+    granted_path: Option<&PathUri>,
 ) -> bool {
     if !granted.access.can_read() {
         return false;
     }
-    let Some(granted_path) = resolve_uri_permission_path(&granted.path, cwd) else {
-        return requested.entries.iter().any(|requested_entry| {
-            requested_entry.path == granted.path
-                && access_covers(requested_entry.access, granted.access)
+    let Some(granted_path) = granted_path else {
+        return requested.iter().any(|(entry, _, _)| {
+            entry.path == granted.path && access_covers(entry.access, granted.access)
         });
     };
-    let denied = requested.entries.iter().any(|requested_entry| {
-        if requested_entry.access != FileSystemAccessMode::Deny {
-            return false;
-        }
-        match resolve_uri_permission_path(&requested_entry.path, cwd) {
-            Some(path) => granted_path.starts_with(&path),
-            // A deny glob cannot be evaluated portably on the host. Reject the
-            // grant rather than risk widening access in the selected environment.
-            None => matches!(&requested_entry.path, FileSystemPath::GlobPattern { .. }),
-        }
-    });
-    if denied {
+    if requested.iter().any(|(entry, path, _)| {
+        entry.access == FileSystemAccessMode::Deny
+            && path.as_ref().map_or_else(
+                || matches!(&entry.path, FileSystemPath::GlobPattern { .. }),
+                |path| granted_path.starts_with(path),
+            )
+    }) {
         return false;
     }
-    // Match the native resolver: the nearest covering path wins, with
-    // FileSystemAccessMode's conflict precedence for equally specific paths.
-    requested
-        .entries
-        .iter()
-        .filter_map(|entry| {
-            let path = resolve_uri_permission_path(&entry.path, cwd)?;
-            granted_path
-                .starts_with(&path)
-                .then_some((path, entry.access))
+    // The nearest covering path wins; preserve equal-depth access precedence.
+    requested.iter()
+        .filter_map(|(entry, path, depth)| {
+            let path = path.as_ref()?;
+            granted_path.starts_with(path).then_some((*depth, entry.access))
         })
-        .max_by_key(|(path, access)| (path.ancestors().count(), *access))
+        .max()
         .is_some_and(|(_, access)| access_covers(access, granted.access))
 }
 
@@ -394,13 +389,14 @@ pub fn intersect_permission_profiles(
         .map(|(requested_file_system, granted_file_system)| {
             let requested_policy =
                 FileSystemSandboxPolicy::restricted(requested_file_system.entries.clone());
+            let requested_access = requested_policy.prepare_access_with_cwd(cwd);
             let requested_read_deny_matcher = ReadDenyMatcher::new(&requested_policy, cwd);
             let mut accepted_entries = Vec::new();
             let mut seen = HashSet::new();
             for entry in granted_file_system.entries.iter().filter(|entry| {
                 granted_file_system_entry_within_request(
                     &requested_file_system,
-                    &requested_policy,
+                    &requested_access,
                     requested_read_deny_matcher.as_ref(),
                     entry,
                     cwd,
@@ -412,6 +408,14 @@ pub fn intersect_permission_profiles(
                 }
             }
             let mut entries = accepted_entries.clone();
+            let write_paths = accepted_entries.iter()
+                .filter(|entry| entry.access == FileSystemAccessMode::Write)
+                .filter_map(|entry| resolve_permission_path(&entry.path, cwd))
+                .map(|path| {
+                    let canonical = canonical_permission_path(path.as_path());
+                    (path, canonical)
+                })
+                .collect::<Vec<_>>();
             for entry in requested_file_system
                 .entries
                 .iter()
@@ -421,12 +425,12 @@ pub fn intersect_permission_profiles(
                 let Some(read_path) = resolve_permission_path(&entry.path, cwd) else {
                     continue;
                 };
-                if accepted_entries.iter().any(|grant| {
-                    grant.access == FileSystemAccessMode::Write
-                        && resolve_permission_path(&grant.path, cwd).is_some_and(|write_path| {
-                            read_path != write_path
-                                && read_path.as_path().starts_with(write_path.as_path())
-                        })
+                let canonical_read = canonical_permission_path(read_path.as_path());
+                if write_paths.iter().any(|(write_path, canonical_write)| {
+                    let lexical = &read_path != write_path && read_path.starts_with(write_path.as_path());
+                    let canonical = canonical_read.as_ref().zip(canonical_write.as_ref())
+                        .is_some_and(|(read, write)| read != write && read.starts_with(write));
+                    lexical || canonical
                 }) {
                     let entry = materialize_cwd_dependent_entry(entry, cwd);
                     if seen.insert(entry.clone()) {
@@ -525,7 +529,7 @@ enum GlobScanDepth {
 
 fn granted_file_system_entry_within_request(
     requested: &FileSystemPermissions,
-    requested_policy: &FileSystemSandboxPolicy,
+    requested_access: &PreparedFileSystemAccess<'_>,
     requested_read_deny_matcher: Option<&ReadDenyMatcher>,
     granted_entry: &FileSystemSandboxEntry,
     cwd: &Path,
@@ -539,8 +543,9 @@ fn granted_file_system_entry_within_request(
         {
             return false;
         }
+        // The read-deny matcher already applies globs and defensive deny-root checks.
         return access_covers(
-            requested_policy.resolve_access_with_cwd(path.as_path(), cwd),
+            requested_access.resolve_path_rules(path.as_path()),
             granted_entry.access,
         );
     }
@@ -559,13 +564,15 @@ fn retain_constraining_deny_entries(
     seen: &mut HashSet<FileSystemSandboxEntry>,
 ) -> Vec<FileSystemSandboxEntry> {
     let mut retained_entries = Vec::new();
+    if !accepted_entries.iter().any(|entry| entry.access.can_read()) {
+        return retained_entries;
+    }
+    // Lexical prefixes cannot prove disjointness under aliases or escaped
+    // globs. Keep the restrictions with any accepted grant.
     for entry in source_entries
         .iter()
         .filter(|entry| entry.access == FileSystemAccessMode::Deny)
     {
-        if !deny_entry_constrains_accepted_grant(entry, accepted_entries, cwd) {
-            continue;
-        }
         let entry = materialize_cwd_dependent_entry(entry, cwd);
         if seen.insert(entry.clone()) {
             output_entries.push(entry.clone());
@@ -575,54 +582,19 @@ fn retain_constraining_deny_entries(
     retained_entries
 }
 
-fn deny_entry_constrains_accepted_grant(
-    deny_entry: &FileSystemSandboxEntry,
-    accepted_entries: &[FileSystemSandboxEntry],
-    cwd: &Path,
-) -> bool {
-    accepted_entries
-        .iter()
-        .filter(|entry| entry.access.can_read())
-        .any(|entry| {
-            let Some(grant_path) = resolve_permission_path(&entry.path, cwd) else {
-                return true;
-            };
-            match &deny_entry.path {
-                FileSystemPath::GlobPattern { pattern } => glob_static_prefix_path(pattern, cwd)
-                    .is_none_or(|prefix| paths_overlap(prefix.as_path(), grant_path.as_path())),
-                FileSystemPath::Path { .. } | FileSystemPath::Special { .. } => {
-                    resolve_permission_path(&deny_entry.path, cwd).is_none_or(|deny_path| {
-                        paths_overlap(deny_path.as_path(), grant_path.as_path())
-                    })
-                }
+/// Resolve existing aliases along the path without requiring the final leaf
+/// to exist. Restrictive read rules often name a not-yet-created descendant.
+fn canonical_permission_path(path: &Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors() {
+        match std::fs::canonicalize(ancestor) {
+            Ok(canonical) => {
+                return Some(canonical.join(path.strip_prefix(ancestor).ok()?));
             }
-        })
-}
-
-fn glob_static_prefix_path(pattern: &str, cwd: &Path) -> Option<AbsolutePathBuf> {
-    let resolved_pattern = AbsolutePathBuf::resolve_path_against_base(pattern, cwd);
-    let resolved_pattern = resolved_pattern.as_path().to_string_lossy();
-    // Match globset's metacharacters; a literal `{a,b}` prefix would hide overlapping grants.
-    let prefix = match resolved_pattern.find(['*', '?', '[', ']', '{', '}']) {
-        Some(0) => return None,
-        Some(index) => {
-            let prefix = &resolved_pattern[..index];
-            if prefix.ends_with(std::path::MAIN_SEPARATOR)
-                || prefix.ends_with('/')
-                || prefix.ends_with('\\')
-            {
-                Path::new(prefix)
-            } else {
-                Path::new(prefix).parent()?
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
-        None => Path::new(resolved_pattern.as_ref()),
-    };
-    AbsolutePathBuf::from_absolute_path(prefix).ok()
-}
-
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left.starts_with(right) || right.starts_with(left)
+    }
+    None
 }
 
 fn access_covers(requested: FileSystemAccessMode, granted: FileSystemAccessMode) -> bool {

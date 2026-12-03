@@ -24,7 +24,9 @@ use super::discovery::MAX_CONCURRENT_SKILL_LOADS;
 /// 3. the namespace inherited from the scanned skills root.
 pub(crate) struct SkillNamespaceResolver {
     inherited_namespace: ResolvedSkillNamespace,
-    nested_namespaces: Vec<(PathUri, ResolvedSkillNamespace)>,
+    nested_namespaces: HashMap<PathUri, ResolvedSkillNamespace>,
+    unusual_namespace_roots: Vec<PathUri>,
+    manifest_dependencies: Vec<codex_utils_absolute_path::AbsolutePathBuf>,
 }
 
 impl SkillNamespaceResolver {
@@ -32,7 +34,9 @@ impl SkillNamespaceResolver {
     pub(crate) fn with_provided_namespace(namespace: &str) -> Self {
         Self {
             inherited_namespace: ResolvedSkillNamespace::Plugin(namespace.to_string()),
-            nested_namespaces: Vec::new(),
+            nested_namespaces: HashMap::new(),
+            unusual_namespace_roots: Vec::new(),
+            manifest_dependencies: Vec::new(),
         }
     }
 
@@ -151,32 +155,80 @@ impl SkillNamespaceResolver {
                 .cloned()
                 .map(|namespace| (plugin_root, ResolvedSkillNamespace::Plugin(namespace)))
         });
-        let nested_namespaces = namespace_lookups.chain(plugin_lookups).collect();
+        let nested_namespaces: HashMap<_, _> = namespace_lookups.chain(plugin_lookups).collect();
+        let unusual_namespace_roots = nested_namespaces.keys()
+            .filter(|path| requires_containment_fallback(path))
+            .cloned()
+            .collect();
+        let manifest_dependencies = namespaces_by_root.keys()
+            .filter_map(|root| root.to_abs_path().ok())
+            .flat_map(|root| codex_plugin::DISCOVERABLE_PLUGIN_MANIFEST_PATHS
+                .iter().map(move |relative| root.join(relative)))
+            .collect();
 
         warnings.sort_unstable();
         (
             Self {
                 inherited_namespace,
                 nested_namespaces,
+                unusual_namespace_roots,
+                manifest_dependencies,
             },
             warnings,
         )
     }
 
+    pub(crate) fn manifest_dependencies(&self) -> impl Iterator<Item = codex_utils_absolute_path::AbsolutePathBuf> + '_ {
+        self.manifest_dependencies.iter().cloned()
+    }
+
     pub(crate) fn for_skill(&self, root: &PathUri, path: &PathUri) -> &ResolvedSkillNamespace {
         // Ancestor symlink targets cannot override skills still owned by the scan root.
         let path_is_under_root = path.starts_with(root);
-        // The deepest matching path prefix is the nearest applicable namespace.
-        self.nested_namespaces
-            .iter()
-            .filter(|(namespace_root, _)| {
-                path.starts_with(namespace_root)
-                    && (!path_is_under_root || !root.starts_with(namespace_root))
-            })
-            .max_by_key(|(namespace_root, _)| namespace_root.ancestors().count())
-            .map(|(_, namespace)| namespace)
-            .unwrap_or(&self.inherited_namespace)
+        let eligible = |namespace_root: &PathUri| {
+            !path_is_under_root || !root.starts_with(namespace_root)
+        };
+        if requires_containment_fallback(path) {
+            return self.nested_namespaces
+                .iter()
+                .filter(|(candidate, _)| eligible(candidate) && path.starts_with(candidate))
+                .max_by_key(|(candidate, _)| candidate.ancestors().count())
+                .map(|(_, namespace)| namespace)
+                .unwrap_or(&self.inherited_namespace);
+        }
+
+        // Most Windows paths are exact lexical ancestors. An unrelated
+        // escaped or opaque root should not force a full catalog scan.
+        let mut nearest = path.ancestors().find_map(|candidate| {
+            let (candidate, namespace) = self.nested_namespaces.get_key_value(&candidate)?;
+            eligible(candidate).then_some((candidate, namespace))
+        });
+        if !self.unusual_namespace_roots.is_empty() {
+            let mut best_depth = nearest.map_or(0, |(candidate, _)| candidate.ancestors().count());
+            for candidate in &self.unusual_namespace_roots {
+                if eligible(candidate) && path.starts_with(candidate) {
+                    let depth = candidate.ancestors().count();
+                    if depth > best_depth {
+                        nearest = self.nested_namespaces.get_key_value(candidate);
+                        best_depth = depth;
+                    }
+                }
+            }
+        }
+        nearest.map_or(&self.inherited_namespace, |(_, namespace)| namespace)
     }
+}
+
+fn requires_containment_fallback(path: &PathUri) -> bool {
+    let uri = path.as_str();
+    let Some(native) = uri.strip_prefix("file:///") else { return true };
+    // The drive colon in file:///C:/... is part of an ordinary Windows
+    // path, not a reason to abandon indexed lookup.
+    let rest = match native.as_bytes() {
+        [drive, b':'] | [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => &native[2..],
+        _ => native,
+    };
+    rest.contains(['%', '?', '#', ':']) || rest.contains("//") || rest.ends_with('/')
 }
 
 /// The completed namespace resolution for a skill root.

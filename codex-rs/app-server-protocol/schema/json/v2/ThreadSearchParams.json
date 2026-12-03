@@ -48,9 +48,10 @@
       ]
     },
     "limit": {
-      "description": "Optional page size; defaults to a reasonable server-side value.",
+      "description": "Optional page size; defaults to 25. Zero is treated as 1 and values above 100 as 100.",
       "format": "uint32",
-      "minimum": 0.0,
+      "maximum": 4294967295,
+      "minimum": 0,
       "type": [
         "integer",
         "null"

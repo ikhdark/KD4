@@ -146,7 +146,7 @@ impl RuleMatch {
 pub struct PrefixRule {
     pub pattern: PrefixPattern,
     pub decision: Decision,
-    pub justification: Option<String>,
+    pub justification: Option<Arc<str>>,
 }
 
 impl PrefixRule {
@@ -166,7 +166,7 @@ impl PrefixRule {
             matched_prefix,
             decision: self.decision,
             resolved_program: resolved.cloned(),
-            justification: self.justification.clone(),
+            justification: self.justification.as_deref().map(str::to_owned),
         }
     }
 
@@ -177,7 +177,7 @@ impl PrefixRule {
                 matched_prefix,
                 decision: self.decision,
                 resolved_program: None,
-                justification: self.justification.clone(),
+                justification: self.justification.as_deref().map(str::to_owned),
             })
     }
 }
@@ -257,9 +257,9 @@ pub(crate) fn normalize_network_rule_host(raw: &str) -> Result<String> {
     }
 
     let normalized = if bracketed || host.contains(':') {
-        host.to_ascii_lowercase()
+        host
     } else {
-        host.trim_end_matches('.').to_ascii_lowercase()
+        host.trim_end_matches('.')
     };
     if normalized.is_empty() {
         return Err(Error::InvalidRule(
@@ -300,7 +300,7 @@ pub(crate) fn normalize_network_rule_host(raw: &str) -> Result<String> {
                     "network_rule host has an invalid IPv6 scope".to_string(),
                 ));
             }
-            None => (normalized.as_str(), None),
+            None => (normalized, None),
         };
         let ip = literal.parse::<Ipv6Addr>().map_err(|_| {
             Error::InvalidRule("network_rule host has an invalid IPv6 literal".to_string())
@@ -314,7 +314,7 @@ pub(crate) fn normalize_network_rule_host(raw: &str) -> Result<String> {
         return Ok(ip.to_string());
     }
 
-    Ok(normalized)
+    Ok(normalized.to_ascii_lowercase())
 }
 
 pub type RuleRef = Arc<PrefixRule>;

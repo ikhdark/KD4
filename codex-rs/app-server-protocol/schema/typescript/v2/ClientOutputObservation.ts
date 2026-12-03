@@ -4,6 +4,11 @@
 
 /**
  * One frontend-owned output occurrence, measured entirely on its own clock.
+ * Timestamps are elapsed nanoseconds from a frontend monotonic origin (not
+ * Unix epoch time), with a maximum of 2^53 - 1 to preserve JavaScript precision.
+ * Use one origin per clientClockId. Before the offset exceeds that limit,
+ * start a new clock ID and origin for new observations; an observation must
+ * not mix timestamps from two origins.
  * Revision is a content-free revision ID or digest, never output text. An
  * acknowledgement for a coalesced-away revision must not be reported as paint.
  */

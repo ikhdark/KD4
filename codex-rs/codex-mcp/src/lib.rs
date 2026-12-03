@@ -64,6 +64,8 @@ pub use plugin_config::parse_executor_plugin_mcp_config;
 pub use plugin_config::parse_plugin_mcp_config;
 
 pub use mcp::McpServerStatusSnapshot;
+pub use mcp::McpStatusSessionCache;
+pub use mcp::McpStatusSessionRequest;
 pub use mcp::McpSnapshotDetail;
 pub use mcp::collect_mcp_server_status_snapshot_for_servers_with_detail;
 pub use mcp::collect_mcp_server_status_snapshot_with_detail;

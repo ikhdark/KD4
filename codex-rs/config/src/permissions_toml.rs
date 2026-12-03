@@ -38,19 +38,16 @@ impl PermissionsToml {
     where
         F: FnMut(&str) -> Option<PermissionProfileToml>,
     {
-        let mut profile_names = Vec::new();
+        let mut profile_names = indexmap::IndexSet::new();
         let mut profiles = Vec::new();
         let mut next_profile_name = profile_name.to_string();
         let mut referenced_by: Option<String> = None;
 
         loop {
-            if let Some(cycle_start) = profile_names
-                .iter()
-                .position(|name| name == &next_profile_name)
-            {
-                let cycle = profile_names[cycle_start..]
-                    .iter()
-                    .cloned()
+            if let Some(cycle_start) = profile_names.get_index_of(&next_profile_name) {
+                let cycle = profile_names
+                    .into_iter()
+                    .skip(cycle_start)
                     .chain(std::iter::once(next_profile_name))
                     .collect::<Vec<_>>();
                 return Err(PermissionProfileResolutionError::Cycle { cycle });
@@ -83,7 +80,7 @@ impl PermissionsToml {
                 })?;
             let parent_profile_name = profile.extends.clone();
 
-            profile_names.push(next_profile_name.clone());
+            profile_names.insert(next_profile_name.clone());
 
             if let Some(parent_profile_name) = parent_profile_name {
                 profiles.push(profile);
@@ -92,11 +89,7 @@ impl PermissionsToml {
                 continue;
             }
 
-            let profile = profiles
-                .into_iter()
-                .rev()
-                .try_fold(profile, merge_permission_profiles)?;
-            return Ok(profile);
+            return merge_permission_profiles(profile, profiles.into_iter().rev());
         }
     }
 }
@@ -151,19 +144,33 @@ pub enum PermissionProfileResolutionError {
 }
 
 fn merge_permission_profiles(
-    mut parent: PermissionProfileToml,
-    child: PermissionProfileToml,
+    root: PermissionProfileToml,
+    descendants: impl Iterator<Item = PermissionProfileToml>,
 ) -> Result<PermissionProfileToml, PermissionProfileResolutionError> {
-    // Description and inheritance metadata belong to the selected profile
-    // declaration, so an inherited profile must not fill those gaps.
-    parent.description = None;
-    parent.extends = None;
+    let mut descendants = descendants.peekable();
+    if descendants.peek().is_none() {
+        return Ok(root);
+    }
 
-    let mut merged = TomlValue::try_from(parent)
-        .map_err(|source| PermissionProfileResolutionError::SerializeProfileToml { source })?;
-    let child = TomlValue::try_from(child)
-        .map_err(|source| PermissionProfileResolutionError::SerializeProfileToml { source })?;
-    merge_owned_toml_values(&mut merged, child);
+    let serialize = |profile| {
+        TomlValue::try_from(profile)
+            .map_err(|source| PermissionProfileResolutionError::SerializeProfileToml { source })
+    };
+    let strip_metadata = |mut profile: PermissionProfileToml| {
+        // Only the selected profile contributes description and extends.
+        profile.description = None;
+        profile.extends = None;
+        profile
+    };
+    let mut merged = serialize(strip_metadata(root))?;
+    while let Some(profile) = descendants.next() {
+        let profile = if descendants.peek().is_some() {
+            strip_metadata(profile)
+        } else {
+            profile
+        };
+        merge_owned_toml_values(&mut merged, serialize(profile)?);
+    }
     merged
         .try_into()
         .map_err(|source| PermissionProfileResolutionError::DeserializeProfileToml { source })

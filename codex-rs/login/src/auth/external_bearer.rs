@@ -63,9 +63,12 @@ impl BearerTokenRefresher {
 
         // Once a forced refresh starts, neither its failure nor cancellation
         // can expose the rejected cached bearer. Dropping the command future
-        // still kills its child; an overlapping waiter can then take over.
+        // hands its process tree to native cleanup; an overlapping waiter can take over.
         if forced {
             cache.token = None;
+            // The manager may still hold the rejected bearer. Retire that
+            // authority before the command future can be dropped.
+            self.state.authority.fetch_add(1, Ordering::Release);
         }
         let result = run_provider_auth_command(&self.state.config).await;
         let joined_callers = self.state.callers.load(Ordering::Relaxed);
@@ -155,46 +158,43 @@ struct CachedExternalBearerToken {
 async fn run_provider_auth_command(config: &ModelProviderAuthInfo) -> io::Result<String> {
     let program = resolve_provider_auth_program(&config.command, &config.cwd)?;
     let mut command = Command::new(&program);
-    command
-        .args(&config.args)
-        .current_dir(config.cwd.as_path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        // No raw helper stderr is surfaced; discard it without buffering it.
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-
-    let mut child = command.spawn().map_err(|err| {
-        io::Error::other(format!("provider auth command `{}` failed to start: {err}", config.command))
-    })?;
-    let mut stdout = child.stdout.take().ok_or_else(|| io::Error::other("provider auth stdout was not captured"))?;
-    // A bearer token is a bounded credential, not an arbitrary output artifact.
-    // Keep stdout bytes exact and reject overflow atomically. kill_on_drop
-    // retains the existing cleanup behavior on timeout/error/caller drop.
-    const MAX_TOKEN_BYTES: u64 = 1024 * 1024;
-    let (status, stdout) = tokio::time::timeout(config.timeout(), async {
-        let mut bytes = Vec::new();
-        (&mut stdout).take(MAX_TOKEN_BYTES + 1).read_to_end(&mut bytes).await?;
-        if bytes.len() as u64 > MAX_TOKEN_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "provider auth token exceeds 1 MiB byte limit"));
-        }
-        let status = child.wait().await?;
-        Ok::<_, io::Error>((status, bytes))
-    })
-        .await
-        .map_err(|_| {
-            io::Error::other(format!(
-                "provider auth command `{}` timed out after {} ms",
-                config.command,
-                config.timeout_ms.get()
-            ))
-        })?
-        .map_err(|err| {
-            io::Error::other(format!(
-                "provider auth command `{}` failed: {err}",
-                config.command
-            ))
+    command.args(&config.args).current_dir(config.cwd.as_path());
+    configure_provider_stdio(&mut command);
+    let deadline = tokio::time::Instant::now() + config.timeout();
+    let (status, stdout) = tokio::time::timeout_at(deadline, async {
+        let mut owned = spawn_provider_tree(command, deadline).await?;
+        let mut stdout = owned.child_mut().stdout.take().ok_or_else(|| {
+            io::Error::other("provider auth stdout was not captured")
         })?;
+        // Drain and observe the root concurrently. On root exit, terminate the
+        // tree before waiting for EOF, so inherited writers cannot stall auth.
+        tokio::try_join!(owned.finish(), async {
+            const MAX_TOKEN_BYTES: u64 = 1024 * 1024;
+            let mut bytes = Vec::new();
+            (&mut stdout).take(MAX_TOKEN_BYTES + 1).read_to_end(&mut bytes).await?;
+            if bytes.len() as u64 > MAX_TOKEN_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "provider auth token exceeds 1 MiB byte limit",
+                ));
+            }
+            Ok(bytes)
+        })
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "provider auth command `{}` timed out after {} ms",
+            config.command,
+            config.timeout_ms.get()
+        ))
+    })?
+    .map_err(|err| {
+        io::Error::other(format!(
+            "provider auth command `{}` failed: {err}",
+            config.command
+        ))
+    })?;
 
     if !status.success() {
         return Err(io::Error::other(format!(
@@ -218,6 +218,84 @@ async fn run_provider_auth_command(config: &ModelProviderAuthInfo) -> io::Result
     }
 
     Ok(access_token)
+}
+
+fn configure_provider_stdio(command: &mut Command) {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        // No raw helper stderr is surfaced; discard it without buffering it.
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+}
+
+// Keep native custody across both the launch handoff and the async stdout wait.
+// The PTY owner registers cleanup synchronously, before returning its observer.
+struct ProviderTree {
+    root: Option<(tokio::process::Child, codex_utils_pty::ManagedRootProcess)>,
+    contained: bool,
+}
+
+impl ProviderTree {
+    fn child_mut(&mut self) -> &mut tokio::process::Child {
+        &mut self.root.as_mut().expect("provider root is still owned").0
+    }
+
+    async fn finish(mut self) -> io::Result<std::process::ExitStatus> {
+        let status = self.child_mut().wait().await?;
+        let (child, tree) = self.root.take().expect("provider root is still owned");
+        tree.terminate_and_reap(child).await?;
+        Ok(status)
+    }
+}
+
+impl Drop for ProviderTree {
+    fn drop(&mut self) {
+        if let Some((child, tree)) = self.root.take() {
+            if self.contained {
+                drop(tree.terminate_and_reap(child));
+            } else {
+                drop(tree.cleanup_after_failed_attach(child));
+            }
+        }
+    }
+}
+
+async fn spawn_provider_tree(
+    mut command: Command,
+    deadline: tokio::time::Instant,
+) -> io::Result<ProviderTree> {
+    let time_left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    codex_utils_pty::run_windows_process_operation(time_left, move || {
+        let tree = codex_utils_pty::ManagedRootProcess::reserve()?;
+        tree.require_descendant_containment()?;
+        let check_deadline = || {
+            if tokio::time::Instant::now() >= deadline {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "provider startup timed out",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check_deadline()?;
+        command.creation_flags(codex_utils_pty::WINDOWS_CREATE_SUSPENDED);
+        let child = command.spawn()?;
+        let mut owned = ProviderTree {
+            root: Some((child, tree)),
+            contained: false,
+        };
+        let (child, tree) = owned.root.as_ref().expect("provider root is still owned");
+        let pid = child
+            .id()
+            .ok_or_else(|| io::Error::other("provider child has no PID"))?;
+        check_deadline()?;
+        tree.attach_and_resume(pid)?;
+        owned.contained = true;
+        Ok(owned)
+    })
+    .await
 }
 
 fn resolve_provider_auth_program(command: &str, cwd: &Path) -> io::Result<PathBuf> {

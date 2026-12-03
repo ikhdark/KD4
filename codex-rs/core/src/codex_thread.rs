@@ -205,13 +205,18 @@ pub(crate) enum StoppedThreadRetirement {
 
 pub struct CodexThread {
     pub(crate) codex: Codex,
+    listed_status: std::sync::Mutex<ListedStatusObservation>,
     pub(crate) session_source: SessionSource,
     session_configured: SessionConfiguredEvent,
     rollout_path: Option<PathBuf>,
     fallback_created_at: i64,
-    fallback_activity_at: std::sync::atomic::AtomicI64,
     out_of_band_elicitations: OutOfBandElicitationLeases,
     residency_gate: Arc<tokio::sync::RwLock<()>>,
+}
+
+struct ListedStatusObservation {
+    receiver: watch::Receiver<AgentStatus>,
+    current: Option<Arc<AgentStatus>>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -234,13 +239,17 @@ impl CodexThread {
         let out_of_band_elicitations =
             OutOfBandElicitationLeases::new(codex.session.services.elicitations.clone());
         let created_at = chrono::Utc::now().timestamp();
+        let listed_status = std::sync::Mutex::new(ListedStatusObservation {
+            receiver: codex.agent_status.clone(),
+            current: None,
+        });
         Self {
             codex,
+            listed_status,
             session_source,
             session_configured,
             rollout_path,
             fallback_created_at: created_at,
-            fallback_activity_at: std::sync::atomic::AtomicI64::new(created_at),
             out_of_band_elicitations,
             residency_gate: Arc::new(tokio::sync::RwLock::new(())),
         }
@@ -476,6 +485,20 @@ impl CodexThread {
         self.codex.session.reserve_start_receipt(client_id, fingerprint, turn_id).await
     }
 
+    /// Record an additional client identity for a turn the caller has reconciled.
+    pub async fn bind_start_input_replay_alias(
+        &self,
+        client_id: &str,
+        fingerprint: &str,
+        turn_id: &str,
+    ) -> CodexResult<()> {
+        let owner = self.codex.session.reserve_start_receipt_with_mode(client_id, fingerprint, turn_id, /*replay_only*/ true).await?;
+        if owner != turn_id {
+            return Err(CodexErr::InvalidRequest("client submission already belongs to another turn".into()));
+        }
+        Ok(())
+    }
+
     pub async fn turn_terminal_event(&self, turn_id: &str) -> CodexResult<Option<codex_protocol::protocol::EventMsg>> {
         match self.codex.session.live_thread() {
             Some(thread) => thread.terminal_event(turn_id, false).await.map_err(|error| CodexErr::Fatal(error.to_string())),
@@ -517,14 +540,22 @@ impl CodexThread {
             return Err(CodexErr::TurnAborted);
         }
         debug_assert!(matches!(op, Op::UserInput { .. }));
-        let guard = match self.reserve_execution_guard(&op).await {
-            Ok(guard) => guard,
+        let preparation = async {
+            let guard = self.reserve_execution_guard(&op).await?;
+            let pin = self.residency_gate.read().await;
+            Ok((guard, pin))
+        };
+        let (guard, _residency_pin) = match tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(CodexErr::TurnAborted),
+            result = preparation => result,
+        } {
+            Ok(prepared) => prepared,
             Err(error) => {
                 self.codex.session.reject_unaccepted_start_receipt(&turn_id).await?;
                 return Err(error);
             }
         };
-        let _residency_pin = self.residency_gate.read().await;
         let reserved_turn_id = turn_id.clone();
         let result = self.codex
             .submit_with_start_admission(
@@ -841,33 +872,40 @@ impl CodexThread {
     }
 
     pub async fn next_event(&self) -> CodexResult<Event> {
-        let event = self.codex.next_event().await?;
-        if matches!(
-            &event.msg,
-            codex_protocol::protocol::EventMsg::UserMessage(_)
-                | codex_protocol::protocol::EventMsg::TurnStarted(_)
-                | codex_protocol::protocol::EventMsg::TurnComplete(_)
-                | codex_protocol::protocol::EventMsg::TurnAborted(_)
-        ) {
-            self.fallback_activity_at.fetch_max(
-                chrono::Utc::now().timestamp(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
-        Ok(event)
+        self.codex.next_event().await
     }
 
     /// Stable runtime metadata when no persistent record exists. Reads are not activity.
     pub fn fallback_metadata_timestamps(&self) -> (i64, i64) {
         (
             self.fallback_created_at,
-            self.fallback_activity_at
-                .load(std::sync::atomic::Ordering::Relaxed),
+            self.codex.session.fallback_activity_at
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .max(self.fallback_created_at),
         )
     }
 
     pub async fn agent_status(&self) -> AgentStatus {
         self.codex.agent_status().await
+    }
+
+    /// Give report polling a stable immutable status identity without
+    /// changing the public status watcher or copying a repeated report.
+    pub(crate) fn listed_agent_status(&self) -> Arc<AgentStatus> {
+        let mut cache = self.listed_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(status) = &cache.current
+            && matches!(cache.receiver.has_changed(), Ok(false))
+        {
+            return Arc::clone(status);
+        }
+        let ListedStatusObservation { receiver, current } = &mut *cache;
+        let observed = receiver.borrow_and_update();
+        if let Some(status) = current.as_ref().filter(|status| status.as_ref() == &*observed) {
+            return Arc::clone(status);
+        }
+        let status = Arc::new(observed.clone());
+        *current = Some(Arc::clone(&status));
+        status
     }
 
     pub async fn list_background_terminals(&self) -> Vec<BackgroundTerminalInfo> {
@@ -1080,6 +1118,13 @@ impl CodexThread {
         self.codex.state_db()
     }
 
+    /// Read the effective config and thread settings at the same state boundary.
+    pub async fn config_snapshot_with_runtime_config(
+        &self,
+    ) -> (ThreadConfigSnapshot, Arc<crate::config::Config>, Arc<codex_login::AuthManager>) {
+        self.codex.session.snapshot_with_runtime_config().await
+    }
+
     pub async fn config_snapshot(&self) -> ThreadConfigSnapshot {
         self.codex.thread_config_snapshot().await
     }
@@ -1123,6 +1168,21 @@ impl CodexThread {
             .capture_current_mcp_runtime()
             .await
             .unwrap_or_else(|_| self.codex.session.services.latest_mcp_runtime())
+    }
+
+    /// Returns the exact request lifetime for transport- and turn-owned prompts.
+    pub fn mcp_elicitation_lifetime(
+        &self,
+        server_name: &str,
+        request_id: &codex_protocol::mcp::RequestId,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        let session = &self.codex.session;
+        session.turn_mcp_elicitation_lifetime(request_id).or_else(|| {
+            session.services.latest_mcp_runtime()
+                .manager()
+                .elicitation_router()
+                .request_lifetime(server_name, request_id)
+        })
     }
 
     pub fn multi_agent_version(&self) -> Option<MultiAgentVersion> {

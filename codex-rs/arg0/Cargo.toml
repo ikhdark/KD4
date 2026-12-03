@@ -9,6 +9,10 @@ name = "codex_arg0"
 path = "src/lib.rs"
 doctest = false
 
+[[bin]]
+name = "codex-windows-patch-alias"
+path = "src/bin/codex-windows-patch-alias.rs"
+
 [lints]
 workspace = true
 

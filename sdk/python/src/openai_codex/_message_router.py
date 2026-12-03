@@ -7,7 +7,13 @@ from collections import OrderedDict, deque
 from weakref import WeakSet, WeakValueDictionary
 
 from ._goal import _GoalOperationState
-from ._limits import _BufferBudget, _NotificationBufferFull, _NotificationQueue
+from ._limits import (
+    _BufferBudget,
+    _NotificationBufferFull,
+    _NotificationQueue,
+    _NotificationSize,
+    _StickyFailure,
+)
 from .errors import CodexError, TransportClosedError, map_jsonrpc_error
 from .generated.notification_registry import notification_turn_id
 from .generated.v2_all import AccountLoginCompletedNotification
@@ -70,7 +76,7 @@ class MessageRouter:
         self._notification_queues: WeakSet[_NotificationQueue] = WeakSet()
         self._notification_queues_lock = threading.Lock()
         self._global_notifications = self._notification_queue(operation_deadline=False)
-        self._failure: BaseException | None = None
+        self._failure: _StickyFailure | None = None
 
     def _notification_queue(
         self, *, operation_deadline: bool = True, deadline: float | None = None
@@ -168,7 +174,7 @@ class MessageRouter:
     def reserve_start(self, kind: str) -> object:
         with self._lock:
             if self._failure is not None:
-                raise self._failure
+                raise self._failure.exception()
             self._check_route_capacity("reservation", "")
             token = object()
             self._start_reservations[token] = kind
@@ -190,7 +196,7 @@ class MessageRouter:
         waiter: queue.Queue[ResponseQueueItem] = queue.Queue(maxsize=1)
         with self._lock:
             if self._failure is not None:
-                raise self._failure
+                raise self._failure.exception()
             count = len(self._control_waiters) if control else (
                 len(self._response_waiters) - len(self._control_waiters)
             )
@@ -213,7 +219,7 @@ class MessageRouter:
         with self._lock:
             failure = self._failure
         if failure is not None:
-            raise failure
+            raise failure.exception()
 
     def next_global_notification(self, timeout_s: float | None = None) -> Notification:
         """Block until the next notification that is not scoped to a turn."""
@@ -223,7 +229,7 @@ class MessageRouter:
         with self._lock:
             failure = self._failure
         if failure is not None:
-            raise failure
+            raise failure.exception()
         return self._global_notifications
 
     def register_login(
@@ -237,7 +243,7 @@ class MessageRouter:
             detached = self._detached_logins.get(login_id)
             if detached is not None:
                 if self._failure is not None and detached not in self._completed_detached_logins:
-                    raise self._failure
+                    raise self._failure.exception()
                 return
             if login_id in self._login_notifications:
                 return
@@ -246,7 +252,7 @@ class MessageRouter:
                 self._terminal_logins.pop(login_id)
                 self._discard_pending(self._pending_login_notifications.pop(login_id, deque()))
             if self._failure is not None and login_id not in self._terminal_logins:
-                raise self._failure
+                raise self._failure.exception()
             self._check_route_capacity("login", login_id)
             pending = self._pending_login_notifications.pop(login_id, deque())
             for notification, size in pending:
@@ -334,7 +340,7 @@ class MessageRouter:
                 and login_id not in self._terminal_logins
                 and login_queue not in self._completed_detached_logins
             ):
-                raise self._failure
+                raise self._failure.exception()
         if login_queue is None:
             raise RuntimeError(f"login {login_id!r} is not registered for waiting")
         return login_queue
@@ -351,7 +357,7 @@ class MessageRouter:
             self._promote_start("turn", turn_id, reservation)
             if turn_id in self._turn_notifications:
                 if self._failure is not None and turn_id not in self._terminal_turns:
-                    raise self._failure
+                    raise self._failure.exception()
                 return
             completed_at = self._terminal_turns.get(turn_id)
             if completed_at is not None and turn_queue.deadline is not None:
@@ -362,7 +368,7 @@ class MessageRouter:
                     self._terminal_turns.pop(turn_id)
                     self._discard_pending(self._pending_turn_notifications.pop(turn_id, deque()))
             if self._failure is not None and turn_id not in self._terminal_turns:
-                raise self._failure
+                raise self._failure.exception()
             if turn_id in self._abandoned_turns:
                 raise RuntimeError(f"turn {turn_id!r} was abandoned")
             # A turn can emit events immediately after turn/start, before the
@@ -391,12 +397,15 @@ class MessageRouter:
                     turn_queue.fail(TransportClosedError("turn notifications unregistered"))
                 return
             turn_queue = self._turn_notifications.pop(turn_id, None)
-            self._discard_pending(self._pending_turn_notifications.pop(turn_id, deque()))
+            pending = self._pending_turn_notifications.pop(turn_id, None)
+            if pending is not None:
+                self._discard_pending(pending)
             if turn_id in self._observed_terminal_turns or turn_id in self._terminal_turns:
                 self._terminal_turns.pop(turn_id, None)
                 self._observed_terminal_turns.discard(turn_id)
-            elif turn_id not in self._abandoned_turns:
-                self._check_route_capacity("turn", turn_id)
+            elif turn_queue is not None or pending is not None:
+                # Replace an owned live route with a tombstone. Repeated
+                # retirement of a completed or already abandoned ID is a no-op.
                 self._abandoned_turns.add(turn_id)
         if turn_queue is not None:
             turn_queue.fail(TransportClosedError("turn notifications unregistered"))
@@ -408,7 +417,7 @@ class MessageRouter:
     def turn_notification_queue(self, turn_id: str) -> _NotificationQueue:
         with self._lock:
             if self._failure is not None and turn_id not in self._terminal_turns:
-                raise self._failure
+                raise self._failure.exception()
             turn_queue = self._turn_notifications.get(turn_id)
         if turn_queue is None:
             raise RuntimeError(f"turn {turn_id!r} is not registered for streaming")
@@ -419,7 +428,9 @@ class MessageRouter:
     ) -> _GoalOperationState:
         """Register one thread-scoped logical goal operation before it starts."""
         state = _GoalOperationState(
-            thread_id=thread_id, _notifications=self._notification_queue(deadline=deadline)
+            thread_id=thread_id,
+            _notifications=self._notification_queue(deadline=deadline),
+            _turn_timeout_s=self._turn_timeout_s,
         )
         state.activate_turn_routing()
         return self._register_goal(state)
@@ -428,14 +439,16 @@ class MessageRouter:
         """Reserve a thread route without accepting physical turns yet."""
         return self._register_goal(
             _GoalOperationState(
-                thread_id=thread_id, _notifications=self._notification_queue(deadline=deadline)
+                thread_id=thread_id,
+                _notifications=self._notification_queue(deadline=deadline),
+                _turn_timeout_s=self._turn_timeout_s,
             )
         )
 
     def _register_goal(self, state: _GoalOperationState) -> _GoalOperationState:
         with self._lock:
             if self._failure is not None:
-                raise self._failure
+                raise self._failure.exception()
             if state.thread_id in self._goal_operations:
                 raise RuntimeError(
                     f"thread {state.thread_id!r} already has an active goal operation"
@@ -449,6 +462,10 @@ class MessageRouter:
         with self._lock:
             if self._goal_operations.get(state.thread_id) is state:
                 self._goal_operations.pop(state.thread_id)
+
+    def owns_goal(self, state: _GoalOperationState) -> bool:
+        with self._lock:
+            return self._failure is None and self._goal_operations.get(state.thread_id) is state
 
     def has_goal(self, thread_id: str) -> bool:
         """Return whether a logical goal operation owns this thread route."""
@@ -469,14 +486,10 @@ class MessageRouter:
 
             if "error" in msg:
                 err = msg["error"]
-                if isinstance(err, dict):
-                    # Keep this waiter registered if decoding fails. The
-                    # reader's fail_all must wake it along with other requests.
-                    result = map_jsonrpc_error(
-                        int(err.get("code", -32000)),
-                        str(err.get("message", "unknown")),
-                        err.get("data"),
-                    )
+                code = err.get("code") if isinstance(err, dict) else None
+                message = err.get("message") if isinstance(err, dict) else None
+                if isinstance(err, dict) and type(code) is int and isinstance(message, str):
+                    result = map_jsonrpc_error(code, message, err.get("data"))
                 else:
                     result = CodexError("Malformed JSON-RPC error response")
             else:
@@ -488,9 +501,10 @@ class MessageRouter:
     def route_notification(self, notification: Notification) -> None:
         """Deliver a notification to a turn queue or the global queue."""
 
+        size = _NotificationSize(notification)
         while True:
             try:
-                self._route_notification(notification)
+                self._route_notification(notification, size)
                 return
             except _NotificationBufferFull as exc:
                 # Only storage pressure is recoverable here. Decode, lifecycle
@@ -520,13 +534,7 @@ class MessageRouter:
         login_id = self._notification_login_id(notification)
         if login_id is not None:
             return "login", login_id
-        thread_id = self._notification_thread_id(notification)
         turn_id = self._notification_turn_id(notification)
-        if thread_id is not None and (state := self._goal_operations.get(thread_id)) is not None:
-            if notification.method.startswith("thread/goal/") or (
-                turn_id is not None and state._turn_routing_active
-            ):
-                return "goal", thread_id
         return ("turn", turn_id) if turn_id is not None else ("global", "")
 
     def _largest_backlog(self, items: bool) -> tuple[str, str | _NotificationQueue] | None:
@@ -591,7 +599,7 @@ class MessageRouter:
             self._completed_detached_logins.discard(notifications)
             notifications.fail(exc)
 
-    def _route_notification(self, notification: Notification) -> None:
+    def _route_notification(self, notification: Notification, size: _NotificationSize) -> None:
         with self._lock:
             if self._failure is not None:
                 return
@@ -614,11 +622,11 @@ class MessageRouter:
                         return
                     if login_id not in self._pending_login_notifications:
                         self._check_route_capacity("login", login_id, early=True)
-                    size = self._budget.reserve(notification)
+                    charged = self._budget.reserve(size.get())
                     self._pending_login_notifications.setdefault(login_id, deque()).append(
-                        (notification, size)
+                        (notification, charged)
                     )
-                elif not login_queue.put(notification, terminal=terminal):
+                elif not login_queue.put(notification, terminal=terminal, size=size):
                     return
                 # Only timely, validated completions admitted to the budget are terminal.
                 if completed_at is not None:
@@ -638,12 +646,21 @@ class MessageRouter:
             if goal_state is not None and (
                 turn_id is not None or notification.method.startswith("thread/goal/")
             ):
-                if goal_state.observe(notification):
+                try:
+                    admitted = goal_state.observe(notification, size=size)
+                except _NotificationBufferFull as exc:
+                    if not exc.oversized:
+                        raise
+                    # The route may already belong to a replacement by the time
+                    # observe() unlocks; fail only the state that rejected it.
+                    goal_state.fail(CodexError("notification buffer limit exceeded; route failed"))
+                    return
+                if admitted:
                     if goal_state.is_finished():
                         self.unregister_goal(goal_state)
                     return
         if turn_id is None:
-            self._global_notifications.put(notification)
+            self._global_notifications.put(notification, size=size)
             return
 
         with self._lock:
@@ -662,12 +679,12 @@ class MessageRouter:
             if turn_queue is None:
                 if turn_id not in self._pending_turn_notifications:
                     self._check_route_capacity("turn", turn_id, early=True)
-                size = self._budget.reserve(notification)
+                charged = self._budget.reserve(size.get())
                 self._pending_turn_notifications.setdefault(turn_id, deque()).append(
-                    (notification, size)
+                    (notification, charged)
                 )
             else:
-                if not turn_queue.put(notification, terminal=terminal):
+                if not turn_queue.put(notification, terminal=terminal, size=size):
                     return
             # Mark terminal only after timely bounded retention, atomically
             # with failure. Timeout or overflow cannot certify completion.
@@ -680,7 +697,7 @@ class MessageRouter:
         with self._lock:
             if self._failure is not None and not discard_completed:
                 return
-            self._failure = exc
+            failure = self._failure = _StickyFailure(exc)
             response_waiters = list(self._response_waiters.values())
             self._response_waiters.clear()
             self._control_waiters.clear()
@@ -728,17 +745,16 @@ class MessageRouter:
                 self._terminal_turns.clear()
             goal_operations = list(self._goal_operations.values())
             self._goal_operations.clear()
-        # Put the same transport failure into every queue so no SDK call blocks
-        # forever waiting for a response that cannot arrive.
+        # Retain detached failure metadata; each response waiter owns its exception.
         for waiter in response_waiters:
-            waiter.put(exc)
+            waiter.put(failure.exception())
         for login_queue, drain in login_queues:
-            login_queue.fail(exc, drain=drain)
+            login_queue.fail(failure, drain=drain)
         for turn_queue, drain in turn_queues:
-            turn_queue.fail(exc, drain=drain)
+            turn_queue.fail(failure, drain=drain)
         for goal_operation in goal_operations:
-            goal_operation.fail(exc)
-        self._global_notifications.put(exc)
+            goal_operation.fail(failure)
+        self._global_notifications.fail(failure)
 
     def _notification_turn_id(self, notification: Notification) -> str | None:
         """Extract routing ids from generated metadata or raw unknown payloads."""

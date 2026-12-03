@@ -595,7 +595,14 @@ impl ModelInfo {
     /// Input capacity after reserving the configured headroom.
     pub fn effective_context_window(&self) -> Option<i64> {
         self.resolved_context_window().map(|window| {
-            window.saturating_mul(self.effective_context_window_percent) / 100
+            let percent = self.effective_context_window_percent;
+            if (1..=100).contains(&percent) {
+                // The scaled result fits in i64, but the intermediate product may not.
+                ((i128::from(window) * i128::from(percent)) / 100) as i64
+            } else {
+                // Preserve the legacy result for callers that bypass capability validation.
+                window.saturating_mul(percent) / 100
+            }
         })
     }
 
@@ -628,9 +635,9 @@ impl ModelInfo {
         {
             // if we have a template, always use it
             let personality_message = model_messages
-                .get_personality_message(personality)
+                .personality_message(personality)
                 .unwrap_or_default();
-            template.replace(PERSONALITY_PLACEHOLDER, personality_message.as_str())
+            template.replace(PERSONALITY_PLACEHOLDER, personality_message)
         } else if let Some(personality) = personality {
             warn!(
                 model = %self.slug,
@@ -675,9 +682,13 @@ impl ModelMessages {
     }
 
     pub fn get_personality_message(&self, personality: Option<Personality>) -> Option<String> {
+        self.personality_message(personality).map(str::to_owned)
+    }
+
+    fn personality_message(&self, personality: Option<Personality>) -> Option<&str> {
         self.instructions_variables
             .as_ref()
-            .and_then(|variables| variables.get_personality_message(personality))
+            .and_then(|variables| variables.personality_message(personality))
     }
 }
 
@@ -696,14 +707,15 @@ impl ModelInstructionsVariables {
     }
 
     pub fn get_personality_message(&self, personality: Option<Personality>) -> Option<String> {
-        if let Some(personality) = personality {
-            match personality {
-                Personality::None => Some(String::new()),
-                Personality::Friendly => self.personality_friendly.clone(),
-                Personality::Pragmatic => self.personality_pragmatic.clone(),
-            }
-        } else {
-            self.personality_default.clone()
+        self.personality_message(personality).map(str::to_owned)
+    }
+
+    fn personality_message(&self, personality: Option<Personality>) -> Option<&str> {
+        match personality {
+            Some(Personality::None) => Some(""),
+            Some(Personality::Friendly) => self.personality_friendly.as_deref(),
+            Some(Personality::Pragmatic) => self.personality_pragmatic.as_deref(),
+            None => self.personality_default.as_deref(),
         }
     }
 }
@@ -733,28 +745,29 @@ pub struct ModelsResponse {
 impl From<ModelInfo> for ModelPreset {
     fn from(info: ModelInfo) -> Self {
         let supports_personality = info.supports_personality();
+        let upgrade = info.upgrade.map(|upgrade| ModelUpgrade {
+            id: upgrade.model,
+            migration_config_key: info.slug.clone(),
+            // todo(aibrahim): add the model link here.
+            model_link: None,
+            upgrade_copy: None,
+            migration_markdown: Some(upgrade.migration_markdown),
+        });
         ModelPreset {
             id: info.slug.clone(),
-            model: info.slug.clone(),
+            model: info.slug,
             display_name: info.display_name,
             description: info.description.unwrap_or_default(),
             default_reasoning_effort: info
                 .default_reasoning_level
                 .unwrap_or(ReasoningEffort::None),
-            supported_reasoning_efforts: info.supported_reasoning_levels.clone(),
+            supported_reasoning_efforts: info.supported_reasoning_levels,
             supports_personality,
             additional_speed_tiers: info.additional_speed_tiers,
             service_tiers: info.service_tiers,
             default_service_tier: info.default_service_tier,
             is_default: false, // default is the highest priority available model
-            upgrade: info.upgrade.as_ref().map(|upgrade| ModelUpgrade {
-                id: upgrade.model.clone(),
-                migration_config_key: info.slug.clone(),
-                // todo(aibrahim): add the model link here.
-                model_link: None,
-                upgrade_copy: None,
-                migration_markdown: Some(upgrade.migration_markdown.clone()),
-            }),
+            upgrade,
             show_in_picker: info.visibility == ModelVisibility::List,
             availability_nux: info.availability_nux,
             supported_in_api: info.supported_in_api,

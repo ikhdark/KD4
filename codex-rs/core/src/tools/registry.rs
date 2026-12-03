@@ -618,17 +618,35 @@ pub(crate) fn record_tool_result_measurement(
                 receipt.cloned(), history);
         }
     }
-    let (rendered, projection) = match result {
-        Ok(result) => (serde_json::to_vec(&result.response()).ok(), result.model_projection.as_ref()),
-        Err(error) => (serde_json::to_vec(&serde_json::json!({"error":error.to_string()})).ok(), None),
+    #[derive(Default)]
+    struct OutputMeasurement {
+        bytes: u64,
+        hasher: Sha256,
+    }
+    impl std::io::Write for OutputMeasurement {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes += bytes.len() as u64;
+            self.hasher.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut rendered = OutputMeasurement::default();
+    let (serialized, projection) = match result {
+        Ok(result) => (serde_json::to_writer(&mut rendered, &result.response()), result.model_projection.as_ref()),
+        Err(error) => (serde_json::to_writer(&mut rendered, &serde_json::json!({"error":error.to_string()})), None),
     };
-    let Some(rendered) = rendered else {
+    if serialized.is_err() {
         timing.record_tool_output_measurement(call_id, execution_id, serde_json::Value::Null);
         return;
-    };
-    let rendered_hash = hex::encode(sha2::Sha256::digest(&rendered));
+    }
+    let rendered_hash = hex::encode(rendered.hasher.finalize());
     let (canonical_hash, original_bytes, truncated) = projection.map_or_else(
-        || (rendered_hash.clone(), rendered.len() as u64, false),
+        || (rendered_hash.clone(), rendered.bytes, false),
         |projection| (projection.canonical_sha256.clone(), projection.canonical_bytes,
             projection.projection_truncated || projection.omitted_sections > 0),
     );
@@ -662,7 +680,7 @@ pub(crate) fn record_tool_result_measurement(
     timing.record_tool_output_measurement(call_id, execution_id, serde_json::json!({
         "byteAccounting":"canonical_and_rendered_v1",
         "contentSha256":canonical_hash, "originalBytes":original_bytes,
-        "renderedSha256":rendered_hash, "renderedBytes":rendered.len(),
+        "renderedSha256":rendered_hash, "renderedBytes":rendered.bytes,
         "truncated":truncated,
         "toolFailure":failure,
     }));
@@ -1838,6 +1856,15 @@ impl ToolRegistry {
         let Some(payload) = payload else {
             return Ok((invocation, expansion_notice));
         };
+        crate::tools::router::authorize_bound_typed_tool_call(
+            &invocation.session,
+            &invocation.step_context,
+            &invocation.tool_name,
+            &invocation.payload,
+            registered.authorization_class(),
+            &tool.semantic_tool_name().name,
+            false,
+        ).await?;
         let tool_cwd = tool.pre_tool_use_cwd(&invocation);
         let started = Instant::now();
         let hook_invocation = invocation.clone();
@@ -1874,8 +1901,8 @@ impl ToolRegistry {
                 use codex_protocol::tool_failure::ToolFailureCode;
 
                 Err(HookInputError {
-                    error: FunctionCallError::structured(ToolFailure::no_effects(
-                        ToolFailureCode::Failed,
+                    error: FunctionCallError::structured(ToolFailure::new(
+                        ToolFailureCode::UncertainEffects,
                         message,
                     )),
                     outcome: ToolCallOutcome::Failed {
@@ -2319,9 +2346,10 @@ impl ToolRegistry {
                 ToolCallOutcome::Failed { handler_executed: false },
             ).await;
             let error = accounted.err().unwrap_or(error);
-            dispatch_state.record_settlement(retry_memory, Some(error.failure()), true);
+            dispatch_state.record_settlement(retry_memory.delivery, Some(error.failure()), true);
             return Err(error);
         }
+        let retry_memory = retry_memory.delivery;
         if retry_memory["unchanged_unsuccessful_attempt_count"].as_u64().is_some_and(|count| count > 0) {
             // This is native retry context, not hook-authored text: preserve
             // the hook budget and keep owner observations explicitly data.
@@ -2765,7 +2793,17 @@ fn with_operation_history_notice(
         && let Some(fields) = value.as_object_mut()
         && let Ok(history) = serde_json::from_str::<Value>(notice)
     {
-        fields.entry("operation_history").or_insert_with(|| history["operation_history"].clone());
+        let current = &history["operation_history"];
+        match fields.entry("operation_history") {
+            serde_json::map::Entry::Vacant(entry) => {
+                entry.insert(current.clone());
+            }
+            serde_json::map::Entry::Occupied(entry) if entry.get() == current => {}
+            serde_json::map::Entry::Occupied(_) => {
+                // Keep the producer's JSON intact and add the current host notice separately.
+                return with_model_delivery_notice(response, notice.into());
+            }
+        }
         *text = value.to_string();
         return response;
     }
@@ -2995,16 +3033,17 @@ pub(crate) fn canonical_tool_invocation_value(
     parsed_function_arguments: Option<&ParsedFunctionArguments>,
 ) -> Option<Value> {
     let value = match payload {
-        ToolPayload::Function { arguments } => serde_json::json!({
-            "kind": "function",
-            "arguments": match parsed_function_arguments {
-                Some(parsed) => parsed
-                    .value()
-                    .map(canonicalize_json)
-                    .unwrap_or_else(|_| Value::String(arguments.clone())),
-                None => canonical_json_argument(arguments),
-            },
-        }),
+        ToolPayload::Function { arguments } => {
+            let parsed = match parsed_function_arguments {
+                Some(parsed) => parsed.value().ok().map(canonicalize_json),
+                None => serde_json::from_str::<Value>(arguments)
+                    .ok().map(|value| canonicalize_json(&value)),
+            };
+            match parsed {
+                Some(value) => serde_json::json!({"kind": "function", "arguments": value}),
+                None => serde_json::json!({"kind": "function_unparsed", "arguments": arguments}),
+            }
+        },
         ToolPayload::ToolSearch { arguments } => serde_json::json!({
             "kind": "tool_search",
             "arguments": canonicalize_json(&serde_json::to_value(arguments).ok()?),
@@ -3018,12 +3057,6 @@ pub(crate) fn canonical_tool_invocation_value(
         }),
     };
     Some(canonicalize_json(&value))
-}
-
-fn canonical_json_argument(value: &str) -> Value {
-    serde_json::from_str(value)
-        .map(|value| canonicalize_json(&value))
-        .unwrap_or_else(|_| Value::String(value.to_string()))
 }
 
 fn function_hook_tool_name(invocation: &ToolInvocation) -> HookToolName {
@@ -3077,7 +3110,15 @@ fn schema_property_names(schema: &Value) -> Vec<&str> {
     schema
         .get("properties")
         .and_then(Value::as_object)
-        .map(|properties| properties.keys().map(String::as_str).collect())
+        .map(|properties| {
+            let mut keys = properties.keys().take(12)
+                .map(|key| &key[..key.floor_char_boundary(80.min(key.len()))])
+                .collect::<Vec<_>>();
+            if properties.len() > keys.len() {
+                keys.push("… [additional properties omitted]");
+            }
+            keys
+        })
         .unwrap_or_default()
 }
 
@@ -3162,8 +3203,9 @@ fn validation_schema<'a>(
 fn accepted_shape(node: &Value) -> Option<String> {
     for keyword in ["oneOf", "anyOf"] {
         if let Some(branches) = node.get(keyword).and_then(Value::as_array) {
-            let described = branches
+            let mut described = branches
                 .iter()
+                .take(8)
                 .filter_map(|branch| {
                     // A `const`/`enum` discriminator is the branch's name when
                     // the schema supplies one; otherwise fall back to its keys.
@@ -3177,7 +3219,7 @@ fn accepted_shape(node: &Value) -> Option<String> {
                                         let values = value.get("enum")?.as_array()?;
                                         (values.len() == 1).then(|| &values[0])
                                     })
-                                    .map(|constant| format!("{key}={}", bounded_preflight_diagnostic(constant)))
+                                    .map(|constant| bounded_preflight_diagnostic(format_args!("{key}={constant}")))
                             })
                         });
                     let keys = schema_property_names(branch);
@@ -3205,8 +3247,11 @@ fn accepted_shape(node: &Value) -> Option<String> {
                     })
                 })
                 .collect::<Vec<_>>();
+            if branches.len() > 8 {
+                described.push("… [additional alternatives omitted]".into());
+            }
             if !described.is_empty() {
-                return Some(format!("accepted forms: {}", described.join(" | ")));
+                return Some(bounded_preflight_diagnostic(format_args!("accepted forms: {}", described.join(" | "))));
             }
         }
     }
@@ -3219,18 +3264,19 @@ fn accepted_shape(node: &Value) -> Option<String> {
         .get("required")
         .and_then(Value::as_array)
         .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
+            bounded_preflight_diagnostic(Value::Array(values.iter().take(12).map(|value| {
+                match value.as_str() {
+                    Some(name) => Value::String(bounded_preflight_diagnostic(name)),
+                    None => Value::Null,
+                }
+            }).chain((values.len() > 12).then(|| Value::from("… [additional required fields omitted]"))).collect()))
         })
         .filter(|required| !required.is_empty());
     let mut description = format!("accepted properties: {}", properties.join(", "));
     if let Some(required) = required {
         description.push_str(&format!("; required: {required}"));
     }
-    Some(description)
+    Some(bounded_preflight_diagnostic(description))
 }
 
 #[derive(Default)]
@@ -3304,9 +3350,8 @@ impl CodeModeArgumentPreflight {
         {
             return Err(reject(format!("tool `{tool_name}` rejected before execution: {hint}")));
         }
-        let mut value = parsed_function_arguments
+        let value = parsed_function_arguments
             .and_then(|parsed| parsed.value().ok())
-            .cloned()
             .ok_or_else(|| {
                 match serde_json::from_str::<Value>(arguments) {
                     Err(error) => ToolFailure::invalid_json(error.line(), error.column()),
@@ -3324,8 +3369,12 @@ impl CodeModeArgumentPreflight {
             });
             return Err(failure);
         }
-        if native_compatibility && tool_name.namespace.is_none() && tool_name.name == "write_stdin" {
-            floor_short_write_stdin_yield(&mut value);
+        let mut value = std::borrow::Cow::Borrowed(value);
+        if native_compatibility && tool_name.namespace.is_none() && tool_name.name == "write_stdin"
+            && value.get("yield_time_ms").and_then(Value::as_u64)
+                .is_some_and(|ms| ms < crate::unified_exec::MIN_YIELD_TIME_MS)
+        {
+            floor_short_write_stdin_yield(value.to_mut());
         }
 
         let validator = self
@@ -3650,8 +3699,11 @@ fn argument_schema_diagnostic_with_focus(
             _ => (vec![pointer.to_string()], bounded_preflight_diagnostic(error.masked()),
                 "Set this field to a value satisfying the stated constraint."),
         };
+        let mut expected = Some(expected);
         (paths.into_iter().map(|path| ToolFieldError {
-            path, expected: expected.clone(), correction: correction.into(),
+            path,
+            expected: expected.take().unwrap_or_else(|| "See the first field in this schema diagnostic for accepted inputs.".into()),
+            correction: correction.into(),
         }).collect(), omitted)
     }
 
@@ -3751,10 +3803,27 @@ fn argument_schema_diagnostic_with_focus(
     if messages.is_empty() {
         return None;
     }
+    fn limit_field_bytes(fields: &mut Vec<ToolFieldError>) -> bool {
+        let mut remaining = 8_192_usize;
+        let count = fields.iter().take_while(|field| {
+            let bytes = field.path.len() + field.expected.len() + field.correction.len();
+            if bytes > remaining { return false; }
+            remaining -= bytes;
+            true
+        }).count();
+        let omitted = count < fields.len();
+        fields.truncate(count);
+        omitted
+    }
+    omitted |= limit_field_bytes(&mut fields);
+    if let Some(summary) = &mut focused {
+        summary.complete &= !limit_field_bytes(&mut summary.fields);
+    }
     if omitted {
         messages.push("additional errors omitted".to_string());
     }
-    let mut failure = ToolFailure::no_effects(ToolFailureCode::InvalidInput, messages.join("; "));
+    let message = bounded_preflight_diagnostic(messages.join("; "));
+    let mut failure = ToolFailure::no_effects(ToolFailureCode::InvalidInput, message);
     failure.field_errors = fields;
     failure.details = Some(serde_json::json!({"field_errors_complete": !omitted}));
     Some((failure, focused.filter(|summary| !summary.fields.is_empty())))

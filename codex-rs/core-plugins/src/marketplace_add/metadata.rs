@@ -169,7 +169,7 @@ pub(super) fn find_marketplace_root_by_name(
 }
 
 impl MarketplaceInstallMetadata {
-    pub(super) fn from_source(source: &MarketplaceSource, sparse_paths: &[String]) -> Self {
+    pub(super) fn from_source(source: &MarketplaceSource, sparse_paths: &[String]) -> Result<Self, MarketplaceAddError> {
         let source = match source {
             MarketplaceSource::Git { url, ref_name } => InstalledMarketplaceSource::Git {
                 url: url.clone(),
@@ -177,10 +177,12 @@ impl MarketplaceInstallMetadata {
                 sparse_paths: sparse_paths.to_vec(),
             },
             MarketplaceSource::Local { path } => InstalledMarketplaceSource::Local {
-                path: path.display().to_string(),
+                path: path.to_str().ok_or_else(|| MarketplaceAddError::InvalidRequest(
+                    "resolved marketplace path cannot be represented in configuration".to_string()
+                ))?.to_owned(),
             },
         };
-        Self { source }
+        Ok(Self { source })
     }
 
     fn config_source_type(&self) -> &'static str {

@@ -3,6 +3,7 @@
 //! A tag must appear alone on a line and outside a Markdown code fence. Only
 //! still-ambiguous tag lines are buffered; ordinary text is emitted as slices.
 
+pub(crate) const MAX_TAG_LINE_BYTES: usize = 8 * 1024;
 const MAX_REUSABLE_TAG_BUFFER_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,7 @@ where
     specs: Vec<TagSpec<T>>,
     active_tag: Option<T>,
     detect_tag: bool,
+    pending_cr: bool,
     line_buffer: String,
     slug_start: usize,
     fence: Option<Fence>,
@@ -44,6 +46,7 @@ where
             specs,
             active_tag: None,
             detect_tag: true,
+            pending_cr: false,
             line_buffer: String::new(),
             slug_start: 0,
             fence: None,
@@ -51,28 +54,50 @@ where
         }
     }
 
-    pub(crate) fn parse(&mut self, delta: &str, mut emit: impl FnMut(TaggedLineSegment<'_, T>)) {
-        for line in delta.split_inclusive('\n') {
-            let without_newline = line.strip_suffix('\n');
-            self.fence_line.observe(without_newline.unwrap_or(line), self.fence);
-
-            if self.detect_tag && self.fence.is_none() {
-                self.parse_tag_line_chunk(line, &mut emit);
+    pub(crate) fn parse(&mut self, mut delta: &str, mut emit: impl FnMut(TaggedLineSegment<'_, T>)) {
+        if delta.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.pending_cr) {
+            if let Some(rest) = delta.strip_prefix('\n') {
+                self.finish_line("\r\n", &mut emit);
+                delta = rest;
             } else {
-                self.emit_text(line, &mut emit);
+                self.finish_line("\r", &mut emit);
+            }
+        }
+
+        while !delta.is_empty() {
+            let body_end = delta.find(['\r', '\n']).unwrap_or(delta.len());
+            let (body, tail) = delta.split_at(body_end);
+            self.fence_line.observe(body, self.fence);
+            if self.detect_tag && self.fence.is_none() {
+                self.parse_tag_line_chunk(body, &mut emit);
+            } else {
+                self.emit_text(body, &mut emit);
             }
 
-            if without_newline.is_some() {
-                self.fence = self.fence_line.finish(self.fence);
-                self.fence_line = FenceLine::Indent(0);
-                self.detect_tag = true;
+            if tail.is_empty() {
+                break;
             }
+            if tail == "\r" {
+                // The LF of a CRLF pair may arrive in the next chunk.
+                self.pending_cr = true;
+                break;
+            }
+
+            let ending_len = if tail.starts_with("\r\n") { 2 } else { 1 };
+            let (ending, rest) = tail.split_at(ending_len);
+            self.finish_line(ending, &mut emit);
+            delta = rest;
         }
     }
 
     pub(crate) fn finish(&mut self, mut emit: impl FnMut(TaggedLineSegment<'_, T>)) {
-        if !self.line_buffer.is_empty() {
-            self.finish_tag_line(&mut emit);
+        if std::mem::take(&mut self.pending_cr) {
+            self.finish_line("\r", &mut emit);
+        } else if !self.line_buffer.is_empty() {
+            self.finish_tag_line("", &mut emit);
         }
         if let Some(tag) = self.active_tag.take() {
             emit(TaggedLineSegment::TagUnterminated(tag));
@@ -82,14 +107,25 @@ where
         self.fence_line = FenceLine::Indent(0);
     }
 
+    fn finish_line(&mut self, ending: &str, emit: &mut impl FnMut(TaggedLineSegment<'_, T>)) {
+        if self.detect_tag && self.fence.is_none() {
+            self.finish_tag_line(ending, emit);
+        } else {
+            self.emit_text(ending, emit);
+        }
+        self.fence = self.fence_line.finish(self.fence);
+        self.fence_line = FenceLine::Indent(0);
+        self.detect_tag = true;
+    }
+
     fn parse_tag_line_chunk(&mut self, line: &str, emit: &mut impl FnMut(TaggedLineSegment<'_, T>)) {
         let carried_bytes = self.line_buffer.len();
         for ch in line.chars() {
-            self.line_buffer.push(ch);
-            if ch == '\n' {
-                self.finish_tag_line(emit);
+            if self.line_buffer.len() + ch.len_utf8() > MAX_TAG_LINE_BYTES {
+                self.emit_non_tag_line_chunk(carried_bytes, line, emit);
                 return;
             }
+            self.line_buffer.push(ch);
             if ch.is_whitespace() {
                 let before_char = self.line_buffer.len() - ch.len_utf8();
                 if self.slug_start == before_char {
@@ -109,15 +145,24 @@ where
             if self.is_tag_prefix(&self.line_buffer[self.slug_start..]) {
                 continue;
             }
-            self.emit_text(&self.line_buffer[..carried_bytes], emit);
-            self.emit_text(line, emit);
-            self.reset_tag_line();
-            self.detect_tag = false;
+            self.emit_non_tag_line_chunk(carried_bytes, line, emit);
             return;
         }
     }
 
-    fn finish_tag_line(&mut self, emit: &mut impl FnMut(TaggedLineSegment<'_, T>)) {
+    fn emit_non_tag_line_chunk(
+        &mut self,
+        carried_bytes: usize,
+        line: &str,
+        emit: &mut impl FnMut(TaggedLineSegment<'_, T>),
+    ) {
+        self.emit_text(&self.line_buffer[..carried_bytes], emit);
+        self.emit_text(line, emit);
+        self.reset_tag_line();
+        self.detect_tag = false;
+    }
+
+    fn finish_tag_line(&mut self, ending: &str, emit: &mut impl FnMut(TaggedLineSegment<'_, T>)) {
         let slug = self.line_buffer.trim();
         if let Some(tag) = self.match_open(slug)
             && self.active_tag.is_none()
@@ -131,6 +176,7 @@ where
             self.active_tag = None;
         } else {
             self.emit_text(&self.line_buffer, emit);
+            self.emit_text(ending, emit);
         }
         self.reset_tag_line();
     }
@@ -188,7 +234,6 @@ enum FenceLine {
     Indent(u8),
     Run(Fence),
     Tail(Fence),
-    ClosingCr(Fence),
     Invalid,
 }
 
@@ -210,7 +255,6 @@ impl FenceLine {
                     Some(open) if fence.len < open.len => Self::Invalid,
                     Some(_) => match byte {
                         b' ' | b'\t' => Self::Tail(fence),
-                        b'\r' => Self::ClosingCr(fence),
                         _ => Self::Invalid,
                     },
                     None if fence.len < 3 || (fence.marker == b'`' && byte == b'`') => {
@@ -218,7 +262,7 @@ impl FenceLine {
                     }
                     None => Self::Tail(fence),
                 },
-                Self::Indent(_) | Self::ClosingCr(_) | Self::Invalid => Self::Invalid,
+                Self::Indent(_) | Self::Invalid => Self::Invalid,
             };
             if matches!(self, Self::Invalid)
                 || (active.is_none() && matches!(self, Self::Tail(Fence { marker: b'~', .. })))
@@ -231,7 +275,7 @@ impl FenceLine {
 
     fn finish(self, active: Option<Fence>) -> Option<Fence> {
         match self {
-            Self::Run(fence) | Self::Tail(fence) | Self::ClosingCr(fence)
+            Self::Run(fence) | Self::Tail(fence)
                 if fence.len >= active.map_or(3, |open| open.len) =>
             {
                 active.is_none().then_some(fence)

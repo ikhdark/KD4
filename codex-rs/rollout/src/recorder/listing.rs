@@ -5,6 +5,7 @@ use crate::ARCHIVED_SESSIONS_SUBDIR;
 use crate::SESSIONS_SUBDIR;
 use crate::config::RolloutConfigView;
 use crate::list::Cursor;
+use crate::list::ListingSearch;
 use crate::list::RolloutPathFilter;
 use crate::list::SortDirection;
 use crate::list::ThreadItem;
@@ -17,7 +18,7 @@ use crate::list::get_threads_ascending;
 use crate::list::get_threads_in_root;
 use crate::list::get_threads_in_root_ascending;
 use crate::list::get_threads_in_root_by_summary;
-use crate::list::thread_item_sort_key;
+use crate::list::search_threads_in_root_by_summary;
 use crate::session_index::find_thread_names_by_ids;
 use crate::state_integration;
 use crate::state_integration::StateDbHandle;
@@ -432,93 +433,84 @@ async fn list_threads_from_files(
     ascending: bool,
     path_filter: RolloutPathFilter<'_>,
 ) -> std::io::Result<ThreadsPage> {
-    // Title filtering gets one candidate window per request. In particular,
-    // RecencyAt requires inspecting the catalog to establish its order; do
-    // not restart that traversal just to look for more title matches.
-    let scan_page_size =
-        search_term.map_or(page_size, |_| page_size.saturating_mul(8).clamp(256, 2048));
-    let mut page = if path_filter.is_some() {
+    if path_filter.is_some() || search_term.is_some() {
         let (subdir, layout) = if archived {
             (ARCHIVED_SESSIONS_SUBDIR, ThreadListLayout::Flat)
         } else {
             (SESSIONS_SUBDIR, ThreadListLayout::NestedByDate)
         };
-        get_threads_in_root_by_summary(
-            codex_home.join(subdir),
-            scan_page_size,
+        let config = ThreadListConfig {
+            allowed_sources,
+            model_providers,
+            cwd_filters,
+            default_provider,
+            include_empty_preview: archived,
+            layout,
+        };
+        let root = codex_home.join(subdir);
+        if let Some(term) = search_term {
+            return search_threads_in_root_by_summary(
+                root, page_size, cursor, sort_key, config, ascending, path_filter,
+                Some(&TitleSearch { state_db_ctx, codex_home, term }),
+            ).await;
+        }
+        return get_threads_in_root_by_summary(
+            root, page_size, cursor, sort_key, config, ascending, path_filter,
+        ).await;
+    }
+
+    match (archived, ascending) {
+        (true, ascending) => {
+            let root = codex_home.join(ARCHIVED_SESSIONS_SUBDIR);
+            let config = ThreadListConfig {
+                allowed_sources,
+                model_providers,
+                cwd_filters,
+                default_provider,
+                include_empty_preview: true,
+                layout: ThreadListLayout::Flat,
+            };
+            if ascending {
+                get_threads_in_root_ascending(root, page_size, cursor, sort_key, config).await
+            } else {
+                get_threads_in_root(root, page_size, cursor, sort_key, config).await
+            }
+        }
+        (false, true) => get_threads_ascending(
+            codex_home,
+            page_size,
             cursor,
             sort_key,
-            ThreadListConfig {
-                allowed_sources,
-                model_providers,
-                cwd_filters,
-                default_provider,
-                include_empty_preview: archived,
-                layout,
-            },
-            ascending,
-            path_filter,
+            allowed_sources,
+            model_providers,
+            cwd_filters,
+            default_provider,
         )
-        .await?
-    } else {
-        match (archived, ascending) {
-            (true, ascending) => {
-                let root = codex_home.join(ARCHIVED_SESSIONS_SUBDIR);
-                let config = ThreadListConfig {
-                    allowed_sources,
-                    model_providers,
-                    cwd_filters,
-                    default_provider,
-                    include_empty_preview: true,
-                    layout: ThreadListLayout::Flat,
-                };
-                if ascending {
-                    get_threads_in_root_ascending(root, scan_page_size, cursor, sort_key, config).await?
-                } else {
-                    get_threads_in_root(root, scan_page_size, cursor, sort_key, config).await?
-                }
-            }
-            (false, true) => get_threads_ascending(
-                codex_home,
-                scan_page_size,
-                cursor,
-                sort_key,
-                allowed_sources,
-                model_providers,
-                cwd_filters,
-                default_provider,
-            )
-            .await?,
-            (false, false) => get_threads(
-                codex_home,
-                scan_page_size,
-                cursor,
-                sort_key,
-                allowed_sources,
-                model_providers,
-                cwd_filters,
-                default_provider,
-            )
-            .await?,
-        }
-    };
-    let Some(search_term) = search_term else {
-        return Ok(page);
-    };
-    filter_thread_items_by_search_term(state_db_ctx, codex_home, &mut page.items, search_term)
-        .await?;
-    if page.items.len() > page_size {
-        // Keep unreturned matches reachable. Otherwise use the scan cursor:
-        // short and empty result pages can still advance beyond this window.
-        page.items.truncate(page_size);
-        page.next_cursor = page
-            .items
-            .last()
-            .and_then(|item| cursor_from_thread_item(item, sort_key));
-    } else {
-        page.reached_scan_cap |= page.next_cursor.is_some();
+        .await,
+        (false, false) => get_threads(
+            codex_home,
+            page_size,
+            cursor,
+            sort_key,
+            allowed_sources,
+            model_providers,
+            cwd_filters,
+            default_provider,
+        )
+        .await,
     }
-    Ok(page)
+}
+
+struct TitleSearch<'a> {
+    state_db_ctx: Option<&'a StateRuntime>,
+    codex_home: &'a Path,
+    term: &'a str,
+}
+
+impl ListingSearch for TitleSearch<'_> {
+    async fn retain(&self, items: &mut Vec<ThreadItem>) -> std::io::Result<()> {
+        filter_thread_items_by_search_term(self.state_db_ctx, self.codex_home, items, self.term).await
+    }
 }
 
 async fn filter_thread_items_by_search_term(
@@ -535,6 +527,7 @@ async fn filter_thread_items_by_search_term(
         .filter_map(|item| item.thread_id)
         .collect::<HashSet<_>>();
     let mut thread_names = HashMap::with_capacity(thread_ids.len());
+    let mut automatic_titles = HashMap::new();
     let mut resolved_thread_ids = HashSet::with_capacity(thread_ids.len());
     if let Some(state_db_ctx) = state_db_ctx
         && !thread_ids.is_empty()
@@ -543,16 +536,21 @@ async fn filter_thread_items_by_search_term(
         match state_db_ctx.get_thread_titles(&ids).await {
             Ok(titles) => {
                 for (thread_id, title, first_user_message, title_is_explicit) in titles {
-                    let title = title.trim();
+                    let trimmed = title.trim();
                     if title_is_explicit {
                         resolved_thread_ids.insert(thread_id);
                     }
-                    if !title.is_empty()
-                        && (title_is_explicit
-                            || first_user_message.as_deref().map(str::trim) != Some(title))
-                    {
-                        resolved_thread_ids.insert(thread_id);
-                        thread_names.insert(thread_id, title.to_string());
+                    if !trimmed.is_empty() {
+                        if title_is_explicit
+                            || first_user_message.as_deref().map(str::trim) != Some(trimmed)
+                        {
+                            resolved_thread_ids.insert(thread_id);
+                            thread_names.insert(thread_id, title);
+                        } else {
+                            // A derived title isn't a canonical name, but the
+                            // raw recorder and SQLite can still expose/search it.
+                            automatic_titles.insert(thread_id, title);
+                        }
                     }
                 }
             }
@@ -572,22 +570,15 @@ async fn filter_thread_items_by_search_term(
     }
     items.retain(|item| {
         item.thread_id
-            .and_then(|thread_id| thread_names.get(&thread_id))
+            .and_then(|thread_id| thread_names.get(&thread_id).or_else(|| automatic_titles.get(&thread_id)))
             .is_some_and(|title| title.contains(search_term))
             || item
                 .preview
                 .as_deref()
+                .or(item.first_user_message.as_deref())
                 .is_some_and(|preview| preview.contains(search_term))
     });
     Ok(())
-}
-
-fn cursor_from_thread_item(item: &ThreadItem, sort_key: ThreadSortKey) -> Option<Cursor> {
-    let (timestamp, id) = thread_item_sort_key(item, sort_key)?;
-    Some(Cursor::with_thread_id(
-        timestamp,
-        ThreadId::from_string(&id.to_string()).ok()?,
-    ))
 }
 
 impl TryFrom<codex_state::ThreadsPage> for ThreadsPage {

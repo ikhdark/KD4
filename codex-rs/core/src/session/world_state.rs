@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT;
 use super::session::Session;
 use super::step_context::StepContext;
@@ -313,12 +315,20 @@ fn environment_state(
     environments: &crate::environment_selection::TurnEnvironmentSnapshot,
 ) -> EnvironmentsState {
     use codex_conversation::context::environment_context::FileSystemContext;
-    EnvironmentsState::from_inputs(
+    let filesystem = turn_context.model_filesystem_context.get_or_init(|| {
+        Arc::from(
+            FileSystemContext::from_permission_profile(
+                &turn_context.permission_profile,
+                turn_context.effective_workspace_roots(),
+            )
+            .without_session_visualizations(&turn_context.config.codex_home)
+            .render(),
+        )
+    });
+    EnvironmentsState::from_rendered_filesystem(
         environment_states(environments),
         environments.to_selections().first().map(|selection| selection.environment_id.clone()),
-        Some(FileSystemContext::from_permission_profile(
-            &turn_context.permission_profile, turn_context.effective_workspace_roots(),
-        ).without_session_visualizations(&turn_context.config.codex_home)),
+        Some(Arc::clone(filesystem)),
     )
 }
 

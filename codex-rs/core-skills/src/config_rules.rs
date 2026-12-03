@@ -84,10 +84,11 @@ pub fn apply_skill_metadata_overrides(skills: &mut [SkillMetadata], rules: &Skil
     for skill in skills {
         let rule = rules.entries.iter().rev().find(|entry| match &entry.selector {
             SkillConfigRuleSelector::Name(name) => skill.name == *name,
-            SkillConfigRuleSelector::Path(path) => skill.path_to_skills_md == *path,
+            SkillConfigRuleSelector::Path(path) => skill.source.is_none() && skill.path_to_skills_md == *path,
         });
         if let Some(description) = rule.and_then(|entry| entry.description_override.as_ref()) {
             skill.description = description.clone();
+            skill.short_description = Some(description.clone());
         }
     }
 }
@@ -110,7 +111,7 @@ pub fn resolve_disabled_skill_paths(
             SkillConfigRuleSelector::Name(name) => {
                 for path in skills
                     .iter()
-                    .filter(|skill| skill.name == *name)
+                    .filter(|skill| skill.source.is_none() && skill.name == *name)
                     .map(|skill| skill.path_to_skills_md.clone())
                 {
                     if entry.enabled {

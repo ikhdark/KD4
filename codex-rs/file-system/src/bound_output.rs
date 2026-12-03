@@ -178,7 +178,7 @@ fn file_information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
 
 /// Full 128-bit file ID (ReFS needs it). Filesystems without FileIdInfo, such
 /// as FAT, fall back to the 64-bit index; an all-zero ID cannot identify a file.
-fn file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+pub fn file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
     let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
     // SAFETY: the open handle is valid and FileIdInfo fills this exact structure on success.
     let success = unsafe {

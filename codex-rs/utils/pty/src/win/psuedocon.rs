@@ -179,8 +179,7 @@ impl PsuedoCon {
 
     pub fn spawn_command(&self, cmd: CommandBuilder) -> anyhow::Result<WinChild> {
         let command = PreparedConPtyCommand::from_builder(&cmd)?;
-        let job = Arc::new(JobObject::create()?);
-        job.require_descendant_containment()?;
+        let job = Arc::new(JobObject::create_contained()?);
         self.spawn_native(command, job, None).map(|(child, _initial_thread)| child)
     }
 
@@ -245,7 +244,7 @@ impl PsuedoCon {
         let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
 
         let PreparedConPtyCommand {
-            mut exe,
+            exe,
             mut cmdline,
             cwd,
             mut env_block,
@@ -263,7 +262,7 @@ impl PsuedoCon {
         // attributes.
         let res = unsafe {
             CreateProcessW(
-                exe.as_mut_ptr(),
+                exe.as_ptr(),
                 cmdline.as_mut_ptr(),
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -277,14 +276,13 @@ impl PsuedoCon {
         };
         if res == 0 {
             let err = IoError::last_os_error();
-            let msg = format!(
-                "CreateProcessW `{:?}` in cwd `{:?}` failed: {}",
-                OsString::from_wide(&cmdline),
-                cwd.as_ref().map(|c| OsString::from_wide(c)),
-                err
-            );
-            log::error!("{msg}");
-            return Err(Error::new(err).context(msg));
+            let exe = OsString::from_wide(&exe[..exe.len() - 1]);
+            let cwd = cwd
+                .as_ref()
+                .map(|dir| OsString::from_wide(&dir[..dir.len() - 1]));
+            let context = format!("CreateProcessW failed for executable {exe:?} in cwd {cwd:?}");
+            log::error!("{context}: {err}");
+            return Err(Error::new(err).context(context));
         }
 
         let observation = crate::process_observation::observe_process_start(
@@ -403,6 +401,15 @@ fn build_environment_block<'a>(
             !key.contains('\0') && !value.contains('\0'),
             "environment contains a null character"
         );
+        // Windows uses =X: entries to carry the current directory for drive X.
+        let drive_directory = matches!(
+            key.as_bytes(),
+            [b'=', drive, b':'] if drive.is_ascii_alphabetic()
+        );
+        ensure!(
+            !key.is_empty() && (!key.contains('=') || drive_directory),
+            "invalid ConPTY environment variable name"
+        );
         block.extend(OsStr::new(key).encode_wide());
         block.push(b'=' as u16);
         block.extend(OsStr::new(value).encode_wide());
@@ -433,7 +440,8 @@ fn build_cmdline(exe_os: &OsStr, args: &[impl AsRef<OsStr>]) -> anyhow::Result<V
         cmdline.push(' ' as u16);
         ensure!(
             !arg.encode_wide().any(|c| c == 0),
-            "invalid encoding for command line argument {arg:?}"
+            "ConPTY argument {} for executable {exe_os:?} contains a null character",
+            index + 1
         );
         if Some(index) == cmd_payload_index {
             cmdline.push('"' as u16);

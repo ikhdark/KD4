@@ -60,21 +60,16 @@ impl JsonRpcMessageDecoder {
         }
     }
 
-    /// Append one decrypted record and return all complete framed messages.
-    pub(crate) fn push(
-        &mut self,
-        plaintext_record: &[u8],
-    ) -> Result<Vec<JSONRPCMessage>, ExecServerError> {
-        self.push_with_limit(plaintext_record, usize::MAX)
-    }
-
+    /// Deliver each complete message before parsing the next boundary. A
+    /// malformed suffix cannot retract an already delivered valid prefix.
     /// Retain complete messages beyond the caller's bounded delivery capacity.
     /// An empty record drains already authenticated bytes without reading more.
     pub(crate) fn push_with_limit(
         &mut self,
         plaintext_record: &[u8],
         max_messages: usize,
-    ) -> Result<Vec<JSONRPCMessage>, ExecServerError> {
+        mut deliver: impl FnMut(JSONRPCMessage) -> Result<(), ExecServerError>,
+    ) -> Result<(), ExecServerError> {
         if plaintext_record.len() > NOISE_RECORD_PLAINTEXT_LEN {
             return Err(ExecServerError::Protocol(
                 "Noise relay plaintext record exceeds maximum length".to_string(),
@@ -85,9 +80,8 @@ impl JsonRpcMessageDecoder {
         // One record can finish multiple messages, and one message can span
         // multiple records. Parse only after the authenticated length prefix
         // and the full declared payload are present.
-        let mut messages = Vec::new();
         let mut consumed = 0;
-        while messages.len() < max_messages {
+        for _ in 0..max_messages {
             let Some(prefix) = self.buffered.get(consumed..consumed + LENGTH_PREFIX_BYTES) else {
                 break;
             };
@@ -103,14 +97,18 @@ impl JsonRpcMessageDecoder {
             if self.buffered.len() < framed_len {
                 break;
             }
-            messages.push(serde_json::from_slice(
+            deliver(serde_json::from_slice(
                 &self.buffered[consumed + LENGTH_PREFIX_BYTES..framed_len],
-            )?);
+            )?)?;
             consumed = framed_len;
         }
-        self.buffered.drain(..consumed);
-        if self.buffered.is_empty() && self.buffered.capacity() > MAX_RETAINED_BUFFER_CAPACITY {
-            self.buffered = Vec::new();
+        if consumed > 0
+            && self.buffered.capacity() > MAX_RETAINED_BUFFER_CAPACITY
+            && self.buffered.len() - consumed <= MAX_RETAINED_BUFFER_CAPACITY
+        {
+            self.buffered = self.buffered[consumed..].to_vec();
+        } else {
+            self.buffered.drain(..consumed);
         }
 
         // Even before a message is complete, keep reassembly memory bounded.
@@ -136,7 +134,7 @@ impl JsonRpcMessageDecoder {
         {
             self.partial_progress_at = Some(Instant::now());
         }
-        Ok(messages)
+        Ok(())
     }
 }
 

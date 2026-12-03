@@ -125,6 +125,9 @@ pub struct NestedCancellation {
 pub struct NestedTimeoutPause {
     started: Option<std::time::Instant>,
     completed: std::time::Duration,
+    // Latest pause-start in machine time (with earlier pauses excluded).
+    // Watch receivers may coalesce start/end transitions before polling.
+    machine_pause_start: Option<std::time::Instant>,
 }
 
 impl NestedTimeoutPause {
@@ -133,6 +136,10 @@ impl NestedTimeoutPause {
     }
 
     pub fn deadline(self, original: std::time::Instant) -> Option<std::time::Instant> {
+        if self.machine_pause_start.is_some_and(|started| started >= original) {
+            // Even a resumed or newer pause cannot un-expire the deadline.
+            return Some(original);
+        }
         (!self.is_paused()).then(|| original.checked_add(self.completed).unwrap_or(original))
     }
 }
@@ -171,7 +178,9 @@ impl NestedCancellation {
                 return false;
             }
             if paused {
-                state.started = Some(std::time::Instant::now());
+                let started = std::time::Instant::now();
+                state.started = Some(started);
+                state.machine_pause_start = started.checked_sub(state.completed);
             } else if let Some(started) = state.started.take() {
                 state.completed = state.completed.saturating_add(started.elapsed());
             }

@@ -31,6 +31,7 @@ use rmcp::model::RequestId;
 use tokio::sync::oneshot;
 
 use crate::agent::control::AgentExecutionGuard;
+use crate::session::InFlightTurnInput;
 use crate::session::TurnInputQueue;
 use crate::session::turn_context::TurnContext;
 use crate::tasks::SessionTask;
@@ -550,7 +551,7 @@ pub(crate) struct TurnState {
     pub(crate) pending_input: TurnInputQueue,
     /// Recovery copy of the currently inspected/recorded prefix. The turn
     /// finalizer owns its disposal or recovery after the recorder is quiescent.
-    pub(crate) input_in_flight: std::collections::VecDeque<crate::session::TurnInput>,
+    pub(crate) input_in_flight: InFlightTurnInput,
     mailbox_delivery_phase: MailboxDeliveryPhase,
     granted_permissions_by_approval_scope_id: HashMap<String, UriAdditionalPermissionProfile>,
     pub(crate) tool_calls: u64,
@@ -693,22 +694,6 @@ impl TurnState {
         self.pending_elicitations
             .remove(&(server_name.to_string(), request_id.clone()))
     }
-
-    pub(crate) fn remove_closed_pending_elicitation(
-        &mut self,
-        server_name: &str,
-        request_id: &RequestId,
-    ) {
-        if self
-            .pending_elicitations
-            .get(&(server_name.to_string(), request_id.clone()))
-            .is_some_and(oneshot::Sender::is_closed)
-        {
-            self.pending_elicitations
-                .remove(&(server_name.to_string(), request_id.clone()));
-        }
-    }
-
 
     pub(crate) fn try_insert_pending_dynamic_tool(
         &mut self,

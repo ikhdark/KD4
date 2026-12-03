@@ -69,6 +69,8 @@ pub struct JsonSchema {
     pub schema_dialect: Option<String>,
     #[serde(rename = "$id", skip_serializing_if = "Option::is_none")]
     pub schema_id: Option<String>,
+    #[serde(rename = "id", skip_serializing_if = "Option::is_none")]
+    pub legacy_schema_id: Option<String>,
     #[serde(rename = "$anchor", skip_serializing_if = "Option::is_none")]
     pub schema_anchor: Option<String>,
     #[serde(rename = "$ref", skip_serializing_if = "Option::is_none")]
@@ -510,18 +512,19 @@ pub(crate) fn parse_owned_tool_input_schema(
 ) -> Result<JsonSchema, serde_json::Error> {
     // Descriptions carry restrictions validation cannot express. Bound their
     // presentation at discovery/output boundaries, never the stored contract.
-    deserialize_tool_input_schema(prepare_tool_input_schema(input_schema)?)
+    prepare_tool_input_schema(input_schema)
 }
 
 /// Compatibility entry point; all parsing preserves authoritative guidance.
 pub fn parse_tool_input_schema_without_compaction(
     input_schema: &JsonValue,
 ) -> Result<JsonSchema, serde_json::Error> {
-    deserialize_tool_input_schema(prepare_tool_input_schema(input_schema.clone())?)
+    parse_tool_input_schema(input_schema)
 }
 
-fn prepare_tool_input_schema(mut input_schema: JsonValue) -> Result<JsonValue, serde_json::Error> {
-    validate_schema_type_names(&input_schema, "#")?;
+fn prepare_tool_input_schema(mut input_schema: JsonValue) -> Result<JsonSchema, serde_json::Error> {
+    let mut features = SchemaFeatures::default();
+    validate_schema_nodes(&input_schema, "#", &mut features)?;
     // Compatibility is limited to the callable argument envelope. Nested
     // applicators constrain their own instance types, not all JSON values.
     if let Some(map) = input_schema.as_object_mut()
@@ -536,15 +539,22 @@ fn prepare_tool_input_schema(mut input_schema: JsonValue) -> Result<JsonValue, s
     {
         map.insert("type".into(), json!("object"));
     }
-    prune_unreachable_definitions(&mut input_schema);
-    // Validate authored targets before compatibility lowering can create them
-    // (for example the default `items` schema on an array).
-    validate_local_schema_pointers(&input_schema, &input_schema, "", SchemaResourceDialect::Current)?;
-    sanitize_json_schema(&mut input_schema);
+    if features.definitions {
+        prune_unreachable_definitions(&mut input_schema);
+    }
+    if features.references {
+        // Validate authored locations before compatibility can add defaults.
+        validate_local_schema_pointers(&input_schema, &input_schema, "", SchemaResourceDialect::Current)?;
+    }
+    sanitize_json_schema(&mut input_schema, SchemaResourceDialect::Current);
     reject_unsupported_assertions(&input_schema)?;
-    // Lowering can also remove authored locations, such as a `const` value.
-    validate_local_schema_pointers(&input_schema, &input_schema, "", SchemaResourceDialect::Current)?;
-    Ok(input_schema)
+    let schema = deserialize_tool_input_schema(input_schema)?;
+    if features.references {
+        // Lowering and typed conversion can both remove target locations.
+        let retained = serde_json::to_value(&schema)?;
+        validate_local_schema_pointers(&retained, &retained, "", SchemaResourceDialect::Current)?;
+    }
+    Ok(schema)
 }
 
 /// MCP presentation may be a permissive approximation: its runtime validates
@@ -696,12 +706,21 @@ fn project_mcp_schema(
     }
 }
 
-fn validate_schema_type_names(value: &JsonValue, path: &str) -> Result<(), serde_json::Error> {
+#[derive(Default)]
+struct SchemaFeatures {
+    definitions: bool,
+    references: bool,
+}
+
+fn validate_schema_nodes(value: &JsonValue, path: &str, features: &mut SchemaFeatures) -> Result<(), serde_json::Error> {
     if let JsonValue::Array(values) = value {
         for (index, value) in values.iter().enumerate() {
-            validate_schema_type_names(value, &format!("{path}/{index}"))?;
+            validate_schema_nodes(value, &format!("{path}/{index}"), features)?;
         }
     } else if let JsonValue::Object(map) = value {
+        features.references |= map.contains_key("$ref");
+        features.definitions |= DEFINITION_TABLE_KEYS.iter().any(|key| map.contains_key(*key));
+        validate_schema_assertions(map, path)?;
         if let Some(value) = map.get("type") {
             let valid = match value {
                 JsonValue::String(name) => schema_type_from_str(name).is_some(),
@@ -725,15 +744,57 @@ fn validate_schema_type_names(value: &JsonValue, path: &str) -> Result<(), serde
             if let Some(entries) = map.get(key).and_then(JsonValue::as_object) {
                 for (name, child) in entries {
                     let name = name.replace('~', "~0").replace('/', "~1");
-                    validate_schema_type_names(child, &format!("{path}/{key}/{name}"))?;
+                    validate_schema_nodes(child, &format!("{path}/{key}/{name}"), features)?;
                 }
             }
         }
         for key in ["items", "additionalProperties", "anyOf", "oneOf", "allOf"] {
             if let Some(child) = map.get(key) {
-                validate_schema_type_names(child, &format!("{path}/{key}"))?;
+                validate_schema_nodes(child, &format!("{path}/{key}"), features)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_schema_assertions(
+    map: &serde_json::Map<String, JsonValue>,
+    path: &str,
+) -> Result<(), serde_json::Error> {
+    let invalid = |key: &str, reason: &str| {
+        <serde_json::Error as serde::de::Error>::custom(format!(
+            "invalid JSON Schema assertion at {path}/{key}: {reason}"
+        ))
+    };
+    for key in CARDINALITY_KEYS.iter().copied().chain([
+        "$ref", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+        "properties", "items", "additionalProperties",
+    ]) {
+        if map.get(key).is_some_and(JsonValue::is_null) {
+            return Err(invalid(key, "null is not an assertion value"));
+        }
+    }
+    for key in ["allOf", "anyOf", "oneOf", "enum"] {
+        if map.get(key).is_some_and(|value| value.as_array().is_none_or(Vec::is_empty)) {
+            return Err(invalid(key, "expected a nonempty array"));
+        }
+    }
+    if map.get("multipleOf").is_some_and(|value| !value.as_f64().is_some_and(|n| n > 0.0)) {
+        return Err(invalid("multipleOf", "expected a positive number"));
+    }
+    if let Some(value) = map.get("required") {
+        let mut names = BTreeSet::new();
+        if !value.as_array().is_some_and(|values| {
+            values.iter().all(|value| value.as_str().is_some_and(|name| names.insert(name)))
+        }) {
+            return Err(invalid("required", "expected an array of unique strings"));
+        }
+    }
+    if let Some(value) = map.get("pattern") {
+        let pattern = value.as_str().ok_or_else(|| invalid("pattern", "expected a string"))?;
+        // Compile with the runtime engine, without loading other schema resources.
+        jsonschema::validator_for(&json!({ "pattern": pattern }))
+            .map_err(|_| invalid("pattern", "invalid regular expression"))?;
     }
     Ok(())
 }
@@ -836,7 +897,7 @@ fn has_composition_keyword(map: &serde_json::Map<String, JsonValue>) -> bool {
 /// - Fills required child fields for object/array schema types, including
 ///   nullable unions, with permissive defaults when absent.
 /// - Preserves supported annotations on untyped schemas.
-fn sanitize_json_schema(value: &mut JsonValue) {
+fn sanitize_json_schema(value: &mut JsonValue, inherited: SchemaResourceDialect) {
     match value {
         JsonValue::Bool(true) => {
             *value = json!({});
@@ -845,10 +906,11 @@ fn sanitize_json_schema(value: &mut JsonValue) {
         JsonValue::Bool(false) => {}
         JsonValue::Array(values) => {
             for value in values {
-                sanitize_json_schema(value);
+                sanitize_json_schema(value, inherited);
             }
         }
         JsonValue::Object(map) => {
+            let dialect = inherited.for_schema(map);
             for key in CARDINALITY_KEYS {
                 if let Some(number) = map.get(key).and_then(JsonValue::as_number)
                     && number.as_u64().is_none()
@@ -861,30 +923,32 @@ fn sanitize_json_schema(value: &mut JsonValue) {
                 && let Some(properties_map) = properties.as_object_mut()
             {
                 for value in properties_map.values_mut() {
-                    sanitize_json_schema(value);
+                    sanitize_json_schema(value, dialect);
                 }
             }
             if let Some(items) = map.get_mut("items") {
-                sanitize_json_schema(items);
+                sanitize_json_schema(items, dialect);
             }
             if let Some(additional_properties) = map.get_mut("additionalProperties")
                 && !matches!(additional_properties, JsonValue::Bool(_))
             {
-                sanitize_json_schema(additional_properties);
+                sanitize_json_schema(additional_properties, dialect);
             }
             if let Some(value) = map.get_mut("prefixItems") {
-                sanitize_json_schema(value);
+                sanitize_json_schema(value, dialect);
             }
             for key in COMPOSITION_SCHEMA_KEYS {
                 if let Some(value) = map.get_mut(key) {
-                    sanitize_json_schema(value);
+                    sanitize_json_schema(value, dialect);
                 }
             }
             for table in DEFINITION_TABLE_KEYS {
-                sanitize_schema_table(map, table);
+                sanitize_schema_table(map, table, dialect);
             }
 
-            if let Some(const_value) = map.remove("const") {
+            if let Some(const_value) = map.remove("const")
+                && !matches!(dialect, SchemaResourceDialect::Draft04)
+            {
                 if map.contains_key("enum") {
                     let constraint = json!({"enum": [const_value]});
                     match map.entry("allOf").or_insert_with(|| json!([])) {
@@ -918,11 +982,15 @@ fn sanitize_json_schema(value: &mut JsonValue) {
 /// recursively applies the same compatibility lowering used for inline schemas,
 /// but drops malformed tables so `strict: false` tool registration degrades
 /// gracefully instead of failing on an unreachable or invalid definition table.
-fn sanitize_schema_table(map: &mut serde_json::Map<String, JsonValue>, key: &str) {
+fn sanitize_schema_table(
+    map: &mut serde_json::Map<String, JsonValue>,
+    key: &str,
+    dialect: SchemaResourceDialect,
+) {
     let should_remove = match map.get_mut(key) {
         Some(JsonValue::Object(definitions)) => {
             for definition in definitions.values_mut() {
-                sanitize_json_schema(definition);
+                sanitize_json_schema(definition, dialect);
             }
             false
         }
@@ -1021,14 +1089,21 @@ fn validate_local_schema_pointers(
         resource
     };
     if let Some(reference) = map.get("$ref").and_then(JsonValue::as_str)
-        && let Some(pointer) = local_schema_pointer(reference)
-        && !resource
-            .pointer(&pointer)
-            .is_some_and(|target| target.is_object() || target.is_boolean())
+        && (reference.is_empty() || reference.starts_with('#'))
     {
-        return Err(<serde_json::Error as serde::de::Error>::custom(format!(
-            "unresolved local JSON Schema reference {reference:?} at #{path}/$ref: expected a schema at the target pointer"
-        )));
+        let resolved = if let Some(pointer) = local_schema_pointer(reference) {
+            resource.pointer(&pointer).is_some_and(|target| target.is_object() || target.is_boolean())
+        } else {
+            reference.strip_prefix('#')
+                .and_then(|fragment| urlencoding::decode(fragment).ok())
+                .is_some_and(|name| !name.is_empty() && !name.starts_with('/')
+                    && resource_has_anchor(resource, name.as_ref(), dialect, true))
+        };
+        if !resolved {
+            return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+                "unresolved local JSON Schema reference {reference:?} at #{path}/$ref"
+            )));
+        }
     }
     let mut result = Ok(());
     for_each_addressed_schema_child(map, path, true, &mut |child, path, _| {
@@ -1037,6 +1112,35 @@ fn validate_local_schema_pointers(
         }
     });
     result
+}
+
+fn resource_has_anchor(value: &JsonValue, target: &str, inherited: SchemaResourceDialect, root: bool) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    let dialect = inherited.for_schema(map);
+    let id = (!dialect.ignores_id(map))
+        .then(|| map.get(dialect.id_key()).and_then(JsonValue::as_str))
+        .flatten();
+    if !root && id.is_some_and(|id| !id.is_empty() && !id.starts_with('#')) {
+        return false;
+    }
+    let matches = match dialect {
+        SchemaResourceDialect::Current => map.get("$anchor").and_then(JsonValue::as_str) == Some(target),
+        _ => id.and_then(|id| id.strip_prefix('#'))
+            .and_then(|fragment| urlencoding::decode(fragment).ok())
+            .is_some_and(|name| name == target),
+    };
+    if matches {
+        return true;
+    }
+    let mut found = false;
+    for_each_schema_child(map, DefinitionTraversal::Include, &mut |child| {
+        if !found {
+            found = resource_has_anchor(child, target, dialect, false);
+        }
+    });
+    found
 }
 
 /// Prune definition entries only when the callable's single-resource

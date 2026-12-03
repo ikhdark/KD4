@@ -1,0 +1,36 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "AbsolutePathBuf": {
+      "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
+      "type": "string"
+    }
+  },
+  "description": "Read an entire file of up to 10 MiB from the host filesystem. Use `fs/readFileRange` when only part of a file is needed.",
+  "properties": {
+    "maxBytes": {
+      "description": "Refuse a file above this many bytes without returning partial data. Defaults to 10 MiB. Zero permits only empty files. A size or revision refusal has error data reason `fileReadLimitOrRevisionChanged`.",
+      "format": "uint",
+      "maximum": 10485760.0,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "path": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/AbsolutePathBuf"
+        }
+      ],
+      "description": "Absolute path to read. Accepts a native path or a `file:` URI."
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "title": "FsReadFileParams",
+  "type": "object"
+}

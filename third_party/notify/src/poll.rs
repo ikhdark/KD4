@@ -81,7 +81,7 @@ mod data {
         cell::RefCell,
         collections::HashMap,
         fmt::{self, Debug},
-        fs::{self, File, Metadata},
+        fs::{self, File, FileType, Metadata},
         io::{self, Read},
         path::{Path, PathBuf},
         time::Instant,
@@ -152,7 +152,7 @@ mod data {
             root: WatchPath,
             is_recursive: bool,
             follow_symlinks: bool,
-        ) -> Option<WatchData> {
+        ) -> crate::Result<WatchData> {
             WatchData::new(self, root, is_recursive, follow_symlinks)
         }
 
@@ -176,6 +176,7 @@ mod data {
         // config part, won't change.
         root: PathBuf,
         requested_root: PathBuf,
+        user_data: Option<u64>,
         is_recursive: bool,
         follow_symlinks: bool,
 
@@ -194,43 +195,34 @@ mod data {
             root: WatchPath,
             is_recursive: bool,
             follow_symlinks: bool,
-        ) -> Option<Self> {
-            // If metadata read error at `root` path, it will emit
-            // a error event and stop to create the whole `WatchData`.
+        ) -> crate::Result<Self> {
+            // Creating a watch on a path that cannot be stat-ed (e.g. because it
+            // does not exist) fails the `poll_watcher.watch(root, ..)` call, so
+            // the error is reported to the caller instead of silently skipping
+            // the path. `Error::io_watch` maps `io::ErrorKind::NotFound` to
+            // `ErrorKind::PathNotFound`, matching the other backends.
             //
-            // QUESTION: inconsistent?
-            //
-            // When user try to *CREATE* a watch by `poll_watcher.watch(root, ..)`,
-            // if `root` path hit an io error, then watcher will reject to
-            // create this new watch.
-            //
-            // This may inconsistent with *POLLING* a watch. When watcher
-            // continue polling, io error at root path will not delete
-            // a existing watch. polling still working.
-            //
-            // So, consider a config file may not exists at first time but may
-            // create after a while, developer cannot watch it.
-            //
-            // FIXME: Can we always allow to watch a path, even file not
-            // found at this path?
-            if let Err(e) = fs::metadata(&root.absolute) {
-                data_builder.emitter.emit_io_err(e, Some(&root.requested));
-                return None;
-            }
+            // This is intentionally different from *POLLING* a watch: when a
+            // watched path disappears, the existing watch is kept and io errors
+            // encountered while scanning are emitted as events instead.
+            fs::metadata(&root.absolute)
+                .map_err(|e| crate::Error::io_watch(e).add_path(root.requested.clone()))?;
 
             let all_path_data = Self::scan_all_path_data(
                 data_builder,
                 root.absolute.clone(),
                 root.requested.clone(),
+                root.user_data,
                 is_recursive,
                 follow_symlinks,
                 true,
             )
             .collect();
 
-            Some(Self {
+            Ok(Self {
                 root: root.absolute,
                 requested_root: root.requested,
+                user_data: root.user_data,
                 is_recursive,
                 follow_symlinks,
                 all_path_data,
@@ -248,6 +240,7 @@ mod data {
                 data_builder,
                 self.root.clone(),
                 self.requested_root.clone(),
+                self.user_data,
                 self.is_recursive,
                 self.follow_symlinks,
                 false,
@@ -264,11 +257,14 @@ mod data {
                 };
 
                 if let Some(event_kind) = event_kind {
-                    let event = Event::new(event_kind).add_path(reported_path(
+                    let mut event = Event::new(event_kind).add_path(reported_path(
                         &self.root,
                         &self.requested_root,
                         &path,
                     ));
+                    if let Some(user_data) = self.user_data {
+                        event = event.set_user_data(user_data);
+                    }
                     data_builder.emitter.emit_ok(event);
                 }
             }
@@ -286,11 +282,14 @@ mod data {
                 let old_path_data = self.all_path_data.remove(&path);
 
                 if let Some(event_kind) = PathData::compare_to_kind(old_path_data.as_ref(), None) {
-                    let event = Event::new(event_kind).add_path(reported_path(
+                    let mut event = Event::new(event_kind).add_path(reported_path(
                         &self.root,
                         &self.requested_root,
                         &path,
                     ));
+                    if let Some(user_data) = self.user_data {
+                        event = event.set_user_data(user_data);
+                    }
                     data_builder.emitter.emit_ok(event);
                 }
             }
@@ -305,6 +304,7 @@ mod data {
             data_builder: &'_ DataBuilder,
             root: PathBuf,
             requested_root: PathBuf,
+            user_data: Option<u64>,
             is_recursive: bool,
             follow_symlinks: bool,
             // whether this is an initial scan, used only for events
@@ -319,7 +319,7 @@ mod data {
                 .follow_links(follow_symlinks)
                 .max_depth(Self::dir_scan_depth(is_recursive))
                 .into_iter()
-                .filter_map(|entry_res| match entry_res {
+                .filter_map(move |entry_res| match entry_res {
                     Ok(entry) => Some(entry),
                     Err(err) => {
                         log::warn!("walkdir error scanning {err:?}");
@@ -327,11 +327,15 @@ mod data {
                         if let Some(io_error) = err.io_error() {
                             // clone an io::Error, so we have to create a new one.
                             let new_io_error = io::Error::new(io_error.kind(), err.to_string());
-                            data_builder.emitter.emit_io_err(new_io_error, err.path());
+                            data_builder
+                                .emitter
+                                .emit_io_err(new_io_error, err.path(), user_data);
                         } else {
                             let crate_err =
                                 crate::Error::new(crate::ErrorKind::Generic(err.to_string()));
-                            data_builder.emitter.emit(Err(crate_err));
+                            data_builder
+                                .emitter
+                                .emit(Err(crate_err.set_user_data_opt(user_data)));
                         }
                         None
                     }
@@ -357,7 +361,7 @@ mod data {
                     Err(e) => {
                         // emit event.
                         let path = entry.into_path();
-                        data_builder.emitter.emit_io_err(e, Some(path));
+                        data_builder.emitter.emit_io_err(e, Some(path), user_data);
 
                         None
                     }
@@ -386,8 +390,14 @@ mod data {
     /// See [`WatchData`] for more detail.
     #[derive(Debug, Clone)]
     struct PathData {
+        /// Last observed type, retained to classify removals after the path disappears.
+        file_type: FileType,
+
         /// File updated time in nanoseconds since the Unix epoch.
         mtime: i128,
+
+        /// Size in bytes, only available for regular files.
+        size: Option<u64>,
 
         /// Content's hash value, only available if user request compare file
         /// contents and read successful.
@@ -401,19 +411,20 @@ mod data {
         /// Create a new `PathData`.
         fn new(data_builder: &DataBuilder, meta_path: &MetaPath) -> PathData {
             let metadata = meta_path.metadata();
-            let is_file = metadata.is_file();
+            let file_type = metadata.file_type();
+            let is_file = file_type.is_file();
             let mut mtime = metadata.modified().map_or(0, system_time_to_nanos);
-            if !is_file || data_builder.compare_contents {
+            if file_type.is_dir() {
                 // Child changes update directory mtimes. Preserve the existing second precision for
                 // directories to avoid emitting a redundant directory event for every file event.
-                // Hashed watchers also retain second precision so content changes keep their
-                // existing event classification.
                 mtime = mtime / NANOS_PER_SECOND * NANOS_PER_SECOND;
             }
 
             PathData {
+                file_type,
                 mtime,
-                hash: if data_builder.compare_contents && is_file {
+                size: is_file.then_some(metadata.len()),
+                hash: if is_file && data_builder.compare_contents {
                     content_hash(meta_path.path()).ok()
                 } else {
                     None
@@ -426,18 +437,38 @@ mod data {
         fn compare_to_kind(old: Option<&PathData>, new: Option<&PathData>) -> Option<EventKind> {
             match (old, new) {
                 (Some(old), Some(new)) => {
-                    if new.mtime > old.mtime {
+                    // Known only when both scans hashed the file: a read that failed or
+                    // recovered says nothing about the contents.
+                    let same_contents = old.hash.zip(new.hash).map(|(old, new)| old == new);
+
+                    if same_contents == Some(false) || new.size != old.size {
+                        Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                    } else if new.mtime == old.mtime {
+                        None
+                    } else if new.size.is_some() && same_contents.is_none() {
+                        // The write time of a regular file cannot tell a write from a `touch`,
+                        // so it is taken for a write unless the hashes rule that out.
+                        Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                    } else {
                         Some(EventKind::Modify(ModifyKind::Metadata(
                             MetadataKind::WriteTime,
                         )))
-                    } else if new.hash != old.hash {
-                        Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
-                    } else {
-                        None
                     }
                 }
-                (None, Some(_new)) => Some(EventKind::Create(CreateKind::Any)),
-                (Some(_old), None) => Some(EventKind::Remove(RemoveKind::Any)),
+                (None, Some(new)) => Some(EventKind::Create(if new.file_type.is_dir() {
+                    CreateKind::Folder
+                } else if new.file_type.is_file() {
+                    CreateKind::File
+                } else {
+                    CreateKind::Other
+                })),
+                (Some(old), None) => Some(EventKind::Remove(if old.file_type.is_dir() {
+                    RemoveKind::Folder
+                } else if old.file_type.is_file() {
+                    RemoveKind::File
+                } else {
+                    RemoveKind::Other
+                })),
                 (None, None) => None,
             }
         }
@@ -528,12 +559,12 @@ mod data {
         }
 
         /// Emit io error event.
-        fn emit_io_err<E, P>(&self, err: E, path: Option<P>)
+        fn emit_io_err<E, P>(&self, err: E, path: Option<P>, user_data: Option<u64>)
         where
             E: Into<io::Error>,
             P: Into<PathBuf>,
         {
-            let e = crate::Error::io(err.into());
+            let e = crate::Error::io(err.into()).set_user_data_opt(user_data);
             if let Some(path) = path {
                 self.emit(Err(e.add_path(path.into())));
             } else {
@@ -543,12 +574,14 @@ mod data {
     }
 }
 
-/// Polling based `Watcher` implementation.
+/// A [`Watcher`] that detects changes by periodically scanning paths.
 ///
-/// By default scans through all files and checks for changed entries based on their change date.
-/// Can also be changed to perform file content change checks.
+/// Compares modification times and file sizes by default. Enable
+/// [`Config::with_compare_contents`] to also compare file contents.
 ///
-/// See [Config] for more details.
+/// Create and remove events distinguish regular files (`File`), directories (`Folder`), and
+/// other entries (`Other`). With [`Config::with_follow_symlinks`] enabled, symlinks are classified
+/// by their targets; otherwise they are `Other`. Removal events use the last observed type.
 #[derive(Debug)]
 pub struct PollWatcher {
     watches: Arc<Mutex<HashMap<PathBuf, WatchData>>>,
@@ -587,7 +620,6 @@ impl PollWatcher {
             .recv()
             .map_err(|_| Error::generic("poll thread disconnected"))?
     }
-
 
     /// Create a new [`PollWatcher`] with an scan event handler.
     ///
@@ -663,9 +695,6 @@ impl PollWatcher {
                     };
 
                     // HINT: Make sure always lock in the same order to avoid deadlock.
-                    //
-                    // FIXME: inconsistent: some place mutex poison cause panic,
-                    // some place just ignore.
                     let scan_res = {
                         let mut watches = watches.lock().unwrap_or_else(|e| e.into_inner());
                         let mut data_builder =
@@ -692,14 +721,12 @@ impl PollWatcher {
 
     /// Watch a path location.
     ///
-    /// QUESTION: this function never return an Error, is it as intend?
-    /// Please also consider the IO Error event problem.
-    fn watch_inner(&mut self, path: &Path, recursive_mode: RecursiveMode) -> crate::Result<()> {
-        let watch_path = WatchPath::new(path)?;
+    /// Return `Err(_)` if the path cannot be watched, e.g. because it does not
+    /// exist or its metadata cannot be read.
+    fn watch_inner(&mut self, path: &Path, config: crate::WatchPathConfig) -> crate::Result<()> {
+        let watch_path = WatchPath::new(path, config.user_data())?;
 
         // HINT: Make sure always lock in the same order to avoid deadlock.
-        //
-        // FIXME: inconsistent: some place mutex poison cause panic, some place just ignore.
         let mut watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
         let mut data_builder = self.data_builder.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -707,14 +734,11 @@ impl PollWatcher {
 
         let watch_data = data_builder.build_watch_data(
             watch_path.clone(),
-            recursive_mode.is_recursive(),
+            config.recursive_mode().is_recursive(),
             self.follow_sylinks,
-        );
+        )?;
 
-        // if create watch_data successful, add it to watching list.
-        if let Some(watch_data) = watch_data {
-            watches.insert(watch_path.absolute, watch_data);
-        }
+        watches.insert(watch_path.absolute, watch_data);
 
         Ok(())
     }
@@ -725,7 +749,6 @@ impl PollWatcher {
     fn unwatch_inner(&mut self, path: &Path) -> crate::Result<()> {
         let path = absolute_path(path)?;
 
-        // FIXME: inconsistent: some place mutex poison cause panic, some place just ignore.
         self.watches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -742,18 +765,29 @@ impl Watcher for PollWatcher {
     }
 
     fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> crate::Result<()> {
-        self.watch_inner(path, recursive_mode)
+        self.watch_with(path, crate::WatchPathConfig::new(recursive_mode))
+    }
+
+    fn watch_with(&mut self, path: &Path, config: crate::WatchPathConfig) -> crate::Result<()> {
+        let user_data = config.user_data();
+        self.watch_inner(path, config)
+            .map_err(|err| err.set_user_data_opt(user_data))
     }
 
     fn unwatch(&mut self, path: &Path) -> crate::Result<()> {
         self.unwatch_inner(path)
     }
 
-    fn watched_paths(&self) -> crate::Result<Vec<(PathBuf, RecursiveMode)>> {
-        let watches = self.watches.lock().map_err(crate::Error::from)?;
+    fn watched_paths(&self) -> crate::Result<Vec<crate::WatchedPath>> {
+        let watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
         Ok(watches
             .values()
-            .map(|watch| (watch.requested_root().to_path_buf(), watch.recursive_mode()))
+            .map(|watch| {
+                crate::WatchedPath::new(
+                    watch.requested_root().to_path_buf(),
+                    watch.recursive_mode(),
+                )
+            })
             .collect())
     }
 

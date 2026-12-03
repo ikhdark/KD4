@@ -3,6 +3,8 @@
 //! never its completed-item replay path.
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_projection::stream_item_event_to_server_notification;
+use codex_protocol::ThreadId;
+use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::EventMsg;
 use std::collections::HashSet;
@@ -13,7 +15,7 @@ const MAX_PREFIX_EVENTS: usize = 256;
 #[derive(Default)]
 pub(super) struct ActiveStreamReplay {
     turn_id: Option<String>,
-    thread_id: Option<String>,
+    has_stream_identity: bool,
     entries: Vec<Entry>,
     bytes: usize,
     incomplete_items: HashSet<String>,
@@ -21,13 +23,26 @@ pub(super) struct ActiveStreamReplay {
 }
 
 struct Entry {
-    item_id: String,
     notification: ServerNotification,
     bytes: usize,
 }
 
+impl Entry {
+    fn item_id(&self) -> &str {
+        match &self.notification {
+            ServerNotification::ItemStarted(started) => started.item.id(),
+            ServerNotification::AgentMessageDelta(delta) => &delta.item_id,
+            ServerNotification::PlanDelta(delta) => &delta.item_id,
+            ServerNotification::ReasoningSummaryTextDelta(delta) => &delta.item_id,
+            ServerNotification::ReasoningTextDelta(delta) => &delta.item_id,
+            ServerNotification::ReasoningSummaryPartAdded(part) => &part.item_id,
+            _ => unreachable!("only active textual items are retained"),
+        }
+    }
+}
+
 impl ActiveStreamReplay {
-    fn mark_incomplete(&mut self, item_id: String) {
+    fn mark_incomplete(&mut self, item_id: &str) {
         // Keep recovery identity retention bounded even for malformed or very
         // numerous unfinished items. The conservative fallback lasts one turn.
         if item_id.len() > MAX_PREFIX_BYTES / MAX_PREFIX_EVENTS
@@ -35,11 +50,11 @@ impl ActiveStreamReplay {
         {
             self.untracked_incomplete = true;
         } else {
-            self.incomplete_items.insert(item_id);
+            self.incomplete_items.insert(item_id.to_owned());
         }
     }
 
-    pub(super) fn track(&mut self, turn_id: &str, event: &EventMsg) {
+    pub(super) fn track(&mut self, thread_id: ThreadId, turn_id: &str, event: &EventMsg) {
         if matches!(event, EventMsg::TurnStarted(_)) {
             *self = Self {
                 turn_id: Some(turn_id.to_owned()),
@@ -63,87 +78,112 @@ impl ActiveStreamReplay {
             }
             let id = completed.item.id();
             self.incomplete_items.remove(&id);
-            self.entries.retain(|entry| entry.item_id != id);
+            self.entries.retain(|entry| entry.item_id() != id);
             self.bytes = self.entries.iter().map(|entry| entry.bytes).sum();
             return;
         }
-        let item_id = match event {
-            EventMsg::ItemStarted(started) => started.item.id(),
-            EventMsg::AgentMessageContentDelta(delta) => delta.item_id.clone(),
-            EventMsg::PlanDelta(delta) => delta.item_id.clone(),
-            EventMsg::ReasoningContentDelta(delta) => delta.item_id.clone(),
-            EventMsg::ReasoningRawContentDelta(delta) => delta.item_id.clone(),
-            EventMsg::AgentReasoningSectionBreak(part) => part.item_id.clone(),
-            _ => return,
-        };
-        if self.untracked_incomplete || self.incomplete_items.contains(&item_id) {
+        if self.untracked_incomplete {
             return;
         }
-        let thread_id = match event {
-            EventMsg::ItemStarted(started)
-                if matches!(
-                    started.item,
-                    TurnItem::AgentMessage(_) | TurnItem::Plan(_) | TurnItem::Reasoning(_)
-                ) =>
-            {
-                started.thread_id.to_string()
+        // The listener's identity owns replay; do not retain a delta's
+        // identity string or replay a candidate attributed to another thread.
+        let owns_event = |id: &str| ThreadId::from_string(id).ok() == Some(thread_id);
+        let (item_id, valid_owner, text_bytes) = match event {
+            EventMsg::ItemStarted(started) => {
+                let (item_id, text_bytes) = match &started.item {
+                    TurnItem::AgentMessage(item) => {
+                        let text_bytes = item.content.iter().fold(0usize, |bytes, content| {
+                            match content {
+                                AgentMessageContent::Text { text } => bytes.saturating_add(text.len()),
+                            }
+                        });
+                        let interruption = item.interruption.as_ref().map_or(0, String::len);
+                        (&item.id, text_bytes.saturating_add(interruption))
+                    }
+                    TurnItem::Plan(item) => (&item.id, item.text.len()),
+                    TurnItem::Reasoning(item) => (
+                        &item.id,
+                        item.summary_text
+                            .iter()
+                            .chain(&item.raw_content)
+                            .fold(0usize, |bytes, text| bytes.saturating_add(text.len())),
+                    ),
+                    _ => return,
+                };
+                (item_id, started.thread_id == thread_id, text_bytes)
             }
-            EventMsg::AgentMessageContentDelta(delta) => delta.thread_id.clone(),
-            EventMsg::PlanDelta(delta) => delta.thread_id.clone(),
-            EventMsg::ReasoningContentDelta(delta) => delta.thread_id.clone(),
-            EventMsg::ReasoningRawContentDelta(delta) => delta.thread_id.clone(),
-            EventMsg::AgentReasoningSectionBreak(_) => match &self.thread_id {
-                Some(thread_id) => thread_id.clone(),
-                None => {
-                    self.mark_incomplete(item_id);
-                    return;
-                }
-            },
+            EventMsg::AgentMessageContentDelta(delta) => {
+                (&delta.item_id, owns_event(&delta.thread_id), delta.delta.len())
+            }
+            EventMsg::PlanDelta(delta) => {
+                (&delta.item_id, owns_event(&delta.thread_id), delta.delta.len())
+            }
+            EventMsg::ReasoningContentDelta(delta) => {
+                (&delta.item_id, owns_event(&delta.thread_id), delta.delta.len())
+            }
+            EventMsg::ReasoningRawContentDelta(delta) => {
+                (&delta.item_id, owns_event(&delta.thread_id), delta.delta.len())
+            }
+            EventMsg::AgentReasoningSectionBreak(part) => {
+                (&part.item_id, self.has_stream_identity, 0)
+            }
             _ => return,
         };
-        self.thread_id = Some(thread_id.clone());
-        let Some(notification) =
-            stream_item_event_to_server_notification(event.clone(), &thread_id, turn_id)
-        else {
+        if self.incomplete_items.contains(item_id) {
+            return;
+        }
+        if !valid_owner {
             self.mark_incomplete(item_id);
             return;
-        };
-        // Adjacent deltas append in place: one-byte deltas must not cause a
-        // full-prefix clone, serialization or history replay on every event.
+        }
+        self.has_stream_identity = true;
+        // Merging can remove envelope bytes but never text bytes: reject
+        // obviously oversized content without creating the owned event.
+        let remaining = MAX_PREFIX_BYTES.saturating_sub(self.bytes);
+        if item_id.len() > MAX_PREFIX_BYTES || text_bytes > remaining {
+            self.mark_incomplete(item_id);
+            return;
+        }
+        // Adjacent deltas append directly from the borrowed event. Measure
+        // the escaped text exactly, excluding its surrounding JSON quotes.
         if let Some(last) = self.entries.last_mut()
-            && let Some(additional) = merge_size(&last.notification, &notification)
+            && let Some((target, suffix)) = merge_text(&mut last.notification, event)
         {
+            let additional = bounded_size(suffix).saturating_sub(2);
             if additional > MAX_PREFIX_BYTES.saturating_sub(self.bytes) {
                 self.mark_incomplete(item_id);
                 return;
             }
-            merge_delta(&mut last.notification, &notification);
+            target.push_str(suffix);
             last.bytes += additional;
             self.bytes += additional;
             return;
         }
-        let bytes = bounded_size(&notification);
+        // A new entry, unlike a merge, must also encode its item and turn
+        // identities. The projected start event can carry its own turn ID.
+        let projected_turn_id = match event {
+            EventMsg::ItemStarted(started) if !started.turn_id.is_empty() => started.turn_id.as_str(),
+            _ => turn_id,
+        };
         if self.entries.len() >= MAX_PREFIX_EVENTS
-            || bytes > MAX_PREFIX_BYTES.saturating_sub(self.bytes)
+            || text_bytes.saturating_add(item_id.len()).saturating_add(projected_turn_id.len())
+                > remaining
         {
             self.mark_incomplete(item_id);
             return;
         }
-        let item_id = match &notification {
-            ServerNotification::ItemStarted(started) => started.item.id(),
-            ServerNotification::AgentMessageDelta(delta) => &delta.item_id,
-            ServerNotification::PlanDelta(delta) => &delta.item_id,
-            ServerNotification::ReasoningSummaryTextDelta(delta) => &delta.item_id,
-            ServerNotification::ReasoningTextDelta(delta) => &delta.item_id,
-            ServerNotification::ReasoningSummaryPartAdded(part) => &part.item_id,
-            _ => unreachable!("only active textual items are retained"),
+        let Some(notification) =
+            stream_item_event_to_server_notification(event.clone(), &thread_id.to_string(), turn_id)
+        else {
+            self.mark_incomplete(item_id);
+            return;
+        };
+        let bytes = bounded_size(&notification);
+        if bytes > remaining {
+            self.mark_incomplete(item_id);
+            return;
         }
-        .to_owned();
-        self.entries.push(Entry {
-            item_id,
-            notification,
-            bytes,
-        });
+        self.entries.push(Entry { notification, bytes });
         self.bytes += bytes;
     }
 
@@ -176,47 +216,32 @@ impl ActiveStreamReplay {
     }
 }
 
-fn merge_size(left: &ServerNotification, right: &ServerNotification) -> Option<usize> {
-    let text =
-        match (left, right) {
-            (
-                ServerNotification::AgentMessageDelta(a),
-                ServerNotification::AgentMessageDelta(b),
-            ) if a.item_id == b.item_id => &b.delta,
-            (ServerNotification::PlanDelta(a), ServerNotification::PlanDelta(b))
-                if a.item_id == b.item_id =>
-            {
-                &b.delta
-            }
-            (
-                ServerNotification::ReasoningSummaryTextDelta(a),
-                ServerNotification::ReasoningSummaryTextDelta(b),
-            ) if a.item_id == b.item_id && a.summary_index == b.summary_index => &b.delta,
-            (
-                ServerNotification::ReasoningTextDelta(a),
-                ServerNotification::ReasoningTextDelta(b),
-            ) if a.item_id == b.item_id && a.content_index == b.content_index => &b.delta,
-            _ => return None,
-        };
-    Some(bounded_size(text).saturating_sub(2))
-}
-
-fn merge_delta(left: &mut ServerNotification, right: &ServerNotification) {
+fn merge_text<'a, 'b>(
+    left: &'a mut ServerNotification,
+    right: &'b EventMsg,
+) -> Option<(&'a mut String, &'b str)> {
     match (left, right) {
-        (ServerNotification::AgentMessageDelta(a), ServerNotification::AgentMessageDelta(b)) => {
-            a.delta.push_str(&b.delta)
+        (ServerNotification::AgentMessageDelta(a), EventMsg::AgentMessageContentDelta(b))
+            if a.item_id == b.item_id =>
+        {
+            Some((&mut a.delta, &b.delta))
         }
-        (ServerNotification::PlanDelta(a), ServerNotification::PlanDelta(b)) => {
-            a.delta.push_str(&b.delta)
+        (ServerNotification::PlanDelta(a), EventMsg::PlanDelta(b))
+            if a.item_id == b.item_id =>
+        {
+            Some((&mut a.delta, &b.delta))
         }
-        (
-            ServerNotification::ReasoningSummaryTextDelta(a),
-            ServerNotification::ReasoningSummaryTextDelta(b),
-        ) => a.delta.push_str(&b.delta),
-        (ServerNotification::ReasoningTextDelta(a), ServerNotification::ReasoningTextDelta(b)) => {
-            a.delta.push_str(&b.delta)
+        (ServerNotification::ReasoningSummaryTextDelta(a), EventMsg::ReasoningContentDelta(b))
+            if a.item_id == b.item_id && a.summary_index == b.summary_index =>
+        {
+            Some((&mut a.delta, &b.delta))
         }
-        _ => unreachable!("merge_size checked kind, item and part identity"),
+        (ServerNotification::ReasoningTextDelta(a), EventMsg::ReasoningRawContentDelta(b))
+            if a.item_id == b.item_id && a.content_index == b.content_index =>
+        {
+            Some((&mut a.delta, &b.delta))
+        }
+        _ => None,
     }
 }
 

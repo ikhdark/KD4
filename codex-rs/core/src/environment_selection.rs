@@ -43,7 +43,7 @@ type TurnEnvironmentResolution = Shared<BoxFuture<'static, TurnEnvironmentResult
 #[derive(Clone)]
 struct SelectedTurnEnvironment {
     selection: TurnEnvironmentSelection,
-    environment: Arc<Environment>,
+    environment: Option<Arc<Environment>>,
     resolution: TurnEnvironmentResolution,
     /// Runtime incarnation of `environment` when this resolution started or was
     /// inherited; `None` while no instance existed.
@@ -82,7 +82,7 @@ struct SelectedTurnEnvironmentState {
 #[derive(Clone)]
 pub(crate) struct StartingTurnEnvironment {
     pub(crate) selection: TurnEnvironmentSelection,
-    environment: Arc<Environment>,
+    environment: Option<Arc<Environment>>,
     pub(crate) selection_index: usize,
     resolution: TurnEnvironmentResolution,
     _lifecycle: Option<Arc<TurnEnvironmentLifecycle>>,
@@ -105,7 +105,7 @@ impl StartingTurnEnvironment {
     }
 
     pub(crate) fn is_remote(&self) -> bool {
-        self.environment.is_remote()
+        self.environment.as_ref().is_some_and(|environment| environment.is_remote())
     }
 
     pub(crate) async fn wait_until_ready(&self) -> TurnEnvironmentResult {
@@ -173,7 +173,7 @@ impl ThreadEnvironments {
                 SelectedTurnEnvironment {
                     selection,
                     incarnation_at_start: runtime_incarnation(&registration),
-                    environment: registration,
+                    environment: Some(registration),
                     resolution,
                     lifecycle,
                     owns_resolution: false,
@@ -181,7 +181,7 @@ impl ThreadEnvironments {
                 }
             })
             .chain(current.starting.into_iter().map(|environment| {
-                let registration = Arc::clone(&environment.environment);
+                let registration = environment.environment.clone();
                 let snapshot_policy = shell_snapshot.clone();
                 let inherited_shell = local_shell.clone();
                 let resolution = async move {
@@ -193,7 +193,7 @@ impl ThreadEnvironments {
                 .shared();
                 SelectedTurnEnvironment {
                     selection: environment.selection,
-                    incarnation_at_start: runtime_incarnation(&registration),
+                    incarnation_at_start: registration.as_deref().and_then(runtime_incarnation),
                     environment: registration,
                     resolution,
                     lifecycle: environment._lifecycle,
@@ -277,12 +277,18 @@ impl ThreadEnvironments {
             // Inherited handles are an accepted delegation lease. Keep its
             // logical session through transport recovery; never retarget it.
             if let Some(inherited) = previous_selection.and_then(|(_, inherited)| *inherited) {
+                let Some(registration) = inherited.environment.as_ref() else {
+                    // An unavailable inherited selection has no authority to
+                    // bind a newly registered executor with the same name.
+                    next.push(inherited.clone());
+                    continue;
+                };
                 let resolved = inherited.resolution.clone().now_or_never();
                 let current = self
                     .environment_manager
                     .get_environment(&selected_environment.environment_id);
                 let replaced = current.as_ref().is_none_or(|current|
-                    current.approval_scope_id() != inherited.environment.approval_scope_id()
+                    current.approval_scope_id() != registration.approval_scope_id()
                         || matches!(&resolved, Some(Ok(previous)) if previous.runtime.as_ref().is_some_and(|previous|
                             current.cached_runtime().is_some_and(|current| previous.incarnation != current.incarnation))));
                 if replaced {
@@ -306,7 +312,9 @@ impl ThreadEnvironments {
                     .environment_manager
                     .get_environment(&selected_environment.environment_id)
                     .is_some_and(|current| {
-                        current.approval_scope_id() == environment.environment.approval_scope_id()
+                        environment.environment.as_ref().is_some_and(|registration| {
+                            current.approval_scope_id() == registration.approval_scope_id()
+                        })
                     })
                 && match environment.resolution.clone().now_or_never() {
                     None => true,
@@ -338,7 +346,29 @@ impl ThreadEnvironments {
             }
 
             let Some(environment) = self.environment_manager.get_environment(environment_id) else {
-                tracing::warn!("skipping unknown turn environment `{environment_id}`");
+                if let Some(&(previous, _)) = previous_selection
+                    && previous.environment.is_none()
+                {
+                    next.push(previous.clone());
+                } else {
+                    let resolution = futures::future::ready(Err(Arc::new(
+                        ExecServerError::Protocol(format!(
+                            "selected turn environment `{environment_id}` is not registered"
+                        )),
+                    )))
+                    .boxed()
+                    .shared();
+                    next.push(SelectedTurnEnvironment {
+                        selection: selected_environment.clone(),
+                        environment: None,
+                        resolution,
+                        incarnation_at_start: None,
+                        lifecycle: None,
+                        owns_resolution: true,
+                        snapshot_cleanup_tasks: None,
+                    });
+                    replaced_resolution = true;
+                }
                 continue;
             };
             let lifecycle = Arc::new(TurnEnvironmentLifecycle::new());
@@ -380,7 +410,7 @@ impl ThreadEnvironments {
             replaced_resolution = true;
             next.push(SelectedTurnEnvironment {
                 selection: selected_environment.clone(),
-                environment,
+                environment: Some(environment),
                 resolution,
                 incarnation_at_start,
                 lifecycle: Some(lifecycle),
@@ -532,7 +562,7 @@ impl ThreadEnvironments {
                 // must report its failure, not redirect an implicit operation.
                 Some(Err(_)) | None => starting.push(StartingTurnEnvironment {
                     selection: environment.selection.clone(),
-                    environment: Arc::clone(&environment.environment),
+                    environment: environment.environment.clone(),
                     selection_index,
                     resolution: environment.resolution.clone(),
                     _lifecycle: environment.lifecycle.clone(),

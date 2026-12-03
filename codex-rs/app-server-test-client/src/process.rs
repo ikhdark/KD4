@@ -2,17 +2,23 @@ use std::env;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+#[cfg(windows)]
 use std::process::Output;
+#[cfg(windows)]
 use std::time::Duration;
+#[cfg(windows)]
 use std::time::Instant;
 
+#[cfg(windows)]
 use std::process::Stdio;
 
 use anyhow::Context;
 use anyhow::Result;
 
+#[cfg(windows)]
 use anyhow::bail;
 
+#[cfg(windows)]
 pub(super) fn runtime_dir() -> PathBuf {
     env::temp_dir().join("codex-app-server-test-client")
 }
@@ -34,6 +40,7 @@ pub(super) fn add_codex_parent_to_path(cmd: &mut Command, codex_bin: &Path) -> R
     Ok(())
 }
 
+#[cfg(windows)]
 pub(super) fn build_serve_command(
     codex_bin: &Path,
     config_overrides: &[String],
@@ -49,6 +56,7 @@ pub(super) fn build_serve_command(
     }
 }
 
+#[cfg(windows)]
 fn build_direct_codex_command(codex_bin: &Path, config_overrides: &[String]) -> Result<Command> {
     let mut command = Command::new(codex_bin);
     add_codex_parent_to_path(&mut command, codex_bin)?;
@@ -63,6 +71,7 @@ fn build_direct_codex_command(codex_bin: &Path, config_overrides: &[String]) -> 
     Ok(command)
 }
 
+#[cfg(windows)]
 fn build_windows_serve_preflight_command(
     codex_bin: &Path,
     config_overrides: &[String],
@@ -80,14 +89,15 @@ fn build_windows_serve_preflight_command(
     Ok(command)
 }
 
+#[cfg(windows)]
 pub(super) fn preflight_serve_restart(
     codex_bin: &Path,
     config_overrides: &[String],
     listen: &str,
     deadline: Instant,
 ) -> Result<()> {
-    let mut command = build_windows_serve_preflight_command(codex_bin, config_overrides, listen)?;
-    let status = run_helper_until(&mut command, deadline, false)
+    let command = build_windows_serve_preflight_command(codex_bin, config_overrides, listen)?;
+    let status = run_helper_until(command, deadline, false)
         .map(|output| output.status)
         .with_context(|| {
             format!(
@@ -104,6 +114,7 @@ pub(super) fn preflight_serve_restart(
     Ok(())
 }
 
+#[cfg(windows)]
 pub(super) fn start_prepared_serve<T>(
     kill: bool,
     preflight: impl FnOnce() -> Result<()>,
@@ -117,12 +128,12 @@ pub(super) fn start_prepared_serve<T>(
     spawn()
 }
 
+#[cfg(windows)]
 pub(super) fn listener_pids_on_port(port: u16, deadline: Instant) -> Result<Vec<u32>> {
-    let output = run_helper_until(
-        Command::new("netstat").arg("-ano").arg("-p").arg("tcp"),
-        deadline,
-        true,
-    )
+    // With no protocol filter, Windows includes both IPv4 and IPv6 rows.
+    let mut command = Command::new("netstat");
+    command.arg("-ano");
+    let output = run_helper_until(command, deadline, true)
     .with_context(|| format!("failed to run netstat for port {port}"))?;
     if !output.status.success() {
         bail!(
@@ -138,13 +149,14 @@ pub(super) fn listener_pids_on_port(port: u16, deadline: Instant) -> Result<Vec<
     ))
 }
 
+#[cfg(windows)]
 fn parse_windows_listener_pids(output: &str, port: u16) -> Vec<u32> {
     sorted_unique_pids(output.lines().filter_map(|line| {
         let columns = line.split_whitespace().collect::<Vec<_>>();
         let [protocol, local_address, _foreign_address, state, pid] = columns.as_slice() else {
             return None;
         };
-        if !protocol.eq_ignore_ascii_case("TCP")
+        if !(protocol.eq_ignore_ascii_case("TCP") || protocol.eq_ignore_ascii_case("TCPv6"))
             || !state.eq_ignore_ascii_case("LISTENING")
             || !address_has_port(local_address, port)
         {
@@ -154,6 +166,7 @@ fn parse_windows_listener_pids(output: &str, port: u16) -> Vec<u32> {
     }))
 }
 
+#[cfg(windows)]
 fn address_has_port(address: &str, port: u16) -> bool {
     address
         .rsplit_once(':')
@@ -161,6 +174,7 @@ fn address_has_port(address: &str, port: u16) -> bool {
         == Some(port)
 }
 
+#[cfg(windows)]
 fn sorted_unique_pids(pids: impl IntoIterator<Item = u32>) -> Vec<u32> {
     let mut pids = pids.into_iter().collect::<Vec<_>>();
     pids.sort_unstable();
@@ -168,6 +182,7 @@ fn sorted_unique_pids(pids: impl IntoIterator<Item = u32>) -> Vec<u32> {
     pids
 }
 
+#[cfg(windows)]
 pub(super) fn terminate_process(
     pid: u32,
     force: bool,
@@ -178,7 +193,7 @@ pub(super) fn terminate_process(
     if force {
         command.arg("/F");
     }
-    run_helper_until(&mut command, deadline, false)
+    run_helper_until(command, deadline, false)
         .map(|output| output.status)
         .with_context(|| {
             format!(
@@ -192,11 +207,29 @@ pub(super) fn terminate_process(
         })
 }
 
-fn run_helper_until(command: &mut Command, deadline: Instant, capture: bool) -> Result<Output> {
+#[cfg(windows)]
+fn run_helper_until(mut command: Command, deadline: Instant, capture: bool) -> Result<Output> {
     use std::os::windows::process::CommandExt;
-    if Instant::now() >= deadline {
-        bail!("restart operation deadline expired before launching helper");
-    }
+    use std::process::Child;
+
+    // Establish the reaper before spawning, so a timed-out or unreadable
+    // helper always has a cleanup owner even if thread creation fails.
+    let (reap, pending) = std::sync::mpsc::sync_channel::<Child>(1);
+    std::thread::Builder::new()
+        .name("app-server-restart-helper-reaper".to_string())
+        .spawn(move || {
+            if let Ok(mut child) = pending.recv() {
+                // On Windows, OS termination continues even if the CLI exits.
+                if let Err(error) = child.wait() {
+                    tracing::warn!(pid = child.id(), %error, "restart helper reaping failed");
+                }
+            }
+        })
+        .context("start restart helper reaper")?;
+    anyhow::ensure!(
+        Instant::now() < deadline,
+        "restart operation deadline expired before launching helper"
+    );
     let mut child = command
         .stdin(Stdio::null())
         .stdout(if capture {
@@ -212,13 +245,6 @@ fn run_helper_until(command: &mut Command, deadline: Instant, capture: bool) -> 
         .creation_flags(0x0800_0000)
         .spawn()
         .context("launch restart helper")?;
-    if !capture {
-        return Ok(Output {
-            status: wait_helper_until(&mut child, deadline)?,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        });
-    }
     let read_output = |reader: Box<dyn std::io::Read + Send>| {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
@@ -240,13 +266,36 @@ fn run_helper_until(command: &mut Command, deadline: Instant, capture: bool) -> 
     };
     // Drain while the helper runs, not after waiting for it to exit. Detached
     // readers cannot extend the budget if a descendant retains an output pipe.
-    let stdout = read_output(Box::new(
-        child.stdout.take().context("helper stdout unavailable")?,
-    ));
-    let stderr = read_output(Box::new(
-        child.stderr.take().context("helper stderr unavailable")?,
-    ));
-    let status = wait_helper_until(&mut child, deadline)?;
+    let readers = if capture {
+        child.stdout.take().zip(child.stderr.take()).map(|(stdout, stderr)| {
+            (read_output(Box::new(stdout)), read_output(Box::new(stderr)))
+        })
+    } else {
+        None
+    };
+    let status = if capture && readers.is_none() {
+        Err(anyhow::anyhow!("restart helper output pipe unavailable"))
+    } else {
+        wait_helper_until(&mut child, deadline)
+    };
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => {
+            let pid = child.id();
+            // TerminateProcess requests asynchronous termination. Issue it
+            // before returning so immediate CLI exit cannot preempt the request.
+            let termination = child.kill();
+            reap.send(child).context("hand restart helper to reaper")?;
+            let state = match termination {
+                Ok(()) => format!("termination requested for restart helper pid {pid}; exit not confirmed"),
+                Err(error) => format!("termination of restart helper pid {pid} not confirmed: {error}"),
+            };
+            return Err(error).context(state);
+        }
+    };
+    let Some((stdout, stderr)) = readers else {
+        return Ok(Output { status, stdout: Vec::new(), stderr: Vec::new() });
+    };
     let read = |receiver: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>| -> Result<Vec<u8>> {
         receiver
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -260,6 +309,7 @@ fn run_helper_until(command: &mut Command, deadline: Instant, capture: bool) -> 
     })
 }
 
+#[cfg(windows)]
 fn wait_helper_until(
     child: &mut std::process::Child,
     deadline: Instant,
@@ -270,28 +320,13 @@ fn wait_helper_until(
             Ok(None) if Instant::now() < deadline => std::thread::sleep(
                 Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
             ),
-            result => {
-                if let Err(error) = child.kill()
-                    && child
-                        .try_wait()
-                        .context("inspect helper after failed termination")?
-                        .is_none()
-                {
-                    return Err(error).context("terminate expired restart helper");
-                }
-                child.wait().context("reap stopped restart helper")?;
-                if let Err(error) = result {
-                    return Err(error).context("inspect restart helper");
-                }
-                bail!(
-                    "restart operation deadline expired; helper pid {} was terminated and reaped",
-                    child.id()
-                );
-            }
+            Ok(None) => bail!("restart operation deadline expired"),
+            Err(error) => return Err(error).context("inspect restart helper"),
         }
     }
 }
 
+#[cfg(windows)]
 pub(super) fn listeners_after_grace(
     mut inspect: impl FnMut() -> Result<Vec<u32>>,
     grace_deadline: Instant,

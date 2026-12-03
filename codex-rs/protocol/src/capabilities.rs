@@ -6,7 +6,7 @@ use serde::Serialize;
 use ts_rs::TS;
 
 /// A user-selected root that can expose one or more runtime capabilities.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct SelectedCapabilityRoot {
@@ -17,7 +17,7 @@ pub struct SelectedCapabilityRoot {
 }
 
 /// Location used to resolve a selected capability root.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 #[ts(tag = "type")]
 #[ts(export_to = "v2/")]

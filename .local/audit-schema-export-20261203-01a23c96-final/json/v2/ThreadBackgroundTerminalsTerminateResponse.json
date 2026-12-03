@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "terminated": {
+      "description": "True if the server confirmed termination for the tracked process. False if no matching process was tracked or termination could not be confirmed.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "terminated"
+  ],
+  "title": "ThreadBackgroundTerminalsTerminateResponse",
+  "type": "object"
+}

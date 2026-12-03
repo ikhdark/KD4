@@ -16,15 +16,21 @@ pub fn install(registry: &mut ExtensionRegistryBuilder<()>) {
 #[derive(Debug)]
 struct StyleContributor;
 
+impl StyleContributor {
+    fn fragments() -> Vec<PromptFragment> {
+        vec![PromptFragment::developer_policy(
+            "Prefer short answers unless the user asks for detail.",
+        )]
+    }
+}
+
 impl ContextContributor for StyleContributor {
     fn estimate_thread_context<'a>(
         &'a self,
         _session_store: &'a ExtensionData,
         _thread_store: &'a ExtensionData,
     ) -> codex_extension_api::ExtensionFuture<'a, Vec<PromptFragment>> {
-        Box::pin(std::future::ready(vec![PromptFragment::developer_policy(
-            "Prefer short answers unless the user asks for detail.",
-        )]))
+        Box::pin(std::future::ready(Self::fragments()))
     }
 
     fn contribute_thread_context<'a>(
@@ -36,8 +42,7 @@ impl ContextContributor for StyleContributor {
             contribution_counts(session_store).record_style();
             contribution_counts(thread_store).record_style();
 
-            self.estimate_thread_context(session_store, thread_store)
-                .await
+            Self::fragments()
         })
     }
 }
@@ -45,17 +50,21 @@ impl ContextContributor for StyleContributor {
 #[derive(Debug)]
 struct UsageContributor;
 
+impl UsageContributor {
+    fn fragments() -> Vec<PromptFragment> {
+        vec![PromptFragment::developer_capability(
+            "This extension can contribute more than one prompt fragment.",
+        )]
+    }
+}
+
 impl ContextContributor for UsageContributor {
     fn estimate_thread_context<'a>(
         &'a self,
         _session_store: &'a ExtensionData,
         _thread_store: &'a ExtensionData,
     ) -> codex_extension_api::ExtensionFuture<'a, Vec<PromptFragment>> {
-        Box::pin(std::future::ready(vec![
-            PromptFragment::developer_capability(
-                "This extension can contribute more than one prompt fragment.",
-            ),
-        ]))
+        Box::pin(std::future::ready(Self::fragments()))
     }
 
     fn contribute_thread_context<'a>(
@@ -67,8 +76,7 @@ impl ContextContributor for UsageContributor {
             contribution_counts(session_store).record_usage();
             contribution_counts(thread_store).record_usage();
 
-            self.estimate_thread_context(session_store, thread_store)
-                .await
+            Self::fragments()
         })
     }
 }

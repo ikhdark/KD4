@@ -167,10 +167,13 @@ fn render_tool_types(definition: &ToolDefinition) -> RenderedToolTypes {
 
 fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String {
     let mut prose = sanitize_contract_text(definition.description.trim());
-    let guidance = definition.namespace_description.as_deref().map(str::trim).filter(|text| !text.is_empty());
-    let mut description = prose.to_string();
-    if let Some(guidance) = guidance {
-        description = format!("{guidance}\n\n{description}");
+    let guidance = definition.namespace_description.as_deref().map(str::trim)
+        .filter(|text| !text.is_empty()).map(sanitize_contract_text);
+    let guidance = guidance.as_deref();
+    if let Some(local) = guidance.and_then(|text| prose.strip_prefix(text))
+        .and_then(|rest| rest.strip_prefix("\n\n"))
+    {
+        prose = local.to_owned().into();
     }
     let input_name = match definition.kind {
         CodeModeToolKind::Function => "args",
@@ -201,9 +204,6 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
         if let Some(schema) = schema
             && incomplete
         {
-            description.push_str(&format!(
-                "\n\nAuthoritative {label} (TypeScript projection incomplete):\n```json\n{schema}\n```"
-            ));
             schemas.push((label, schema.to_string()));
         }
     }
@@ -221,37 +221,37 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
         preamble.push_str(alias);
         preamble.push('\n');
     }
-    if definition.name == "tool_search" {
-        let declaration = format!(
-            "{preamble}type CodeModeToolSearchResult = {output_type};\ndeclare const tools: {{ {} }};",
-            render_code_mode_tool_declaration(
-                &definition.name,
-                input_name,
-                input_type,
-                "CodeModeToolSearchResult".to_string(),
-                false,
-            )
-        );
-        return format!("{description}\n\nexec tool declaration:\n```ts\n{declaration}\n```");
-    }
-    let declaration = format!(
-        "{preamble}declare const tools: {{ {} }};",
-        render_code_mode_tool_declaration(
-            &definition.name,
-            input_name,
-            input_type.clone(),
-            output_type.clone(),
-            false
-        )
+    let result_name = if definition.name == "tool_search" {
+        use std::fmt::Write as _;
+        let _ = writeln!(preamble, "type CodeModeToolSearchResult = {output_type};");
+        "CodeModeToolSearchResult"
+    } else {
+        &output_type
+    };
+    let declaration = render_code_mode_tool_declaration(
+        &definition.name, input_name, input_type.clone(), result_name.to_owned(), false
     );
-    let whole = format!("{description}\n\nexec tool declaration:\n```ts\n{declaration}\n```");
-    if !exceeds_whole_contract(&whole) {
+    let core_bytes = guidance.map_or(0, |text| text.len() + 2)
+        .saturating_add(prose.len())
+        .saturating_add(preamble.len())
+        .saturating_add(declaration.len())
+        .saturating_add(64)
+        .saturating_add(schemas.iter().map(|(label, schema)| label.len() + schema.len() + 80).sum::<usize>());
+    if !exceeds_whole_contract(core_bytes) {
+        use std::fmt::Write as _;
+        let mut whole = String::with_capacity(core_bytes);
+        if let Some(guidance) = guidance {
+            let _ = write!(whole, "{guidance}\n\n");
+        }
+        whole.push_str(&prose);
+        for (label, schema) in schemas {
+            let _ = write!(whole, "\n\nAuthoritative {label} (TypeScript projection incomplete):\n```json\n{schema}\n```");
+        }
+        let _ = write!(whole, "\n\nexec tool declaration:\n```ts\n{preamble}declare const tools: {{ {declaration} }};\n```");
         return sanitize_contract_text(&whole).into_owned();
     }
-    let aliases = aliases
-        .iter()
-        .map(|alias| sanitize_contract_text(alias).into_owned())
-        .collect::<Vec<_>>();
+    drop(preamble);
+    drop(declaration);
     // Reuse the owner's byte-range paragraph without making callers fetch
     // unrelated snapshot, structural selection and HTML contracts.
     if definition.tool_name.namespace.is_none()
@@ -268,8 +268,9 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
             1,
         ).into();
     }
+    let (mut needs_input_root, mut needs_output_root) = (false, false);
     if definition.tool_name.namespace.is_none() {
-        add_focused_contracts(definition, &mut schemas);
+        add_focused_contracts(definition, &mut schemas, &mut needs_input_root, &mut needs_output_root);
     }
     // Process workflows often need one lifecycle control, not both complete
     // command signatures. Quote the registered field, including its restrictions;
@@ -291,7 +292,8 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
                 .and_then(|schema| schema.get("properties"))
                 .and_then(|properties| properties.get(field))
             {
-                schemas.push((section, format!("{field}: {property}")));
+                let suffix = focused_root_notice(property, "input_schema", &mut needs_input_root);
+                schemas.push((section, format!("{field}: {property}{suffix}")));
             }
         }
     }
@@ -311,8 +313,19 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
             if let Some(branch) = matches.next()
                 && matches.next().is_none()
             {
-                schemas.push((section, branch.to_string()));
+                let suffix = focused_root_notice(branch, "output_schema", &mut needs_output_root);
+                schemas.push((section, format!("{branch}{suffix}")));
             }
+        }
+    }
+    for (label, needed, root) in [
+        ("input_schema", needs_input_root, definition.input_schema.as_ref()),
+        ("output_schema", needs_output_root, definition.output_schema.as_ref()),
+    ] {
+        if needed && !schemas.iter().any(|(existing, _)| *existing == label)
+            && let Some(root) = root
+        {
+            schemas.push((label, root.to_string()));
         }
     }
     render_sectioned_contract(ContractParts {
@@ -324,16 +337,40 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
             .is_some()
             .then_some(MCP_RESULT_ENVELOPE),
         aliases: &aliases,
-        input_type: &sanitize_contract_text(&input_type),
-        output_type: &sanitize_contract_text(&output_type),
-        output_schema: definition.output_schema.as_ref(),
-        schemas: &schemas,
+        input_type: &input_type,
+        output_type: &output_type,
+        schemas,
     })
+}
+
+fn focused_root_notice(
+    fragment: &JsonValue,
+    label: &str,
+    needs_root: &mut bool,
+) -> String {
+    // A projection can cross a resource boundary even with a relative ref.
+    // Preserve the original root rather than inlining/transplanting targets.
+    fn needs_reference_root(value: &JsonValue) -> bool {
+        match value {
+            JsonValue::Object(fields) => fields.keys().any(|key| {
+                matches!(key.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef" | "$anchor" | "$id" | "id")
+            }) || fields.values().any(needs_reference_root),
+            JsonValue::Array(values) => values.iter().any(needs_reference_root),
+            _ => false,
+        }
+    }
+    if !needs_reference_root(fragment) {
+        return String::new();
+    }
+    *needs_root = true;
+    format!("\nReference context: resolve references using the original schema in section(\"{label}\") (and numbered continuation sections) at their original locations, not this excerpt.")
 }
 
 fn add_focused_contracts(
     definition: &ToolDefinition,
     sections: &mut Vec<(&'static str, String)>,
+    needs_input_root: &mut bool,
+    needs_output_root: &mut bool,
 ) {
     match definition.tool_name.name.as_str() {
         "read_file" | "read_tool_output" => {
@@ -347,7 +384,8 @@ fn add_focused_contracts(
                         branch.pointer("/properties/kind/enum/0").and_then(JsonValue::as_str)
                             == Some(kind)
                     }) {
-                        sections.push((kind, branch.to_string()));
+                        let suffix = focused_root_notice(branch, "input_schema", needs_input_root);
+                        sections.push((kind, format!("{branch}{suffix}")));
                     }
                 }
             }
@@ -356,8 +394,13 @@ fn add_focused_contracts(
                 && let Some(receipt) = selection_receipt_properties(schema)
                 && let Some(row) = exact_selection_row_properties(schema)
             {
+                let mut referenced = false;
+                let receipt_hint = focused_root_notice(&receipt, "output_schema", &mut referenced);
+                let row_hint = focused_root_notice(&row, "output_schema", &mut referenced);
+                *needs_output_root |= referenced;
+                let suffix = if receipt_hint.is_empty() { row_hint } else { receipt_hint };
                 sections.push(("selection_receipt", format!(
-                    "Content selection, not audit_only. Check continuation_stop.resumable and remaining_selectors on incomplete delivery. Each results[] row echoes selector; canonical_range uses half-open source bytes. For search-specific value fields see result.\nReceipt fields: {receipt}\nNon-search results[] fields: {row}"
+                    "Content selection, not audit_only. Check continuation_stop.resumable and remaining_selectors on incomplete delivery. Each results[] row echoes selector; canonical_range uses half-open source bytes. For search-specific value fields see result.\nReceipt fields: {receipt}\nNon-search results[] fields: {row}{suffix}"
                 )));
             }
         }
@@ -390,12 +433,14 @@ fn add_focused_contracts(
                     "raw_output_artifact_id", "recovery",
                 ])
             {
-                sections.push(("output_custody", fields.to_string()));
+                let suffix = focused_root_notice(&fields, "output_schema", needs_output_root);
+                sections.push(("output_custody", format!("{fields}{suffix}")));
             }
             if let Some(fields) = selected_properties(properties, &[
                 "streams_complete", "stream_chunks_complete", "stream_ranges", "stdout", "stderr",
             ]) {
-                sections.push(("separate_streams", fields.to_string()));
+                let suffix = focused_root_notice(&fields, "output_schema", needs_output_root);
+                sections.push(("separate_streams", format!("{fields}{suffix}")));
             }
         }
         _ => {}

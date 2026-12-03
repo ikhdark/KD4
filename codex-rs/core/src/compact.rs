@@ -70,7 +70,6 @@ use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_retryable_response_stream_error;
 use crate::session::session::Session;
-use crate::session::turn::get_last_assistant_message_from_turn;
 use crate::session::turn_context::TurnContext;
 use codex_analytics::CompactionImplementation;
 use codex_analytics::CompactionPhase;
@@ -419,6 +418,9 @@ async fn run_compact_task_inner_impl(
     recovery_wait: &mut ResponsesRecoveryWait,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<String> {
+    if cancellation_token.is_cancelled() {
+        return Err(CodexErr::TurnAborted);
+    }
     // Read before history is replaced so the completed item can report the
     // before/after pair rather than only the post-compaction size.
     let tokens_before = sess.get_total_token_usage().await;
@@ -446,7 +448,12 @@ async fn run_compact_task_inner_impl(
     // the consumed source as well as bounded task-input omissions. This also
     // covers custom prompts; no classifier or extra model request is needed.
     let previous_summary = latest_summary_message(history.raw_items()).map(str::to_string);
-    let reuse_previous_summary = previous_summary.is_some()
+    let default_input = input.is_empty()
+        || matches!(input.as_slice(), [UserInput::Text { text, text_elements }]
+            if text == SUMMARIZATION_PROMPT && text_elements.is_empty());
+    let reuse_previous_summary = default_input
+        && turn_context.config.compact_prompt.is_none()
+        && previous_summary.is_some()
         && can_reuse_previous_summary(history.raw_items());
     // A model-free reuse still carries the previous summary's warning. Standalone
     // notices (including from remote compaction) are context, not user requests.
@@ -716,9 +723,7 @@ async fn run_compact_task_inner_impl(
                                 output.attempt_identity.as_ref(),
                             )
                             .await?;
-                            let summary_raw =
-                                get_last_assistant_message_from_turn(&output.items)
-                                    .unwrap_or_default();
+                            let summary_raw = output.summary.unwrap_or_default();
                             let normalized = if prompt.output_schema.is_some() {
                                 render_structured_compaction_summary(&summary_raw)
                             } else {
@@ -899,6 +904,9 @@ async fn run_compact_task_inner_impl(
         previous_window_id: None,
         window_id: None,
     };
+    if cancellation_token.is_cancelled() {
+        return Err(CodexErr::TurnAborted);
+    }
     sess.replace_compacted_history(
         &turn_context,
         new_history,
@@ -958,7 +966,7 @@ fn local_compaction_prompt_items(turn_input: &[ResponseItem]) -> Vec<ResponseIte
 }
 
 struct LocalCompactionOutput {
-    items: Vec<ResponseItem>,
+    summary: Option<String>,
     token_usage: Option<TokenUsage>,
     attempt_identity: Option<ResponseAttemptIdentity>,
 }
@@ -999,7 +1007,7 @@ async fn drain_to_completed(
     }
     let mut stream = stream_result?;
     let attempt_identity = stream.attempt_identity().cloned();
-    let mut items = Vec::new();
+    let mut summary = None;
     let mut model_stream_processing_handoff: Option<crate::turn_timing::TurnTimingGuard> = None;
     loop {
         let model_stream_wait_timing_guard =
@@ -1059,14 +1067,18 @@ async fn drain_to_completed(
         }
         match event {
             ResponseEvent::OutputItemDone(item) => {
-                items.push(item);
+                if let Some(message) =
+                    crate::stream_events_utils::last_assistant_message_from_item(&item, false)
+                {
+                    summary = Some(message);
+                }
             }
             ResponseEvent::RateLimits(snapshot) => {
                 sess.update_rate_limits(turn_context, snapshot).await;
             }
             ResponseEvent::Completed { token_usage, .. } => {
                 return Ok(LocalCompactionOutput {
-                    items,
+                    summary,
                     token_usage,
                     attempt_identity,
                 });

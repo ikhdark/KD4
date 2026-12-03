@@ -12,7 +12,6 @@ use sha2::Sha256;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::ToolPayload;
 
-use super::CodeModePacketAdmission;
 use super::CodeModeService;
 use super::command_control::cancellation_confirmed;
 use super::delivery_recovery::DeliveryArtifactCoverage;
@@ -135,27 +134,27 @@ impl CodeModeService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         admission.restore_terminal(cell_id.as_str());
-        let CodeModePacketAdmission {
-            cells,
-            closed_recovery,
-            retained_answers,
-            ..
-        } = &mut *admission;
-        let prior_recovery_pending = closed_recovery
-            .get(&turn.sub_id)
-            .is_some_and(|cells| !cells.is_empty());
-        let Some(metrics) = cells.get_mut(cell_id.as_str()) else {
+        let Some(metrics) = admission.cells.get_mut(cell_id.as_str()) else {
             return Ok(None);
         };
         if metrics.delivery_intent.is_some() {
             // An empty runtime yield can still deliver an owner settlement.
             // Keep its proof so the next wait neither re-drains nor re-emits it.
-            metrics.command_states = command_states.iter().cloned().map(|mut state| {
-                if let Some(state) = state.as_object_mut() {
-                    state.remove("unobserved_settlement_output");
+            let observations: std::collections::HashMap<_, _> = command_states.iter()
+                .filter_map(|state| Some((state["call_id"].as_str()?, state)))
+                .collect();
+            metrics.command_states.retain_mut(|current| {
+                if let Some(state) = current["call_id"].as_str().and_then(|id| observations.get(id)) {
+                    if super::command_control::command_state_proven_success(state) {
+                        return false;
+                    }
+                    current.clone_from(*state);
+                    if let Some(current) = current.as_object_mut() {
+                        current.remove("unobserved_settlement_output");
+                    }
                 }
-                state
-            }).collect();
+                true
+            });
         }
         if let RuntimeResponse::Yielded { content_items, .. }
         | RuntimeResponse::ExplicitYield { content_items, .. } = response
@@ -176,70 +175,10 @@ impl CodeModeService {
         let Some(intent) = metrics.delivery_intent.take() else {
             return Ok(None);
         };
-        let refusal = if intent.turn_id != turn.sub_id {
-            Some("turn_changed")
-        } else if intent.schema != turn.final_output_json_schema {
-            Some("schema_changed")
-        } else if intent.input_activity.has_changed().unwrap_or(true) {
-            Some("input_changed")
-        } else if metrics.delivery_blocked || !metrics.pending_delivery_observations.is_empty() {
-            Some("nested_work_failed_or_incomplete")
-        } else if !metrics.pending_recovery_metadata.is_empty() {
-            // An admitted call whose script-side wait ended (deadline or
-            // cancellation) may still be settling. The script finishing is
-            // not that call's outcome, so its effects are still unknown.
-            Some("nested_work_unsettled")
-        } else if prior_recovery_pending
-            || metrics
-                .delivery_recovery
-                .values()
-                .any(|coverage| !coverage.recovered())
-        {
-            Some("evidence_recovery_pending")
-        } else if metrics.first_required_terminal.is_some() {
-            Some("required_tool_failed")
-        } else {
-            None
-        };
-        if let Some(category) = refusal {
-            if category == "evidence_recovery_pending" {
-                // Explain the existing gate without weakening it. Include prior
-                // closed cells so a later delivery can recover the actual gap.
-                let mut refusal = delivery_recovery_refusal(
-                    metrics.delivery_recovery.iter().chain(
-                        closed_recovery
-                            .get(&turn.sub_id)
-                            .into_iter()
-                            .flatten()
-                            .flat_map(|cell| cell.iter()),
-                    ),
-                );
-                let limit = intent
-                    .limit
-                    .min(metrics.output_budget.unwrap_or(intent.limit));
-                if let Ok(delivery) = execute_handler::schema_validated_delivery(
-                    response,
-                    limit,
-                    intent.schema.as_deref(),
-                ) {
-                    retained_answers.clear();
-                    retained_answers.insert(
-                        turn.sub_id.clone(),
-                        RetainedDeliveryAnswer {
-                            delivery,
-                            schema: intent.schema.clone(),
-                            input_activity: intent.input_activity,
-                        },
-                    );
-                }
-                if retained_answers.contains_key(&turn.sub_id) {
-                    refusal["retained_answer"] = "kept; once recovered, a deliver cell that prints nothing delivers it unchanged. Print a new answer instead if the recovered evidence changes it.".into();
-                }
-                return Err(refusal);
-            }
-            return Err(serde_json::json!({"category":category}));
-        }
-        if let Some(state) = command_states.iter().find(|state| {
+        let limit = intent.limit.min(metrics.output_budget.unwrap_or(intent.limit));
+        drop(admission);
+
+        let command_refusal = command_states.iter().find(|state| {
             // Absence of a running flag is not terminal proof. The command
             // owner must settle execution and deferred work affirmatively.
             state.get("execution_state").and_then(JsonValue::as_str) != Some("exited")
@@ -253,7 +192,7 @@ impl CodeModeService {
                 || state
                     .get("pending_deferred_completions")
                     .is_some_and(|pending| !pending.as_array().is_some_and(Vec::is_empty))
-        }) {
+        }).map(|state| {
             let category = if state["unobserved_settlement_output"] == true {
                 "command_output_unobserved"
             } else if state
@@ -266,16 +205,85 @@ impl CodeModeService {
             } else {
                 "command_failed_or_unverified"
             };
-            return Err(
-                serde_json::json!({"category":category, "session_id":state["session_id"],
-                "execution_state":state["execution_state"], "exit_code":state["exit_code"]}),
-            );
+            serde_json::json!({"category":category, "session_id":state["session_id"],
+                "execution_state":state["execution_state"], "exit_code":state["exit_code"]})
+        });
+
+        // Rendering can copy media, tokenize text, and invoke the schema
+        // validator. Recheck the live turn state under the admission lock
+        // before using that result or saving it for a later empty retry.
+        let delivery = command_refusal.is_none().then(|| {
+            execute_handler::schema_validated_delivery(response, limit, intent.schema.as_deref())
+        });
+        let mut admission = self
+            .packet_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(metrics) = admission.metrics(cell_id.as_str()) else {
+            return Ok(None);
+        };
+        let refusal = if intent.turn_id != turn.sub_id || metrics.delivery_retired || metrics.turn_id.as_deref() != Some(turn.sub_id.as_str()) {
+            Some("turn_changed")
+        } else if intent.schema != turn.final_output_json_schema {
+            Some("schema_changed")
+        } else if intent.input_activity.has_changed().unwrap_or(true) {
+            Some("input_changed")
+        } else if metrics.delivery_blocked || !metrics.pending_delivery_observations.is_empty() {
+            Some("nested_work_failed_or_incomplete")
+        } else if !metrics.pending_recovery_metadata.is_empty() {
+            // An admitted call whose script-side wait ended (deadline or
+            // cancellation) may still be settling. The script finishing is
+            // not that call's outcome, so its effects are still unknown.
+            Some("nested_work_unsettled")
+        } else if metrics.first_required_terminal.is_some() {
+            Some("required_tool_failed")
+        } else {
+            None
+        };
+        if let Some(category) = refusal {
+            return Err(serde_json::json!({"category":category}));
         }
-        let limit = intent
-            .limit
-            .min(metrics.output_budget.unwrap_or(intent.limit));
-        let delivery =
-            execute_handler::schema_validated_delivery(response, limit, intent.schema.as_deref());
+        if let Some(refusal) = command_refusal {
+            return Err(refusal);
+        }
+        if metrics.output_budget.is_some_and(|budget| budget < limit) {
+            return Err(serde_json::json!({"category":"output_budget_changed"}));
+        }
+        let Some(delivery) = delivery else {
+            return Ok(None);
+        };
+
+        let obligations = || {
+            admission
+                .cells
+                .values()
+                .chain(admission.terminal_cells.values())
+                .filter(|metrics| metrics.turn_id.as_deref() == Some(turn.sub_id.as_str()))
+                .flat_map(|metrics| metrics.delivery_recovery.iter())
+                .chain(
+                    admission.closed_recovery.get(&turn.sub_id).into_iter().flatten()
+                        .flat_map(|cell| cell.iter()),
+                )
+        };
+        if obligations().any(|(_, coverage)| !coverage.recovered()) {
+            let mut refusal = delivery_recovery_refusal(obligations());
+            if let Ok(delivery) = delivery {
+                admission.retained_answers.clear();
+                admission.retained_answers.insert(
+                    turn.sub_id.clone(),
+                    RetainedDeliveryAnswer {
+                        delivery,
+                        schema: intent.schema.clone(),
+                        input_activity: intent.input_activity,
+                    },
+                );
+            }
+            if admission.retained_answers.contains_key(&turn.sub_id) {
+                refusal["retained_answer"] = "kept; once recovered, a deliver cell that prints nothing delivers it unchanged. Print a new answer instead if the recovered evidence changes it.".into();
+            }
+            return Err(refusal);
+        }
+        let retained_answers = &mut admission.retained_answers;
         let Some(retained) = retained_answers.remove(&turn.sub_id).filter(|_| {
             delivery
                 .as_ref()
@@ -309,6 +317,7 @@ impl CodeModeService {
         artifact: Option<(String, String, u64)>,
         signal: Option<&JsonValue>,
         value: &JsonValue,
+        recovery_only: bool,
     ) -> Option<JsonValue> {
         // Parse and hash before taking the admission guard: a result can be
         // several MiB, and every packet transition in the session waits on it.
@@ -335,7 +344,7 @@ impl CodeModeService {
         let metrics = admission.metrics_mut(cell_id.as_str())?;
         // An originating producer obligation is explicitly full coverage.
         // Only the bounded selector branch below records selector-scoped debt.
-        let originating_artifact_id = if artifact_required {
+        let originating_artifact_id = if artifact_required && !recovery_only {
             if let Some((id, sha256, bytes)) = artifact {
                 let coverage = metrics
                     .delivery_recovery
@@ -365,7 +374,7 @@ impl CodeModeService {
         } else {
             None
         };
-        if value["complete"] == false
+        if !recovery_only && value["complete"] == false
             && let (Some(id), Some(sha256), Some(bytes), Some(results)) = (
                 value["artifact_id"].as_str(),
                 value["canonical_sha256"].as_str(),
@@ -419,12 +428,13 @@ impl CodeModeService {
             } else if !required_ranges.is_empty() {
                 let coverage = match metrics.delivery_recovery.entry(id.to_string()) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(DeliveryArtifactCoverage {
+                        let mut coverage = DeliveryArtifactCoverage {
                             sha256: sha256.to_string(),
                             bytes,
-                            ranges: Vec::new(),
-                            required_ranges,
-                        })
+                            ..Default::default()
+                        };
+                        coverage.add_required_ranges(required_ranges);
+                        entry.insert(coverage)
                     }
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         let coverage = entry.into_mut();
@@ -432,7 +442,7 @@ impl CodeModeService {
                             // Never merge selections from inconsistent coordinate spaces.
                             metrics.delivery_blocked = true;
                         } else if !coverage.required_ranges.is_empty() {
-                            coverage.required_ranges.extend(required_ranges);
+                            coverage.add_required_ranges(required_ranges);
                         }
                         coverage
                     }

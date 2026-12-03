@@ -5,4 +5,8 @@
 /**
  * Bounded contents and the opened file's size and revision.
  */
-export type FsReadFileRangeResponse = { dataBase64: string, fileBytes: number, revision: string, };
+export type FsReadFileRangeResponse = {
+/**
+ * Standard padded base64 encoding of at most the requested number of bytes.
+ */
+dataBase64: string, fileBytes: number, revision: string, };

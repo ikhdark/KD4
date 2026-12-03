@@ -162,21 +162,20 @@ pub(super) fn snapshot_from_history(
 pub(super) fn build_turns_with_token_usage_replay(
     rollout_items: &[RolloutItem],
 ) -> (Vec<Turn>, TokenUsageReplay) {
-    let mut builder = ThreadHistoryBuilder::new();
     let mut token_usage_replay = TokenUsageReplay::default();
-
-    for item in rollout_items {
-        if is_persisted_rollout_item(item, ThreadHistoryMode::Legacy) {
-            token_usage_replay.observe_rollout_item(&builder, item);
-            builder.handle_rollout_item(item);
-            if matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_))) {
+    let turns = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_observer(
+        rollout_items.iter().filter(|item| is_persisted_rollout_item(item, ThreadHistoryMode::Legacy)),
+        codex_app_server_protocol_types::TurnItemsView::Full,
+        |builder, item, applied| {
+            if !applied {
+                token_usage_replay.observe_rollout_item(builder, item);
+            } else if matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_))) {
                 // A removed turn's position may be reused by a later turn.
                 // Prune before reuse, retaining only attributable survivors.
-                token_usage_replay.prune_rolled_back_owners(&builder);
+                token_usage_replay.prune_rolled_back_owners(builder);
             }
-        }
-    }
-
-    (builder.finish(), token_usage_replay)
+        },
+    );
+    (turns, token_usage_replay)
 }
 

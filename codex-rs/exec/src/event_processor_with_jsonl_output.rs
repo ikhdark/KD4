@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -23,6 +22,11 @@ use codex_protocol::protocol::SessionConfiguredEvent;
 
 pub use crate::event_processor::CodexStatus;
 use crate::event_processor::EventProcessor;
+use crate::event_processor::EvidenceDigest;
+use crate::event_processor::FallibleStderr;
+use crate::event_processor::authoritative_final_message;
+use crate::event_processor::final_message_candidate;
+use crate::event_processor::item_is_in_progress;
 use crate::event_processor::bounded_progress_text;
 use crate::event_processor::handle_last_message;
 use crate::exec_events::AgentMessageItem;
@@ -71,10 +75,14 @@ pub struct EventProcessorWithJsonOutput {
     last_critical_error: Option<ThreadErrorEvent>,
     final_message: Option<String>,
     streamed_final_message: crate::event_processor::FinalMessageSelection,
-    completed_text_item_ids: HashSet<String>,
-    completed_plans: HashMap<String, (String, String)>,
+    settled_items: HashMap<String, SettledItem>,
+    tracking_limit_reached: bool,
+    tracking_limit_reported: bool,
+    record_buffer: Vec<u8>,
+    stderr: FallibleStderr,
     output: Box<dyn Write + Send>,
     output_error: Option<std::io::Error>,
+    stdout_failed: bool,
     emit_final_message_on_shutdown: bool,
     terminal_emitted: bool,
     processor_started_at_ns: Option<u64>,
@@ -111,6 +119,11 @@ fn observation_time_ns() -> Option<u64> {
     u64::try_from(codex_protocol::timing::process_monotonic_ns()).ok()
 }
 
+struct SettledItem {
+    exec_id: String,
+    digest: Option<[u8; 32]>,
+}
+
 #[derive(Debug, Clone)]
 struct RunningTodoList {
     item_id: String,
@@ -134,10 +147,14 @@ impl EventProcessorWithJsonOutput {
             last_critical_error: None,
             final_message: None,
             streamed_final_message: Default::default(),
-            completed_text_item_ids: HashSet::new(),
-            completed_plans: HashMap::new(),
+            settled_items: HashMap::new(),
+            tracking_limit_reached: false,
+            tracking_limit_reported: false,
+            record_buffer: Vec::new(),
+            stderr: FallibleStderr::default(),
             output: Box::new(std::io::stdout()),
             output_error: None,
+            stdout_failed: false,
             emit_final_message_on_shutdown: false,
             terminal_emitted: false,
             processor_started_at_ns: observation_time_ns(),
@@ -149,7 +166,9 @@ impl EventProcessorWithJsonOutput {
     }
 
     pub fn final_message(&self) -> Option<&str> {
-        self.final_message.as_deref()
+        self.final_message
+            .as_deref()
+            .or_else(|| self.streamed_final_message.message())
     }
 
     fn next_item_id(&self) -> String {
@@ -157,14 +176,15 @@ impl EventProcessorWithJsonOutput {
     }
 
     fn emit(&mut self, event: ThreadEvent) {
-        if self.output_error.is_some() {
+        if self.stdout_failed || self.stderr.cancelled() {
             return;
         }
         // Bound telemetry to lifecycle/error records, not every streamed delta.
+        self.record_buffer.clear();
         let serialized = if matches!(&event, ThreadEvent::ThreadStarted(_)
             | ThreadEvent::TurnStarted(_) | ThreadEvent::TurnCompleted(_)
             | ThreadEvent::TurnFailed(_) | ThreadEvent::Error(_)) {
-            serde_json::to_string(&ObservedThreadEvent {
+            serde_json::to_writer(&mut self.record_buffer, &ObservedThreadEvent {
                 event: &event,
                 observation: ClientObservation {
                     schema_version: 1,
@@ -178,14 +198,22 @@ impl EventProcessorWithJsonOutput {
                 },
             })
         } else {
-            serde_json::to_string(&event)
+            serde_json::to_writer(&mut self.record_buffer, &event)
         };
         let result = serialized
             .map_err(std::io::Error::other)
-            .and_then(|record| writeln!(self.output, "{record}"));
+            .and_then(|()| {
+                self.record_buffer.push(b'\n');
+                self.output.write_all(&self.record_buffer)
+            });
+        if self.record_buffer.capacity() > 256 * 1024 {
+            self.record_buffer = Vec::new();
+        }
         if let Err(error) = result {
+            self.stdout_failed = true;
             self.output_error = Some(error);
             self.final_message = None;
+            self.streamed_final_message = Default::default();
             self.emit_final_message_on_shutdown = false;
         }
     }
@@ -491,65 +519,111 @@ impl EventProcessorWithJsonOutput {
         }
     }
 
+    fn can_track(&mut self, id: &str) -> bool {
+        if id.len() <= 512 && self.raw_to_exec_item_id.len() + self.settled_items.len() < 32_768 {
+            true
+        } else {
+            self.tracking_limit_reached = true;
+            false
+        }
+    }
+
+    fn untracked_item_id(raw_id: &str) -> String {
+        use std::fmt::Write;
+        let mut id = String::from("item_untracked_");
+        for byte in EvidenceDigest::of_text(raw_id) {
+            let _ = write!(id, "{byte:02x}");
+        }
+        id
+    }
+
     fn started_item_id(&mut self, raw_id: &str) -> String {
         if let Some(existing) = self.raw_to_exec_item_id.get(raw_id) {
             return existing.clone();
         }
+        if !self.can_track(raw_id) {
+            return Self::untracked_item_id(raw_id);
+        }
         let exec_id = self.next_item_id();
         self.raw_to_exec_item_id
-            .insert(raw_id.to_string(), exec_id.clone());
+            .insert(raw_id.to_owned(), exec_id.clone());
         exec_id
-    }
-
-    fn completed_item_id(&mut self, raw_id: &str) -> String {
-        self.raw_to_exec_item_id
-            .remove(raw_id)
-            .unwrap_or_else(|| self.next_item_id())
     }
 
     fn map_started_item(&mut self, item: ThreadItem) -> Option<ExecThreadItem> {
         match item {
             ThreadItem::Plan { .. } | ThreadItem::Reasoning { .. } => None,
             other => {
-                let raw_id = other.id().to_string();
+                let raw_id = other.id().to_owned();
                 Self::map_item_with_id(other, || self.started_item_id(&raw_id))
             }
         }
     }
 
-    fn map_completed_item_mut(&mut self, item: ThreadItem) -> Option<ExecThreadItem> {
-        if crate::event_processor::item_is_in_progress(&item) {
-            let raw_id = item.id().to_string();
-            return Self::map_item_with_id(item, || self.started_item_id(&raw_id));
-        }
-        match &item {
-            ThreadItem::Reasoning { .. } => {
-                Self::map_item_with_id(item, || self.next_item_id())
-            }
-            other => {
-                let raw_id = other.id().to_string();
-                Self::map_item_with_id(item, || self.completed_item_id(&raw_id))
-            }
-        }
-    }
-
-    fn completed_plan_event(&mut self, item: &ThreadItem) -> Option<ThreadEvent> {
-        let ThreadItem::Plan { id, text } = item else {
+    fn completion_event(
+        &mut self,
+        item: ThreadItem,
+        recovered: bool,
+        accepted_receipt_item: bool,
+    ) -> Option<ThreadEvent> {
+        if matches!(&item, ThreadItem::Plan { text, .. } if text.is_empty()) {
             return None;
+        }
+        let raw_id = item.id().to_owned();
+        let previous = self.settled_items.get(&raw_id);
+        if item_is_in_progress(&item) {
+            if previous.is_some() {
+                return None; // stale nonterminal snapshot cannot reopen an item
+            }
+            let known = self.raw_to_exec_item_id.contains_key(&raw_id);
+            let item = Self::map_item_with_id(item, || self.started_item_id(&raw_id))?;
+            return Some(if recovered && !known {
+                ThreadEvent::ItemStarted(ItemStartedEvent { item })
+            } else {
+                ThreadEvent::ItemUpdated(ItemUpdatedEvent { item })
+            });
+        }
+        let text_like = matches!(&item, ThreadItem::Plan { .. } | ThreadItem::AgentMessage { .. });
+        // Core retries can revise a plan in place. A history snapshot cannot
+        // roll back an observed revision unless the accepted receipt names it.
+        // Agent messages are otherwise immutable once finalized.
+        if previous.is_some()
+            && ((recovered && text_like && !accepted_receipt_item)
+                || (!recovered && matches!(&item, ThreadItem::AgentMessage { .. })))
+        {
+            return None;
+        }
+        // Check unchanged plan replays before they can reclaim equal rank
+        // from a later plan under a different logical ID.
+        let plan_digest = match &item {
+            ThreadItem::Plan { text, .. } => Some(EvidenceDigest::of_text(text)),
+            _ => None,
         };
-        // A sampling retry uses the same logical plan ID. Replace a partial
-        // completion, but do not emit identical live and recovered completions.
-        let previous = self.completed_plans.get(id);
-        if previous.map_or(text.is_empty(), |(_, old_text)| old_text == text) {
+        if plan_digest.is_some() && previous.is_some_and(|old| old.digest == plan_digest) {
             return None;
         }
+        let selected = !recovered && final_message_candidate(&item).is_some();
+        if selected {
+            self.streamed_final_message.observe(&item);
+        }
+        let mut item = Self::map_item_with_id(item, String::new)?;
+        let digest = plan_digest.or_else(|| EvidenceDigest::of_record(&item.details));
         let updated = previous.is_some();
-        let exec_id = previous
-            .map(|(exec_id, _)| exec_id.clone())
-            .unwrap_or_else(|| self.next_item_id());
-        let item = Self::map_item_with_id(item.clone(), || exec_id.clone())?;
-        self.completed_plans
-            .insert(id.clone(), (exec_id, text.clone()));
+        if let Some(previous) = previous {
+            if digest.is_some() && digest == previous.digest {
+                return None;
+            }
+            item.id = previous.exec_id.clone();
+        } else if let Some(started) = self.raw_to_exec_item_id.remove(&raw_id) {
+            item.id = started;
+        } else if self.can_track(&raw_id) {
+            item.id = self.next_item_id();
+        } else {
+            item.id = Self::untracked_item_id(&raw_id);
+        }
+        if updated || !item.id.starts_with("item_untracked_") {
+            self.settled_items.insert(raw_id, SettledItem { exec_id: item.id.clone(), digest });
+        }
         Some(if updated {
             ThreadEvent::ItemUpdated(ItemUpdatedEvent { item })
         } else {
@@ -557,35 +631,16 @@ impl EventProcessorWithJsonOutput {
         })
     }
 
-    fn reconcile_unfinished_started_items(
-        &mut self,
-        turn_items: &[ThreadItem],
-    ) -> Vec<ThreadEvent> {
-        if self.raw_to_exec_item_id.is_empty() {
-            return Vec::new();
+    fn tracking_warning(&mut self) -> Option<ThreadEvent> {
+        if !self.tracking_limit_reached || self.tracking_limit_reported {
+            return None;
         }
-        turn_items
-            .iter()
-            .filter_map(|item| {
-                let raw_id = item.id().to_string();
-                let exec_id = self.raw_to_exec_item_id.get(&raw_id)?.clone();
-                let in_progress = crate::event_processor::item_is_in_progress(item);
-                let item = Self::map_item_with_id(item.clone(), || exec_id)?;
-                if in_progress {
-                    // A terminal turn does not prove its background work has finished.
-                    Some(ThreadEvent::ItemUpdated(ItemUpdatedEvent { item }))
-                } else {
-                    self.raw_to_exec_item_id.remove(&raw_id);
-                    if matches!(
-                        &item.details,
-                        ThreadItemDetails::AgentMessage(_) | ThreadItemDetails::Plan(_)
-                    ) {
-                        self.completed_text_item_ids.insert(raw_id);
-                    }
-                    Some(ThreadEvent::ItemCompleted(ItemCompletedEvent { item }))
-                }
-            })
-            .collect()
+        self.tracking_limit_reported = true;
+        Some(ThreadEvent::Error(ThreadErrorEvent {
+            message: "item tracking limit reached; untracked items have stable IDs but may repeat during recovery".to_owned(),
+            code: Some("item_tracking_limit".to_owned()),
+            ..Default::default()
+        }))
     }
 
     pub fn thread_started_event(session_configured: &SessionConfiguredEvent) -> ThreadEvent {
@@ -612,6 +667,7 @@ impl EventProcessorWithJsonOutput {
         }
         self.terminal_emitted = true;
         self.final_message = None;
+        self.streamed_final_message = Default::default();
         self.emit_final_message_on_shutdown = false;
         let mut events = Vec::new();
         if let Some(running) = self.running_todo_list.take() {
@@ -646,6 +702,16 @@ impl EventProcessorWithJsonOutput {
         &mut self,
         notification: ServerNotification,
     ) -> CollectedThreadEvents {
+        let mut events = Vec::new();
+        let status = self.visit_thread_events(notification, |_, event| events.push(event));
+        CollectedThreadEvents { events, status }
+    }
+
+    fn visit_thread_events(
+        &mut self,
+        notification: ServerNotification,
+        mut emit: impl FnMut(&mut Self, ThreadEvent),
+    ) -> CodexStatus {
         let mut events = Vec::new();
         let status = match notification {
             ServerNotification::ConfigWarning(notification) => {
@@ -704,11 +770,8 @@ impl EventProcessorWithJsonOutput {
                 CodexStatus::Running
             }
             ServerNotification::ItemStarted(notification) => {
-                if self.completed_text_item_ids.contains(notification.item.id()) {
-                    return CollectedThreadEvents {
-                        events,
-                        status: CodexStatus::Running,
-                    };
+                if self.settled_items.contains_key(notification.item.id()) {
+                    return CodexStatus::Running;
                 }
                 let already_started = self
                     .raw_to_exec_item_id
@@ -723,42 +786,7 @@ impl EventProcessorWithJsonOutput {
                 CodexStatus::Running
             }
             ServerNotification::ItemCompleted(notification) => {
-                if matches!(&notification.item, ThreadItem::Plan { .. }) {
-                    if let Some(event) = self.completed_plan_event(&notification.item) {
-                        self.streamed_final_message.observe(&notification.item);
-                        self.final_message = self.streamed_final_message.message();
-                        events.push(event);
-                    }
-                    return CollectedThreadEvents {
-                        events,
-                        status: CodexStatus::Running,
-                    };
-                }
-                if matches!(&notification.item, ThreadItem::AgentMessage { .. })
-                    && !self
-                        .completed_text_item_ids
-                        .insert(notification.item.id().to_string())
-                {
-                    return CollectedThreadEvents {
-                        events,
-                        status: CodexStatus::Running,
-                    };
-                }
-                self.streamed_final_message.observe(&notification.item);
-                let in_progress = crate::event_processor::item_is_in_progress(&notification.item);
-                if let Some(item) = self.map_completed_item_mut(notification.item) {
-                    if matches!(
-                        &item.details,
-                        ThreadItemDetails::AgentMessage(_) | ThreadItemDetails::Plan(_)
-                    ) {
-                        self.final_message = self.streamed_final_message.message();
-                    }
-                    if in_progress {
-                        events.push(ThreadEvent::ItemUpdated(ItemUpdatedEvent { item }));
-                    } else {
-                        events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent { item }));
-                    }
-                }
+                events.extend(self.completion_event(notification.item, false, false));
                 CodexStatus::Running
             }
             ServerNotification::AgentMessageDelta(notification) => {
@@ -833,8 +861,11 @@ impl EventProcessorWithJsonOutput {
                 CodexStatus::Running
             }
             ServerNotification::TurnCompleted(notification) => {
+                if self.terminal_emitted {
+                    return CodexStatus::InitiateShutdown;
+                }
                 if let Some(running) = self.running_todo_list.take() {
-                    events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent {
+                    emit(self, ThreadEvent::ItemCompleted(ItemCompletedEvent {
                         item: ExecThreadItem {
                             id: running.item_id,
                             details: ThreadItemDetails::TodoList(TodoListItem {
@@ -843,53 +874,67 @@ impl EventProcessorWithJsonOutput {
                         },
                     }));
                 }
-                events.extend(self.reconcile_unfinished_started_items(&notification.turn.items));
-                if self.terminal_emitted {
-                    return CollectedThreadEvents {
-                        events,
-                        status: CodexStatus::InitiateShutdown,
-                    };
-                }
                 if notification.turn.status != TurnStatus::InProgress {
                     self.terminal_emitted = true;
                 }
-                let authoritative =
-                    crate::event_processor::authoritative_final_message(&notification)
-                        .map(|message| message.map(str::to_string));
+                let authoritative = authoritative_final_message(&notification);
+                let timing = notification.timing.as_ref().or(notification.turn.timing.as_ref());
+                let receipt_item = timing
+                    .and_then(|timing| timing.final_answer.as_ref())
+                    .and_then(|answer| answer.message.as_ref());
+                let mut accepted = None;
+                if notification.turn.status == TurnStatus::Completed {
+                    if let Some(message) = authoritative {
+                        if let Some(receipt) = receipt_item
+                            && message == Some(receipt.text.as_str())
+                        {
+                            accepted = notification.turn.items.iter().rposition(|item| {
+                                item.id() == receipt.item_id
+                                    && final_message_candidate(item)
+                                        .is_some_and(|(text, _)| text == receipt.text)
+                            });
+                        }
+                        self.final_message = self.streamed_final_message.accept_receipt(message);
+                    } else {
+                        for item in &notification.turn.items {
+                            if !self.settled_items.contains_key(item.id())
+                                || self.streamed_final_message.matches(item)
+                            {
+                                self.streamed_final_message.observe(item);
+                            }
+                        }
+                        accepted = notification.turn.items.iter().rposition(|item| {
+                            self.streamed_final_message.matches(item)
+                        });
+                        self.final_message = self.streamed_final_message.take_message();
+                    }
+                }
+                for (index, item) in notification.turn.items.into_iter().enumerate() {
+                    if self.stderr.cancelled() {
+                        return CodexStatus::InitiateShutdown;
+                    }
+                    let accepted_item = accepted == Some(index);
+                    // Do not guess which unseen assistant message was accepted
+                    // from text alone. Reconcile visible starts independently.
+                    if matches!(&item, ThreadItem::AgentMessage { .. })
+                        && !accepted_item
+                        && !self.raw_to_exec_item_id.contains_key(item.id())
+                    {
+                        continue;
+                    }
+                    if let Some(event) = self.completion_event(item, true, accepted_item && receipt_item.is_some()) {
+                        emit(self, event);
+                    }
+                    if self.stdout_failed {
+                        return CodexStatus::InitiateShutdown;
+                    }
+                }
+                if let Some(warning) = self.tracking_warning() {
+                    emit(self, warning);
+                }
                 let timing = notification.timing.or(notification.turn.timing);
                 match notification.turn.status {
                     TurnStatus::Completed => {
-                        if notification.surfaced_result.is_some()
-                            || notification.turn.surfaced_result.is_some()
-                        {
-                            self.final_message = authoritative.flatten();
-                        } else {
-                            for item in &notification.turn.items {
-                                self.streamed_final_message.observe(item);
-                            }
-                            self.final_message = authoritative
-                                .unwrap_or_else(|| self.streamed_final_message.message());
-                            if let Some(item) = notification
-                                .turn
-                                .items
-                                .iter()
-                                .rev()
-                                .find(|item| matches!(item, ThreadItem::AgentMessage { text, phase, .. }
-                                    if matches!(phase, None | Some(codex_protocol::models::MessagePhase::FinalAnswer))
-                                        && Some(text) == self.final_message.as_ref()))
-                                .or_else(|| notification.turn.items.iter().rev()
-                                    .find(|item| matches!(item, ThreadItem::Plan { text, .. }
-                                        if Some(text) == self.final_message.as_ref())))
-                            {
-                                if matches!(item, ThreadItem::Plan { .. }) {
-                                    events.extend(self.completed_plan_event(item));
-                                } else if self.completed_text_item_ids.insert(item.id().to_string())
-                                    && let Some(item) = Self::map_item_with_id(item.clone(), || self.next_item_id())
-                                {
-                                    events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent { item }));
-                                }
-                            }
-                        }
                         self.emit_final_message_on_shutdown = true;
                         events.push(ThreadEvent::TurnCompleted(Box::new(TurnCompletedEvent {
                             usage: self
@@ -905,6 +950,7 @@ impl EventProcessorWithJsonOutput {
                     }
                     TurnStatus::Failed => {
                         self.final_message = None;
+                        self.streamed_final_message = Default::default();
                         self.emit_final_message_on_shutdown = false;
                         let error = notification
                             .turn
@@ -928,6 +974,7 @@ impl EventProcessorWithJsonOutput {
                     }
                     TurnStatus::Interrupted => {
                         self.final_message = None;
+                        self.streamed_final_message = Default::default();
                         self.emit_final_message_on_shutdown = false;
                         let error = notification
                             .turn
@@ -984,29 +1031,50 @@ impl EventProcessorWithJsonOutput {
                 self.last_critical_error = None;
                 self.streamed_final_message = Default::default();
                 self.final_message = None;
+                self.emit_final_message_on_shutdown = false;
+                self.raw_to_exec_item_id.clear();
+                self.settled_items.clear();
+                self.tracking_limit_reached = false;
+                self.tracking_limit_reported = false;
+                self.last_total_token_usage = None;
+                self.running_todo_list = None;
                 events.push(ThreadEvent::TurnStarted(TurnStartedEvent {}));
                 CodexStatus::Running
             }
             _ => CodexStatus::Running,
         };
 
-        CollectedThreadEvents { events, status }
+        for event in events {
+            emit(self, event);
+        }
+        if let Some(warning) = self.tracking_warning() {
+            emit(self, warning);
+        }
+        status
     }
 }
 
 impl EventProcessor for EventProcessorWithJsonOutput {
+    fn set_output_cancellation(&mut self, cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.stderr.set_cancellation(cancelled);
+    }
+
+    fn has_streamed_final_message(&self) -> bool {
+        self.streamed_final_message.message().is_some()
+    }
+
     fn record_turn_submission(&mut self) {
         self.request_submitted_at_ns = observation_time_ns();
         self.notification_received_at_ns = None;
         self.observation_turn_id = None;
     }
 
-    fn record_server_notification_received(&mut self) {
-        self.notification_received_at_ns = observation_time_ns();
+    fn record_server_notification_received(&mut self, at_ns: Option<u64>) {
+        self.notification_received_at_ns = at_ns;
     }
 
     fn take_output_error(&mut self) -> Option<std::io::Error> {
-        self.output_error.take()
+        self.output_error.take().or_else(|| self.stderr.take_error())
     }
 
     fn print_config_summary(
@@ -1031,17 +1099,14 @@ impl EventProcessor for EventProcessorWithJsonOutput {
             }
             _ => {}
         }
-        let collected = self.collect_thread_events(notification);
-        for event in collected.events {
-            self.emit(event);
-        }
-        if self.output_error.is_some() {
+        let status = self.visit_thread_events(notification, Self::emit);
+        if self.stdout_failed {
             // A failed stdout delivery stays authoritative: a later turn
             // completion must not re-arm the last message from undelivered items.
             self.final_message = None;
             self.emit_final_message_on_shutdown = false;
         }
-        collected.status
+        status
     }
 
     fn process_warning(&mut self, message: String) -> CodexStatus {
@@ -1070,7 +1135,12 @@ impl EventProcessor for EventProcessorWithJsonOutput {
         if self.emit_final_message_on_shutdown
             && let (Some(path), Some(output)) = (self.last_message_path.as_deref(), output)
         {
-            handle_last_message(self.final_message.as_deref(), path, output)?;
+            if handle_last_message(self.final_message.as_deref(), path, output)? {
+                self.stderr.write(format_args!(
+                    "Warning: no last agent message; wrote empty content to {}\n",
+                    path.display()
+                ));
+            }
         }
         Ok(())
     }

@@ -45,12 +45,19 @@
   },
   "properties": {
     "discoverability": {
-      "$ref": "#/definitions/PluginShareUpdateDiscoverability"
+      "allOf": [
+        {
+          "$ref": "#/definitions/PluginShareUpdateDiscoverability"
+        }
+      ],
+      "description": "Supply visibility and targets together; omission does not preserve either value."
     },
     "remotePluginId": {
+      "minLength": 1,
       "type": "string"
     },
     "shareTargets": {
+      "description": "Identical entries are collapsed; conflicting roles for one principal are rejected.",
       "items": {
         "$ref": "#/definitions/PluginShareTarget"
       },

@@ -277,7 +277,7 @@ pub struct EnvironmentInfo {
     /// Server incarnation, shared by connections and aliases, never approval authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_id: Option<String>,
-    /// Operating system reported by the exec server. New servers emit `windows`.
+    /// Operating system of the exec-server host, using Rust target OS names.
     /// Missing values are retained for compatibility with legacy Windows servers.
     #[serde(default)]
     pub operating_system: Option<String>,
@@ -296,15 +296,15 @@ impl EnvironmentInfo {
     }
 
     /// Returns information about the current local exec-server process.
-    pub fn local() -> Self {
-        Self {
+    pub fn local() -> std::io::Result<Self> {
+        Ok(Self {
             resource_id: Some(Self::local_resource_id()),
-            operating_system: Some("windows".to_string()),
-            shell: codex_shell_command::shell_detect::default_user_shell().into(),
+            operating_system: Some(std::env::consts::OS.to_string()),
+            shell: codex_shell_command::shell_detect::default_user_shell().try_into()?,
             cwd: std::env::current_dir()
                 .ok()
                 .and_then(|cwd| PathUri::from_host_native_path(cwd).ok()),
-        }
+        })
     }
 }
 
@@ -319,12 +319,18 @@ pub struct ShellInfo {
     pub path: String,
 }
 
-impl From<DetectedShell> for ShellInfo {
-    fn from(shell: DetectedShell) -> Self {
-        Self {
-            name: shell.name().to_string(),
-            path: shell.shell_path.to_string_lossy().into_owned(),
-        }
+impl TryFrom<DetectedShell> for ShellInfo {
+    type Error = std::io::Error;
+
+    fn try_from(shell: DetectedShell) -> Result<Self, Self::Error> {
+        let name = shell.name().to_string();
+        let path = shell.shell_path.into_os_string().into_string().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "detected shell executable path cannot be represented as Unicode",
+            )
+        })?;
+        Ok(Self { name, path })
     }
 }
 
@@ -538,6 +544,7 @@ pub struct FsReadFileRangeParams {
     pub path: PathUri,
     pub start: u64,
     pub len: usize,
+    /// Compare the previous page's weak metadata token; not a snapshot binding.
     pub expected_revision: Option<String>,
     pub sandbox: Option<FileSystemSandboxContext>,
 }
@@ -547,6 +554,7 @@ pub struct FsReadFileRangeParams {
 pub struct FsReadFileRangeResponse {
     pub data_base64: String,
     pub file_bytes: u64,
+    /// Weak metadata revision. Equal tokens do not prove equal content versions.
     pub revision: String,
 }
 
@@ -580,7 +588,8 @@ pub struct FsChecksumFileCancelParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FsChecksumFileResponse {
-    /// `None` when the source changed or was replaced during acquisition.
+    /// `None` when a source change or replacement was detected. A digest
+    /// identifies the observed byte stream, not a snapshot under concurrent writes.
     pub digest: Option<codex_file_system::FileDigest>,
 }
 
@@ -596,6 +605,9 @@ pub struct FsOpenParams {
 #[serde(rename_all = "camelCase")]
 pub struct FsOpenResponse {
     pub handle_id: String,
+    /// Missing on older peers; they support one standard block per call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_read_block_len: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -637,7 +649,7 @@ pub struct FsWriteFileResponse {}
 
 /// Absent `expected_base64` expects no file; absent `replacement_base64` deletes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FsMutateFileIfMatchesParams {
     pub path: PathUri,
     pub expected_base64: Option<String>,
@@ -737,6 +749,40 @@ pub struct FsCreateDirectoryParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FsCreateDirectoryResponse {}
+
+/// Separate from ordinary recursive creation so old peers refuse before creating anything.
+pub const FS_CREATE_PATCH_PARENTS_METHOD: &str = "fs/createPatchParents";
+pub const FS_SETTLE_PATCH_PARENTS_METHOD: &str = "fs/settlePatchParents";
+pub const PATCH_PARENTS_LEASE_ID_BYTES: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsCreatePatchParentsParams {
+    pub path: PathUri,
+    pub sandbox: Option<FileSystemSandboxContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "status", content = "leaseId")]
+pub enum FsCreatePatchParentsResponse {
+    NoLease,
+    Leased(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FsSettlePatchParentsParams {
+    pub lease_id: String,
+    pub rollback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "status", content = "error")]
+pub enum FsSettlePatchParentsResponse {
+    Settled,
+    /// The lease was consumed even though the filesystem could not finish settlement.
+    SettlementFailed(crate::JSONRPCErrorError),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -850,8 +896,49 @@ pub struct FsCopyResponse {}
 pub struct HttpHeader {
     /// Header name as it appears on the HTTP wire.
     pub name: String,
-    /// Header value after UTF-8 conversion.
-    pub value: String,
+    /// ASCII text or a lossless representation of opaque HTTP field bytes.
+    pub value: HttpHeaderValue,
+}
+
+impl HttpHeader {
+    /// Copies a wire value without changing its bytes. HTTP parsers must still
+    /// validate the value before using it in a request or response.
+    pub fn from_bytes(name: &str, value: &[u8]) -> Self {
+        let value = match std::str::from_utf8(value) {
+            Ok(text) if text.is_ascii() => HttpHeaderValue::Text(text.to_owned()),
+            _ => HttpHeaderValue::Opaque {
+                base64: value.to_vec().into(),
+            },
+        };
+        Self {
+            name: name.to_owned(),
+            value,
+        }
+    }
+}
+
+/// Legacy ASCII values serialize as strings; opaque bytes as `{"base64": "..."}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HttpHeaderValue {
+    Text(String),
+    Opaque { base64: ByteChunk },
+}
+
+impl HttpHeaderValue {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            Self::Opaque { base64 } => &base64.0,
+        }
+    }
+
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Opaque { .. } => None,
+        }
+    }
 }
 
 /// Redirect behavior for an executor-side HTTP request.
@@ -1006,25 +1093,37 @@ pub struct ExecFailedNotification {
 mod base64_bytes {
     use super::BASE64_STANDARD;
     use base64::Engine as _;
-    use serde::Deserialize;
+    use base64::display::Base64Display;
     use serde::Deserializer;
     use serde::Serializer;
+    use serde::de::Visitor;
 
     pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        serializer.serialize_str(&BASE64_STANDARD.encode(bytes))
+        serializer.collect_str(&Base64Display::new(bytes, &BASE64_STANDARD))
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let encoded = String::deserialize(deserializer)?;
-        BASE64_STANDARD
-            .decode(encoded)
-            .map_err(serde::de::Error::custom)
+        struct ByteChunkVisitor;
+
+        impl Visitor<'_> for ByteChunkVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a standard base64 string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, encoded: &str) -> Result<Self::Value, E> {
+                BASE64_STANDARD.decode(encoded).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(ByteChunkVisitor)
     }
 }
 

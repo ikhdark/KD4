@@ -38,23 +38,31 @@ pub enum EnvironmentDefault {
 /// Default provider backed by `CODEX_EXEC_SERVER_URL`.
 #[derive(Clone, Debug)]
 pub struct DefaultEnvironmentProvider {
-    exec_server_url: Option<String>,
+    exec_server_url: Result<Option<String>, &'static str>,
 }
 
 impl DefaultEnvironmentProvider {
     /// Builds a provider from an already-read raw `CODEX_EXEC_SERVER_URL` value.
     pub fn new(exec_server_url: Option<String>) -> Self {
-        Self { exec_server_url }
+        Self { exec_server_url: Ok(exec_server_url) }
     }
 
     /// Builds a provider by reading `CODEX_EXEC_SERVER_URL`.
     pub fn from_env() -> Self {
-        Self::new(std::env::var(CODEX_EXEC_SERVER_URL_ENV_VAR).ok())
+        let exec_server_url = match std::env::var(CODEX_EXEC_SERVER_URL_ENV_VAR) {
+            Ok(url) => Ok(Some(url)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err("is not valid Unicode"),
+        };
+        Self { exec_server_url }
     }
 
-    pub(crate) fn snapshot_inner(&self) -> EnvironmentProviderSnapshot {
+    fn snapshot_inner(&self) -> Result<EnvironmentProviderSnapshot, ExecServerError> {
+        let raw_url = self.exec_server_url.clone().map_err(|reason| {
+            ExecServerError::Protocol(format!("{CODEX_EXEC_SERVER_URL_ENV_VAR} {reason}"))
+        })?;
         let mut environments = Vec::new();
-        let (exec_server_url, disabled) = normalize_exec_server_url(self.exec_server_url.clone());
+        let (exec_server_url, disabled) = normalize_exec_server_url(raw_url);
 
         if let Some(exec_server_url) = exec_server_url {
             environments.push((
@@ -75,17 +83,17 @@ impl DefaultEnvironmentProvider {
             EnvironmentDefault::EnvironmentId(LOCAL_ENVIRONMENT_ID.to_string())
         };
 
-        EnvironmentProviderSnapshot {
+        Ok(EnvironmentProviderSnapshot {
             environments,
             default,
             include_local,
-        }
+        })
     }
 }
 
 impl EnvironmentProvider for DefaultEnvironmentProvider {
     fn snapshot(&self) -> EnvironmentProviderFuture<'_> {
-        Box::pin(async { Ok(self.snapshot_inner()) })
+        Box::pin(async { self.snapshot_inner() })
     }
 }
 

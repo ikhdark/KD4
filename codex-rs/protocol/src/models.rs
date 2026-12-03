@@ -158,15 +158,22 @@ impl<PathType> FileSystemPermissions<PathType> {
     where
         PathType: Clone,
     {
-        self.as_legacy_permissions()
+        self.as_legacy_permissions(PathType::clone)
             .map(|legacy| (legacy.read, legacy.write))
     }
 
-    fn as_legacy_permissions(&self) -> Option<LegacyFileSystemPermissions<PathType>>
-    where
-        PathType: Clone,
-    {
-        if self.glob_scan_max_depth.is_some() {
+    fn as_legacy_permissions<'a, T>(
+        &'a self,
+        mut map_path: impl FnMut(&'a PathType) -> T,
+    ) -> Option<LegacyFileSystemPermissions<T>> {
+        // Check the representation before building either list, so a late
+        // non-legacy entry never allocates or copies a partial legacy view.
+        if self.glob_scan_max_depth.is_some()
+            || self.entries.iter().any(|entry| {
+                !matches!(entry.path, FileSystemPath::Path { .. })
+                    || entry.access == FileSystemAccessMode::Deny
+            })
+        {
             return None;
         }
 
@@ -175,12 +182,12 @@ impl<PathType> FileSystemPermissions<PathType> {
 
         for entry in &self.entries {
             let FileSystemPath::Path { path } = &entry.path else {
-                return None;
+                unreachable!("checked legacy permission path");
             };
             match entry.access {
-                FileSystemAccessMode::Read => read.push(path.clone()),
-                FileSystemAccessMode::Write => write.push(path.clone()),
-                FileSystemAccessMode::Deny => return None,
+                FileSystemAccessMode::Read => read.push(map_path(path)),
+                FileSystemAccessMode::Write => write.push(map_path(path)),
+                FileSystemAccessMode::Deny => unreachable!("checked legacy permission access"),
             }
         }
 
@@ -221,19 +228,25 @@ enum FileSystemPermissionsDe<PathType = AbsolutePathBuf> {
     Legacy(#[ts(inline)] LegacyFileSystemPermissions<PathType>),
 }
 
-impl<PathType> Serialize for FileSystemPermissions<PathType>
-where
-    PathType: Clone + Serialize,
-{
+#[derive(Serialize)]
+#[serde(rename = "CanonicalFileSystemPermissions")]
+struct CanonicalFileSystemPermissionsRef<'a, PathType> {
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    entries: &'a [FileSystemSandboxEntry<PathType>],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    glob_scan_max_depth: Option<NonZeroUsize>,
+}
+
+impl<PathType: Serialize> Serialize for FileSystemPermissions<PathType> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        if let Some(legacy) = self.as_legacy_permissions() {
+        if let Some(legacy) = self.as_legacy_permissions(|path| path) {
             legacy.serialize(serializer)
         } else {
-            CanonicalFileSystemPermissions {
-                entries: self.entries.clone(),
+            CanonicalFileSystemPermissionsRef {
+                entries: &self.entries,
                 glob_scan_max_depth: self.glob_scan_max_depth,
             }
             .serialize(serializer)
@@ -1017,7 +1030,7 @@ pub enum ResponseItem {
         id: Option<ResponseItemId>,
         summary: Vec<ReasoningItemReasoningSummary>,
         #[serde(default, skip_serializing_if = "should_serialize_reasoning_content")]
-        #[ts(optional)]
+        #[ts(optional = nullable)]
         content: Option<Vec<ReasoningItemContent>>,
         encrypted_content: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1177,7 +1190,7 @@ pub enum ResponseItem {
         revised_prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
-        result: Option<String>,
+        result: Option<Arc<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         error: Option<serde_json::Value>,
@@ -1582,6 +1595,7 @@ impl Default for BaseInstructions {
 }
 
 const MAX_RENDERED_PREFIXES: usize = 100;
+const MAX_SCANNED_PREFIXES: usize = 4 * MAX_RENDERED_PREFIXES;
 const MAX_ALLOW_PREFIX_TEXT_BYTES: usize = 5000;
 const TRUNCATED_MARKER: &str = "...\n[Some commands were truncated]";
 
@@ -1596,10 +1610,30 @@ pub fn format_allow_prefixes(prefixes: Vec<Vec<String>>) -> Option<String> {
     prefixes.sort_unstable();
     prefixes.dedup();
 
+    let (mut output, truncated) = render_allow_prefixes(&prefixes, MAX_ALLOW_PREFIX_TEXT_BYTES);
+    if truncated {
+        let prefix_budget = MAX_ALLOW_PREFIX_TEXT_BYTES - TRUNCATED_MARKER.len() - 1;
+        if output.len() > prefix_budget {
+            // Reserving space for the marker can make a previously fitting
+            // entry too large. Reconsider later candidates in that case.
+            (output, _) = render_allow_prefixes(&prefixes, prefix_budget);
+        }
+        if !output.is_empty() {
+            output.push(b'\n');
+        }
+        output.extend_from_slice(TRUNCATED_MARKER.as_bytes());
+    }
+    Some(String::from_utf8(output).expect("JSON strings are UTF-8"))
+}
+
+fn render_allow_prefixes(
+    prefixes: &[(usize, usize, Vec<String>)],
+    byte_budget: usize,
+) -> (Vec<u8>, bool) {
     let mut output = Vec::new();
-    let mut entry_ends = Vec::new();
+    let mut rendered = 0;
     let mut truncated = prefixes.len() > MAX_RENDERED_PREFIXES;
-    for (_, raw_bytes, prefix) in prefixes.into_iter().take(MAX_RENDERED_PREFIXES) {
+    for (_, raw_bytes, prefix) in prefixes.iter().take(MAX_SCANNED_PREFIXES) {
         let start = output.len();
         // Include quotes, separators, brackets and list prefix before touching
         // any argument. Escaping can expand this lower bound.
@@ -1608,42 +1642,33 @@ pub fn format_allow_prefixes(prefixes: Vec<Vec<String>>) -> Option<String> {
             .saturating_add(prefix.len().saturating_mul(2))
             .saturating_add(prefix.len().saturating_sub(1).saturating_mul(2))
             .saturating_add(4 + separator);
-        if minimum > MAX_ALLOW_PREFIX_TEXT_BYTES - start {
+        if minimum > byte_budget - start {
             truncated = true;
-            break;
+            continue;
         }
         if separator != 0 {
             output.push(b'\n');
         }
-        if write_command_prefix(&mut PrefixDisplayWriter(&mut output), &prefix).is_err() {
+        if write_command_prefix(&mut PrefixDisplayWriter(&mut output, byte_budget), prefix).is_err()
+        {
             output.truncate(start);
             truncated = true;
+            continue;
+        }
+        rendered += 1;
+        if rendered == MAX_RENDERED_PREFIXES {
             break;
         }
-        entry_ends.push(output.len());
     }
 
-    let mut output = String::from_utf8(output).expect("JSON strings are UTF-8");
-    if truncated {
-        while output.len() + usize::from(!output.is_empty()) + TRUNCATED_MARKER.len()
-            > MAX_ALLOW_PREFIX_TEXT_BYTES
-        {
-            entry_ends.pop();
-            output.truncate(entry_ends.last().copied().unwrap_or_default());
-        }
-        if !output.is_empty() {
-            output.push('\n');
-        }
-        output.push_str(TRUNCATED_MARKER);
-    }
-    Some(output)
+    (output, truncated)
 }
 
-struct PrefixDisplayWriter<'a>(&'a mut Vec<u8>);
+struct PrefixDisplayWriter<'a>(&'a mut Vec<u8>, usize);
 
 impl io::Write for PrefixDisplayWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > MAX_ALLOW_PREFIX_TEXT_BYTES - self.0.len() {
+        if buf.len() > self.1 - self.0.len() {
             return Err(io::Error::other("approved prefix display limit exceeded"));
         }
         self.0.extend_from_slice(buf);
@@ -1666,7 +1691,7 @@ fn write_command_prefix(mut out: impl io::Write, prefix: &[String]) -> io::Resul
     out.write_all(b"]")
 }
 
-fn should_serialize_reasoning_content(content: &Option<Vec<ReasoningItemContent>>) -> bool {
+pub(crate) fn should_serialize_reasoning_content(content: &Option<Vec<ReasoningItemContent>>) -> bool {
     match content {
         Some(content) => !content
             .iter()
@@ -2344,7 +2369,9 @@ pub struct ShellCommandToolCallParams {
 }
 
 /// Responses API compatible content items that can be returned by a tool call.
-/// This is a subset of ContentItem with the types we support as function call outputs.
+/// `input_text` and `input_image` are also accepted as `ContentItem` variants.
+/// `encrypted_content` is specific to function-call output, so this is not a
+/// subset of `ContentItem`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FunctionCallOutputContentItem {
@@ -2563,7 +2590,7 @@ impl CallToolResult {
             .into_iter()
             .map(|mut content| {
                 let parsed = take_mcp_content(&mut content);
-                convert_mcp_content_item(parsed, Cow::Owned(content))
+                convert_mcp_content_item(parsed, &content)
             })
             .collect();
         mcp_items_to_function_call_output_payload(items, self.structured_content.as_ref(), success)
@@ -2576,15 +2603,18 @@ fn mcp_items_to_function_call_output_payload(
     success: bool,
 ) -> FunctionCallOutputPayload {
     if let Some(structured) = structured_content.filter(|value| !value.is_null()) {
-        // MCP servers commonly include a JSON text mirror for older clients.
-        // Only that exact representation is redundant; captions and images are not.
-        items.retain(|item| !matches!(item,
-            FunctionCallOutputContentItem::InputText { text }
-                if serde_json::from_str::<serde_json::Value>(text).ok().as_ref() == Some(structured)
-        ));
-        items.push(FunctionCallOutputContentItem::InputText {
-            text: structured.to_string(),
+        // A text mirror may be part of an ordered sequence (e.g. with
+        // captions or images). Keep every original item in place and append
+        // structured content only when it isn't already represented.
+        let has_mirror = items.iter().any(|item| {
+            matches!(item, FunctionCallOutputContentItem::InputText { text }
+                if serde_json::from_str::<serde_json::Value>(text).ok().as_ref() == Some(structured))
         });
+        if !has_mirror {
+            items.push(FunctionCallOutputContentItem::InputText {
+                text: structured.to_string(),
+            });
+        }
     }
     if !success {
         items.insert(
@@ -2624,25 +2654,25 @@ fn mcp_items_to_function_call_output_payload(
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type")]
-enum McpContent {
+enum McpContent<'a> {
     #[serde(rename = "text")]
     Text {
-        text: String,
+        #[serde(borrow)]
+        text: Cow<'a, str>,
         #[serde(rename = "_meta", default)]
-        meta: Option<serde_json::Value>,
+        meta: Option<Cow<'a, serde_json::Value>>,
     },
     #[serde(rename = "image")]
     Image {
-        data: String,
-        #[serde(rename = "mimeType", alias = "mime_type")]
-        mime_type: Option<String>,
+        #[serde(borrow)]
+        data: Cow<'a, str>,
+        #[serde(rename = "mimeType", alias = "mime_type", borrow)]
+        mime_type: Option<Cow<'a, str>>,
         #[serde(rename = "_meta", default)]
-        meta: Option<serde_json::Value>,
+        meta: Option<Cow<'a, serde_json::Value>>,
     },
-    #[serde(other)]
-    Unknown,
 }
 
 // Keep this check shared between the diagnostic projection and raw-result
@@ -2671,47 +2701,51 @@ fn has_mcp_image_fields(object: &serde_json::Map<String, serde_json::Value>) -> 
             .is_none_or(|value| value.is_null() || value.is_string())
 }
 
-/// Validate before moving fields so malformed content remains intact for the
-/// same public-JSON fallback used by the borrowed conversion.
-fn take_mcp_content(content: &mut serde_json::Value) -> Option<McpContent> {
-    let object = content.as_object_mut()?;
-    let is_text = match object.get("type")?.as_str()? {
-        "text" => true,
-        "image" => false,
-        _ => return Some(McpContent::Unknown),
-    };
-    if is_text {
-        if !object.get("text").is_some_and(serde_json::Value::is_string) {
-            return None;
-        }
-        let text = match object.remove("text")? {
-            serde_json::Value::String(text) => text,
-            _ => return None,
-        };
-        return Some(McpContent::Text {
-            text,
-            meta: object.remove("_meta"),
-        });
-    }
-    if !has_mcp_image_fields(object) {
-        return None;
-    }
-    let data = match object.remove("data")? {
-        serde_json::Value::String(data) => data,
-        _ => return None,
-    };
-    let mime_type = match object
-        .remove("mimeType")
-        .or_else(|| object.remove("mime_type"))
-    {
-        Some(serde_json::Value::String(mime_type)) => Some(mime_type),
+fn borrow_mcp_content(object: &serde_json::Map<String, serde_json::Value>) -> Option<McpContent<'_>> {
+    let meta = object.get("_meta").map(Cow::Borrowed);
+    match object.get("type")?.as_str()? {
+        "text" => Some(McpContent::Text {
+            text: Cow::Borrowed(object.get("text")?.as_str()?),
+            meta,
+        }),
+        "image" if has_mcp_image_fields(object) => Some(McpContent::Image {
+            data: Cow::Borrowed(object.get("data")?.as_str()?),
+            mime_type: object
+                .get("mimeType")
+                .or_else(|| object.get("mime_type"))
+                .and_then(serde_json::Value::as_str)
+                .map(Cow::Borrowed),
+            meta,
+        }),
         _ => None,
-    };
-    Some(McpContent::Image {
-        data,
-        mime_type,
-        meta: object.remove("_meta"),
-    })
+    }
+}
+
+/// Validate before moving fields so malformed items remain intact for the
+/// same public-JSON fallback used by the borrowed conversion.
+fn take_mcp_content(content: &mut serde_json::Value) -> Option<McpContent<'static>> {
+    fn take_string(value: serde_json::Value) -> Option<Cow<'static, str>> {
+        match value {
+            serde_json::Value::String(value) => Some(Cow::Owned(value)),
+            _ => None,
+        }
+    }
+
+    let object = content.as_object_mut()?;
+    match borrow_mcp_content(object)? {
+        McpContent::Text { .. } => Some(McpContent::Text {
+            text: take_string(object.remove("text")?)?,
+            meta: object.remove("_meta").map(Cow::Owned),
+        }),
+        McpContent::Image { .. } => Some(McpContent::Image {
+            data: take_string(object.remove("data")?)?,
+            mime_type: object
+                .remove("mimeType")
+                .or_else(|| object.remove("mime_type"))
+                .and_then(take_string),
+            meta: object.remove("_meta").map(Cow::Owned),
+        }),
+    }
 }
 
 fn convert_mcp_content_to_items(
@@ -2720,25 +2754,37 @@ fn convert_mcp_content_to_items(
     contents
         .iter()
         .map(|content| {
-            convert_mcp_content_item(
-                McpContent::deserialize(content).ok(),
-                Cow::Borrowed(content),
-            )
+            let parsed = match content {
+                // Older borrowed projection also accepted Serde's sequence
+                // representation and numeric tags. Keep that compatibility
+                // off the normal MCP object path.
+                serde_json::Value::Array(_) => McpContent::deserialize(content).ok(),
+                serde_json::Value::Object(object) => {
+                    if object.get("type").is_some_and(serde_json::Value::is_number) {
+                        McpContent::deserialize(content).ok()
+                    } else {
+                        borrow_mcp_content(object)
+                    }
+                }
+                _ => None,
+            };
+            convert_mcp_content_item(parsed, content)
         })
         .collect()
 }
 
 fn convert_mcp_content_item(
-    parsed: Option<McpContent>,
-    mut content: Cow<'_, serde_json::Value>,
+    parsed: Option<McpContent<'_>>,
+    content: &serde_json::Value,
 ) -> FunctionCallOutputContentItem {
     const CODEX_ENCRYPTED_CONTENT_META_KEY: &str = "codex/encryptedContent";
     const CODEX_IMAGE_DETAIL_META_KEY: &str = "codex/imageDetail";
 
     match parsed {
         Some(McpContent::Text { text, meta }) => {
+            let text = text.into_owned();
             if meta
-                .as_ref()
+                .as_deref()
                 .and_then(|meta| meta.get(CODEX_ENCRYPTED_CONTENT_META_KEY))
                 .and_then(serde_json::Value::as_bool)
                 == Some(true)
@@ -2750,21 +2796,17 @@ fn convert_mcp_content_item(
                 FunctionCallOutputContentItem::InputText { text }
             }
         }
-        Some(McpContent::Image {
-            data,
-            mime_type,
-            meta,
-        }) => {
+        Some(McpContent::Image { data, mime_type, meta }) => {
             let image_url = if data.starts_with("data:") {
-                data
+                data.into_owned()
             } else {
-                let mime_type = mime_type.unwrap_or_else(|| "application/octet-stream".into());
+                let mime_type = mime_type.as_deref().unwrap_or("application/octet-stream");
                 format!("data:{mime_type};base64,{data}")
             };
             FunctionCallOutputContentItem::InputImage {
                 image_url,
                 detail: meta
-                    .as_ref()
+                    .as_deref()
                     .and_then(serde_json::Value::as_object)
                     .and_then(|meta| meta.get(CODEX_IMAGE_DETAIL_META_KEY))
                     .and_then(serde_json::Value::as_str)
@@ -2778,8 +2820,8 @@ fn convert_mcp_content_item(
                     .or(Some(DEFAULT_IMAGE_DETAIL)),
             }
         }
-        Some(McpContent::Unknown) | None => {
-            if let Some(notice) = omitted_mcp_binary(&content) {
+        None => {
+            if let Some(notice) = omitted_mcp_binary(content) {
                 let resource_text = content
                     .get("resource")
                     .and_then(|resource| resource.get("text"))
@@ -2790,13 +2832,40 @@ fn convert_mcp_content_item(
                 };
                 return FunctionCallOutputContentItem::InputText { text };
             }
-            if let Some(object) = content.to_mut().as_object_mut() {
-                object.remove("_meta");
-            }
-            FunctionCallOutputContentItem::InputText {
-                text: content.to_string(),
+            let text = match content.as_object() {
+                Some(object) if object.contains_key("_meta") => {
+                    serde_json::to_string(&McpPublicContent(object))
+                        .expect("JSON value can be serialized")
+                }
+                _ => content.to_string(),
+            };
+            FunctionCallOutputContentItem::InputText { text }
+        }
+    }
+}
+
+struct McpPublicContent<'a>(&'a serde_json::Map<String, serde_json::Value>);
+
+impl Serialize for McpPublicContent<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        // Preserve the previous JSON text order: this workspace enables
+        // serde_json's preserve_order, where removing a key swaps in the tail.
+        let mut entries = self.0.iter();
+        let mut tail = entries.next_back().filter(|(key, _)| *key != "_meta");
+        for (key, value) in entries {
+            if key == "_meta" {
+                if let Some((tail_key, tail_value)) = tail.take() {
+                    map.serialize_entry(tail_key, tail_value)?;
+                }
+            } else {
+                map.serialize_entry(key, value)?;
             }
         }
+        if let Some((key, value)) = tail {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
     }
 }
 

@@ -13,6 +13,7 @@ use crate::model::SkillPolicy;
 use super::MAX_QUALIFIED_NAME_LEN;
 use super::ParsedSkillFrontmatter;
 use super::SkillMetadataFile;
+use super::parse_optional_metadata;
 use super::discovery::DirectorySymlinkPolicy;
 use super::discovery::DiscoveredSkill;
 use super::discovery::HiddenDirectoryPolicy;
@@ -74,7 +75,7 @@ impl ParsedEnvironmentSkill {
                     read_skill_contents(file_system, &skill.path, sandbox),
                     read_skill_metadata(file_system, metadata_path, sandbox),
                 );
-                (contents?, metadata)
+                (contents?, metadata?)
             }
             SkillMetadataDiscovery::Absent | SkillMetadataDiscovery::Probe(_) => (
                 read_skill_contents(file_system, &skill.path, sandbox).await?,
@@ -85,14 +86,20 @@ impl ParsedEnvironmentSkill {
             name: base_name,
             description,
             short_description,
-        } = parse_skill_frontmatter_metadata_inner(&contents, || default_skill_name(&skill.path))
-            .map_err(|err| err.to_string())?;
+        } = parse_skill_frontmatter_metadata_inner(&contents, || {
+            skill.path.parent()
+                .and_then(|parent| parent.parent().and_then(|_| parent.basename()))
+                .map(|name| sanitize_single_line(&name))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "skill".to_string())
+        })
+        .map_err(|err| err.to_string())?;
         let (dependencies, policy, warnings) = match &skill.metadata {
             SkillMetadataDiscovery::Present(_) | SkillMetadataDiscovery::Absent => {
                 discovered_metadata
             }
             SkillMetadataDiscovery::Probe(metadata_path) => {
-                probe_skill_metadata(file_system, metadata_path, sandbox).await
+                probe_skill_metadata(file_system, metadata_path, sandbox).await?
             }
         };
 
@@ -146,7 +153,8 @@ pub async fn load_environment_skills_from_root(
     )
     .await;
     tracing::Span::current().record("skill_count", discovery.skills.len());
-    outcome.discovery_incomplete = !discovery.warnings.is_empty();
+    outcome.discovery_incomplete =
+        discovery.has_retryable_read_failures || !discovery.warnings.is_empty();
     outcome.warnings.extend(discovery.warnings);
     if discovery.skills.is_empty() {
         return outcome;
@@ -168,24 +176,26 @@ pub async fn load_environment_skills_from_root(
 
     // Remote executors can multiplex these independent per-skill reads, so polling a bounded
     // number together allows the I/O for each skill and its metadata to happen concurrently.
-    let skill_results = futures::stream::iter(discovery.skills)
-        .map(|skill| {
+    let skill_results = futures::stream::iter(discovery.skills.into_iter().enumerate())
+        .map(|(index, skill)| {
             let path = skill.path.clone();
             async move {
                 (
+                    index,
                     path,
                     ParsedEnvironmentSkill::load(file_system, &skill, sandbox).await,
                 )
             }
         })
-        .buffered(MAX_CONCURRENT_SKILL_LOADS)
+        .buffer_unordered(MAX_CONCURRENT_SKILL_LOADS)
         .collect::<Vec<_>>();
-    let ((namespace_resolver, warnings), skill_results) =
+    let ((namespace_resolver, warnings), mut skill_results) =
         tokio::join!(namespace_resolver, skill_results);
     outcome.discovery_incomplete |= !warnings.is_empty();
     outcome.warnings.extend(warnings);
 
-    for (path, result) in skill_results {
+    skill_results.sort_unstable_by_key(|(index, _, _)| *index);
+    for (_, path, result) in skill_results {
         let result = result.and_then(|skill| {
             outcome.warnings.extend(skill.warnings);
             let name = namespace_resolver
@@ -235,80 +245,34 @@ async fn read_skill_contents(
         .await.map_err(|err| format!("failed to read file: {err}"))
 }
 
+type EnvironmentMetadata = (Option<SkillDependencies>, Option<SkillPolicy>, Vec<String>);
+
 async fn probe_skill_metadata(
     file_system: &dyn ExecutorFileSystem,
     metadata_path: &PathUri,
     sandbox: Option<&FileSystemSandboxContext>,
-) -> (Option<SkillDependencies>, Option<SkillPolicy>, Vec<String>) {
-    match file_system
-        .get_metadata(metadata_path, sandbox)
-        .await
-    {
-        Ok(metadata) if metadata.is_file => {}
-        Ok(_) => return (None, None, Vec::new()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return (None, None, Vec::new()),
-        Err(error) => {
-            return (
-                None,
-                None,
-                vec![format!(
-                    "ignoring {metadata_path}: failed to stat metadata: {error}"
-                )],
-            );
-        }
+) -> Result<EnvironmentMetadata, String> {
+    match file_system.get_metadata(metadata_path, sandbox).await {
+        Ok(metadata) if metadata.is_file => read_skill_metadata(file_system, metadata_path, sandbox).await,
+        Ok(_) => Ok((None, None, Vec::new())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((None, None, Vec::new())),
+        Err(error) => Err(format!("could not inspect skill policy at {metadata_path}: {error}")),
     }
-    read_skill_metadata(file_system, metadata_path, sandbox).await
 }
 
 async fn read_skill_metadata(
     file_system: &dyn ExecutorFileSystem,
     metadata_path: &PathUri,
     sandbox: Option<&FileSystemSandboxContext>,
-) -> (Option<SkillDependencies>, Option<SkillPolicy>, Vec<String>) {
-    let contents = match file_system
-        .read_file_text(metadata_path, sandbox)
-        .await
-    {
-        Ok(contents) => contents,
-        Err(error) => {
-            return (
-                None,
-                None,
-                vec![format!(
-                    "ignoring {metadata_path}: failed to read metadata: {error}"
-                )],
-            );
-        }
-    };
-    let parsed: SkillMetadataFile = match serde_yaml::from_str(&contents) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            return (
-                None,
-                None,
-                vec![format!(
-                    "ignoring {metadata_path}: invalid metadata: {error}"
-                )],
-            );
-        }
-    };
-
+) -> Result<EnvironmentMetadata, String> {
+    let contents = file_system.read_file_text(metadata_path, sandbox).await
+        .map_err(|error| format!("could not read skill policy at {metadata_path}: {error}"))?;
+    let parsed: SkillMetadataFile = serde_yaml::from_str(&contents)
+        .map_err(|error| format!("invalid skill metadata at {metadata_path}: {error}"))?;
     let mut diagnostics = Vec::new();
-    let dependencies = resolve_dependencies(&mut diagnostics, parsed.dependencies);
-    (
-        dependencies,
-        resolve_policy(parsed.policy),
-        diagnostics
-            .into_iter()
-            .map(|message| format!("{metadata_path}: {message}"))
-            .collect(),
-    )
-}
-
-fn default_skill_name(path: &PathUri) -> String {
-    path.parent()
-        .and_then(|parent| parent.basename())
-        .map(|name| sanitize_single_line(&name))
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "skill".to_string())
+    let dependencies = parse_optional_metadata(parsed.dependencies, "dependencies", &mut diagnostics);
+    let dependencies = resolve_dependencies(&mut diagnostics, dependencies);
+    Ok((dependencies, resolve_policy(parsed.policy), diagnostics.into_iter()
+        .map(|message| format!("{metadata_path}: {message}"))
+        .collect()))
 }

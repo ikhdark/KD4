@@ -713,6 +713,12 @@ fn reparent_review_event(event: &mut EventMsg, thread_id: codex_protocol::Thread
             event.turn_id = turn_id.to_string();
             event.call_id = format!("review-{turn_id}:{}", event.call_id);
         }
+        EventMsg::WebSearchBegin(event) => {
+            event.call_id = format!("review-{turn_id}:{}", event.call_id);
+        }
+        EventMsg::WebSearchEnd(event) => {
+            event.call_id = format!("review-{turn_id}:{}", event.call_id);
+        }
         EventMsg::PatchApplyBegin(event) => {
             event.turn_id = turn_id.to_string();
             event.call_id = format!("review-{turn_id}:{}", event.call_id);

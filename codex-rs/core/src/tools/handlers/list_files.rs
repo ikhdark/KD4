@@ -60,6 +60,13 @@ fn bounded_listing_json(value: &mut serde_json::Value) -> Result<String, Functio
 
     let entries = std::mem::take(&mut value["entries"]);
     let errors = std::mem::take(&mut value["errors"]);
+    let frontier = std::mem::take(&mut value["unexplored"]);
+    let frontier = match frontier {
+        serde_json::Value::Array(items) => items,
+        _ => Vec::new(),
+    };
+    let frontier_count = frontier.len();
+    value["unexplored_omitted"] = json!(frontier_count);
     value["entries"] = json!([]);
     value["errors"] = json!([]);
     value["complete"] = json!(false);
@@ -83,22 +90,55 @@ fn bounded_listing_json(value: &mut serde_json::Value) -> Result<String, Functio
             "list_files response envelope exceeds its byte limit".into(),
         ));
     };
-    // Keep diagnostics first, then as much of the original entry prefix as fits.
-    for (key, items) in [("errors", errors), ("entries", entries)] {
-        if let serde_json::Value::Array(items) = items {
-            let mut retained = Vec::new();
-            for item in items {
-                let bytes = item.to_string().len() + usize::from(!retained.is_empty());
-                let Some(after) = remaining.checked_sub(bytes) else {
-                    break;
-                };
-                remaining = after;
-                retained.push(item);
+    // Alternate between recovery frontiers and errors before packing the
+    // ordinary entry prefix. Later small diagnostics can fit when one doesn't.
+    let errors = match errors {
+        serde_json::Value::Array(items) => items,
+        _ => Vec::new(),
+    };
+    let mut frontier = frontier.into_iter();
+    let mut errors = errors.into_iter();
+    let mut kept_frontier = 0;
+    loop {
+        let next_frontier = frontier.next();
+        let next_error = errors.next();
+        if next_frontier.is_none() && next_error.is_none() {
+            break;
+        }
+        for (key, item) in [("unexplored", next_frontier), ("errors", next_error)] {
+            if let Some(item) = item
+                && append_listing_row(&mut value[key], item, &mut remaining)
+            {
+                kept_frontier += usize::from(key == "unexplored");
             }
-            value[key] = serde_json::Value::Array(retained);
+        }
+    }
+    value["unexplored_omitted"] = json!(frontier_count - kept_frontier);
+    if let serde_json::Value::Array(items) = entries {
+        for item in items {
+            if !append_listing_row(&mut value["entries"], item, &mut remaining) {
+                break;
+            }
         }
     }
     Ok(value.to_string())
+}
+
+fn append_listing_row(
+    array: &mut serde_json::Value,
+    item: serde_json::Value,
+    remaining: &mut usize,
+) -> bool {
+    let Some(rows) = array.as_array_mut() else {
+        return false;
+    };
+    let bytes = item.to_string().len() + usize::from(!rows.is_empty());
+    let Some(after) = remaining.checked_sub(bytes) else {
+        return false;
+    };
+    *remaining = after;
+    rows.push(item);
+    true
 }
 
 fn walk_recovery(reason: &str, limit: usize, partially_examined: bool) -> &'static str {
@@ -164,7 +204,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
         entries.minimum = Some(1.into());
         ToolSpec::Function(ResponsesApiTool {
             name: "list_files".into(),
-            description: "List files and directories through the selected environment's filesystem without shell quoting. Start at a narrow path. For the same root and walk options, combine independently known include patterns in one call instead of repeating the walk; limits apply to the combined results, so check completeness. File include/exclude filters do not prune directories; with include patterns, entries are only matching files and directories are traversed without being listed. include/exclude/exclude_directories retain case-sensitive basename matching at every depth: * matches zero or more Unicode characters, ? one; other characters are literal and separators are forbidden. Explicit include_paths/exclude_paths/exclude_directory_paths match case-sensitive paths relative to the selected root, not cwd. Both / and \\ are pattern separators; * and ? cannot cross them, and whole-segment ** matches zero or more segments. Other characters are literal; no escaping, braces or character classes. Inclusion groups are unioned; either exclusion group wins. Only exclude_directories and exclude_directory_paths omit and prune directories; the selected root is never excluded. At most 64 patterns across all six groups, each 1–256 UTF-8 bytes without NUL. Path patterns forbid absolute/drive paths, colon, empty/dot/parent segments and embedded **; trailing or repeated separators are invalid. By default paths are relative to environment cwd or absolute when outside it; use path_style=root_relative for a compact inventory based at the response path. Directory symlinks are omitted and never followed. File symlinks (including dangling ones) describe the link itself, not its target. Optional include_metadata adds cheap enumeration metadata only, without content/MIME detection or extra per-entry probes; hidden directories are listed (except with include patterns) but not traversed unless include_hidden is true. By default, as in Git and ripgrep, .gitignore files apply only inside Git repositories: each entry is matched against those from its nearest enclosing repository root (a directory containing .git) down, and entries outside any repository are never gitignored. Ignored files and directories are omitted and pruned (gitignored_omitted counts them; a pruned directory counts once). The selected path is listed even inside an ignored directory. Set include_ignored=true to bypass these rules, independently of include_hidden. Global Git excludes, .git/info/exclude, .ignore and .rgignore are not applied. For an unfiltered audit omit all filters and set include_hidden=true and include_ignored=true. Ignore-file read, size or parse failures are explicit errors, never silently complete listings. complete refers only to this requested scope. Check truncated, errors, unexplored cutoff reasons, and effective_walk_options before claiming coverage. Directories are mutable, not stable pages. A partially examined directory has no offset; another walk can repeat the same prefix, and file filters do not raise the hard raw examination cap. Check recovery on each cutoff. Recover already returned entries with read_tool_output; it cannot recover unexamined entries.".into(),
+            description: "List files and directories through the selected environment's filesystem without shell quoting. Start at a narrow path. For the same root and walk options, combine independently known include patterns in one call instead of repeating the walk; limits apply to the combined results, so check completeness. File include/exclude filters do not prune directories; with include patterns, entries are only matching files and directories are traversed without being listed. include/exclude/exclude_directories retain case-sensitive basename matching at every depth: * matches zero or more Unicode characters, ? one; other characters are literal and separators are forbidden. Explicit include_paths/exclude_paths/exclude_directory_paths match case-sensitive paths relative to the selected root, not cwd. Both / and \\ are pattern separators; * and ? cannot cross them, and whole-segment ** matches zero or more segments. Other characters are literal; no escaping, braces or character classes. Inclusion groups are unioned; either exclusion group wins. Only exclude_directories and exclude_directory_paths omit and prune directories; the selected root is never excluded. At most 64 patterns across all six groups, each 1–256 UTF-8 bytes without NUL. Path patterns forbid absolute/drive paths, colon, empty/dot/parent segments and embedded **; trailing or repeated separators are invalid. By default paths are relative to environment cwd or absolute when outside it; use path_style=root_relative for a compact inventory based at the response path. Directory symlinks are omitted and never followed. File symlinks (including dangling ones) describe the link itself, not its target. Optional include_metadata adds cheap enumeration metadata only, without content/MIME detection or extra per-entry probes; hidden directories are listed (except with include patterns) but not traversed unless include_hidden is true. By default, as in Git and ripgrep, .gitignore files apply only inside Git repositories: each entry is matched against those from its nearest enclosing repository root (a directory containing .git) down, and entries outside any repository are never gitignored. Ignored files and directories are omitted and pruned (gitignored_omitted counts them; a pruned directory counts once). The selected path is listed even inside an ignored directory. Set include_ignored=true to bypass these rules, independently of include_hidden. Global Git excludes, .git/info/exclude, .ignore and .rgignore are not applied. For an unfiltered audit omit all filters and set include_hidden=true and include_ignored=true. Ignore-file read, size or parse failures are explicit errors, never silently complete listings. complete refers only to this requested scope. Check truncated, errors, unexplored cutoff reasons, and effective_walk_options before claiming coverage. Directories are mutable, not stable pages. A partially examined directory has no offset; another walk can repeat the same prefix, and file filters do not raise the hard raw examination cap. Check recovery on each cutoff; unexplored_omitted counts known cutoff records that could not fit in the response. Recover already returned entries with read_tool_output; it cannot recover unexamined entries.".into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([

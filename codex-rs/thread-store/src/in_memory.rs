@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 use chrono::DateTime;
 use chrono::Utc;
+use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
@@ -19,8 +20,9 @@ use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadHistoryMode;
+use codex_protocol::protocol::ThreadSource;
 use codex_rollout::DiagnosticOriginSource;
-use codex_rollout::persisted_rollout_items;
+use codex_rollout::is_persisted_rollout_item;
 
 use crate::AppendThreadItemsParams;
 use crate::ArchiveThreadParams;
@@ -33,7 +35,9 @@ use crate::ReadThreadParams;
 use crate::ResumeThreadParams;
 use crate::StoredThread;
 use crate::StoredThreadHistory;
+use crate::ThreadGitInfoOrigin;
 use crate::ThreadMetadataPatch;
+use crate::ThreadPersistenceMetadata;
 use crate::ThreadPage;
 use crate::ThreadRelationFilter;
 use crate::ThreadStore;
@@ -67,12 +71,11 @@ pub struct InMemoryThreadStoreCalls {
     pub append_items_requests: usize,
     pub append_items: usize,
     pub append_items_ordered: usize,
-    /// Appends that arrived through the owned [`AppendThreadItemsParams`] API, which copies
-    /// every raw item before the store can apply the persistence policy.
+    /// Appends that arrived through the owned [`AppendThreadItemsParams`] API.
     pub append_owned_item_batches: usize,
     /// Appends that arrived through the borrowed already-filtered API.
     pub append_borrowed_item_batches: usize,
-    /// Rollout items the store had to copy out of an owned request batch.
+    /// Rollout items copied out of owned requests (now zero with in-place filtering).
     pub owned_items_copied: usize,
     pub persist_thread: usize,
     pub flush_thread: usize,
@@ -102,16 +105,31 @@ pub struct InMemoryThreadStore {
 #[derive(Default)]
 struct InMemoryThreadStoreState {
     calls: InMemoryThreadStoreCalls,
-    created_threads: HashMap<ThreadId, CreateThreadParams>,
+    created_threads: HashMap<ThreadId, Arc<CreatedThread>>,
     histories: HashMap<ThreadId, Arc<HistoryBatch>>,
+    last_history_revision: u64,
     metadata_updates: HashMap<ThreadId, ThreadMetadataPatch>,
     rollout_paths: HashMap<PathBuf, ThreadId>,
+}
+
+/// A compact creation record whose allocation also identifies an incarnation
+/// across append preparation. History owns the startup-only payloads.
+struct CreatedThread {
+    session_id: SessionId,
+    extra_config: Option<crate::ExtraConfig>,
+    forked_from_id: Option<ThreadId>,
+    parent_thread_id: Option<ThreadId>,
+    source: SessionSource,
+    thread_source: Option<ThreadSource>,
+    history_mode: ThreadHistoryMode,
+    metadata: ThreadPersistenceMetadata,
 }
 
 // Appends publish immutable batches, so a reader can capture the exact history and
 // metadata under the same guard without cloning any rollout items under that guard.
 struct HistoryBatch {
     previous: Option<Arc<Self>>,
+    revision: Option<u64>,
     start: usize,
     items: Vec<RolloutItem>,
     diagnostic_origins: DiagnosticOrigins,
@@ -137,6 +155,33 @@ impl Drop for HistoryBatch {
 }
 
 impl InMemoryThreadStoreState {
+    fn register_rollout_path(&mut self, path: &Path, thread_id: ThreadId) -> ThreadStoreResult<()> {
+        if let Some(&owner) = self.rollout_paths.get(path) {
+            if owner != thread_id {
+                return Err(ThreadStoreError::Conflict {
+                    message: format!("rollout path {} is already registered to thread {owner}", path.display()),
+                });
+            }
+        } else {
+            self.rollout_paths.insert(path.to_path_buf(), thread_id);
+        }
+        Ok(())
+    }
+
+    fn created_thread(&self, thread_id: ThreadId) -> ThreadStoreResult<&Arc<CreatedThread>> {
+        self.created_threads.get(&thread_id).ok_or(ThreadStoreError::ThreadNotFound { thread_id })
+    }
+
+    fn require_same_incarnation(&self, thread_id: ThreadId, previous: &Arc<CreatedThread>) -> ThreadStoreResult<()> {
+        if Arc::ptr_eq(self.created_thread(thread_id)?, previous) {
+            Ok(())
+        } else {
+            Err(ThreadStoreError::Conflict {
+                message: format!("thread {thread_id} was recreated during append preparation"),
+            })
+        }
+    }
+
     fn append_history(
         &mut self,
         thread_id: ThreadId,
@@ -145,10 +190,15 @@ impl InMemoryThreadStoreState {
     ) {
         let previous = self.histories.get(&thread_id).cloned();
         let start = previous.as_deref().map_or(0, HistoryBatch::end);
+        // Revision allocation and head publication share the history lock. Keep
+        // the counter across deletion so recreating a thread never reuses a token.
+        let revision = self.last_history_revision.checked_add(1);
+        self.last_history_revision = revision.unwrap_or(u64::MAX);
         self.histories.insert(
             thread_id,
             Arc::new(HistoryBatch {
                 previous,
+                revision,
                 start,
                 items,
                 diagnostic_origins,
@@ -224,16 +274,16 @@ impl InMemoryThreadStore {
             agent_nickname: params.source.get_nickname(),
             agent_role: params.source.get_agent_role(),
             agent_path: params.source.get_agent_path().map(Into::into),
-            originator: params.originator.clone(),
+            originator: params.originator,
             source: params.source.clone(),
             thread_source: params.thread_source.clone(),
             model_provider: Some(params.metadata.model_provider.clone()),
-            base_instructions: Some(params.base_instructions.clone()),
-            dynamic_tools: (!params.dynamic_tools.is_empty()).then(|| params.dynamic_tools.clone()),
-            selected_capability_roots: params.selected_capability_roots.clone(),
+            base_instructions: Some(params.base_instructions),
+            dynamic_tools: (!params.dynamic_tools.is_empty()).then_some(params.dynamic_tools),
+            selected_capability_roots: params.selected_capability_roots,
             history_mode: params.history_mode,
             multi_agent_version: params.multi_agent_version,
-            context_window: Some(SessionContextWindow::new(params.initial_window_id.clone())),
+            context_window: Some(SessionContextWindow::new(params.initial_window_id)),
             ..SessionMeta::default()
         };
         state.append_history(
@@ -250,10 +300,22 @@ impl InMemoryThreadStore {
                 created_at: Some(created_at),
                 updated_at: Some(created_at),
                 advance_recency_at: Some(created_at),
+                agent_nickname: Some(params.source.get_nickname()),
+                agent_role: Some(params.source.get_agent_role()),
+                agent_path: Some(params.source.get_agent_path().map(Into::into)),
                 ..Default::default()
             },
         );
-        state.created_threads.insert(params.thread_id, params);
+        state.created_threads.insert(params.thread_id, Arc::new(CreatedThread {
+            session_id: params.session_id,
+            extra_config: params.extra_config,
+            forked_from_id: params.forked_from_id,
+            parent_thread_id: params.parent_thread_id,
+            source: params.source,
+            thread_source: params.thread_source,
+            history_mode: params.history_mode,
+            metadata: params.metadata,
+        }));
         Ok(())
     }
 
@@ -279,39 +341,41 @@ impl InMemoryThreadStore {
             });
         }
         if let Some(rollout_path) = params.rollout_path {
+            state.register_rollout_path(&rollout_path, params.thread_id)?;
             state
                 .metadata_updates
                 .entry(params.thread_id)
                 .or_default()
-                .rollout_path = Some(rollout_path.clone());
-            state.rollout_paths.insert(rollout_path, params.thread_id);
+                .rollout_path = Some(rollout_path);
         }
         Ok(())
     }
 
     async fn append_items_with_ordering(
         &self,
-        params: AppendThreadItemsParams,
+        mut params: AppendThreadItemsParams,
         ordered: bool,
     ) -> ThreadStoreResult<()> {
         if params.items.is_empty() {
             return Ok(());
         }
+        let created = {
+            let mut state = self.state.lock().await;
+            state.calls.append_items_requests += 1;
+            state.calls.append_owned_item_batches += 1;
+            Arc::clone(state.created_thread(params.thread_id)?)
+        };
+        params.items.retain(|item| is_persisted_rollout_item(item, created.history_mode));
         let mut state = self.state.lock().await;
-        state.calls.append_items_requests += 1;
-        state.calls.append_owned_item_batches += 1;
-        state.calls.owned_items_copied += params.items.len();
-        require_thread(&state, params.thread_id)?;
-        let history_mode = history_mode_from_state(&state, params.thread_id);
-        let persisted_items = persisted_rollout_items(params.items.as_slice(), history_mode);
-        if persisted_items.is_empty() {
+        state.require_same_incarnation(params.thread_id, &created)?;
+        if params.items.is_empty() {
             return Ok(());
         }
         state.calls.append_items += 1;
         if ordered {
             state.calls.append_items_ordered += 1;
         }
-        state.append_history(params.thread_id, persisted_items, DiagnosticOrigins::new());
+        state.append_history(params.thread_id, params.items, DiagnosticOrigins::new());
         Ok(())
     }
 
@@ -325,15 +389,19 @@ impl InMemoryThreadStore {
         if items.is_empty() {
             return Ok(());
         }
+        let created = {
+            let mut state = self.state.lock().await;
+            state.calls.append_items_requests += 1;
+            state.calls.append_borrowed_item_batches += 1;
+            Arc::clone(state.created_thread(thread_id)?)
+        };
+        let stored_items = items.to_vec();
         let mut state = self.state.lock().await;
-        state.calls.append_items_requests += 1;
-        state.calls.append_borrowed_item_batches += 1;
-        require_thread(&state, thread_id)?;
+        state.require_same_incarnation(thread_id, &created)?;
         state.calls.append_items += 1;
         if ordered {
             state.calls.append_items_ordered += 1;
         }
-        let stored_items = items.to_vec();
         let mut diagnostic_origins = DiagnosticOrigins::new();
         if !matches!(&origins, DiagnosticOriginSource::Unknown) {
             let timestamp = Utc::now();
@@ -469,7 +537,7 @@ impl InMemoryThreadStore {
             };
             let order = timestamp(left)
                 .cmp(&timestamp(right))
-                .then_with(|| left.thread_id.to_string().cmp(&right.thread_id.to_string()));
+                .then_with(|| left.thread_id.cmp(&right.thread_id));
             match params.sort_direction {
                 crate::SortDirection::Asc => order,
                 crate::SortDirection::Desc => order.reverse(),
@@ -480,7 +548,7 @@ impl InMemoryThreadStore {
 
     async fn apply_metadata_patch(
         &self,
-        params: UpdateThreadMetadataParams,
+        mut params: UpdateThreadMetadataParams,
     ) -> ThreadStoreResult<tokio::sync::MutexGuard<'_, InMemoryThreadStoreState>> {
         if params.patch.project_id.is_some() {
             return Err(ThreadStoreError::Unsupported {
@@ -491,15 +559,27 @@ impl InMemoryThreadStore {
         state.calls.update_thread_metadata += 1;
         require_thread(&state, params.thread_id)?;
         if let Some(path) = params.patch.rollout_path.as_ref() {
-            // Match resume: the new path and its reverse mapping publish under
-            // one guard; retain existing aliases until thread deletion.
-            state.rollout_paths.insert(path.clone(), params.thread_id);
+            state.register_rollout_path(path, params.thread_id)?;
         }
-        state
-            .metadata_updates
-            .entry(params.thread_id)
-            .or_default()
-            .merge(params.patch);
+        let committed = state.metadata_updates.entry(params.thread_id).or_default();
+        if let Some(created_at) = params.patch.created_at.or(committed.created_at) {
+            if let Some(updated_at) = params.patch.updated_at.as_mut() {
+                *updated_at = (*updated_at).max(created_at);
+            }
+        }
+        if let (Some(old), Some(next)) = (&committed.git_info, &mut params.patch.git_info) {
+            let origins = &params.patch.git_info_origin;
+            if old.sha.is_some() && origins.sha == ThreadGitInfoOrigin::HistoricalFill {
+                next.sha = None;
+            }
+            if old.branch.is_some() && origins.branch == ThreadGitInfoOrigin::HistoricalFill {
+                next.branch = None;
+            }
+            if old.origin_url.is_some() && origins.origin_url == ThreadGitInfoOrigin::HistoricalFill {
+                next.origin_url = None;
+            }
+        }
+        committed.merge(params.patch);
         Ok(state)
     }
 
@@ -579,17 +659,19 @@ impl ThreadStore for InMemoryThreadStore {
         ))
     }
 
-    fn persist_thread(&self, _thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
+    fn persist_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
         Box::pin(async move {
-            self.state.lock().await.calls.persist_thread += 1;
-            Ok(())
+            let mut state = self.state.lock().await;
+            state.calls.persist_thread += 1;
+            require_thread(&state, thread_id)
         })
     }
 
-    fn flush_thread(&self, _thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
+    fn flush_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
         Box::pin(async move {
-            self.state.lock().await.calls.flush_thread += 1;
-            Ok(())
+            let mut state = self.state.lock().await;
+            state.calls.flush_thread += 1;
+            require_thread(&state, thread_id)
         })
     }
 
@@ -630,6 +712,17 @@ impl ThreadStore for InMemoryThreadStore {
 
     fn list_threads(&self, params: ListThreadsParams) -> ThreadStoreFuture<'_, ThreadPage> {
         Box::pin(InMemoryThreadStore::list_threads(self, params))
+    }
+
+    fn history_revision(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, Option<u64>> {
+        Box::pin(async move {
+            let state = self.state.lock().await;
+            let head = state
+                .histories
+                .get(&thread_id)
+                .ok_or(ThreadStoreError::ThreadNotFound { thread_id })?;
+            Ok(head.revision)
+        })
     }
 
     fn update_thread_metadata(
@@ -731,7 +824,7 @@ struct ListingFields<'a> {
 }
 
 impl<'a> ListingFields<'a> {
-    fn new(created: &'a CreateThreadParams, metadata: Option<&'a ThreadMetadataPatch>) -> Self {
+    fn new(created: &'a CreatedThread, metadata: Option<&'a ThreadMetadataPatch>) -> Self {
         Self {
             preview: metadata
                 .and_then(|metadata| metadata.preview.as_deref())

@@ -6,7 +6,9 @@ use codex_file_system::write_bytes_atomically;
 use codex_protocol::openai_models::ModelInfo;
 use serde::Deserialize;
 use serde::Serialize;
-use serde::de::IgnoredAny;
+use serde::de::DeserializeOwned;
+use serde::de::MapAccess;
+use serde::de::Visitor;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -27,7 +29,10 @@ use crate::manager::ModelsCacheIdentity;
 use crate::manager::validate_catalog_capabilities;
 
 const MAX_CACHED_SCOPES: usize = 8;
-const EFFORT_UPDATES_SCHEMA: u32 = 2;
+// Keep the historical effort_updates_schema field name. Writers predating
+// schema 2 discarded supports_reasoning_effort_updates.
+const SLUG_PROVENANCE_CACHE_SCHEMA: u32 = 2;
+const ROW_PROVENANCE_CACHE_SCHEMA: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheWriteOutcome {
@@ -43,13 +48,14 @@ pub(crate) struct ModelsCacheManager {
     cache_ttl: Duration,
     cache_identity: ModelsCacheIdentity,
     io_permit: Semaphore,
+    read_permit: Arc<Semaphore>,
 }
 
 /// A validated entry (when eligible) and write basis from one atomic disk snapshot.
 pub(crate) struct ModelsCacheSnapshot {
     pub(crate) cache: Option<ModelsCache>,
     pub(crate) remaining_freshness: Option<Duration>,
-    pub(crate) write_basis: CacheWriteBasis,
+    pub(crate) write_basis: Option<CacheWriteBasis>,
     file_was_missing: bool,
 }
 
@@ -81,7 +87,7 @@ impl CacheWriteBasis {
                 (
                     DiskRevision::Entry(expected),
                     Some(CacheEntry {
-                        fields: Some(actual),
+                        fields: actual,
                         header: Ok(_),
                         ..
                     }),
@@ -133,6 +139,7 @@ impl ModelsCacheManager {
             cache_ttl,
             cache_identity,
             io_permit: Semaphore::new(/*permits*/ 1),
+            read_permit: Arc::new(Semaphore::new(/*permits*/ 1)),
         }
     }
 
@@ -176,6 +183,36 @@ impl ModelsCacheManager {
         expected_identity: &str,
         allow_expired: bool,
     ) -> io::Result<Option<ModelsCacheSnapshot>> {
+        self.load_snapshot(
+            expected_version,
+            expected_identity,
+            allow_expired,
+            /*capture_write_basis*/ true,
+        )
+        .await
+    }
+
+    pub(crate) async fn load_fresh_for_identity(
+        &self,
+        expected_version: &str,
+        expected_identity: &str,
+    ) -> io::Result<Option<ModelsCacheSnapshot>> {
+        self.load_snapshot(
+            expected_version,
+            expected_identity,
+            /*allow_expired*/ false,
+            /*capture_write_basis*/ false,
+        )
+        .await
+    }
+
+    async fn load_snapshot(
+        &self,
+        expected_version: &str,
+        expected_identity: &str,
+        allow_expired: bool,
+        capture_write_basis: bool,
+    ) -> io::Result<Option<ModelsCacheSnapshot>> {
         if !self.identity_is_current(expected_identity) {
             info!(
                 cache_path = %self.cache_path.display(),
@@ -184,63 +221,56 @@ impl ModelsCacheManager {
             );
             return Ok(None);
         }
-        let contents = self.read_contents().await?;
-        let entry = contents
-            .as_deref()
-            .and_then(|contents| select_cache_entry(contents, expected_version, expected_identity));
-        let write_basis =
-            write_basis_from_entry(entry.as_ref(), expected_version, expected_identity);
-        let mut snapshot = ModelsCacheSnapshot {
-            cache: None,
-            remaining_freshness: None,
-            write_basis,
-            file_was_missing: contents.is_none(),
-        };
-        if let Some(entry) = entry {
-            // An unreadable catalog can neither be published nor supply an ETag,
-            // but a network refresh may heal it using this same observation.
-            match entry.header {
-                Ok(header) => {
-                    let observed_at = Instant::now();
-                    let age = header.age();
-                    let remaining = age.and_then(|age| remaining_freshness(age, self.cache_ttl));
-                    if remaining.is_some() || (allow_expired && age.is_some()) {
-                        match decode_cache(entry.contents) {
-                            Ok(cache) => {
-                                snapshot.remaining_freshness = remaining.and_then(|remaining| {
-                                    remaining_freshness(observed_at.elapsed(), remaining)
-                                });
-                                snapshot.write_basis.catalog_validated = true;
-                                if allow_expired || snapshot.remaining_freshness.is_some() {
-                                    snapshot.cache = Some(cache);
-                                }
-                            }
-                            Err(err) => self.log_unusable_entry(&err),
-                        }
-                    }
-                    info!(
-                        cache_path = %self.cache_path.display(),
-                        expected_version,
-                        fetched_at = ?header.fetched_at,
-                        fresh = snapshot.remaining_freshness.is_some(),
-                        eligible = snapshot.cache.is_some(),
-                        "models cache: evaluated cache snapshot"
-                    );
-                }
-                Err(err) => self.log_unusable_entry(&err),
-            }
+        let version = expected_version.to_owned();
+        let identity = expected_identity.to_owned();
+        let ttl = self.cache_ttl;
+        let (mut snapshot, fresh_until) = self
+            .read_and_inspect(move |path, contents| {
+                evaluate_snapshot(
+                    path,
+                    contents,
+                    &version,
+                    &identity,
+                    ttl,
+                    allow_expired,
+                    capture_write_basis,
+                )
+            })
+            .await?;
+        snapshot.remaining_freshness =
+            fresh_until
+                .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+                .filter(|remaining| !remaining.is_zero());
+        if !allow_expired && snapshot.remaining_freshness.is_none() {
+            snapshot.cache = None;
         }
         Ok(self
             .identity_is_current(expected_identity)
             .then_some(snapshot))
     }
 
-    fn log_unusable_entry(&self, err: &io::Error) {
-        error!(
-            cache_path = %self.cache_path.display(),
-            %err,
-            "models cache: ignored unreadable entry"
-        );
+    async fn read_and_inspect<T: Send + 'static>(
+        &self,
+        inspect: impl FnOnce(&std::path::Path, Option<&[u8]>) -> T + Send + 'static,
+    ) -> io::Result<T> {
+        let permit = Arc::clone(&self.read_permit)
+            .acquire_owned()
+            .await
+            .map_err(|_| io::Error::other("models cache read gate closed"))?;
+        let path = self.cache_path.clone();
+        // Keep the permit with the blocking job, including if its waiter is
+        // cancelled. Do not accumulate detached parsers on the async executor.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let contents = match std::fs::read(&path) {
+                Ok(contents) => Some(contents),
+                Err(err) if err.kind() == ErrorKind::NotFound => None,
+                Err(err) => return Err(err),
+            };
+            Ok(inspect(&path, contents.as_deref()))
+        })
+        .await
+        .map_err(|err| io::Error::other(format!("models cache read task failed: {err}")))?
     }
 
     /// Recheck an observed absence cheaply. Metadata for an existing file is
@@ -264,9 +294,11 @@ impl ModelsCacheManager {
                 "cache identity changed before write basis capture",
             ));
         }
-        let contents = self.read_contents().await?;
-        let basis =
-            write_basis_from_snapshot(contents.as_deref(), expected_version, expected_identity);
+        let version = expected_version.to_owned();
+        let identity = expected_identity.to_owned();
+        let basis = self
+            .read_and_inspect(move |_, contents| write_basis_from_snapshot(contents, &version, &identity))
+            .await?;
         if !self.identity_is_current(expected_identity) {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -325,23 +357,16 @@ impl ModelsCacheManager {
             return CacheWriteOutcome::RevisionConflict;
         }
         let cache = ModelsCache {
-            effort_updates_schema: Some(EFFORT_UPDATES_SCHEMA),
+            effort_updates_schema: Some(ROW_PROVENANCE_CACHE_SCHEMA),
             revision: None,
             fetched_at: Utc::now(),
             etag,
             client_version: Some(client_version),
             provider_cache_identity: Some(current_identity),
             models: models.to_vec(),
-            fallback_metadata_slugs: models
-                .iter()
-                .filter(|model| model.used_fallback_model_metadata)
-                .map(|model| model.slug.clone())
-                .collect(),
-            default_instruction_slugs: models
-                .iter()
-                .filter(|model| model.uses_default_base_instructions)
-                .map(|model| model.slug.clone())
-                .collect(),
+            row_provenance: Some(ModelRowProvenance::from_models(models)),
+            fallback_metadata_slugs: Vec::new(),
+            default_instruction_slugs: Vec::new(),
         };
         if !self.identity_is_current(expected_identity) {
             info!(
@@ -389,6 +414,9 @@ impl ModelsCacheManager {
             ));
         }
         let header = entry.header?;
+        let schema = header.effort_updates_schema.ok_or_else(|| {
+            io::Error::new(ErrorKind::InvalidData, "cache entry has no schema")
+        })?;
         if header.etag.as_deref() != Some(expected_etag) {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -404,7 +432,7 @@ impl ModelsCacheManager {
         // A validated candidate with the exact same entry does not need to
         // deserialize its model payload again. A metadata-only basis does.
         if !expected_basis.catalog_validated {
-            decode_cache(entry.contents)?;
+            decode_cache(&entry.fields)?;
         }
         let DiskRevision::Entry(fields) = &expected_basis.disk_revision else {
             return Err(io::Error::new(
@@ -423,6 +451,7 @@ impl ModelsCacheManager {
                 fields: Arc::clone(fields),
                 client_version: expected_version.to_owned(),
                 identity: expected_identity.to_owned(),
+                schema,
                 fetched_at: Utc::now(),
             },
             Some(snapshot),
@@ -456,7 +485,7 @@ impl ModelsCacheManager {
             let existing = contents
                 .as_deref()
                 .and_then(|contents| CacheFileIndex::parse(contents).ok());
-            let (version, identity) = update.scope();
+            let (version, identity, schema) = update.scope();
             let mut last_revision = 0;
             let mut retained_top = None;
             let mut retained_previous = Vec::new();
@@ -465,19 +494,19 @@ impl ModelsCacheManager {
                 // when the corresponding catalog was written by a newer binary.
                 let key = CacheEntryKey::from_top(&existing.top);
                 last_revision = key.revision().unwrap_or(0);
-                if key.belongs_to_other_scope(version, identity) {
+                if key.belongs_to_other_scope(version, identity, schema) {
                     // The top entry is flat in the legacy format. Retain its
                     // raw field values without nesting the outer previous list.
                     retained_top =
                         Some(serde_json::value::to_raw_value(&existing.top).map_err(invalid_json)?);
                 }
-                for previous in &existing.previous {
+                for previous in existing.previous() {
                     let Some(key) = CacheEntryKey::parse(previous) else {
                         continue;
                     };
                     last_revision = last_revision.max(key.revision().unwrap_or(0));
-                    if key.belongs_to_other_scope(version, identity) {
-                        retained_previous.push(*previous);
+                    if key.belongs_to_other_scope(version, identity, schema) {
+                        retained_previous.push(previous);
                     }
                 }
             }
@@ -501,10 +530,70 @@ impl ModelsCacheManager {
 
 }
 
+fn evaluate_snapshot(
+    path: &std::path::Path,
+    contents: Option<&[u8]>,
+    expected_version: &str,
+    expected_identity: &str,
+    ttl: Duration,
+    allow_expired: bool,
+    capture_write_basis: bool,
+) -> (ModelsCacheSnapshot, Option<Instant>) {
+    let entry = contents
+        .and_then(|contents| select_cache_entry(contents, expected_version, expected_identity));
+    let mut snapshot = ModelsCacheSnapshot {
+        cache: None,
+        remaining_freshness: None,
+        write_basis: capture_write_basis
+            .then(|| write_basis_from_entry(entry.as_ref(), expected_version, expected_identity)),
+        file_was_missing: contents.is_none(),
+    };
+    let mut fresh_until = None;
+    if let Some(entry) = entry {
+        let log_unusable = |err: &io::Error| {
+            error!(cache_path = %path.display(), %err, "models cache: ignored unreadable entry");
+        };
+        // An unreadable catalog can neither be published nor supply an ETag,
+        // but a network refresh may heal it using this same observation.
+        match entry.header {
+            Ok(header) => {
+                let observed_at = Instant::now();
+                let age = header.age();
+                let remaining = age.and_then(|age| remaining_freshness(age, ttl));
+                if remaining.is_some() || (allow_expired && age.is_some()) {
+                    match decode_cache(&entry.fields) {
+                        Ok(cache) => {
+                            fresh_until = remaining
+                                .and_then(|remaining| observed_at.checked_add(remaining))
+                                .filter(|deadline| Instant::now() < *deadline);
+                            if let Some(basis) = snapshot.write_basis.as_mut() {
+                                basis.catalog_validated = true;
+                            }
+                            if allow_expired || fresh_until.is_some() {
+                                snapshot.cache = Some(cache);
+                            }
+                        }
+                        Err(err) => log_unusable(&err),
+                    }
+                }
+                info!(
+                    cache_path = %path.display(),
+                    expected_version,
+                    fetched_at = ?header.fetched_at,
+                    fresh = fresh_until.is_some(),
+                    eligible = snapshot.cache.is_some(),
+                    "models cache: evaluated cache snapshot"
+                );
+            }
+            Err(err) => log_unusable(&err),
+        }
+    }
+    (snapshot, fresh_until)
+}
+
 /// Serialized snapshot of models and metadata cached on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ModelsCache {
-    // Older writers discarded supports_reasoning_effort_updates from model metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort_updates_schema: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -517,41 +606,82 @@ pub(crate) struct ModelsCache {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) provider_cache_identity: Option<String>,
     pub(crate) models: Vec<ModelInfo>,
-    // Keep runtime provenance in the private cache, never the public catalog schema.
+    // Index the raw rows, including duplicates. These flags can affect quarantine
+    // and are intentionally absent from the public model catalog schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    row_provenance: Option<ModelRowProvenance>,
+    // Schema 2 used the following slug sets. New publications leave them empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     default_instruction_slugs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     fallback_metadata_slugs: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModelRowProvenance {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    default_instruction_rows: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fallback_metadata_rows: Vec<usize>,
+}
+
+impl ModelRowProvenance {
+    fn from_models(models: &[ModelInfo]) -> Self {
+        let mut provenance = Self {
+            default_instruction_rows: Vec::new(),
+            fallback_metadata_rows: Vec::new(),
+        };
+        for (index, model) in models.iter().enumerate() {
+            if model.uses_default_base_instructions {
+                provenance.default_instruction_rows.push(index);
+            }
+            if model.used_fallback_model_metadata {
+                provenance.fallback_metadata_rows.push(index);
+            }
+        }
+        provenance
+    }
+
+    fn apply(&self, models: &mut [ModelInfo]) -> io::Result<()> {
+        for &index in &self.default_instruction_rows {
+            model_at_cache_row(models, index)?.uses_default_base_instructions = true;
+        }
+        for &index in &self.fallback_metadata_rows {
+            model_at_cache_row(models, index)?.used_fallback_model_metadata = true;
+        }
+        Ok(())
+    }
+}
+
+fn model_at_cache_row(models: &mut [ModelInfo], index: usize) -> io::Result<&mut ModelInfo> {
+    models.get_mut(index).ok_or_else(|| {
+        io::Error::new(ErrorKind::InvalidData, "model provenance row is out of bounds")
+    })
+}
+
 /// Typed metadata for the selected entry only, without decoding its model list.
-#[derive(Deserialize)]
 struct ModelsCacheHeader {
-    // Decode the revision to reject malformed metadata, even though the
-    // mutation guard compares the selected raw fields rather than this number.
-    #[serde(rename = "revision")]
-    _revision: Option<u64>,
+    effort_updates_schema: Option<u32>,
     fetched_at: Option<DateTime<Utc>>,
     etag: Option<String>,
-    // Detect duplicate catalog fields without decoding their values. The raw
-    // field map alone cannot distinguish duplicate fields from a valid entry.
-    #[serde(rename = "effort_updates_schema")]
-    _schema: Option<IgnoredAny>,
-    #[serde(rename = "client_version")]
-    _client_version: Option<IgnoredAny>,
-    #[serde(rename = "provider_cache_identity")]
-    _provider_cache_identity: Option<IgnoredAny>,
-    #[serde(rename = "models")]
-    _models: Option<IgnoredAny>,
-    #[serde(rename = "default_instruction_slugs")]
-    _default_instruction_slugs: Option<IgnoredAny>,
-    #[serde(rename = "fallback_metadata_slugs")]
-    _fallback_metadata_slugs: Option<IgnoredAny>,
 }
 
 impl ModelsCacheHeader {
-    fn parse(contents: &[u8]) -> io::Result<Self> {
-        serde_json::from_slice(contents).map_err(invalid_json)
+    fn parse(fields: &RawFields<'_>, duplicate_header: bool) -> io::Result<Self> {
+        if duplicate_header {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "duplicate models cache entry field",
+            ));
+        }
+        // Decode the revision to reject malformed metadata, even though the
+        // mutation guard compares the selected raw fields.
+        let _: Option<u64> = optional_cache_field(fields, "revision")?;
+        Ok(Self {
+            effort_updates_schema: optional_cache_field(fields, "effort_updates_schema")?,
+            fetched_at: optional_cache_field(fields, "fetched_at")?,
+            etag: optional_cache_field(fields, "etag")?,
+        })
     }
 
     /// Time since the entry was fetched; `None` when missing or in the future.
@@ -574,21 +704,82 @@ fn remaining_freshness(age: Duration, ttl: Duration) -> Option<Duration> {
 type RawFields<'a> = BTreeMap<String, &'a RawValue>;
 type OwnedRawFields = BTreeMap<String, Box<RawValue>>;
 
-/// The outer structure is independent of typed metadata in the current entry.
-/// After removing the previous array, the outer fields are also the current entry.
+// Parse each raw value once while detecting duplicate known fields; unknown
+// extensions remain opaque raw values for exact comparison and preservation.
+struct IndexedFields<'a> {
+    fields: RawFields<'a>,
+    duplicate_header: bool,
+}
+
+impl<'de> Deserialize<'de> for IndexedFields<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = IndexedFields<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a models cache object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut fields = RawFields::new();
+                let mut duplicate_header = false;
+                while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
+                    let known = matches!(
+                        key.as_str(),
+                        "revision"
+                            | "fetched_at"
+                            | "etag"
+                            | "effort_updates_schema"
+                            | "client_version"
+                            | "provider_cache_identity"
+                            | "models"
+                            | "row_provenance"
+                            | "default_instruction_slugs"
+                            | "fallback_metadata_slugs"
+                    );
+                    if fields.insert(key, value).is_some() && known {
+                        duplicate_header = true;
+                    }
+                }
+                Ok(IndexedFields {
+                    fields,
+                    duplicate_header,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
+/// The flat envelope has the newest entry at the top. Keep the previous list
+/// raw: a lookup of that top entry does not need to parse the sibling index.
 struct CacheFileIndex<'a> {
     top: RawFields<'a>,
-    previous: Vec<&'a RawValue>,
+    duplicate_header: bool,
+    previous: Option<&'a RawValue>,
 }
 
 impl<'a> CacheFileIndex<'a> {
     fn parse(contents: &'a [u8]) -> io::Result<Self> {
-        let mut top: RawFields<'a> = serde_json::from_slice(contents).map_err(invalid_json)?;
-        let previous = top
-            .remove("previous")
+        let IndexedFields {
+            mut fields,
+            duplicate_header,
+        } = serde_json::from_slice(contents).map_err(invalid_json)?;
+        let previous = fields.remove("previous");
+        Ok(Self {
+            top: fields,
+            duplicate_header,
+            previous,
+        })
+    }
+
+    fn previous(&self) -> Vec<&'a RawValue> {
+        self.previous
             .and_then(|previous| serde_json::from_str(previous.get()).ok())
-            .unwrap_or_default();
-        Ok(Self { top, previous })
+            .unwrap_or_default()
     }
 }
 
@@ -640,15 +831,18 @@ impl<'a> CacheEntryKey<'a> {
     fn matches(&self, expected_version: &str, expected_identity: &str) -> bool {
         self.provider_cache_identity().as_deref() == Some(expected_identity)
             && self.client_version().as_deref() == Some(expected_version)
-            && self.effort_updates_schema() == Some(EFFORT_UPDATES_SCHEMA)
+            && matches!(
+                self.effort_updates_schema(),
+                Some(SLUG_PROVENANCE_CACHE_SCHEMA | ROW_PROVENANCE_CACHE_SCHEMA)
+            )
     }
 
-    fn belongs_to_other_scope(&self, version: &str, identity: &str) -> bool {
+    fn belongs_to_other_scope(&self, version: &str, identity: &str, schema: u32) -> bool {
         self.provider_cache_identity()
             .is_some_and(|other_identity| {
                 other_identity != identity
                     || self.client_version().as_deref() != Some(version)
-                    || self.effort_updates_schema() != Some(EFFORT_UPDATES_SCHEMA)
+                    || self.effort_updates_schema() != Some(schema)
             })
     }
 }
@@ -659,22 +853,25 @@ enum CachePublication {
         fields: Arc<OwnedRawFields>,
         client_version: String,
         identity: String,
+        schema: u32,
         fetched_at: DateTime<Utc>,
     },
 }
 
 impl CachePublication {
-    fn scope(&self) -> (&str, &str) {
+    fn scope(&self) -> (&str, &str, u32) {
         match self {
             Self::Catalog(cache) => (
                 cache.client_version.as_deref().unwrap_or_default(),
                 cache.provider_cache_identity.as_deref().unwrap_or_default(),
+                ROW_PROVENANCE_CACHE_SCHEMA,
             ),
             Self::Renewed {
                 client_version,
                 identity,
+                schema,
                 ..
-            } => (client_version, identity),
+            } => (client_version, identity, *schema),
         }
     }
 
@@ -715,7 +912,7 @@ struct ModelsCacheFile<'a, T> {
 
 struct CacheEntry<'a> {
     contents: &'a [u8],
-    fields: Option<RawFields<'a>>,
+    fields: RawFields<'a>,
     header: io::Result<ModelsCacheHeader>,
 }
 
@@ -732,30 +929,36 @@ fn select_cache_entry<'a>(
             // but only if its contents haven't changed in the meantime.
             return Some(CacheEntry {
                 contents,
-                fields: None,
+                fields: RawFields::new(),
                 header: Err(error),
             });
         }
     };
+    // Search in publication order across both supported schemas. A change to
+    // either representation must invalidate a stale basis for this scope.
     let top_key = CacheEntryKey::from_top(&index.top);
-    let (contents, fields) = if top_key.matches(expected_version, expected_identity) {
-        (contents, Ok(index.top))
+    let (contents, indexed) = if top_key.matches(expected_version, expected_identity) {
+        (
+            contents,
+            Ok(IndexedFields {
+                fields: index.top,
+                duplicate_header: index.duplicate_header,
+            }),
+        )
     } else {
-        let contents = index
-            .previous
-            .into_iter()
-            .find(|raw| {
-                CacheEntryKey::parse(raw)
-                    .is_some_and(|key| key.matches(expected_version, expected_identity))
-            })?
-            .get()
-            .as_bytes();
-        let fields = serde_json::from_slice(contents).map_err(invalid_json);
-        (contents, fields)
+        let raw = index.previous().into_iter().find(|raw| {
+            CacheEntryKey::parse(raw)
+                .is_some_and(|key| key.matches(expected_version, expected_identity))
+        })?;
+        let contents = raw.get().as_bytes();
+        (contents, serde_json::from_slice(contents).map_err(invalid_json))
     };
-    let (fields, header) = match fields {
-        Ok(fields) => (Some(fields), ModelsCacheHeader::parse(contents)),
-        Err(err) => (None, Err(err)),
+    let (fields, header) = match indexed {
+        Ok(entry) => {
+            let header = ModelsCacheHeader::parse(&entry.fields, entry.duplicate_header);
+            (entry.fields, header)
+        }
+        Err(err) => (RawFields::new(), Err(err)),
     };
     Some(CacheEntry {
         contents,
@@ -781,7 +984,7 @@ fn write_basis_from_entry(
 ) -> CacheWriteBasis {
     let disk_revision = match entry {
         Some(CacheEntry {
-            fields: Some(fields),
+            fields,
             header: Ok(_),
             ..
         }) => DiskRevision::Entry(Arc::new(
@@ -805,10 +1008,58 @@ fn invalid_json(err: serde_json::Error) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, err.to_string())
 }
 
-fn decode_cache(contents: &[u8]) -> io::Result<ModelsCache> {
-    let mut cache: ModelsCache = serde_json::from_slice(contents).map_err(invalid_json)?;
+fn optional_cache_field<T: DeserializeOwned>(
+    fields: &RawFields<'_>,
+    name: &str,
+) -> io::Result<Option<T>> {
+    match fields.get(name) {
+        Some(raw) => serde_json::from_str(raw.get()).map_err(invalid_json),
+        None => Ok(None),
+    }
+}
+
+fn required_cache_field<T: DeserializeOwned>(fields: &RawFields<'_>, name: &str) -> io::Result<T> {
+    let raw = fields.get(name).ok_or_else(|| {
+        io::Error::new(ErrorKind::InvalidData, format!("missing models cache field {name}"))
+    })?;
+    serde_json::from_str(raw.get()).map_err(invalid_json)
+}
+
+fn legacy_provenance_slugs(fields: &RawFields<'_>, name: &str) -> io::Result<Vec<String>> {
+    if fields.contains_key(name) {
+        return required_cache_field(fields, name);
+    }
+    Ok(Vec::new())
+}
+
+fn decode_cache(fields: &RawFields<'_>) -> io::Result<ModelsCache> {
+    let mut cache = ModelsCache {
+        effort_updates_schema: optional_cache_field(fields, "effort_updates_schema")?,
+        revision: optional_cache_field(fields, "revision")?,
+        fetched_at: required_cache_field(fields, "fetched_at")?,
+        etag: optional_cache_field(fields, "etag")?,
+        client_version: optional_cache_field(fields, "client_version")?,
+        provider_cache_identity: optional_cache_field(fields, "provider_cache_identity")?,
+        models: required_cache_field(fields, "models")?,
+        row_provenance: optional_cache_field(fields, "row_provenance")?,
+        default_instruction_slugs: legacy_provenance_slugs(fields, "default_instruction_slugs")?,
+        fallback_metadata_slugs: legacy_provenance_slugs(fields, "fallback_metadata_slugs")?,
+    };
     validate_catalog_capabilities(&cache.models)
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+    match cache.effort_updates_schema {
+        Some(ROW_PROVENANCE_CACHE_SCHEMA) => cache
+            .row_provenance
+            .as_ref()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "cache has no row provenance"))?
+            .apply(&mut cache.models)?,
+        Some(SLUG_PROVENANCE_CACHE_SCHEMA) => apply_legacy_provenance(&mut cache)?,
+        _ => return Err(io::Error::new(ErrorKind::InvalidData, "unsupported cache schema")),
+    }
+    Ok(cache)
+}
+
+fn apply_legacy_provenance(cache: &mut ModelsCache) -> io::Result<()> {
     let default_instruction_slugs: HashSet<&str> = cache
         .default_instruction_slugs
         .iter()
@@ -819,10 +1070,22 @@ fn decode_cache(contents: &[u8]) -> io::Result<ModelsCache> {
         .iter()
         .map(String::as_str)
         .collect();
+    let mut flagged_slugs = HashSet::new();
     for model in &mut cache.models {
-        model.uses_default_base_instructions =
-            default_instruction_slugs.contains(model.slug.as_str());
-        model.used_fallback_model_metadata = fallback_metadata_slugs.contains(model.slug.as_str());
+        let slug = model.slug.as_str();
+        let has_default = default_instruction_slugs.contains(slug);
+        let is_fallback = fallback_metadata_slugs.contains(slug);
+        if (has_default || is_fallback) && !flagged_slugs.insert(slug) {
+            // A positive slug bit cannot distinguish which duplicate rows had
+            // that flag. Withhold the body and its validator rather than risk
+            // resurrecting a rejected model or misclassifying authored text.
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "legacy cache has ambiguous provenance for duplicate models",
+            ));
+        }
+        model.uses_default_base_instructions = has_default;
+        model.used_fallback_model_metadata = is_fallback;
     }
-    Ok(cache)
+    Ok(())
 }

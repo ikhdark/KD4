@@ -64,6 +64,8 @@ pub(crate) enum TurnInput {
 #[derive(Clone, Debug)]
 pub(crate) struct MailboxInput {
     pub(super) communication: InterAgentCommunication,
+    // Envelope content never changes after admission, even when wake authority does.
+    bytes: usize,
     pub(crate) typed_followup: Option<TypedFollowupAttempt>,
     may_start_turn: bool,
     awaiting_admission_ack: bool,
@@ -75,9 +77,11 @@ impl MailboxInput {
     fn new(
         communication: InterAgentCommunication,
         typed_followup: Option<TypedFollowupAttempt>,
+        bytes: usize,
     ) -> Self {
         Self {
             typed_followup,
+            bytes,
             may_start_turn: communication.trigger_turn,
             awaiting_admission_ack: false,
             communication,
@@ -145,6 +149,57 @@ pub(crate) struct TurnInputQueue {
     bytes: usize,
 }
 
+/// Recovery owns the byte charge along with each batch. Uninspected batches
+/// already have an exact aggregate; an inspected batch also has per-item
+/// charges because history can commit a prefix before interruption.
+#[derive(Default)]
+pub(crate) struct InFlightTurnInput {
+    items: VecDeque<(TurnInput, Option<usize>)>,
+    bytes: usize,
+}
+
+impl InFlightTurnInput {
+    pub(crate) fn inspected(items: &[TurnInput]) -> Self {
+        let mut bytes = 0usize;
+        let items = items.iter().map(|item| {
+            let charge = turn_input_size_bytes(item);
+            bytes = bytes.saturating_add(charge);
+            (item.clone(), Some(charge))
+        }).collect();
+        Self { items, bytes }
+    }
+
+    fn retain_batch(&mut self, items: &[TurnInput], bytes: usize) {
+        self.items.extend(items.iter().cloned().map(|item| (item, None)));
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub(crate) fn front(&self) -> Option<&TurnInput> {
+        self.items.front().map(|(item, _)| item)
+    }
+
+    pub(crate) fn acknowledge_front(&mut self) {
+        if let Some((item, charge)) = self.items.pop_front() {
+            // Only a stop before inspection can acknowledge an unpriced
+            // entry; it subtracts that one item, never the uncommitted tail.
+            self.bytes = self.bytes.saturating_sub(charge.unwrap_or_else(|| turn_input_size_bytes(&item)));
+        }
+    }
+
+    fn into_queue(self) -> TurnInputQueue {
+        let mut queue = TurnInputQueue {
+            items: self.items.into_iter().map(|(item, _)| item).collect(),
+            bytes: self.bytes,
+        };
+        queue.retain_live_starts();
+        queue
+    }
+}
+
 /// Session-scoped pending input storage and active-turn mailbox delivery coordination.
 pub(crate) struct InputQueue {
     input_receipt_ids: std::sync::Mutex<HashSet<String>>,
@@ -153,7 +208,7 @@ pub(crate) struct InputQueue {
     user_intent: std::sync::Mutex<UserIntentState>,
     activity_tx: watch::Sender<InputQueueActivity>,
     agent_activity_tx: watch::Sender<InputQueueActivity>,
-    startup_recovery_items: Mutex<TurnInputQueue>,
+    startup_recovery_items: Arc<Mutex<TurnInputQueue>>,
     mailbox: Mutex<MailboxState>,
     // Bound receiver-owned writes before they can wait on the mailbox owner.
     // Staging has its own ceiling: a full live queue can still recognize a
@@ -190,9 +245,9 @@ struct MailboxState {
     // owns both retry deduplication and outstanding delivery, without dual hashes.
     seen_communication_ids: HashMap<codex_protocol::ResponseItemId, bool>,
     seen_communication_id_order: VecDeque<codex_protocol::ResponseItemId>,
-    // Exact consumed identities, reconstructed from receiver-owned history
-    // on attach. Only IDs are retained; this does not hold queue capacity.
-    consumed_communication_ids: HashSet<codex_protocol::ResponseItemId>,
+    // Exact consumed identities only when there is no receiver rollout.
+    // Durable mail uses receiver-owned history instead of retaining every ID.
+    transient_consumed_ids: HashSet<codex_protocol::ResponseItemId>,
     // Retain revision watermarks after consumption, not just while mail is queued.
     progress_revisions: indexmap::IndexMap<(codex_protocol::AgentPath, codex_protocol::AgentPath, String, String), u64>,
     // Host validation scope bound to an identified follow-up at first mailbox
@@ -217,7 +272,7 @@ impl InputQueue {
             user_intent: std::sync::Mutex::new(UserIntentState::default()),
             activity_tx,
             agent_activity_tx,
-            startup_recovery_items: Mutex::new(TurnInputQueue::default()),
+            startup_recovery_items: Arc::new(Mutex::new(TurnInputQueue::default())),
             mailbox: Mutex::new(MailboxState::default()),
             mailbox_staging_items: Arc::new(Semaphore::new(MAX_PENDING_MAILBOX_COMMUNICATIONS)),
             mailbox_staging_bytes: Arc::new(Semaphore::new(MAX_PENDING_TURN_INPUT_BYTES)),
@@ -249,8 +304,8 @@ impl InputQueue {
     pub(crate) async fn lock_reconciled_final_publication(
         &self,
         authoring_epoch: u64,
-    ) -> Option<tokio::sync::MutexGuard<'_, TurnInputQueue>> {
-        let guard = self.startup_recovery_items.lock().await;
+    ) -> Option<tokio::sync::OwnedMutexGuard<TurnInputQueue>> {
+        let guard = Arc::clone(&self.startup_recovery_items).lock_owned().await;
         self.is_current_user_intent(authoring_epoch).then_some(guard)
     }
 
@@ -497,15 +552,20 @@ impl InputQueue {
             bytes = bytes.saturating_add(b",\"id\":".len() + serialized_size(&id));
             communication.id = Some(id);
         }
-        if communication
-            .id
-            .as_ref()
-            .is_some_and(|id| {
-                mailbox.seen_communication_ids.contains_key(id)
-                    || mailbox.consumed_communication_ids.contains(id)
-                    || mailbox.storage.as_ref().is_some_and(|storage| storage.reclamation_is_deferred(id))
-            })
-        {
+        let duplicate = if let Some(id) = communication.id.as_ref() {
+            if mailbox.seen_communication_ids.contains_key(id)
+                || mailbox.transient_consumed_ids.contains(id)
+            {
+                true
+            } else if let Some(storage) = mailbox.storage.as_ref() {
+                storage.reclamation_is_deferred(id) || storage.has_terminal_identity(id).await?
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if duplicate {
             if let Some(storage) = &mut mailbox.storage {
                 storage.confirm_current().await?;
             }
@@ -621,7 +681,7 @@ impl InputQueue {
             }
             compact_seen_mailbox_ids(&mut mailbox, self.max_seen_mailbox_communication_ids);
         }
-        let mut mail = MailboxInput::new(communication, typed_followup);
+        let mut mail = MailboxInput::new(communication, typed_followup, bytes);
         // Commit preview and retain the exact wake lease at fresh admission,
         // before publishing the mail or acknowledging it. Duplicates and
         // superseded progress never reach this commit.
@@ -667,10 +727,12 @@ impl InputQueue {
         let mut recovered = self.startup_recovery_items.lock().await;
         let mut mailbox = self.mailbox.lock().await;
         let id = session.thread_id;
-        let mut storage = MailboxStorage::load(home, id, owner, rollout, needs_materialization).await?;
+        let mut storage = MailboxStorage::load(
+            home, id, owner, session.state_db(), rollout, rollout_path, needs_materialization,
+        ).await?;
         let same_generation = mailbox.storage.as_ref().is_some_and(|old| old.same_generation(&storage));
-        let super::mailbox_storage::MailboxRolloutFacts { mut recorded, consumed, typed_turns } =
-            storage.recorded_ids(rollout_path).await?;
+        let super::mailbox_storage::MailboxRolloutFacts { mut recorded, typed_turns } =
+            storage.recorded_ids(rollout).await?;
         recorded.extend(storage.snapshot.stale_followups.iter().cloned());
         let was_recorded = |mail: &InterAgentCommunication| {
             mail.id.as_ref().is_some_and(|id| recorded.contains(id))
@@ -717,7 +779,7 @@ impl InputQueue {
                 seed_mailbox_progress(&mut mailbox, communication);
                 let bytes = serialized_size(communication);
                 let mut mail = MailboxInput::new(
-                    communication.clone(), storage.snapshot.typed_followups.get(id).copied(),
+                    communication.clone(), storage.snapshot.typed_followups.get(id).copied(), bytes,
                 );
                 // A persisted envelope is not a persisted scheduling permit.
                 // Only a new eligible turn may drain interrupted work.
@@ -729,7 +791,7 @@ impl InputQueue {
         } else {
             mailbox.pending_mails.retain(|(mail, _)| !was_recorded(mail));
             mailbox.bytes = mailbox.pending_mails.iter().map(|(_, bytes)| *bytes).sum();
-            recovered.items.retain(|item| {
+            recovered.retain_items(|item| {
                 !matches!(item, TurnInput::InterAgentCommunication(mail) if was_recorded(mail))
             });
             recovered.retain_live_starts();
@@ -740,8 +802,6 @@ impl InputQueue {
                 mailbox.validation_origins.remove(id);
             }
         }
-        mailbox.consumed_communication_ids.extend(consumed);
-        mailbox.consumed_communication_ids.extend(storage.snapshot.stale_followups.iter().cloned());
         mailbox.storage = Some(storage);
         Ok(())
     }
@@ -793,7 +853,9 @@ impl InputQueue {
             }
         }
         mail.mark_recorded();
-        mailbox.consumed_communication_ids.insert(id.clone());
+        if mailbox.storage.is_none() {
+            mailbox.transient_consumed_ids.insert(id.clone());
+        }
         if let Some(outstanding) = mailbox.seen_communication_ids.get_mut(id) {
             *outstanding = false;
         }
@@ -807,10 +869,13 @@ impl InputQueue {
     pub(super) async fn acknowledge_mailbox_communication(&self, communication: &InterAgentCommunication) {
         let mut mailbox = self.mailbox.lock().await;
         if let Some(id) = &communication.id {
-            if communication.progress.is_none() {
-                mailbox.consumed_communication_ids.insert(id.clone());
+            if mailbox.storage.is_none() && communication.progress.is_none() {
+                mailbox.transient_consumed_ids.insert(id.clone());
             }
             if let Some(storage) = &mut mailbox.storage {
+                if communication.progress.is_none() {
+                    storage.remember_consumed_identity(id).await;
+                }
                 storage.defer_reclamation(id);
                 if storage.has_reclamation_debt() {
                     let next = storage.snapshot_for_update();
@@ -1025,7 +1090,7 @@ impl InputQueue {
         turn_state.clear_pending_waiters();
         let in_flight = std::mem::take(&mut turn_state.input_in_flight);
         let pending = std::mem::take(&mut turn_state.pending_input);
-        let mail = in_flight.into_iter().chain(pending.items).filter_map(|item| {
+        let mail = in_flight.items.into_iter().map(|(item, _)| item).chain(pending.items).filter_map(|item| {
             let TurnInput::InterAgentCommunication(mut mail) = item else { return None };
             if mail.is_recorded() { return None; }
             mail.may_start_turn = false;
@@ -1137,7 +1202,7 @@ impl InputQueue {
     pub(crate) async fn extend_pending_input_for_turn_state(
         &self,
         turn_state: &Mutex<TurnState>,
-        input: &[TurnInput],
+        input: &mut Vec<TurnInput>,
     ) -> Result<(), PendingInputAdmissionError> {
         let bytes = input
             .iter()
@@ -1155,9 +1220,10 @@ impl InputQueue {
             .user_intent
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        turn_state.pending_input.items.extend_from_slice(input);
+        let steering = input.iter().any(TurnInput::is_steering_input);
+        turn_state.pending_input.items.append(input);
         turn_state.pending_input.bytes += bytes;
-        if input.iter().any(TurnInput::is_steering_input) {
+        if steering {
             intent.accepted = intent.accepted.wrapping_add(1);
         }
         Ok(())
@@ -1168,11 +1234,12 @@ impl InputQueue {
     pub(crate) async fn extend_pending_input_for_active_turn_state(
         &self,
         turn_state: &Mutex<TurnState>,
-        input: &[TurnInput],
+        input: &mut Vec<TurnInput>,
     ) -> Result<(), PendingInputAdmissionError> {
+        let had_input = !input.is_empty();
         self.extend_pending_input_for_turn_state(turn_state, input)
             .await?;
-        if !input.is_empty() {
+        if had_input {
             self.activity_tx.send_replace(InputQueueActivity::Steer);
             self.agent_activity_tx
                 .send_replace(InputQueueActivity::Steer);
@@ -1279,9 +1346,9 @@ impl InputQueue {
     ) -> Vec<TurnInput> {
         let mut state = state.lock().await;
         let mut earlier = std::mem::take(&mut state.pending_input);
-        earlier.items.extend(input);
+        earlier.append(&mut TurnInputQueue::from_items(input));
         earlier.retain_live_starts();
-        state.input_in_flight.extend(earlier.items.iter().cloned());
+        state.input_in_flight.retain_batch(&earlier.items, earlier.bytes);
         earlier.items
     }
 
@@ -1312,13 +1379,9 @@ impl InputQueue {
         initial_input: &[TurnInput],
         retain_for_recording: bool,
     ) -> Vec<TurnInput> {
-        let mut output = TurnInputQueue {
-            items: Vec::new(),
-            bytes: initial_input
-                .iter()
-                .map(turn_input_size_bytes)
-                .fold(0usize, usize::saturating_add),
-        };
+        let initial_bytes = initial_input.iter().map(turn_input_size_bytes)
+            .fold(0usize, usize::saturating_add);
+        let mut output = TurnInputQueue { items: Vec::new(), bytes: initial_bytes };
         let (mut recovered, mut turn, mut mailbox) = loop {
             {
                 let recovered = self.startup_recovery_items.lock().await;
@@ -1362,7 +1425,7 @@ impl InputQueue {
         };
         if !take_owned_mail(&mut recovered, &mut output) {
             if retain_for_recording && let Some(turn) = turn.as_mut() {
-                turn.input_in_flight.extend(output.items.iter().cloned());
+                turn.input_in_flight.retain_batch(&output.items, output.bytes - initial_bytes);
             }
             return output.items;
         }
@@ -1370,7 +1433,7 @@ impl InputQueue {
             && !take_owned_mail(&mut turn.pending_input, &mut output)
         {
             if retain_for_recording {
-                turn.input_in_flight.extend(output.items.iter().cloned());
+                turn.input_in_flight.retain_batch(&output.items, output.bytes - initial_bytes);
             }
             return output.items;
         }
@@ -1389,7 +1452,7 @@ impl InputQueue {
             output.items.push(TurnInput::InterAgentCommunication(mail));
         }
         if retain_for_recording && let Some(turn) = turn.as_mut() {
-            turn.input_in_flight.extend(output.items.iter().cloned());
+            turn.input_in_flight.retain_batch(&output.items, output.bytes - initial_bytes);
         }
         output.items
     }
@@ -1456,8 +1519,7 @@ impl InputQueue {
         let mut turn_state = turn_state.lock().await;
         let has_input =
             !turn_state.input_in_flight.is_empty() || !turn_state.pending_input.items.is_empty();
-        let mut in_flight =
-            TurnInputQueue::from_items(turn_state.input_in_flight.drain(..).collect());
+        let mut in_flight = std::mem::take(&mut turn_state.input_in_flight).into_queue();
         if suppress_mail_start {
             for item in in_flight.items.iter_mut().chain(&mut turn_state.pending_input.items) {
                 if let TurnInput::InterAgentCommunication(mail) = item {
@@ -1465,8 +1527,10 @@ impl InputQueue {
                 }
             }
         }
-        recovered.append(&mut in_flight);
-        recovered.append(&mut turn_state.pending_input);
+        // The in-flight items precede the recovery suffix left by the drain.
+        in_flight.append(&mut recovered);
+        in_flight.append(&mut turn_state.pending_input);
+        *recovered = in_flight;
         has_input
     }
 
@@ -1520,7 +1584,7 @@ impl InputQueue {
         if retain_for_recording && let Some(turn_state) = turn_state.as_mut() {
             turn_state
                 .input_in_flight
-                .extend(input.items.iter().cloned());
+                .retain_batch(&input.items, input.bytes);
         }
         // All steering in these queues is now owned by the history recording
         // transaction. Later arrivals cannot acquire this request's authority.
@@ -1635,7 +1699,7 @@ fn turn_input_size_bytes(input: &TurnInput) -> usize {
         TurnInput::ResponseItem(item) | TurnInput::InternalResponseItem(item) => {
             serialized_size(item)
         }
-        TurnInput::InterAgentCommunication(mail) => serialized_size(&mail.communication),
+        TurnInput::InterAgentCommunication(mail) => mail.bytes,
         TurnInput::AdditionalContext { values, .. } => serialized_size(values),
     }
 }
@@ -1688,17 +1752,31 @@ impl TurnInputQueue {
         if !self.items.iter().any(|item| matches!(item, TurnInput::InterAgentCommunication(_))) {
             return std::mem::take(self);
         }
-        let items: Vec<_> = self.items
-            .extract_if(.., |item| !matches!(item, TurnInput::InterAgentCommunication(_)))
-            .collect();
-        let bytes = items.iter().map(turn_input_size_bytes).fold(0, usize::saturating_add);
-        self.bytes = self.bytes.saturating_sub(bytes);
+        let mut retained_bytes = 0usize;
+        let items: Vec<_> = self.items.extract_if(.., |item| match item {
+            TurnInput::InterAgentCommunication(mail) => {
+                retained_bytes = retained_bytes.saturating_add(mail.bytes);
+                false
+            }
+            _ => true,
+        }).collect();
+        let bytes = self.bytes.saturating_sub(retained_bytes);
+        self.bytes = retained_bytes;
         Self { items, bytes }
     }
 
     fn retain_live_starts(&mut self) {
-        self.items.retain(TurnInput::is_unsettled);
-        self.bytes = self.items.iter().map(turn_input_size_bytes).fold(0, usize::saturating_add);
+        self.retain_items(TurnInput::is_unsettled);
+    }
+
+    fn retain_items(&mut self, mut predicate: impl FnMut(&TurnInput) -> bool) {
+        self.items.retain(|item| {
+            let live = predicate(item);
+            if !live {
+                self.bytes = self.bytes.saturating_sub(turn_input_size_bytes(item));
+            }
+            live
+        });
     }
 
     fn iter(&self) -> impl Iterator<Item = &TurnInput> {

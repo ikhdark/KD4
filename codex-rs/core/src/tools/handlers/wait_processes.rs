@@ -203,7 +203,10 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
             };
             let manager = &invocation.session.services.unified_exec_manager;
             let session = &invocation.session;
-            let durable_records = session.durable_process_records().shared();
+            let handles = args.processes.iter()
+                .map(|handle| (handle.session_id, handle.incarnation))
+                .collect();
+            let durable_records = session.durable_process_records(&handles).shared();
             let filter = ProcessEventFilter::exit_only(timeout_ms);
             let mut pending = FuturesUnordered::new();
             for (index, handle) in args.processes.iter().copied().enumerate() {

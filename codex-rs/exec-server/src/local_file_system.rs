@@ -1,5 +1,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use codex_file_system::FileSystemDiscoveryIdentity;
 use codex_file_system::ReadDirectoryPage;
 use codex_file_system::ReadDirectoryPageOptions;
 use codex_file_system::RegularFileRead;
@@ -29,6 +30,7 @@ use crate::FileMetadata;
 use crate::FileSystemReadStream;
 use crate::FileSystemResult;
 use crate::FileSystemSandboxContext;
+use crate::PatchParentsLease;
 use crate::ReadDirectoryEntry;
 use crate::ReadDirectoryOutcome;
 use crate::RemoveOptions;
@@ -49,7 +51,10 @@ pub static LOCAL_FS: LazyLock<Arc<dyn ExecutorFileSystem>> =
     LazyLock::new(|| -> Arc<dyn ExecutorFileSystem> { Arc::new(LocalFileSystem::unsandboxed()) });
 
 #[derive(Clone, Default)]
-pub(crate) struct DirectFileSystem;
+pub(crate) struct DirectFileSystem {
+    // The legacy RPC receipt uses a Unicode path, unlike in-process receipts.
+    require_wire_recovery_path: bool,
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct UnsandboxedFileSystem {
@@ -59,17 +64,22 @@ pub(crate) struct UnsandboxedFileSystem {
 #[derive(Clone, Default)]
 pub struct LocalFileSystem {
     unsandboxed: UnsandboxedFileSystem,
+    discovery_identity: FileSystemDiscoveryIdentity,
 }
 
 impl LocalFileSystem {
     pub fn unsandboxed() -> Self {
-        Self {
-            unsandboxed: UnsandboxedFileSystem::default(),
-        }
+        Self::default()
     }
 
     pub fn with_runtime_paths(_runtime_paths: ExecServerRuntimePaths) -> Self {
         Self::unsandboxed()
+    }
+
+    pub(crate) fn for_rpc(runtime_paths: ExecServerRuntimePaths) -> Self {
+        let mut fs = Self::with_runtime_paths(runtime_paths);
+        fs.unsandboxed.file_system.require_wire_recovery_path = true;
+        fs
     }
 
     fn file_system_for<'a>(
@@ -278,6 +288,21 @@ impl LocalFileSystem {
 }
 
 impl ExecutorFileSystem for LocalFileSystem {
+    fn create_patch_parents<'a>(
+        &'a self,
+        path: &'a PathUri,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>> {
+        Box::pin(async move {
+            let (fs, sandbox) = self.file_system_for(sandbox)?;
+            fs.create_patch_parents(path, sandbox).await
+        })
+    }
+
+    fn discovery_identity(&self) -> Option<FileSystemDiscoveryIdentity> {
+        Some(self.discovery_identity.clone())
+    }
+
     fn read_regular_file<'a>(
         &'a self,
         path: &'a PathUri,
@@ -702,6 +727,14 @@ impl UnsandboxedFileSystem {
 }
 
 impl ExecutorFileSystem for UnsandboxedFileSystem {
+    fn create_patch_parents<'a>(
+        &'a self,
+        path: &'a PathUri,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>> {
+        self.file_system.create_patch_parents(path, None)
+    }
+
     fn read_directory_page<'a>(
         &'a self,
         path: &'a PathUri,
@@ -1234,7 +1267,65 @@ impl DirectFileSystem {
     }
 }
 
+struct LocalPatchParentsLease {
+    created: Option<codex_file_system::CreatedPatchParents>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl PatchParentsLease for LocalPatchParentsLease {
+    fn settle(mut self: Box<Self>, rollback: bool) -> ExecutorFileSystemFuture<'static, ()> {
+        if !rollback {
+            // A successful transaction keeps every parent immediately, even
+            // if the caller is interrupted before polling settlement futures.
+            drop(self.created.take());
+            return Box::pin(async { Ok(()) });
+        }
+        // Dropping an unpolled rollback still triggers abandoned-attempt cleanup.
+        Box::pin(async move {
+            let Some(created) = self.created.take() else {
+                return Ok(());
+            };
+            self.runtime.spawn_blocking(move || created.rollback())
+                .await
+                .map_err(io::Error::other)?
+        })
+    }
+}
+
+impl Drop for LocalPatchParentsLease {
+    fn drop(&mut self) {
+        if let Some(created) = self.created.take() {
+            // Covers abandoned callers after native creation won but before
+            // they received the lease. Never block a transport/async thread.
+            drop(self.runtime.spawn_blocking(move || {
+                if let Err(error) = created.rollback() {
+                    tracing::warn!(%error, "abandoned patch parent rollback incomplete");
+                }
+            }));
+        }
+    }
+}
+
 impl ExecutorFileSystem for DirectFileSystem {
+    fn create_patch_parents<'a>(
+        &'a self,
+        path: &'a PathUri,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>> {
+        Box::pin(async move {
+            let path = path.to_abs_path()?;
+            let runtime = tokio::runtime::Handle::current();
+            run_cancellable_file_system_task(move |cancel| {
+                check_file_system_cancelled(&cancel)?;
+                let created = codex_file_system::create_patch_parent_directories(path.as_path())?;
+                Ok((!created.is_empty()).then(|| Box::new(LocalPatchParentsLease {
+                    created: Some(created),
+                    runtime,
+                }) as Box<dyn PatchParentsLease>))
+            }).await
+        })
+    }
+
     fn read_directory_page<'a>(
         &'a self,
         path: &'a PathUri,
@@ -1377,6 +1468,7 @@ impl ExecutorFileSystem for DirectFileSystem {
             let path = path.to_abs_path()?;
             // Like ordinary writes, this owned worker must finish after caller
             // cancellation so publication/recovery can be reconciled truthfully.
+            let require_wire_recovery_path = self.require_wire_recovery_path;
             tokio::task::spawn_blocking(move || {
                 // Preserve existing final-file-symlink write semantics. The
                 // patch delta remains inexact for that nonordinary endpoint.
@@ -1388,6 +1480,17 @@ impl ExecutorFileSystem for DirectFileSystem {
                 } else {
                     path.as_path().to_path_buf()
                 };
+                // Recovery and committed-retention names are generated in the
+                // effective target's parent. Check this after following the
+                // final symlink, but before any mutation can take effect.
+                if require_wire_recovery_path
+                    && target.parent().is_some_and(|parent| parent.to_str().is_none())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "mutation target directory cannot be represented in a recovery receipt",
+                    ));
+                }
                 codex_file_system::mutate_file_if_matches_with_retention(
                     &target,
                     expected.as_deref(),
@@ -1417,6 +1520,21 @@ impl ExecutorFileSystem for DirectFileSystem {
                 codex_file_system::directory_case_sensitive(path.as_path())
             })
             .await
+        })
+    }
+
+    fn gitignore_case_sensitive<'a>(
+        &'a self,
+        repository: &'a PathUri,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Option<bool>> {
+        Box::pin(async move {
+            if sandbox.is_some() {
+                return Ok(None);
+            }
+            codex_git_utils::repository_ignore_case(repository.to_path_buf()).await
+                .map(|ignore_case| Some(!ignore_case))
+                .map_err(std::io::Error::other)
         })
     }
 
@@ -1887,9 +2005,9 @@ fn file_range_revision(file: &std::fs::File, metadata: &std::fs::Metadata) -> io
     // SAFETY: the successful call initialized the output.
     let basic = unsafe { basic.assume_init() };
     Ok(format!(
-        "v1:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}:{:x}",
+        "v2:{:x}:{:032x}:{:x}:{:x}:{:x}:{:x}:{:x}",
         identity.volume_serial_number,
-        identity.file_index,
+        u128::from_be_bytes(identity.file_id),
         metadata.len(),
         metadata.creation_time(),
         metadata.last_write_time(),
@@ -2067,8 +2185,8 @@ fn native_file_metadata_changed(before: &std::fs::Metadata, after: &std::fs::Met
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct NativeFileIdentity {
-    volume_serial_number: u32,
-    file_index: u64,
+    volume_serial_number: u64,
+    file_id: [u8; 16],
 }
 
 fn native_file_identity(
@@ -2076,15 +2194,18 @@ fn native_file_identity(
 ) -> io::Result<NativeFileIdentity> {
     use std::mem::MaybeUninit;
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
-    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx};
 
-    let mut information = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    let mut information = MaybeUninit::<FILE_ID_INFO>::uninit();
     // SAFETY: `file` owns a valid handle and `information` points to writable,
     // correctly sized storage for the duration of the call.
     let succeeded = unsafe {
-        GetFileInformationByHandle(file.as_raw_handle() as HANDLE, information.as_mut_ptr())
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileIdInfo,
+            information.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
     };
     if succeeded == 0 {
         return Err(io::Error::last_os_error());
@@ -2092,9 +2213,8 @@ fn native_file_identity(
     // SAFETY: a successful call initialized the complete structure.
     let information = unsafe { information.assume_init() };
     Ok(NativeFileIdentity {
-        volume_serial_number: information.dwVolumeSerialNumber,
-        file_index: (u64::from(information.nFileIndexHigh) << 32)
-            | u64::from(information.nFileIndexLow),
+        volume_serial_number: information.VolumeSerialNumber,
+        file_id: information.FileId.Identifier,
     })
 }
 
@@ -2205,8 +2325,8 @@ fn finish_remove(path: &Path, force: bool, result: io::Result<()>) -> io::Result
 fn directory_entry(
     name: std::ffi::OsString,
     metadata: Option<&std::fs::Metadata>,
-    _is_symlink: Option<bool>,
-    _error: Option<&io::Error>,
+    is_symlink: Option<bool>,
+    error: Option<&io::Error>,
 ) -> io::Result<Option<ReadDirectoryEntry>> {
     // A display approximation must never become another entry's identity.
     let file_name = name.into_string().map_err(|name| {
@@ -2215,13 +2335,15 @@ fn directory_entry(
             format!("directory entry has an unrepresentable native name: {name:?}"),
         )
     })?;
-    let Some(metadata) = metadata else {
-        return Ok(None);
-    };
+    if let Some(error) = error
+        && !(is_symlink == Some(true) && error.kind() == io::ErrorKind::NotFound)
+    {
+        return Err(io::Error::new(error.kind(), format!("cannot classify directory entry {file_name:?}: {error}")));
+    }
     Ok(Some(ReadDirectoryEntry {
         file_name,
-        is_directory: metadata.is_dir(),
-        is_file: metadata.is_file(),
+        is_directory: metadata.is_some_and(std::fs::Metadata::is_dir),
+        is_file: metadata.is_some_and(std::fs::Metadata::is_file),
     }))
 }
 
@@ -2732,9 +2854,9 @@ fn read_directory_page_sync(
     for entry in std::fs::read_dir(path)? {
         check_file_system_cancelled(cancel)?;
         let entry = entry?;
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
+        let name = entry.file_name().into_string().map_err(|name| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("directory entry has an unrepresentable native name: {name:?}"))
+        })?;
         if after.is_some_and(|after| name.as_str() <= after) {
             continue;
         }
@@ -2768,15 +2890,10 @@ fn read_directory_page_sync(
             break;
         }
         bytes += name.len();
-        let (_, metadata) = directory_entry_metadata(&entry, true);
-        if let Ok(metadata) = metadata {
-            entries.push(ReadDirectoryEntry {
-                file_name: name.clone(),
-                is_directory: metadata.is_dir(),
-                is_file: metadata.is_file(),
-            });
+        let (is_symlink, metadata) = directory_entry_metadata(&entry, true);
+        if let Some(entry) = directory_entry(name.clone().into(), metadata.as_ref().ok(), is_symlink, metadata.as_ref().err())? {
+            entries.push(entry);
         }
-        // Advance even if metadata lookup failed, as it can for broken links.
         last_name = Some(name);
     }
     Ok(ReadDirectoryPage {
@@ -2934,7 +3051,12 @@ fn reject_destination_in_source(destination: &Path, source_root: &Path) -> io::R
 pub(crate) fn resolve_existing_path(path: &Path) -> io::Result<PathBuf> {
     let mut unresolved_suffix = Vec::new();
     let mut existing_path = path;
-    while !existing_path.exists() {
+    loop {
+        match std::fs::symlink_metadata(existing_path) {
+            Ok(_) => break, // Even a dangling link is an existing directory entry.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         let Some(file_name) = existing_path.file_name() else {
             break;
         };

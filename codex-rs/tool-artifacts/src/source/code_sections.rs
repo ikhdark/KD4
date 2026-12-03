@@ -183,7 +183,7 @@ pub(super) fn parse_with_completeness(
 ) -> Option<(Vec<CodeItem>, bool)> {
     let tree = parse_source(path, source, deadline)?;
     let mut items = Vec::new();
-    let complete = index_tree(path, source, sha256, deadline, &tree, |item, _| {
+    let complete = index_tree(path, source, sha256, deadline, &tree, |item, _, _| {
         items.push(item);
     })?;
     Some((items, complete))
@@ -195,10 +195,17 @@ fn index_tree<'tree>(
     sha256: &str,
     deadline: Instant,
     tree: &'tree tree_sitter::Tree,
-    mut emit_item: impl FnMut(CodeItem, Option<tree_sitter::Node<'tree>>),
+    mut emit_item: impl FnMut(CodeItem, tree_sitter::Node<'tree>, Option<tree_sitter::Node<'tree>>),
 ) -> Option<bool> {
     let rust = path.ends_with(".rs");
     let complete = !tree.root_node().has_error();
+    // Charge owned identities before materialization, including repeated
+    // ancestor prefixes. Cache admission happens later and cannot bound this.
+    let mut remaining_outline_bytes = 8 * 1024 * 1024_usize;
+    let mut charge = |bytes| {
+        remaining_outline_bytes = remaining_outline_bytes.checked_sub(bytes)?;
+        Some(())
+    };
     let mut test_contexts = HashMap::new();
     let mut inline_module_paths = HashMap::new();
     // Tree-sitter previous siblings are found by rescanning from their parent.
@@ -246,8 +253,9 @@ fn index_tree<'tree>(
             let name = node
                 .child_by_field_name("name")
                 .or_else(|| node.child_by_field_name("type"))
-                .map(|name| source[name.byte_range()].to_owned())
-                .unwrap_or_else(|| kind.to_owned());
+                .map_or(kind, |name| &source[name.byte_range()]);
+            charge(512 + name.len().saturating_mul(2))?;
+            let name = name.to_owned();
             let mut start = node.start_byte();
             let mut qualifiers = Vec::new();
             let mut trait_alias = None;
@@ -294,6 +302,9 @@ fn index_tree<'tree>(
                         if parent.kind() == "impl_item"
                             && let Some(trait_name) = parent.child_by_field_name("trait")
                         {
+                            charge(owner.byte_range().len()
+                                .saturating_add(trait_name.byte_range().len())
+                                .saturating_add(8))?;
                             qualifiers.push(format!(
                                 "<{} as {}>",
                                 &source[owner.byte_range()],
@@ -308,6 +319,7 @@ fn index_tree<'tree>(
                                     };
                                     owner = base;
                                 }
+                                charge(owner.byte_range().len())?;
                                 trait_alias = Some((
                                     qualifiers.len() - 1,
                                     source[owner.byte_range()].to_owned(),
@@ -323,12 +335,16 @@ fn index_tree<'tree>(
                             };
                             owner = base;
                         }
+                        charge(owner.byte_range().len().saturating_add(2))?;
                         qualifiers.push(source[owner.byte_range()].to_owned());
                     }
                 }
                 ancestor = parent.parent();
             }
             qualifiers.reverse();
+            let qualifier_bytes = qualifiers.iter()
+                .map(|part| part.len().saturating_add(2)).sum::<usize>();
+            charge(qualifier_bytes.saturating_mul(if trait_alias.is_some() { 3 } else { 1 }))?;
             let trait_method_alias = trait_alias.map(|(index, owner)| {
                 let mut alias = qualifiers.clone();
                 let index = alias.len() - index - 1;
@@ -341,6 +357,7 @@ fn index_tree<'tree>(
             qualifiers.push(if kind == "impl" {
                 match node.child_by_field_name("trait") {
                     Some(trait_name) => {
+                        charge(trait_name.byte_range().len().saturating_mul(2))?;
                         format!("impl {} for {name}", &source[trait_name.byte_range()])
                     }
                     None => format!("impl {name}"),
@@ -457,7 +474,7 @@ fn index_tree<'tree>(
                 start,
                 header_end: signature_end,
                 end: node.end_byte(),
-            }, body);
+            }, node, body);
         }
         if cursor.goto_first_child() {
             prefixes.push(RustPrefix::default());
@@ -529,6 +546,7 @@ pub enum ExistingTestAnalysisGap {
     SyntaxRecovery,
     UnsupportedOutline,
     OutlineUnavailable,
+    AmbiguousPythonDefinitions,
 }
 
 impl ExistingTestAnalysisGap {
@@ -538,6 +556,7 @@ impl ExistingTestAnalysisGap {
             Self::SyntaxRecovery => "parser_recovery",
             Self::UnsupportedOutline => "unsupported_outline",
             Self::OutlineUnavailable => "outline_unavailable",
+            Self::AmbiguousPythonDefinitions => "ambiguous_python_definitions",
         }
     }
 }
@@ -547,6 +566,8 @@ impl ExistingTestAnalysisGap {
 /// compared by qualified name, occurrence count, exact text and enclosing
 /// execution-policy headers. Non-declaration test-scope statements retain
 /// fixtures/oracles without treating a new sibling test as an existing edit.
+/// Duplicate Python bindings relevant to an existing test preclude an
+/// unchanged result without resolving which definitions execute.
 /// A gap is not evidence about whether a test was changed.
 pub fn existing_tests_changed(
     path: &str,
@@ -557,17 +578,38 @@ pub fn existing_tests_changed(
 ) -> Result<bool, ExistingTestAnalysisGap> {
     use ExistingTestAnalysisGap::*;
 
+    #[derive(Eq, Hash, PartialEq)]
+    enum ExecutionHeader<'a> {
+        Declaration(&'a str),
+        Control {
+            text: &'a str,
+            preceding_clauses: Vec<&'a str>,
+        },
+    }
+
     // Test fingerprint (identity, text, enclosing headers) -> occurrence count.
-    type TestOccurrences<'a> =
-        HashMap<(String, Vec<&'a str>, Vec<&'a str>), usize>;
+    type TestOccurrences<'a> = HashMap<(String, Vec<&'a str>, Vec<ExecutionHeader<'a>>), usize>;
+
+    #[derive(Default)]
+    struct PythonDefinitions {
+        count: usize,
+        relevant_to_test: bool,
+    }
+
+    #[derive(Default)]
+    struct TestEvidence<'a> {
+        occurrences: TestOccurrences<'a>,
+        python_definitions: HashMap<String, PythonDefinitions>,
+    }
 
     fn tests<'a>(
         path: &str,
         source: &'a str,
         whole_file_is_test: bool,
         deadline: Instant,
-    ) -> Result<TestOccurrences<'a>, ExistingTestAnalysisGap> {
+    ) -> Result<TestEvidence<'a>, ExistingTestAnalysisGap> {
         struct Scope<'tree, 'source> {
+            node: tree_sitter::Node<'tree>,
             end: usize,
             cursor: usize,
             name: String,
@@ -598,8 +640,11 @@ pub fn existing_tests_changed(
                             break;
                         }
                         if node.end_byte() > self.cursor {
-                            let header_end = self.python.then(|| python_control_header_end(node))
-                                .flatten();
+                            let header_end = if self.python {
+                                python_control_header_end(node, deadline).ok()?
+                            } else {
+                                None
+                            };
                             if let Some(header_end) = header_end {
                                 if node.start_byte() >= self.cursor && header_end <= end {
                                     self.statements.push(&source[node.start_byte()..header_end]);
@@ -644,31 +689,132 @@ pub fn existing_tests_changed(
                 self.cursor = end;
                 Some(())
             }
+
+            fn record(
+                mut self,
+                owners: &[Self],
+                source: &'source str,
+                deadline: Instant,
+                tests: &mut TestOccurrences<'source>,
+            ) -> Result<(), ExistingTestAnalysisGap> {
+                self.collect(source, self.end, deadline).ok_or(SharedBudgetExhausted)?;
+                if self.active && !self.statements.is_empty() {
+                    let headers = if self.python {
+                        python_execution_headers(Some(self.node), source, deadline)?
+                    } else {
+                        owners
+                            .iter()
+                            .chain(std::iter::once(&self))
+                            .map(|owner| ExecutionHeader::Declaration(owner.header))
+                            .collect()
+                    };
+                    *tests
+                        .entry((format!("scope:{}", self.name), self.statements, headers))
+                        .or_insert(0) += 1;
+                }
+                Ok(())
+            }
         }
         // Control-flow statements with suites are structural ancestors, not
         // single fixture slices. Keep each header and its statement slices in
         // the same form even when a new declaration is inserted in a suite.
-        fn python_control_header_end(node: tree_sitter::Node<'_>) -> Option<usize> {
+        fn python_control_header_end(
+            node: tree_sitter::Node<'_>,
+            deadline: Instant,
+        ) -> Result<Option<usize>, ExistingTestAnalysisGap> {
             if !matches!(node.kind(),
                 "if_statement" | "elif_clause" | "else_clause" | "for_statement" | "while_statement"
                     | "try_statement" | "except_clause" | "finally_clause" | "with_statement"
                     | "match_statement" | "case_clause"
             ) {
-                return None;
+                return Ok(None);
             }
             let mut cursor = node.walk();
             let mut colon = None;
             for child in node.children(&mut cursor) {
+                if Instant::now() >= deadline {
+                    return Err(SharedBudgetExhausted);
+                }
                 if child.kind() == "block" {
-                    break;
+                    return Ok(colon);
                 }
                 if child.kind() == ":" {
                     colon = Some(child.end_byte());
                 }
             }
-            colon
+            Ok(None)
         }
-        if !path.ends_with(".rs") && !path.ends_with(".py") {
+
+        fn python_execution_headers<'source>(
+            mut ancestor: Option<tree_sitter::Node<'_>>,
+            source: &'source str,
+            deadline: Instant,
+        ) -> Result<Vec<ExecutionHeader<'source>>, ExistingTestAnalysisGap> {
+            let control_text = |node: tree_sitter::Node<'_>| {
+                let end = python_control_header_end(node, deadline)?.ok_or(OutlineUnavailable)?;
+                source.get(node.start_byte()..end).ok_or(OutlineUnavailable)
+            };
+            let mut headers = Vec::new();
+            while let Some(node) = ancestor {
+                if Instant::now() >= deadline {
+                    return Err(SharedBudgetExhausted);
+                }
+                ancestor = node.parent();
+                match node.kind() {
+                    "module" | "block" | "decorated_definition" => {}
+                    "class_definition" | "function_definition" => {
+                        let body = node.child_by_field_name("body").ok_or(OutlineUnavailable)?;
+                        let start = ancestor
+                            .filter(|parent| parent.kind() == "decorated_definition")
+                            .map_or(node.start_byte(), |parent| parent.start_byte());
+                        let text = source.get(start..body.start_byte()).ok_or(OutlineUnavailable)?;
+                        headers.push(ExecutionHeader::Declaration(text));
+                    }
+                    kind => {
+                        let text = control_text(node)?;
+                        // An arm can also depend on earlier sibling clauses, but not
+                        // on later independent additions. Walk forward: tree-sitter's
+                        // previous-sibling lookup can rescan from the parent.
+                        let mut preceding_clauses = Vec::new();
+                        if let Some(parent) = ancestor {
+                            let preceding_kind = match (kind, parent.kind()) {
+                                ("elif_clause" | "else_clause", "if_statement") => Some("elif_clause"),
+                                ("except_clause" | "else_clause" | "finally_clause", "try_statement") => {
+                                    Some("except_clause")
+                                }
+                                ("case_clause", "block") => Some("case_clause"),
+                                _ => None,
+                            };
+                            if let Some(preceding_kind) = preceding_kind {
+                                let mut cursor = parent.walk();
+                                let mut found = false;
+                                for sibling in parent.named_children(&mut cursor) {
+                                    if Instant::now() >= deadline {
+                                        return Err(SharedBudgetExhausted);
+                                    }
+                                    if sibling == node {
+                                        found = true;
+                                        break;
+                                    }
+                                    if sibling.kind() == preceding_kind {
+                                        preceding_clauses.push(control_text(sibling)?);
+                                    }
+                                }
+                                if !found {
+                                    return Err(OutlineUnavailable);
+                                }
+                            }
+                        }
+                        headers.push(ExecutionHeader::Control { text, preceding_clauses });
+                    }
+                }
+            }
+            headers.reverse();
+            Ok(headers)
+        }
+
+        let python = path.ends_with(".py");
+        if !path.ends_with(".rs") && !python {
             return Err(UnsupportedOutline);
         }
         let unavailable = || {
@@ -680,14 +826,15 @@ pub fn existing_tests_changed(
         };
         let tree = parse_source(path, source, deadline).ok_or_else(unavailable)?;
         let mut items = Vec::new();
-        let complete = index_tree(path, source, "", deadline, &tree, |item, body| {
-            items.push((item, body));
+        let complete = index_tree(path, source, "", deadline, &tree, |item, node, body| {
+            items.push((item, node, body));
         }).ok_or_else(unavailable)?;
         if !complete {
             return Err(SyntaxRecovery);
         }
-        let mut tests = HashMap::new();
+        let mut evidence = TestEvidence::default();
         let mut root = Scope {
+            node: tree.root_node(),
             end: source.len(),
             cursor: 0,
             name: String::new(),
@@ -700,7 +847,7 @@ pub fn existing_tests_changed(
         };
         root.set_body(tree.root_node());
         let mut owners = vec![root];
-        for (item, body) in items {
+        for (item, node, body) in items {
             if Instant::now() >= deadline {
                 return Err(SharedBudgetExhausted);
             }
@@ -708,18 +855,8 @@ pub fn existing_tests_changed(
                 return Err(SyntaxRecovery);
             }
             while owners.len() > 1 && owners.last().ok_or(OutlineUnavailable)?.end <= item.start {
-                let mut owner = owners.pop().ok_or(OutlineUnavailable)?;
-                owner.collect(source, owner.end, deadline).ok_or(SharedBudgetExhausted)?;
-                if owner.active && !owner.statements.is_empty() {
-                    let headers = owners
-                        .iter()
-                        .map(|owner| owner.header)
-                        .chain(std::iter::once(owner.header))
-                        .collect();
-                    *tests
-                        .entry((format!("scope:{}", owner.name), owner.statements, headers))
-                        .or_insert(0) += 1;
-                }
+                let owner = owners.pop().ok_or(OutlineUnavailable)?;
+                owner.record(&owners, source, deadline, &mut evidence.occurrences)?;
             }
             let owner = owners.last_mut().ok_or(OutlineUnavailable)?;
             // A leaf is fingerprinted in full; do not separately traverse its
@@ -729,15 +866,36 @@ pub fn existing_tests_changed(
             }
             owner.collect(source, item.start, deadline).ok_or(SharedBudgetExhausted)?;
             owner.cursor = item.end;
+            let active = whole_file_is_test || item.in_test_context;
+            if python {
+                let definitions = evidence.python_definitions.entry(item.qualified_name.clone()).or_default();
+                definitions.count += 1;
+                if active {
+                    definitions.relevant_to_test = true;
+                    // Redefining a class also shadows its tests, even when the
+                    // other class declaration defines no tests of its own.
+                    for scope in owners.iter().skip(1) {
+                        if Instant::now() >= deadline {
+                            return Err(SharedBudgetExhausted);
+                        }
+                        evidence
+                            .python_definitions
+                            .get_mut(&scope.name)
+                            .ok_or(OutlineUnavailable)?
+                            .relevant_to_test = true;
+                    }
+                }
+            }
             if let Some(body) = body
                 && matches!(item.kind, "mod" | "impl" | "trait" | "class" | "extern")
             {
                 let mut scope = Scope {
+                    node,
                     end: item.end,
                     cursor: item.header_end,
                     name: item.qualified_name,
                     header: &source[item.start..item.header_end],
-                    active: whole_file_is_test || item.in_test_context,
+                    active,
                     statements: Vec::new(),
                     body: None,
                     brace_delimited: false,
@@ -745,47 +903,57 @@ pub fn existing_tests_changed(
                 };
                 scope.set_body(body);
                 owners.push(scope);
-            } else if whole_file_is_test || item.in_test_context {
-                *tests
-                    .entry((
-                        format!("item:{}", item.qualified_name),
-                        vec![&source[item.start..item.end]],
-                        owners.iter().map(|owner| owner.header).collect(),
-                    ))
+            } else if active {
+                let headers = if python {
+                    python_execution_headers(node.parent(), source, deadline)?
+                } else {
+                    owners.iter().map(|owner| ExecutionHeader::Declaration(owner.header)).collect()
+                };
+                *evidence
+                    .occurrences
+                    .entry((format!("item:{}", item.qualified_name), vec![&source[item.start..item.end]], headers))
                     .or_insert(0) += 1;
             }
         }
-        while let Some(mut owner) = owners.pop() {
-            owner.collect(source, owner.end, deadline).ok_or(SharedBudgetExhausted)?;
-            if owner.active && !owner.statements.is_empty() {
-                let headers = owners
-                    .iter()
-                    .map(|owner| owner.header)
-                    .chain(std::iter::once(owner.header))
-                    .collect();
-                *tests
-                    .entry((format!("scope:{}", owner.name), owner.statements, headers))
-                    .or_insert(0) += 1;
-            }
+        while let Some(owner) = owners.pop() {
+            owner.record(&owners, source, deadline, &mut evidence.occurrences)?;
         }
-        Ok(tests)
+        Ok(evidence)
     }
     if after == Some(before) {
         return Ok(false);
     }
     let before = tests(path, before, whole_file_is_test, deadline)?;
-    if before.is_empty() {
+    if before.occurrences.is_empty() {
         return Ok(false);
     }
     let after = match after {
         Some(after) => tests(path, after, whole_file_is_test, deadline)?,
         None => return Ok(true),
     };
-    Ok(
-        before
-            .iter()
-            .any(|(evidence, count)| after.get(evidence).copied().unwrap_or(0) < *count),
-    )
+    for (fingerprint, count) in &before.occurrences {
+        if Instant::now() >= deadline {
+            return Err(SharedBudgetExhausted);
+        }
+        if after.occurrences.get(fingerprint).copied().unwrap_or(0) < *count {
+            return Ok(true);
+        }
+    }
+    // Equal counts are not evidence of preservation when execution order
+    // selects which same-name definition is visible. Names unrelated to
+    // existing tests (including new independent tests) do not affect this.
+    for (name, definitions) in &before.python_definitions {
+        if Instant::now() >= deadline {
+            return Err(SharedBudgetExhausted);
+        }
+        if definitions.relevant_to_test
+            && (definitions.count > 1
+                || after.python_definitions.get(name).is_some_and(|next| next.count > 1))
+        {
+            return Err(AmbiguousPythonDefinitions);
+        }
+    }
+    Ok(false)
 }
 
 enum ModulePath {

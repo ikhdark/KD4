@@ -123,11 +123,7 @@ pub async fn record_native_capture_admission(
     .ok()
     .and_then(Result::ok)
     .flatten();
-    let executable_hash_method = if cfg!(target_os = "linux") {
-        "pinned_running_image"
-    } else {
-        "current_executable_path_snapshot"
-    };
+    let executable_hash_method = "current_executable_path_snapshot";
 
     let startup_policy_sha256 = admission.startup_policy_sha256(config);
     let monotonic_before_ns = u64::try_from(process_monotonic_ns()).ok();

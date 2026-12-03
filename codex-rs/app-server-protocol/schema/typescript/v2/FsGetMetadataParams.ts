@@ -8,6 +8,6 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
  */
 export type FsGetMetadataParams = {
 /**
- * Absolute path to inspect.
+ * Absolute path to inspect. Accepts a native path or a `file:` URI.
  */
 path: AbsolutePathBuf, };

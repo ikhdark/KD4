@@ -12,6 +12,24 @@ const identity = (value: unknown) => text(value) && value.trim().length > 0;
 const count = (value: unknown) =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const optionalText = (value: unknown) => value === undefined || text(value);
+const optionalCount = (value: unknown) => value === undefined || count(value);
+const nullableText = (value: unknown) => value === null || text(value);
+const commandOutputMetadata = (value: unknown) =>
+  value === undefined ||
+  (object(value) &&
+    optionalText(value.incarnation) &&
+    [
+      "process_exited",
+      "output_drained",
+      "aggregated_output_is_exact",
+      "streams_are_exact",
+      "decoding_lossy",
+      "display_reduced",
+      "search_no_match",
+    ].every((key) => typeof value[key] === "boolean") &&
+    (value.sandbox_denied === undefined || typeof value.sandbox_denied === "boolean") &&
+    nullableText(value.failure_cause) &&
+    nullableText(value.raw_output_artifact_id));
 const error = (value: unknown) =>
   object(value) && text(value.message) && optionalText(value.code) && optionalText(value.phase);
 const usage = (value: unknown) =>
@@ -32,20 +50,27 @@ const usage = (value: unknown) =>
           "total_tokens",
           "invalid_receipts",
         ].every((key) => count((value.coverage as ObjectValue)[key])) &&
+        optionalCount(value.coverage.reported_receipts) &&
+        optionalCount(value.coverage.cache_write_input_tokens) &&
+        optionalCount(value.coverage.cache_write_receipts) &&
         typeof value.coverage.saturated === "boolean")));
 const surfaced = (value: unknown) =>
   value === undefined ||
   (object(value) &&
     text(value.adapter) &&
     "value" in value &&
+    optionalText(value.sourceCallId) &&
     optionalText(value.canonicalMessage));
 
-function validItem(value: unknown): boolean {
+function validItem(value: unknown): boolean | "unknown" {
   if (!object(value) || !identity(value.id) || !text(value.type)) return false;
   switch (value.type) {
+    case "context_compaction":
+      return true;
     case "agent_message":
       return (
         text(value.text) &&
+        optionalText(value.interruption) &&
         (value.phase === undefined ||
           value.phase === "commentary" ||
           value.phase === "partial_answer" ||
@@ -60,6 +85,14 @@ function validItem(value: unknown): boolean {
       return (
         text(value.command) &&
         text(value.aggregated_output) &&
+        optionalText(value.stdout) &&
+        optionalText(value.stderr) &&
+        optionalText(value.call_id) &&
+        optionalText(value.parent_call_id) &&
+        optionalText(value.parent_cell_id) &&
+        optionalText(value.runtime_tool_call_id) &&
+        optionalText(value.execution_id) &&
+        commandOutputMetadata(value.output_metadata) &&
         (value.exit_code === null ||
           (typeof value.exit_code === "number" && Number.isSafeInteger(value.exit_code))) &&
         oneOf(value.status, ["in_progress", "completed", "failed", "declined"])
@@ -138,7 +171,8 @@ function validItem(value: unknown): boolean {
               "shutdown",
               "not_found",
             ]) &&
-            (state.message === null || text(state.message)) &&
+            nullableText(state.message) &&
+            (state.stop_cause === undefined || state.stop_cause === "subagent_context_budget") &&
             surfaced(state.surfaced_result) &&
             optionalText(state.last_agent_message),
         ) &&
@@ -151,11 +185,9 @@ function validItem(value: unknown): boolean {
         object(value.action) &&
         text(value.action.type) &&
         optionalText(value.call_id) &&
-        optionalText(value.action.query) &&
-        optionalText(value.action.url) &&
-        optionalText(value.action.pattern) &&
-        (value.action.queries === undefined ||
-          (Array.isArray(value.action.queries) && value.action.queries.every(text)))
+        optionalText(value.status) &&
+        optionalText(value.error) &&
+        validWebSearchAction(value.action)
       );
     case "todo_list":
       return (
@@ -165,17 +197,35 @@ function validItem(value: unknown): boolean {
         )
       );
     default:
-      return true; // Additive item kinds remain forward-compatible.
+      return "unknown";
+  }
+}
+
+function validWebSearchAction(action: ObjectValue): boolean {
+  switch (action.type) {
+    case "search":
+      return (
+        optionalText(action.query) &&
+        (action.queries === undefined || (Array.isArray(action.queries) && action.queries.every(text)))
+      );
+    case "open_page":
+      return optionalText(action.url);
+    case "find_in_page":
+      return optionalText(action.url) && optionalText(action.pattern);
+    default:
+      return true;
   }
 }
 
 /** Validate known critical envelopes, without rejecting future event names. */
 export function validateThreadEvent(value: unknown): ThreadEvent {
   let valid = object(value) && text(value.type);
-  if (valid && object(value)) {
+  if (object(value) && text(value.type)) {
     switch (value.type) {
       case "thread.started":
         valid = identity(value.thread_id);
+        break;
+      case "turn.started":
         break;
       case "turn.completed":
         valid = "usage" in value && usage(value.usage) && surfaced(value.surfaced_result);
@@ -192,11 +242,47 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
         break;
       case "item.started":
       case "item.updated":
-      case "item.completed":
-        valid = validItem(value.item);
+      case "item.completed": {
+        const item = value.item;
+        if (object(item) && text(item.id) && identity(item.id) && text(item.type)) {
+          const verdict = validItem(item);
+          if (verdict === "unknown") {
+            return {
+              ...value,
+              type: value.type,
+              item: { id: item.id, type: "unknown", raw: { ...item, id: item.id, type: item.type } },
+            };
+          }
+          valid = verdict;
+          // A new nested action must not escape as one of the known action variants.
+          if (
+            valid &&
+            item.type === "web_search" &&
+            object(item.action) &&
+            text(item.action.type) &&
+            !oneOf(item.action.type, ["search", "open_page", "find_in_page", "other"])
+          ) {
+            return {
+              ...value,
+              type: value.type,
+              item: {
+                ...item,
+                action: { type: "unknown", raw: { ...item.action, type: item.action.type } },
+              },
+            } as ThreadEvent;
+          }
+        } else {
+          valid = false;
+        }
         break;
+      }
       case "item.progress":
-        valid = identity(value.item_id) && identity(value.call_id) && identity(value.kind);
+        if (!text(value.item_id) || !identity(value.item_id) ||
+            !text(value.call_id) || !identity(value.call_id) ||
+            !text(value.kind) || !identity(value.kind)) {
+          valid = false;
+          break;
+        }
         switch (value.kind) {
           case "command_output":
             valid &&=
@@ -215,8 +301,13 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
               nullableNumber(value.total) &&
               typeof value.truncated === "boolean";
             break;
+          default:
+            return { type: "item.progress", kind: "unknown", item_id: value.item_id,
+              call_id: value.call_id, raw: { ...value, kind: value.kind } };
         }
         break;
+      default:
+        return { type: "unknown", raw: { ...value, type: value.type } };
     }
     if (value.type === "turn.completed" || value.type === "turn.failed") {
       const timing = value.timing;

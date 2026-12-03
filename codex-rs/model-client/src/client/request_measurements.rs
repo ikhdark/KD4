@@ -138,20 +138,160 @@ fn prefix_divergence(previous: &[[u8; 32]], current: &[[u8; 32]]) -> HistoryPref
     }
 }
 
-/// Digests each input item of the request that is actually sent.
-fn input_item_digests(
-    input: &codex_api::ResponsesInput,
+/// Measurement-only cache, with one immutable logical input and its compact
+/// per-item summaries. A late job cannot replace a newer request's baseline.
+#[derive(Default)]
+pub(super) struct LogicalInputMeasurementCache {
+    previous: Arc<std::sync::Mutex<Option<CachedLogicalInput>>>,
+    sequence: u64,
+}
+
+struct CachedLogicalInput {
+    sequence: u64,
+    input: codex_api::ResponsesInput,
+    items: Arc<[LogicalItemMeasurement]>,
+}
+
+#[derive(Clone, Copy)]
+struct LogicalItemMeasurement {
+    bytes: usize,
+    digest: [u8; 32],
+    has_image_marker: bool,
+    // None means no image-bearing estimate has needed this item. An invalid
+    // fragment is cached separately: the complete tuple would also fall back
+    // to its original byte count, e.g. at serde's nesting limit.
+    image_part: Option<Result<ImageAwarePromptPart, ()>>,
+}
+
+#[derive(Clone, Copy)]
+struct ImageAwarePromptPart {
+    canonical_bytes: usize,
+    image_tokens: u64,
+}
+
+pub(super) struct LogicalInputMeasurementTicket {
+    previous: std::sync::Weak<std::sync::Mutex<Option<CachedLogicalInput>>>,
+    sequence: u64,
+}
+
+impl LogicalInputMeasurementCache {
+    pub(super) fn begin(&mut self) -> LogicalInputMeasurementTicket {
+        self.sequence = self.sequence.saturating_add(1);
+        LogicalInputMeasurementTicket {
+            previous: Arc::downgrade(&self.previous),
+            sequence: self.sequence,
+        }
+    }
+}
+
+impl LogicalInputMeasurementTicket {
+    fn measure(
+        &self,
+        input: &codex_api::ResponsesInput,
+        envelope_has_image_marker: bool,
+        cancellation: Option<&CancellationToken>,
+    ) -> serde_json::Result<Arc<[LogicalItemMeasurement]>> {
+        let owner = self.previous.upgrade();
+        let previous = owner.as_ref().and_then(|owner| {
+            let cache = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.as_ref().filter(|entry| entry.sequence < self.sequence)
+                .map(|entry| (entry.input.clone(), Arc::clone(&entry.items)))
+        });
+        let mut measurements = Vec::with_capacity(input.len());
+        if let Some((before, items)) = &previous {
+            for ((before, after), summary) in before.iter().zip(input.iter()).zip(items.iter()) {
+                ensure_measurement_not_cancelled(cancellation)?;
+                if !super::logical_context_hash::same_serialized_item(before, after) {
+                    break;
+                }
+                measurements.push(*summary);
+            }
+        }
+        let mut needs_image_parts =
+            envelope_has_image_marker || measurements.iter().any(|item| item.has_image_marker);
+        let mut scratch = Vec::new();
+        for item in input.iter().skip(measurements.len()) {
+            let encoded = serialize_cancellable(item, cancellation)?;
+            let has_image_marker = serialized_contains_image_marker(&encoded, cancellation)?;
+            needs_image_parts |= has_image_marker;
+            measurements.push(LogicalItemMeasurement {
+                bytes: encoded.len(),
+                digest: serialized_digest(&encoded, cancellation)?,
+                has_image_marker,
+                image_part: if needs_image_parts {
+                    Some(measure_image_part(
+                        &encoded,
+                        PromptPartPosition::InputItem,
+                        &mut scratch,
+                        cancellation,
+                    )?)
+                } else {
+                    None
+                },
+            });
+        }
+        if needs_image_parts {
+            // An image can first appear after a text-only prefix. Backfill
+            // those items once; subsequent requests reuse these summaries.
+            for (item, summary) in input.iter().zip(&mut measurements) {
+                ensure_measurement_not_cancelled(cancellation)?;
+                if summary.image_part.is_none() {
+                    let encoded = serialize_cancellable(item, cancellation)?;
+                    summary.image_part = Some(measure_image_part(
+                        &encoded,
+                        PromptPartPosition::InputItem,
+                        &mut scratch,
+                        cancellation,
+                    )?);
+                }
+            }
+        }
+        let measurements: Arc<[LogicalItemMeasurement]> = measurements.into();
+        ensure_measurement_not_cancelled(cancellation)?;
+        if let Some(owner) = owner {
+            let retained_bytes = measurements.iter().fold(0usize, |bytes, item| bytes.saturating_add(item.bytes));
+            let old = {
+                let mut cache = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cache.as_ref().is_none_or(|entry| entry.sequence < self.sequence) {
+                    // Keep the sequence even if the input is too large to
+                    // retain, so a late older attempt cannot restore a baseline.
+                    cache.replace(if input.len() <= 16_384 && retained_bytes <= 32 * 1024 * 1024 {
+                        CachedLogicalInput {
+                            sequence: self.sequence,
+                            input: input.clone(),
+                            items: Arc::clone(&measurements),
+                        }
+                    } else {
+                        CachedLogicalInput {
+                            sequence: self.sequence,
+                            input: codex_api::ResponsesInput::default(),
+                            items: Arc::from([]),
+                        }
+                    })
+                } else {
+                    None
+                }
+            };
+            drop(old);
+        }
+        Ok(measurements)
+    }
+}
+
+fn serialized_contains_image_marker(
+    bytes: &[u8],
     cancellation: Option<&CancellationToken>,
-) -> serde_json::Result<Vec<[u8; 32]>> {
-    input
-        .iter()
-        .map(|item| {
-            ensure_measurement_not_cancelled(cancellation)?;
-            let mut writer = CancellableWriter::new(HashWriter(Sha256::new()), cancellation);
-            serde_json::to_writer(&mut writer, item)?;
-            Ok(writer.inner.0.finalize().into())
-        })
-        .collect()
+) -> serde_json::Result<bool> {
+    const IMAGE_MARKER: &[u8] = b"\"input_image\"";
+    for start in (0..bytes.len()).step_by(MEASUREMENT_CHUNK_BYTES) {
+        ensure_measurement_not_cancelled(cancellation)?;
+        let end = start.saturating_add(MEASUREMENT_CHUNK_BYTES + IMAGE_MARKER.len() - 1)
+            .min(bytes.len());
+        if bytes[start..end].windows(IMAGE_MARKER.len()).any(|part| part == IMAGE_MARKER) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 struct HashWriter(Sha256);
@@ -209,20 +349,109 @@ const ORDERED_FIXED_PREFIX_SECTIONS: [PromptContextCategory; 2] = [
 /// run is named as one cause rather than guessing a category.
 const FIXED_PREFIX_ITEMS_CATEGORY: &str = "fixed_prefix_items";
 
-type EncodedRequestFields<'a> = BTreeMap<&'a str, &'a RawValue>;
+type EncodedRequestFields<'a> = BTreeMap<&'a str, &'a [u8]>;
 
-// Borrow ordinary bodies, but give large deserializations a cooperative
-// reader. This still consumes the exact wire bytes and never uses a partial
-// parse as a complete diagnostic.
-const CANCELLABLE_PARSE_BYTES: usize = 512 * 1024;
+// Keep the fast borrowing serde path for ordinary bodies. At large-body
+// sizes, identify exact spans with a cancellable streaming parser rather
+// than de-serializing each whole field and item into owned RawValues.
+struct BorrowedFields<'a>(Option<&'a CancellationToken>);
+struct BorrowedItems<'a>(Option<&'a CancellationToken>);
 
-struct MeasurementReader<'a> {
+fn ensure_parse_not_cancelled<E: serde::de::Error>(cancellation: Option<&CancellationToken>) -> Result<(), E> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        Err(E::custom("request diagnostics cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for BorrowedFields<'_> {
+    type Value = EncodedRequestFields<'de>;
+
+    fn expecting(&self, message: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        message.write_str("a JSON request object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut fields = BTreeMap::new();
+        loop {
+            ensure_parse_not_cancelled(self.0)?;
+            let Some((key, value)) = map.next_entry::<&str, &RawValue>()? else { break };
+            fields.insert(key, value.get().as_bytes());
+        }
+        Ok(fields)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for BorrowedItems<'_> {
+    type Value = Vec<&'de [u8]>;
+
+    fn expecting(&self, message: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        message.write_str("a JSON request array")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        loop {
+            ensure_parse_not_cancelled(self.0)?;
+            let Some(item) = sequence.next_element::<&RawValue>()? else { break };
+            items.push(item.get().as_bytes());
+        }
+        Ok(items)
+    }
+}
+
+fn parse_measurement_fields<'a>(
+    bytes: &'a [u8],
+    cancellation: Option<&CancellationToken>,
+) -> serde_json::Result<EncodedRequestFields<'a>> {
+    if bytes.len() >= 512 * 1024 && let Some(cancellation) = cancellation {
+        let mut cursor = MeasurementCursor::new(bytes, cancellation);
+        let mut fields = BTreeMap::new();
+        cursor.container(b'{', b'}', |cursor| {
+            let key = serde_json::from_slice::<&str>(cursor.value()?)?;
+            cursor.expect(b':')?;
+            fields.insert(key, cursor.value()?);
+            Ok(())
+        })?;
+        return Ok(fields);
+    }
+    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    let fields = serde::Deserializer::deserialize_map(&mut parser, BorrowedFields(cancellation));
+    ensure_measurement_not_cancelled(cancellation)?;
+    let fields = fields?;
+    parser.end()?;
+    Ok(fields)
+}
+
+fn parse_measurement_items<'a>(
+    bytes: &'a [u8],
+    cancellation: Option<&CancellationToken>,
+) -> serde_json::Result<Vec<&'a [u8]>> {
+    if bytes.len() >= 512 * 1024 && let Some(cancellation) = cancellation {
+        let mut cursor = MeasurementCursor::new(bytes, cancellation);
+        let mut items = Vec::new();
+        cursor.container(b'[', b']', |cursor| {
+            items.push(cursor.value()?);
+            Ok(())
+        })?;
+        return Ok(items);
+    }
+    let mut parser = serde_json::Deserializer::from_slice(bytes);
+    let items = serde::Deserializer::deserialize_seq(&mut parser, BorrowedItems(cancellation));
+    ensure_measurement_not_cancelled(cancellation)?;
+    let items = items?;
+    parser.end()?;
+    Ok(items)
+}
+
+struct MeasurementRead<'a> {
     bytes: &'a [u8],
     cancellation: &'a CancellationToken,
     until_checkpoint: usize,
 }
 
-impl Read for MeasurementReader<'_> {
+impl Read for MeasurementRead<'_> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         if self.until_checkpoint == 0 {
             if self.cancellation.is_cancelled() {
@@ -230,51 +459,94 @@ impl Read for MeasurementReader<'_> {
             }
             self.until_checkpoint = MEASUREMENT_CHUNK_BYTES;
         }
-        let size = out.len().min(self.bytes.len()).min(self.until_checkpoint);
-        let (head, tail) = self.bytes.split_at(size);
-        out[..size].copy_from_slice(head);
-        self.bytes = tail;
-        self.until_checkpoint -= size;
-        Ok(size)
+        let copied = out.len().min(self.bytes.len()).min(self.until_checkpoint);
+        let (prefix, rest) = self.bytes.split_at(copied);
+        out[..copied].copy_from_slice(prefix);
+        self.bytes = rest;
+        self.until_checkpoint -= copied;
+        Ok(copied)
     }
 }
 
-fn parse_large_json<T: serde::de::DeserializeOwned>(
-    bytes: &[u8],
-    cancellation: &CancellationToken,
-) -> serde_json::Result<T> {
-    serde_json::from_reader(std::io::BufReader::with_capacity(
-        MEASUREMENT_CHUNK_BYTES,
-        MeasurementReader { bytes, cancellation, until_checkpoint: 0 },
-    ))
+struct MeasurementCursor<'a, 'cancel> {
+    remaining: &'a [u8],
+    cancellation: &'cancel CancellationToken,
 }
 
-struct MeasurementArray<'a> {
-    borrowed: Vec<&'a RawValue>,
-    owned: Vec<Box<RawValue>>,
-}
+impl<'a, 'cancel> MeasurementCursor<'a, 'cancel> {
+    fn new(bytes: &'a [u8], cancellation: &'cancel CancellationToken) -> Self {
+        Self { remaining: bytes, cancellation }
+    }
 
-impl<'a> MeasurementArray<'a> {
-    fn parse(bytes: &'a [u8], cancellation: Option<&CancellationToken>) -> serde_json::Result<Self> {
-        ensure_measurement_not_cancelled(cancellation)?;
-        if bytes.len() >= CANCELLABLE_PARSE_BYTES && let Some(cancellation) = cancellation {
-            return Ok(Self {
-                borrowed: Vec::new(),
-                owned: parse_large_json(bytes, cancellation)?,
-            });
+    fn invalid() -> serde_json::Error {
+        serde_json::Error::io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid request diagnostics JSON container",
+        ))
+    }
+
+    fn skip_whitespace(&mut self) -> serde_json::Result<()> {
+        loop {
+            ensure_measurement_not_cancelled(Some(self.cancellation))?;
+            let chunk = &self.remaining[..self.remaining.len().min(MEASUREMENT_CHUNK_BYTES)];
+            if let Some(offset) = chunk.iter().position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
+                self.remaining = &self.remaining[offset..];
+                return Ok(());
+            }
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            self.remaining = &self.remaining[chunk.len()..];
         }
-        Ok(Self {
-            borrowed: serde_json::from_slice(bytes)?,
-            owned: Vec::new(),
+    }
+
+    fn expect(&mut self, expected: u8) -> serde_json::Result<()> {
+        self.skip_whitespace()?;
+        self.remaining = self.remaining.strip_prefix(&[expected]).ok_or_else(Self::invalid)?;
+        Ok(())
+    }
+
+    fn value(&mut self) -> serde_json::Result<&'a [u8]> {
+        self.skip_whitespace()?;
+        // IgnoredAny follows the same raw-value skip path as borrowed
+        // RawValue. The stream offset excludes the following separator,
+        // even if serde peeks ahead to disambiguate a primitive token.
+        let mut stream = serde_json::Deserializer::from_reader(MeasurementRead {
+            bytes: self.remaining,
+            cancellation: self.cancellation,
+            until_checkpoint: 0,
         })
+        .into_iter::<serde::de::IgnoredAny>();
+        stream.next().ok_or_else(Self::invalid)??;
+        let (value, remaining) = self.remaining.split_at(stream.byte_offset());
+        self.remaining = remaining;
+        Ok(value)
     }
 
-    fn items(&self) -> Vec<&RawValue> {
-        if self.owned.is_empty() {
-            self.borrowed.clone()
-        } else {
-            self.owned.iter().map(Box::as_ref).collect()
+    fn container(
+        &mut self,
+        start: u8,
+        end: u8,
+        mut visit: impl FnMut(&mut Self) -> serde_json::Result<()>,
+    ) -> serde_json::Result<()> {
+        self.expect(start)?;
+        self.skip_whitespace()?;
+        if self.remaining.first() != Some(&end) {
+            loop {
+                visit(self)?;
+                self.skip_whitespace()?;
+                if self.remaining.first() == Some(&end) {
+                    break;
+                }
+                self.expect(b',')?;
+            }
         }
+        self.expect(end)?;
+        self.skip_whitespace()?;
+        if !self.remaining.is_empty() {
+            return Err(Self::invalid());
+        }
+        Ok(())
     }
 }
 
@@ -287,7 +559,7 @@ fn request_setting_digests(
     let mut digests = [None; REQUEST_SETTING_FIELDS.len()];
     for (digest, field) in digests.iter_mut().zip(REQUEST_SETTING_FIELDS) {
         if let Some(value) = fields.get(field) {
-            *digest = Some(serialized_digest(value.get().as_bytes(), Some(cancellation))?);
+            *digest = Some(serialized_digest(value, Some(cancellation))?);
         }
     }
     Ok(digests)
@@ -304,19 +576,94 @@ pub(super) struct PromptContextBaseline {
     full_prompt_estimated_tokens: u64,
 }
 
-/// Independent basis: compact JSON [instructions, input, tools, text], with
-/// the published image policy. The full encoded path uses these same fields
-/// directly; the logical serialization is only needed without a full body.
+#[derive(Clone, Copy)]
+enum PromptPartPosition {
+    InputItem,
+    EnvelopeField,
+}
+
+fn measure_image_part(
+    encoded: &[u8],
+    position: PromptPartPosition,
+    scratch: &mut Vec<u8>,
+    cancellation: Option<&CancellationToken>,
+) -> serde_json::Result<Result<ImageAwarePromptPart, ()>> {
+    let (open, close, pointer): (&[u8], &[u8], &str) = match position {
+        PromptPartPosition::InputItem => (b"[[", b"]]", "/0/0"),
+        PromptPartPosition::EnvelopeField => (b"[", b"]", "/0"),
+    };
+    // Preserve the original tuple's serde depth budget. The synthetic arrays
+    // contain one field/item and are never counted as part of the fragment.
+    scratch.clear();
+    let mut writer = CancellableWriter::new(&mut *scratch, cancellation);
+    writer
+        .write_all(open)
+        .and_then(|()| writer.write_all(encoded))
+        .and_then(|()| writer.write_all(close))
+        .map_err(serde_json::Error::io)?;
+    let parsed = serde_json::from_slice::<serde_json::Value>(scratch);
+    ensure_measurement_not_cancelled(cancellation)?;
+    let Ok(mut value) = parsed else {
+        return Ok(Err(()));
+    };
+    let Some(part) = value.pointer_mut(pointer) else {
+        return Ok(Err(()));
+    };
+    let image_tokens = codex_conversation::context::strip_prompt_image_urls(part);
+    let canonical_bytes = usize::try_from(serialized_len_cancellable(part, cancellation)?)
+        .unwrap_or(usize::MAX);
+    Ok(Ok(ImageAwarePromptPart {
+        canonical_bytes,
+        image_tokens,
+    }))
+}
+
 fn independent_logical_prompt_estimate(
-    request: &ResponsesApiRequest,
+    envelope: [&[u8]; 3],
+    input_bytes: usize,
+    items: &[LogicalItemMeasurement],
+    envelope_has_image_marker: bool,
     cancellation: Option<&CancellationToken>,
 ) -> serde_json::Result<u64> {
-    let logical = serialize_cancellable(
-        &(&request.instructions, &request.input, &request.tools, &request.text),
-        cancellation,
-    )?;
-    ensure_measurement_not_cancelled(cancellation)?;
-    Ok(codex_conversation::context::content_aware_serialized_tokens(&logical))
+    let ordinary_bytes = envelope
+        .iter()
+        .fold(5usize.saturating_add(input_bytes), |bytes, part| {
+            bytes.saturating_add(part.len())
+        });
+    let ordinary = approx_tokens_from_byte_count(ordinary_bytes);
+    if !envelope_has_image_marker && !items.iter().any(|item| item.has_image_marker) {
+        return Ok(ordinary);
+    }
+
+    // Count the tuple and input delimiters once and round after summing all
+    // canonical bytes. Images contribute independently rounded budgets.
+    let mut canonical_bytes = 7usize.saturating_add(items.len().saturating_sub(1));
+    let mut image_tokens = 0u64;
+    for item in items {
+        ensure_measurement_not_cancelled(cancellation)?;
+        let Some(Ok(part)) = item.image_part else {
+            return Ok(ordinary);
+        };
+        canonical_bytes = canonical_bytes.saturating_add(part.canonical_bytes);
+        image_tokens = image_tokens.saturating_add(part.image_tokens);
+    }
+    let mut scratch = Vec::new();
+    for field in envelope {
+        let Ok(part) = measure_image_part(
+            field,
+            PromptPartPosition::EnvelopeField,
+            &mut scratch,
+            cancellation,
+        )? else {
+            return Ok(ordinary);
+        };
+        canonical_bytes = canonical_bytes.saturating_add(part.canonical_bytes);
+        image_tokens = image_tokens.saturating_add(part.image_tokens);
+    }
+    if image_tokens == 0 {
+        return Ok(ordinary);
+    }
+    Ok(approx_tokens_from_byte_count(canonical_bytes).saturating_add(image_tokens))
 }
 
 fn independent_encoded_prompt_estimate(
@@ -500,11 +847,38 @@ impl ModelRequestMeasurements {
         base_instructions: &str,
         cancellation: Option<&CancellationToken>,
         logical_request_bytes: Option<u64>,
+        logical_input_measurements: &LogicalInputMeasurementTicket,
     ) -> serde_json::Result<Self> {
         ensure_measurement_not_cancelled(cancellation)?;
+        let instructions = serialize_cancellable(&request.instructions, cancellation)?;
+        let tools = serialize_cancellable(&request.tools, cancellation)?;
+        let text = serialize_cancellable(&request.text, cancellation)?;
+        let envelope_has_image_marker = serialized_contains_image_marker(&instructions, cancellation)?
+            || serialized_contains_image_marker(&tools, cancellation)?
+            || serialized_contains_image_marker(&text, cancellation)?;
+        let item_measurements = logical_input_measurements.measure(
+            &request.input,
+            envelope_has_image_marker,
+            cancellation,
+        )?;
+        // Compact JSON array syntax: brackets plus one comma between items.
+        let input_bytes = item_measurements.iter()
+            .fold(2usize.saturating_add(item_measurements.len().saturating_sub(1)), |bytes, item| {
+                bytes.saturating_add(item.bytes)
+            });
         let logical_request_bytes = match logical_request_bytes {
             Some(bytes) => bytes,
-            None => serialized_len_cancellable(request, cancellation)?,
+            None => {
+                // All non-input fields still use the request's real serializer,
+                // including omission and ordered metadata settings.
+                let envelope = ResponsesApiRequest {
+                    input: codex_api::ResponsesInput::default(),
+                    ..request.clone()
+                };
+                serialized_len_cancellable(&envelope, cancellation)?
+                    .saturating_sub(2)
+                    .saturating_add(u64::try_from(input_bytes).unwrap_or(u64::MAX))
+            }
         };
         ensure_measurement_not_cancelled(cancellation)?;
         let items = request.input.iter().collect::<Vec<_>>();
@@ -518,7 +892,7 @@ impl ModelRequestMeasurements {
         if !request.instructions.is_empty() {
             context.record_serialized(
                 PromptContextCategory::BaseSystem,
-                &serialize_cancellable(&request.instructions, cancellation)?,
+                &instructions,
             );
         }
         let mut tool_schema_breakdown =
@@ -541,18 +915,21 @@ impl ModelRequestMeasurements {
                 b"tool_schema_array_envelope",
             );
         }
-        if let Some(text) = &request.text {
-            context.record_serialized(
-                PromptContextCategory::OtherInjected,
-                &serialize_cancellable(text, cancellation)?,
-            );
+        if request.text.is_some() {
+            context.record_serialized(PromptContextCategory::OtherInjected, &text);
         }
         Self::from_context(
             logical_request_bytes,
-            independent_logical_prompt_estimate(request, cancellation)?,
+            independent_logical_prompt_estimate(
+                [&instructions, &tools, &text],
+                input_bytes,
+                &item_measurements,
+                envelope_has_image_marker,
+                cancellation,
+            )?,
             context,
             tool_schema_breakdown,
-            input_item_digests(&request.input, cancellation)?,
+            item_measurements.iter().map(|item| item.digest).collect(),
         )
     }
 
@@ -562,11 +939,11 @@ impl ModelRequestMeasurements {
         base_instructions: &str,
         cancellation: Option<&CancellationToken>,
         fields: &EncodedRequestFields<'_>,
-        input: &[&RawValue],
+        input: &[&[u8]],
         logical_request_bytes: u64,
     ) -> serde_json::Result<Self> {
         fn field_bytes<'a>(fields: &EncodedRequestFields<'a>, field: &str) -> Option<&'a [u8]> {
-            fields.get(field).map(|&value| value.get().as_bytes())
+            fields.get(field).copied()
         }
         fn missing_field(field: &str) -> serde_json::Error {
             serde_json::Error::io(std::io::Error::new(
@@ -578,10 +955,9 @@ impl ModelRequestMeasurements {
         ensure_measurement_not_cancelled(cancellation)?;
         let input_bytes = field_bytes(fields, "input").ok_or_else(|| missing_field("input"))?;
         let tools_bytes = field_bytes(fields, "tools");
-        let parsed_tools = tools_bytes
-            .map(|bytes| MeasurementArray::parse(bytes, cancellation))
+        let encoded_tools = tools_bytes
+            .map(|bytes| parse_measurement_items(bytes, cancellation))
             .transpose()?;
-        let encoded_tools = parsed_tools.as_ref().map(MeasurementArray::items);
         ensure_measurement_not_cancelled(cancellation)?;
         if input.len() != request.input.len()
             || encoded_tools.as_ref().map(Vec::len)
@@ -594,7 +970,7 @@ impl ModelRequestMeasurements {
         }
         let embedded_base_index = embedded_base_index(request, base_instructions);
         let items = request.input.iter().collect::<Vec<_>>();
-        let mut context = PromptContextBreakdown::from_serialized_response_items_with_checkpoint(
+        let mut context = PromptContextBreakdown::from_serialized_response_slices_with_checkpoint(
             &items,
             input,
             provenance,
@@ -618,7 +994,7 @@ impl ModelRequestMeasurements {
                 tools.iter().zip(serialized_tools.iter()).enumerate()
             {
                 ensure_measurement_not_cancelled(cancellation)?;
-                let serialized_tool_bytes = serialized_tool.get().as_bytes();
+                let serialized_tool_bytes = serialized_tool;
                 context
                     .record_serialized(PromptContextCategory::ToolSchemas, serialized_tool_bytes);
                 tool_schema_breakdown.extend(measure_tool_schemas_from_encoded(
@@ -652,7 +1028,7 @@ impl ModelRequestMeasurements {
         )?;
         let input_item_digests = input
             .iter()
-            .map(|item| serialized_digest(item.get().as_bytes(), cancellation))
+            .map(|item| serialized_digest(item, cancellation))
             .collect::<serde_json::Result<Vec<_>>>()?;
         Self::from_context(
             logical_request_bytes,
@@ -951,7 +1327,7 @@ pub(super) fn cache_coverage_below_matched_task_baseline(
 
 fn measure_input_tool_schemas(
     items: &codex_api::ResponsesInput,
-    serialized_items: Option<&[&RawValue]>,
+    serialized_items: Option<&[&[u8]]>,
     cancellation: Option<&CancellationToken>,
 ) -> serde_json::Result<Vec<ModelToolSchemaTelemetry>> {
     #[derive(Deserialize)]
@@ -970,7 +1346,7 @@ fn measure_input_tool_schemas(
         };
         let encoded = serialized_items
             .and_then(|items| items.get(item_index))
-            .map(|item| serde_json::from_str::<EncodedSchemas<'_>>(item.get()))
+            .map(|item| serde_json::from_slice::<EncodedSchemas<'_>>(item))
             .transpose()?;
         if encoded
             .as_ref()
@@ -990,7 +1366,7 @@ fn measure_input_tool_schemas(
                 measured.extend(measure_tool_schemas_from_encoded(
                     tool,
                     index,
-                    encoded.tools[index],
+                    encoded.tools[index].get().as_bytes(),
                     cancellation,
                 )?);
             } else {
@@ -1044,7 +1420,7 @@ fn measure_tool_schemas(
 fn measure_tool_schemas_from_encoded(
     tool: &serde_json::Value,
     index: usize,
-    serialized_tool: &RawValue,
+    serialized_tool: &[u8],
     cancellation: Option<&CancellationToken>,
 ) -> serde_json::Result<Vec<ModelToolSchemaTelemetry>> {
     let namespace = (tool.get("type").and_then(serde_json::Value::as_str) == Some("namespace"))
@@ -1059,7 +1435,7 @@ fn measure_tool_schemas_from_encoded(
             tools: Vec<&'a RawValue>,
         }
 
-        let encoded_namespace: EncodedNamespace<'_> = serde_json::from_str(serialized_tool.get())?;
+        let encoded_namespace: EncodedNamespace<'_> = serde_json::from_slice(serialized_tool)?;
         if tools.len() != encoded_namespace.tools.len() {
             return Err(serde_json::Error::io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1085,7 +1461,7 @@ fn measure_tool_schemas_from_encoded(
         tool,
         index,
         None,
-        serialized_tool.get().as_bytes(),
+        serialized_tool,
     )])
 }
 
@@ -1110,28 +1486,31 @@ fn measure_leaf_tool_schema_from_encoded(
     }
 }
 
-pub(super) fn selected_tool_schema_breakdown(
-    schemas: &[ModelToolSchemaTelemetry],
-    output_items: &[ResponseItem],
-) -> Vec<ModelToolSchemaTelemetry> {
-    let selected = output_items
-        .iter()
-        .filter_map(|item| match item {
-            ResponseItem::FunctionCall {
-                name, namespace, ..
-            }
-            | ResponseItem::CustomToolCall {
-                name, namespace, ..
-            } => Some((namespace.clone(), name.clone())),
+#[derive(Default)]
+pub(super) struct SelectedOutputTools(BTreeSet<(Option<String>, String)>);
+
+impl SelectedOutputTools {
+    pub(super) fn record(&mut self, item: &ResponseItem) {
+        let key = match item {
+            ResponseItem::FunctionCall { name, namespace, .. }
+            | ResponseItem::CustomToolCall { name, namespace, .. } => Some((namespace.clone(), name.clone())),
             ResponseItem::LocalShellCall { .. } => Some((None, "local_shell".to_string())),
             ResponseItem::ToolSearchCall { .. } => Some((None, "tool_search".to_string())),
             ResponseItem::WebSearchCall { .. } => Some((None, "web_search".to_string())),
-            ResponseItem::ImageGenerationCall { .. } => {
-                Some((None, "image_generation".to_string()))
-            }
+            ResponseItem::ImageGenerationCall { .. } => Some((None, "image_generation".to_string())),
             _ => None,
-        })
-        .collect::<BTreeSet<_>>();
+        };
+        if let Some(key) = key {
+            self.0.insert(key);
+        }
+    }
+}
+
+pub(super) fn selected_tool_schema_breakdown(
+    schemas: &[ModelToolSchemaTelemetry],
+    selected: &SelectedOutputTools,
+) -> Vec<ModelToolSchemaTelemetry> {
+    let selected = &selected.0;
     schemas
         .iter()
         .cloned()
@@ -1292,6 +1671,8 @@ pub(super) fn measure_responses_request_after_dispatch(
     logical_request_bytes: Option<u64>,
     encoded_request: Option<Bytes>,
     payload_timing: Option<(Arc<TurnTimingState>, ResponseAttemptIdentity)>,
+    logical_context_hash: Option<(super::logical_context_hash::LogicalContextHashMeasurement, ResponseAttemptIdentity)>,
+    logical_input_measurements: LogicalInputMeasurementTicket,
     diagnostic_permit: Arc<tokio::sync::OwnedSemaphorePermit>,
 ) -> tokio::task::JoinHandle<PostDispatchRequestMeasurements> {
     let input_reprojected = selected_representation.is_reprojected();
@@ -1306,30 +1687,25 @@ pub(super) fn measure_responses_request_after_dispatch(
         let result = tokio::task::spawn_blocking(move || {
             let _permit = diagnostic_permit;
             let _span = span.enter();
-            let encoded = encoded_request.as_deref().filter(|_| !blocking_cancellation.is_cancelled());
-            let owned_fields = encoded
-                .filter(|bytes| bytes.len() >= CANCELLABLE_PARSE_BYTES)
-                .and_then(|bytes| {
-                    parse_large_json::<BTreeMap<String, Box<RawValue>>>(bytes, &blocking_cancellation).ok()
-                });
-            let encoded_fields: Option<EncodedRequestFields<'_>> = match (encoded, &owned_fields) {
-                (_, Some(fields)) => Some(fields.iter().map(|(key, value)|
-                    (key.as_str(), value.as_ref())).collect()),
-                (Some(bytes), None) if bytes.len() < CANCELLABLE_PARSE_BYTES =>
-                    serde_json::from_slice(bytes).ok(),
-                _ => None,
-            };
-            let parsed_input = encoded_fields.as_ref()
+            // This runs under the request's diagnostic permit, after stream
+            // open, and never holds the sampling admission or recovery path.
+            if let (Some((hash, identity)), Some((timing, _))) =
+                (logical_context_hash, payload_timing.as_ref())
+            {
+                hash.measure_and_publish(&request, &blocking_cancellation, timing, &identity);
+            }
+            let encoded_fields = encoded_request.as_deref()
+                .and_then(|bytes| parse_measurement_fields(bytes, Some(&blocking_cancellation)).ok());
+            let input_items = encoded_fields.as_ref()
                 .and_then(|fields| fields.get("input"))
-                .and_then(|raw| MeasurementArray::parse(
-                    raw.get().as_bytes(), Some(&blocking_cancellation),
+                .and_then(|raw| parse_measurement_items(
+                    raw, Some(&blocking_cancellation),
                 ).ok());
-            let input_items = parsed_input.as_ref().map(MeasurementArray::items);
             if !blocking_cancellation.is_cancelled()
                 && let Some((timing, identity)) = payload_timing.as_ref()
                 && let Some(fields) = encoded_fields.as_ref()
             {
-                timing.record_model_request_sections(
+                timing.record_model_request_section_slices(
                     &identity.sampling_request_id,
                     &identity.physical_attempt_id,
                     fields,
@@ -1340,7 +1716,7 @@ pub(super) fn measure_responses_request_after_dispatch(
             // A previous response ID denotes a WS suffix, not the full logical
             // input. Its envelope settings are still useful and need no reparse.
             let full_encoded_fields = encoded_fields.as_ref().filter(|fields| {
-                fields.get("previous_response_id").is_none_or(|value| value.get() == "null")
+                fields.get("previous_response_id").is_none_or(|value| *value == b"null")
             });
             let mut measured_full_encoded_input = false;
             let measurements = (|| {
@@ -1385,6 +1761,7 @@ pub(super) fn measure_responses_request_after_dispatch(
                                 &prompt.base_instructions,
                                 Some(&blocking_cancellation),
                                 logical_request_bytes,
+                                &logical_input_measurements,
                             )
                         })?
                     }
@@ -1394,6 +1771,7 @@ pub(super) fn measure_responses_request_after_dispatch(
                         &prompt.base_instructions,
                         Some(&blocking_cancellation),
                         logical_request_bytes,
+                        &logical_input_measurements,
                     )?,
                 };
                 measurements.wire_request_bytes = wire_request_bytes;
@@ -1433,7 +1811,7 @@ pub(super) fn measure_responses_request_after_dispatch(
                     .and_then(|fields| fields.get("input"));
                 match serialized_input {
                     Some(encoded) => prompt.measured_stable_context_manifest_from_serialized_input(
-                        encoded.get().as_bytes(),
+                        encoded,
                     ),
                     None => prompt.measured_stable_context_manifest(),
                 }

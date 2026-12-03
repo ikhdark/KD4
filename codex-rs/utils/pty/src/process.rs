@@ -8,7 +8,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use anyhow::anyhow;
-#[cfg(not(unix))]
 use portable_pty::MasterPty;
 use portable_pty::PtySize;
 use portable_pty::SlavePty;
@@ -56,115 +55,18 @@ pub(crate) trait ChildTerminator: Send + Sync {
 
     fn kill(&mut self) -> io::Result<()>;
 
+    // Native backends may provide a step that neither sleeps nor calls opaque
+    // driver code. None routes the blocking kill through the separate owner.
+    fn try_kill(&mut self) -> Option<io::Result<()>> {
+        None
+    }
+
     fn tree_is_empty(&self) -> io::Result<bool> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "tree accounting unavailable"))
     }
 
     fn replay_control(&self) -> Option<Box<dyn ChildTerminator>> {
         None
-    }
-}
-
-// Numeric group control is valid only while the owned root cannot be reaped.
-#[cfg(unix)]
-pub(crate) struct ProcessGroupControl {
-    pid: u32,
-    active: StdMutex<bool>,
-}
-
-#[cfg(unix)]
-impl ProcessGroupControl {
-    pub(crate) fn new(pid: u32) -> Self {
-        Self {
-            pid,
-            active: StdMutex::new(true),
-        }
-    }
-
-    pub(crate) fn signal(&self, signal: ProcessSignal) -> io::Result<()> {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*active {
-            return Ok(());
-        }
-        match signal {
-            ProcessSignal::Interrupt => crate::process_group::interrupt_process_group(self.pid),
-        }
-    }
-
-    pub(crate) fn kill(&self) -> io::Result<()> {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*active {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "process group identity was released before tree shutdown could be confirmed",
-            ));
-        }
-        crate::process_group::kill_process_group(self.pid)
-    }
-
-    pub(crate) fn signal_terminal(
-        &self,
-        master: &std::fs::File,
-        signal: ProcessSignal,
-    ) -> io::Result<()> {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*active {
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            let signo = match signal {
-                ProcessSignal::Interrupt => libc::SIGINT,
-            };
-            // SAFETY: master owns the PTY; TIOCSIG takes an integer signal and
-            // resolves the foreground group under the kernel's terminal lock.
-            if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSIG as _, signo) } == -1 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = master;
-            Err(unsupported_signal(signal))
-        }
-    }
-
-    pub(crate) async fn disarm_after_exit(&self) -> io::Result<()> {
-        let result = crate::process_group::wait_for_exit_without_reaping(self.pid).await;
-        if result.is_ok() || matches!(&result, Err(error) if error.raw_os_error() == Some(libc::ECHILD)) {
-            // WNOWAIT protects the normally exited root until group control is
-            // disarmed. An already lost child identity must not be signalled.
-            *self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-        }
-        result
-    }
-
-    /// Fallback when WNOWAIT cannot observe the child. Serialize the reaping
-    /// check with signals and retire numeric control before exposing a reap.
-    pub(crate) fn try_reap(
-        &self,
-        wait: impl FnOnce() -> io::Result<Option<ExitStatus>>,
-    ) -> io::Result<Option<ExitStatus>> {
-        let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = wait();
-        if matches!(&result, Ok(Some(_)))
-            || matches!(&result, Err(error) if error.raw_os_error() == Some(libc::ECHILD))
-        {
-            *active = false;
-        }
-        result
     }
 }
 
@@ -192,10 +94,7 @@ impl From<TerminalSize> for PtySize {
 }
 
 pub(crate) enum PtyMasterHandle {
-    #[cfg(not(unix))]
     Resizable(Arc<StdMutex<Box<dyn MasterPty + Send>>>),
-    #[cfg(unix)]
-    Owned(std::fs::File),
 }
 
 pub struct PtyHandles {
@@ -446,12 +345,6 @@ impl ProcessHandle {
         self.exit_observation_lost.as_ref().is_some_and(|lost| lost.load(Ordering::Acquire))
     }
 
-    #[cfg(unix)]
-    pub(crate) fn with_exit_observation_lost(mut self, lost: Arc<AtomicBool>) -> Self {
-        self.exit_observation_lost = Some(lost);
-        self
-    }
-
     /// Returns the exit code if known.
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_code.lock().ok().and_then(|guard| *guard)
@@ -468,7 +361,7 @@ impl ProcessHandle {
                 session.resize(size)
             }).await
         }
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(windows))]
         {
             let session = Arc::clone(self);
             let task = tokio::task::spawn_blocking(move || session.resize(size));
@@ -483,13 +376,10 @@ impl ProcessHandle {
                 }
             }
         }
-        #[cfg(unix)]
-        self.resize(size)
     }
 
     /// Resize the PTY in character cells.
     pub fn resize(&self, size: TerminalSize) -> anyhow::Result<()> {
-        #[cfg(not(unix))]
         {
             let master = {
                 let handles = self.pty_handles.lock()
@@ -503,34 +393,6 @@ impl ProcessHandle {
                 return master.lock()
                     .map_err(|_| anyhow!("failed to lock PTY master"))?
                     .resize(size.into());
-            }
-        }
-        #[cfg(unix)]
-        {
-            let handles = self
-                .pty_handles
-                .lock()
-                .map_err(|_| anyhow!("failed to lock PTY handles"))?;
-            if let Some(handles) = handles.as_ref() {
-                return match &handles._master {
-                    PtyMasterHandle::Owned(master) => {
-                        use std::os::fd::AsRawFd;
-                        let size = libc::winsize {
-                            ws_row: size.rows,
-                            ws_col: size.cols,
-                            ws_xpixel: 0,
-                            ws_ypixel: 0,
-                        };
-                        // SAFETY: master owns the descriptor and size is live winsize storage.
-                        if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) }
-                            == -1
-                        {
-                            Err(io::Error::last_os_error().into())
-                        } else {
-                            Ok(())
-                        }
-                    }
-                };
             }
         }
         if self.has_pty {
@@ -549,22 +411,29 @@ impl ProcessHandle {
         }
     }
 
-    /// Close pipe admission, including outstanding sender clones, and drop this sender.
-    /// This alone is not evidence of terminal EOF; use `close_stdin_ordered`
-    /// when the caller needs an ordered close result.
+    /// For native pipes, close admission for all sender clones synchronously.
+    /// Already admitted permits may still commit. The native writer drains
+    /// accepted input separately; use `close_stdin_ordered` for its receipt.
+    /// Other backends only release this handle's sender.
     pub fn close_stdin(&self) {
+        let mut writer_tx = self
+            .writer_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(request) = &self.stdin_close_request {
+            if let Some(writer) = writer_tx.as_ref() {
+                writer.close_admission();
+            }
             request.send_replace(true);
         }
-        if let Ok(mut writer_tx) = self.writer_tx.lock() {
-            writer_tx.take();
-        }
+        writer_tx.take();
     }
 
-    /// Close pipe input after queued bytes. PTYs return Unsupported without
-    /// closing or synthesizing terminal-control bytes. Driver-backed callers
-    /// must release their sender clones before awaiting this receipt. Without
-    /// a backend receipt this requests close but returns Unsupported.
+    /// Close pipe input after queued bytes and any outstanding permits.
+    /// PTYs return Unsupported without closing or synthesizing terminal-control
+    /// bytes. Driver-backed callers must release their sender clones before
+    /// awaiting this receipt. Without a backend receipt this requests close
+    /// but returns Unsupported.
     pub async fn close_stdin_ordered(&self) -> io::Result<()> {
         if self.has_pty || self.resizer.lock().map_or(true, |resizer| resizer.is_some()) {
             return Err(io::Error::new(io::ErrorKind::Unsupported,
@@ -610,8 +479,16 @@ impl ProcessHandle {
             .killer
             .lock()
             .map_err(|_| io::Error::other("failed to lock process terminator"))?;
+        self.request_terminate_locked(&mut killer_opt, /*finite*/ false).map(|_| ())
+    }
+
+    fn request_terminate_locked(
+        &self,
+        killer_opt: &mut Option<Box<dyn ChildTerminator>>,
+        finite: bool,
+    ) -> io::Result<bool> {
         if self.termination_is_confirmed() {
-            return Ok(());
+            return Ok(true);
         }
         let Some(killer) = killer_opt.as_mut() else {
             return Err(io::Error::new(
@@ -620,8 +497,19 @@ impl ProcessHandle {
             ));
         };
 
-        self.termination.store(1, Ordering::Release);
-        if let Err(error) = killer.kill() {
+        let previous = self.termination.swap(1, Ordering::AcqRel);
+        let result = if finite {
+            match killer.try_kill() {
+                Some(result) => result,
+                None => {
+                    self.termination.store(previous, Ordering::Release);
+                    return Ok(false);
+                }
+            }
+        } else {
+            killer.kill()
+        };
+        if let Err(error) = result {
             // Unsupported control cannot become available by retrying (for
             // example a Unix group disarmed before PID release).
             if error.kind() != io::ErrorKind::Unsupported {
@@ -632,11 +520,11 @@ impl ProcessHandle {
         match killer.tree_is_empty() {
             Ok(true) => {
                 self.termination.store(2, Ordering::Release);
-                Ok(())
+                Ok(true)
             }
             // These backends only acknowledge a request; a known accounting
             // failure on a backend that does verify emptiness retains control.
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(true),
             outcome => {
                 self.termination.store(3, Ordering::Release);
                 Err(outcome.err().unwrap_or_else(|| {
@@ -769,16 +657,36 @@ impl ProcessHandle {
         let mut reported_failure = false;
         retain_process_reconciliation(
             "codex-process-termination",
-            move || match session.terminate() {
-                Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(()),
-                Err(error) => {
-                    if !reported_failure {
-                        log::warn!("process shutdown not confirmed; retrying: {error}");
-                        reported_failure = true;
+            move || {
+                let result = {
+                    let mut slot = match session.killer.try_lock() {
+                        Ok(slot) => slot,
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            return Err(io::ErrorKind::WouldBlock.into());
+                        }
+                        Err(std::sync::TryLockError::Poisoned(_)) => {
+                            return Err(io::Error::other("failed to lock process terminator"));
+                        }
+                    };
+                    session.request_terminate_locked(&mut slot, /*finite*/ true)
+                };
+                match result {
+                    Ok(true) => {
+                        session.finish();
+                        Ok(())
                     }
-                    Err(error)
+                    Ok(false) => {
+                        let session = Arc::clone(&session);
+                        let mut reported_failure = false;
+                        retain_blocking_process_reconciliation(
+                            "codex-driver-termination",
+                            move || reconcile_kill(session.terminate(), &mut reported_failure),
+                            |error| log::error!("could not schedule driver termination; owner retained: {error}"),
+                        );
+                        Ok(())
+                    }
+                    Err(error) => reconcile_kill(Err(error), &mut reported_failure),
                 }
-                Ok(()) => Ok(()),
             },
             |error| log::error!("could not start process termination worker; owner retained: {error}"),
         );
@@ -873,24 +781,110 @@ fn reconcile_processes() {
     }
 }
 
-pub(crate) fn retain_terminator(mut killer: Box<dyn ChildTerminator>) {
+fn reconcile_kill(result: io::Result<()>, reported_failure: &mut bool) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(()),
+        Err(error) => {
+            if error.kind() != io::ErrorKind::WouldBlock && !*reported_failure {
+                log::warn!("process shutdown not confirmed; retaining cleanup owner: {error}");
+                *reported_failure = true;
+            }
+            Err(error)
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn require_tree_empty(result: io::Result<bool>) -> io::Result<()> {
+    if result? {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
+pub(crate) fn retain_terminator(killer: Box<dyn ChildTerminator>) {
+    let mut killer = Some(killer);
     let mut reported_failure = false;
     retain_process_reconciliation(
         "codex-tree-cleanup",
-        move || match killer.kill() {
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(()),
-            Err(error) => {
-                if !reported_failure {
-                    log::warn!("process shutdown not confirmed; retaining cleanup owner: {error}");
-                    reported_failure = true;
+        move || {
+            match killer.as_mut().and_then(|killer| killer.try_kill()) {
+                Some(result) => reconcile_kill(result, &mut reported_failure),
+                None => {
+                    if let Some(mut killer) = killer.take() {
+                        retain_blocking_process_reconciliation(
+                            "codex-driver-tree-cleanup",
+                            move || reconcile_kill(killer.kill(), &mut reported_failure),
+                            |error| log::error!("could not schedule driver tree cleanup; terminator retained: {error}"),
+                        );
+                    }
+                    Ok(())
                 }
-                Err(error)
             }
-            Ok(()) => Ok(()),
         },
         |error| log::error!(
             "could not start tree cleanup reconciliation; shutdown uncertain, terminator retained: {error}"
         ),
+    );
+}
+
+// Arbitrary driver or observer callbacks may never return. Bound their
+// concurrent native threads, but never run them on the finite cleanup worker
+// or abandon custody when that separate capacity is full.
+pub(crate) fn retain_blocking_process_reconciliation(
+    thread_name: &str,
+    operation: impl FnMut() -> io::Result<()> + Send + 'static,
+    on_spawn_failure: impl FnOnce(io::Error),
+) {
+    use std::sync::atomic::{AtomicU8, AtomicUsize};
+
+    const MAX_BLOCKING: usize = 4;
+    const READY: u8 = 0;
+    const RUNNING: u8 = 1;
+    const SETTLED: u8 = 2;
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    let name = thread_name.to_owned();
+    let status = Arc::new(AtomicU8::new(READY));
+    let operation = Arc::new(StdMutex::new(operation));
+    retain_process_reconciliation(
+        thread_name,
+        move || {
+            match status.load(Ordering::Acquire) {
+                SETTLED => return Ok(()),
+                RUNNING => return Err(io::ErrorKind::WouldBlock.into()),
+                _ => {}
+            }
+            ACTIVE.try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < MAX_BLOCKING).then_some(active + 1)
+            }).map_err(|_| io::ErrorKind::WouldBlock)?;
+            let slot = Slot;
+            status.store(RUNNING, Ordering::Release);
+            let worker_status = Arc::clone(&status);
+            let operation = Arc::clone(&operation);
+            if let Err(error) = std::thread::Builder::new().name(name.clone()).spawn(move || {
+                let _slot = slot;
+                let settled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut operation = operation.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    operation()
+                }));
+                worker_status.store(if matches!(settled, Ok(Ok(()))) { SETTLED } else { READY }, Ordering::Release);
+            }) {
+                status.store(READY, Ordering::Release);
+                return Err(error);
+            }
+            Err(io::ErrorKind::WouldBlock.into())
+        },
+        on_spawn_failure,
     );
 }
 
@@ -1012,8 +1006,17 @@ pub struct ProcessDriver {
     pub resizer: Option<ResizeFn>,
 }
 
-/// Output receiver supplied by a driver-backed process. Backends that require
-/// exact byte delivery should use the bounded `Lossless` variant.
+const DRIVER_OUTPUT_QUEUE_SLOTS: usize = 256;
+const DRIVER_OUTPUT_CHUNK_BYTES: usize = 8 * 1024;
+
+/// Largest logical input frame a driver may give the adapter. A larger frame
+/// stops that stream and leaves capture incomplete; earlier bytes are kept.
+pub const MAX_PROCESS_DRIVER_FRAME_BYTES: usize =
+    DRIVER_OUTPUT_QUEUE_SLOTS * DRIVER_OUTPUT_CHUNK_BYTES;
+
+/// Output receiver supplied by a driver-backed process. Use lossless mpsc for
+/// exact delivery. Byte order is preserved, but frame boundaries may change
+/// when forwarding. Use `spawn_from_driver_with_eof` to certify capture.
 pub enum ProcessOutputReceiver {
     Broadcast(broadcast::Receiver<Vec<u8>>),
     Lossless(mpsc::Receiver<Vec<u8>>),
@@ -1039,21 +1042,97 @@ enum ProcessOutputRecvError {
 impl ProcessOutputReceiver {
     async fn recv(&mut self) -> Result<Vec<u8>, ProcessOutputRecvError> {
         match self {
-            Self::Broadcast(receiver) => receiver.recv().await.map_err(|error| match error {
-                broadcast::error::RecvError::Lagged(_) => ProcessOutputRecvError::Lagged,
-                broadcast::error::RecvError::Closed => ProcessOutputRecvError::Closed,
-            }),
-            Self::Lossless(receiver) => receiver.recv().await.ok_or(ProcessOutputRecvError::Closed),
+            Self::Broadcast(receiver) => {
+                receiver.recv().await.map_err(|error| match error {
+                    broadcast::error::RecvError::Lagged(_) => ProcessOutputRecvError::Lagged,
+                    broadcast::error::RecvError::Closed => ProcessOutputRecvError::Closed,
+                })
+            }
+            Self::Lossless(receiver) => {
+                receiver.recv().await.ok_or(ProcessOutputRecvError::Closed)
+            }
+        }
+    }
+}
+
+async fn forward_driver_output(
+    mut output_rx: ProcessOutputReceiver,
+    output_tx: mpsc::Sender<Vec<u8>>,
+    complete: Arc<AtomicBool>,
+    mut eof: Option<oneshot::Receiver<()>>,
+) {
+    let mut lossless = true;
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = output_tx.closed() => return,
+            result = output_rx.recv() => result,
+        };
+        let chunk = match result {
+            Ok(chunk) => chunk,
+            Err(ProcessOutputRecvError::Lagged) => {
+                lossless = false;
+                continue;
+            }
+            Err(ProcessOutputRecvError::Closed) => {
+                if lossless
+                    && eof.as_mut().is_some_and(|receipt| receipt.try_recv().is_ok())
+                    && !output_tx.is_closed()
+                {
+                    complete.store(true, Ordering::Release);
+                }
+                return;
+            }
+        };
+        if chunk.len() > MAX_PROCESS_DRIVER_FRAME_BYTES {
+            return;
+        }
+        let in_flight_limit = if chunk.len() <= DRIVER_OUTPUT_CHUNK_BYTES {
+            DRIVER_OUTPUT_CHUNK_BYTES
+        } else {
+            MAX_PROCESS_DRIVER_FRAME_BYTES
+        };
+        // Don't keep an unbounded driver-supplied allocation across any await.
+        // Only one bounded input frame is in flight, and each queued allocation
+        // is at most one normal native output chunk.
+        let chunk = if chunk.capacity() > in_flight_limit {
+            chunk.into_boxed_slice().into_vec()
+        } else {
+            chunk
+        };
+        if chunk.len() <= DRIVER_OUTPUT_CHUNK_BYTES {
+            if output_tx.send(chunk).await.is_err() {
+                return;
+            }
+        } else {
+            for bytes in chunk.chunks(DRIVER_OUTPUT_CHUNK_BYTES) {
+                let Ok(slot) = output_tx.reserve().await else {
+                    return;
+                };
+                slot.send(bytes.to_vec());
+            }
         }
     }
 }
 
 /// Build a `SpawnedProcess` from a driver that supplies stdin/output/exit channels.
+/// Channel closure alone does not certify complete capture.
 pub fn spawn_from_driver(driver: ProcessDriver) -> SpawnedProcess {
+    spawn_from_driver_with_eof(driver, None, None)
+}
+
+/// Build a `SpawnedProcess` and track explicit EOF receipts for supplied streams.
+/// A producer sends its receipt only after successful EOF and all output sends,
+/// before dropping the stream's last sender. On failure, drop the receipt.
+pub fn spawn_from_driver_with_eof(
+    driver: ProcessDriver,
+    stdout_eof: Option<oneshot::Receiver<()>>,
+    stderr_eof: Option<oneshot::Receiver<()>>,
+) -> SpawnedProcess {
     let ProcessDriver {
         writer_tx,
         stdout_rx: stdout_driver_rx,
-        stderr_rx: mut stderr_driver_rx,
+        stderr_rx: stderr_driver_rx,
         exit_rx,
         terminator,
         writer_handle,
@@ -1061,41 +1140,26 @@ pub fn spawn_from_driver(driver: ProcessDriver) -> SpawnedProcess {
         resizer,
     } = driver;
 
-    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(256);
-    let (stderr_tx, stderr_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (stdout_tx, stdout_rx) = mpsc::channel(DRIVER_OUTPUT_QUEUE_SLOTS);
+    let (stderr_tx, stderr_rx) = mpsc::channel(DRIVER_OUTPUT_QUEUE_SLOTS);
     let capture = OutputCapture::default();
     if stderr_driver_rx.is_none() {
         capture.stderr.store(true, Ordering::Release);
     }
-    let spawn_stream_reader = |mut output_rx: ProcessOutputReceiver,
-                               output_tx: mpsc::Sender<Vec<u8>>,
-                               complete: Arc<AtomicBool>| {
-        tokio::spawn(async move {
-            let mut lossless = true;
-            // Drivers must close their output senders after forwarding the final bytes,
-            // which can arrive after their exit notification.
-            loop {
-                let recv_result = output_rx.recv().await;
-                match recv_result {
-                    Ok(chunk) => {
-                        if output_tx.send(chunk).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(ProcessOutputRecvError::Lagged) => lossless = false,
-                    Err(ProcessOutputRecvError::Closed) => {
-                        complete.store(lossless, Ordering::Release);
-                        break;
-                    }
-                }
-            }
-        })
-    };
-    let reader_handle =
-        spawn_stream_reader(stdout_driver_rx, stdout_tx, Arc::clone(&capture.stdout));
-    let stderr_reader_handle = stderr_driver_rx
-        .take()
-        .map(|rx| spawn_stream_reader(rx, stderr_tx, Arc::clone(&capture.stderr)));
+    let reader_handle = tokio::spawn(forward_driver_output(
+        stdout_driver_rx,
+        stdout_tx,
+        Arc::clone(&capture.stdout),
+        stdout_eof,
+    ));
+    let stderr_reader_handle = stderr_driver_rx.map(|rx| {
+        tokio::spawn(forward_driver_output(
+            rx,
+            stderr_tx,
+            Arc::clone(&capture.stderr),
+            stderr_eof,
+        ))
+    });
 
     let writer_handle = writer_handle.unwrap_or_else(|| tokio::spawn(async {}));
 

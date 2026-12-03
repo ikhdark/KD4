@@ -46,7 +46,7 @@ pub(super) async fn open(
         handle_id: Uuid::new_v4().simple().to_string(),
         cleanup_slot: Some(cleanup_slot),
     };
-    let _: FsOpenResponse = registration
+    let opened: FsOpenResponse = registration
         .client
         .call_rpc(
             &registration.rpc_client,
@@ -59,12 +59,20 @@ pub(super) async fn open(
         )
         .await
         .map_err(map_remote_error)?;
+    let batch_len = opened.max_read_block_len
+        .unwrap_or(FILE_READ_CHUNK_SIZE)
+        .clamp(FILE_READ_CHUNK_SIZE, 2 * FILE_READ_CHUNK_SIZE);
     Ok(FileSystemReadStream::new(futures::stream::try_unfold(
-        Some((registration, 0_u64)),
-        |state| async move {
-            let Some((registration, offset)) = state else {
-                return Ok(None);
-            };
+        (Some(registration), 0_u64, Bytes::new()),
+        move |(registration, offset, mut buffered)| async move {
+            if !buffered.is_empty() {
+                let chunk = buffered.split_to(buffered.len().min(FILE_READ_CHUNK_SIZE));
+                return Ok(Some((chunk, (registration, offset, buffered))));
+            }
+            let Some(registration) = registration else { return Ok(None) };
+            // Preserve the old first-block latency and memory bound for
+            // consumers that read just a prefix. Grow only on a later poll.
+            let len = if offset == 0 { FILE_READ_CHUNK_SIZE } else { batch_len };
             let response: FsReadBlockResponse = registration
                 .client
                 .call_rpc(
@@ -73,45 +81,43 @@ pub(super) async fn open(
                     &FsReadBlockParams {
                         handle_id: registration.handle_id.clone(),
                         offset,
-                        len: FILE_READ_CHUNK_SIZE,
+                        len,
                     },
                 )
                 .await
                 .map_err(map_remote_error)?;
-            let chunk = Bytes::from(response.chunk.into_inner());
-            if chunk.len() > FILE_READ_CHUNK_SIZE {
+            let mut bytes = Bytes::from(response.chunk.into_inner());
+            if bytes.len() > len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!(
-                        "{FS_READ_BLOCK_METHOD} returned {} bytes, maximum is {}",
-                        chunk.len(),
-                        FILE_READ_CHUNK_SIZE
-                    ),
+                    format!("{FS_READ_BLOCK_METHOD} returned {} bytes, requested {len}", bytes.len()),
                 ));
             }
-            if response.eof {
-                // Drop transfers the reservation to the existing bounded close
-                // path; already-received bytes need not wait for its response.
-                drop(registration);
-                return if chunk.is_empty() {
+            if bytes.is_empty() {
+                return if response.eof {
                     Ok(None)
                 } else {
-                    Ok(Some((chunk, None)))
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{FS_READ_BLOCK_METHOD} returned an empty non-terminal block"),
+                    ))
                 };
             }
-            if chunk.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{FS_READ_BLOCK_METHOD} returned an empty non-terminal block"),
-                ));
-            }
-            let next_offset = offset.checked_add(chunk.len() as u64).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{FS_READ_BLOCK_METHOD} offset overflowed after {offset} bytes"),
-                )
-            })?;
-            Ok(Some((chunk, Some((registration, next_offset)))))
+            let (registration, next_offset) = if response.eof {
+                // Bounded deferred close owns the original connection. The
+                // buffered suffix no longer needs to keep its handle open.
+                (None, offset)
+            } else {
+                let next = offset.checked_add(bytes.len() as u64).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{FS_READ_BLOCK_METHOD} offset overflowed after {offset} bytes"),
+                    )
+                })?;
+                (Some(registration), next)
+            };
+            let chunk = bytes.split_to(bytes.len().min(FILE_READ_CHUNK_SIZE));
+            Ok(Some((chunk, (registration, next_offset, bytes))))
         },
     )))
 }

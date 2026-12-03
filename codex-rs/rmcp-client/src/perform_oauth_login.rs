@@ -23,6 +23,8 @@ use rmcp::transport::AuthError;
 use rmcp::transport::AuthorizationManager;
 use rmcp::transport::AuthorizationRequest;
 use rmcp::transport::AuthorizationSession;
+use rmcp::transport::auth::CredentialStore;
+use rmcp::transport::auth::InMemoryCredentialStore;
 use rmcp::transport::auth::OAuthClientConfig;
 use rmcp::transport::auth::OAuthHttpClient;
 use rmcp::transport::auth::OAuthState;
@@ -37,6 +39,7 @@ use url::Url;
 
 use crate::StoredOAuthTokens;
 use crate::WrappedOAuthTokenResponse;
+use crate::oauth::OAuthAuthorizationServer;
 use crate::oauth::compute_expires_at_millis;
 use crate::oauth_http_client::OAuthHttpClientAdapter;
 use crate::oauth::save_oauth_login_tokens;
@@ -572,6 +575,9 @@ impl OauthLoginHandle {
 struct OauthLoginFlow {
     auth_url: String,
     login_authority: crate::oauth::OAuthRequestAuthority,
+    authorization_server: OAuthAuthorizationServer,
+    oauth_resource: Option<String>,
+    credential_store: InMemoryCredentialStore,
     expected_csrf_state: String,
     oauth_state: OAuthState,
     rx: oneshot::Receiver<CallbackResult>,
@@ -757,25 +763,29 @@ impl OauthLoginFlow {
                 http_client,
             } = http_context;
             let default_headers = build_default_headers(http_headers, env_http_headers)?;
+            let oauth_resource = oauth_resource.map(str::trim).filter(|value| !value.is_empty());
+            let credential_store = InMemoryCredentialStore::new();
             let oauth_http_client = Arc::new(
                 OAuthHttpClientAdapter::new(http_client, server_url, default_headers)
-                    .map_err(anyhow::Error::from_boxed)?,
+                    .map_err(anyhow::Error::from_boxed)?
+                    .with_authority(login_authority.clone())
+                    .with_resource_override(oauth_resource),
             );
 
             let scope_refs: Vec<&str> = scopes.iter().map(String::as_str).collect();
-            let oauth_state = start_authorization(
+            let (oauth_state, authorization_server) = start_authorization(
                 server_url,
                 oauth_http_client,
                 &scope_refs,
                 &redirect_uri,
                 oauth_client_id,
+                credential_store.clone(),
             )
             .await?;
-            let auth_url = append_query_param(
-                &oauth_state.get_authorization_url().await?,
-                "resource",
+            let auth_url = authorization_url_with_resource(
+                oauth_state.get_authorization_url().await?,
                 oauth_resource,
-            );
+            )?;
             let expected_csrf_state = Url::parse(&auth_url)
                 .context("OAuth authorization URL was invalid")?
                 .query_pairs()
@@ -793,6 +803,9 @@ impl OauthLoginFlow {
             Ok(Self {
                 auth_url,
                 login_authority,
+                authorization_server,
+                oauth_resource: oauth_resource.map(str::to_owned),
+                credential_store,
                 expected_csrf_state,
                 oauth_state,
                 rx,
@@ -862,28 +875,30 @@ impl OauthLoginFlow {
             bail!("OAuth callback state did not match the authorization request");
         }
 
-        let (client_id, credentials_opt) = timeout_at(deadline, async {
+        let stored = timeout_at(deadline, async {
             self.oauth_state
                 .handle_callback_with_issuer(&code, &csrf_state, issuer.as_deref())
                 .await
                 .context("failed to handle OAuth callback")?;
-            self.oauth_state
-                .get_credentials()
+            self.credential_store
+                .load()
                 .await
-                .context("failed to retrieve OAuth credentials")
+                .context("failed to retrieve OAuth credentials")?
+                .context("OAuth provider did not return credentials")
         })
         .await
         .context("timed out exchanging the OAuth callback for credentials")??;
-        let credentials =
-            credentials_opt.ok_or_else(|| anyhow!("OAuth provider did not return credentials"))?;
-
-        let expires_at = compute_expires_at_millis(&credentials);
+        let credentials = stored.token_response.context("OAuth provider did not return credentials")?;
+        let expires_at = compute_expires_at_millis(&credentials, stored.token_received_at);
         let stored = StoredOAuthTokens {
             server_name: self.server_name.clone(),
             url: self.server_url.clone(),
-            client_id,
+            client_id: stored.client_id,
             token_response: WrappedOAuthTokenResponse(credentials),
             expires_at,
+            token_received_at: stored.token_received_at,
+            authorization_server: Some(self.authorization_server.clone()),
+            oauth_resource: self.oauth_resource.clone(),
         };
         let codex_home = self.codex_home.clone();
         let server_name = self.server_name.clone();
@@ -941,7 +956,8 @@ async fn start_authorization(
     scopes: &[&str],
     redirect_uri: &str,
     oauth_client_id: Option<&str>,
-) -> Result<OAuthState> {
+    credential_store: InMemoryCredentialStore,
+) -> Result<(OAuthState, OAuthAuthorizationServer)> {
     let mut auth_manager =
         AuthorizationManager::new_with_oauth_http_client(server_url, http_client).await?;
     // Keep accepting authorization-server metadata that omits `issuer`, as rmcp 1.x did.
@@ -952,7 +968,9 @@ async fn start_authorization(
     if !resolution.source.is_discovered() {
         return Err(AuthError::NoAuthorizationSupport.into());
     }
+    let authorization_server = OAuthAuthorizationServer::from_metadata(&resolution.metadata);
     auth_manager.set_metadata(resolution.metadata);
+    auth_manager.set_credential_store(credential_store);
 
     let Some(oauth_client_id) = oauth_client_id.filter(|client_id| !client_id.trim().is_empty())
     else {
@@ -962,7 +980,7 @@ async fn start_authorization(
         let session = AuthorizationSession::new(auth_manager, request)
             .await
             .map_err(|(_, error)| error)?;
-        return Ok(OAuthState::Session(session));
+        return Ok((OAuthState::Session(session), authorization_server));
     };
 
     auth_manager.configure_client(
@@ -971,25 +989,22 @@ async fn start_authorization(
     )?;
     let auth_url = auth_manager.get_authorization_url(scopes).await?;
 
-    Ok(OAuthState::Session(
-        AuthorizationSession::for_scope_upgrade(auth_manager, auth_url, redirect_uri),
+    Ok((
+        OAuthState::Session(
+            AuthorizationSession::for_scope_upgrade(auth_manager, auth_url, redirect_uri),
+        ),
+        authorization_server,
     ))
 }
 
-fn append_query_param(url: &str, key: &str, value: Option<&str>) -> String {
-    let Some(value) = value else {
-        return url.to_string();
+fn authorization_url_with_resource(url: String, resource: Option<&str>) -> Result<String> {
+    let Some(resource) = resource else {
+        return Ok(url);
     };
-    let value = value.trim();
-    if value.is_empty() {
-        return url.to_string();
-    }
-    if let Ok(mut parsed) = Url::parse(url) {
-        parsed.query_pairs_mut().append_pair(key, value);
-        return parsed.to_string();
-    }
-    let encoded = urlencoding::encode(value);
-    let separator = if url.contains('?') { "&" } else { "?" };
-    format!("{url}{separator}{key}={encoded}")
+    let mut url = Url::parse(&url).context("OAuth authorization URL was invalid")?;
+    let params = url.query_pairs().into_owned()
+        .filter(|(key, _)| key != "resource")
+        .collect::<Vec<_>>();
+    url.query_pairs_mut().clear().extend_pairs(params).append_pair("resource", resource);
+    Ok(url.to_string())
 }
-

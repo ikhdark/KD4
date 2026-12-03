@@ -18,6 +18,7 @@ use crate::rpc::RpcServerOutboundMessage;
 use crate::rpc::encode_server_message;
 use crate::rpc::invalid_request;
 use crate::rpc::method_not_found;
+use crate::rpc::parse_error;
 use crate::server::ExecServerHandler;
 use crate::server::registry::shared_router;
 use crate::server::session_registry::SessionRegistry;
@@ -126,7 +127,7 @@ async fn run_connection_with_shutdown(
     } = connection;
     let (outgoing_tx, mut outgoing_rx) =
         mpsc::channel::<RpcServerOutboundMessage>(CHANNEL_CAPACITY);
-    let notifications = RpcNotificationSender::new(outgoing_tx.clone());
+    let notifications = RpcNotificationSender::new(outgoing_tx.clone(), cancelled.clone());
     let handler = Arc::new(ExecServerHandler::new(
         session_registry,
         notifications,
@@ -218,14 +219,16 @@ async fn run_connection_with_shutdown(
             break;
         }
         match event {
-            JsonRpcConnectionEvent::MalformedMessage { reason } => {
+            JsonRpcConnectionEvent::MalformedMessage { reason, parse_error: invalid_json } => {
                 warn!("ignoring malformed exec-server message: {reason}");
+                let error = if invalid_json {
+                    parse_error("malformed JSON-RPC JSON".into())
+                } else {
+                    invalid_request("malformed exec-server message".into())
+                };
                 if send_outbound(
                     &outgoing_tx,
-                    RpcServerOutboundMessage::Error {
-                        request_id: codex_exec_server_protocol::RequestId::Integer(-1),
-                        error: invalid_request(reason),
-                    },
+                    RpcServerOutboundMessage::UncorrelatedError(error),
                     &cancelled,
                 )
                 .await
@@ -289,7 +292,9 @@ async fn run_connection_with_shutdown(
                                 | crate::protocol::FS_WALK_METHOD
                                 | crate::protocol::FS_READ_FILE_RANGE_METHOD
                                 | crate::protocol::FS_CHECKSUM_FILE_METHOD
-                                | crate::protocol::LOOKUP_EXECUTABLE_METHOD);
+                                | crate::protocol::LOOKUP_EXECUTABLE_METHOD
+                                | crate::protocol::LOOKUP_EXECUTABLES_METHOD
+                                | crate::protocol::FS_LOOKUP_BATCH_METHOD);
                         let independent_read = initialized
                             && (filesystem_read || matches!(
                                 method,
@@ -298,6 +303,7 @@ async fn run_connection_with_shutdown(
                                     | crate::protocol::EXEC_TERMINATE_METHOD
                                     | crate::protocol::ENVIRONMENT_INFO_METHOD
                                     | crate::protocol::CAPABILITY_MANIFEST_METHOD
+                                    | crate::protocol::CAPABILITY_QUERY_METHOD
                                     | crate::protocol::HTTP_REQUEST_METHOD
                                     | crate::protocol::HTTP_REQUEST_CANCEL_METHOD
                                     | crate::protocol::FS_CHECKSUM_FILE_CANCEL_METHOD
@@ -620,6 +626,7 @@ async fn run_connection_with_shutdown(
                             .and_then(|result| result.as_ref().ok())
                             .filter(|params| params.stream_response)
                             .map(|params| params.request_id.clone());
+                        let mut checksum_cancellation = None;
                         let response: std::pin::Pin<
                             Box<
                                 dyn std::future::Future<Output = Option<RpcServerOutboundMessage>>
@@ -657,21 +664,8 @@ async fn run_connection_with_shutdown(
                         } else if let Some(admitted) = admitted_checksum {
                             match admitted {
                                 Ok(cancellation) => {
-                                    let request_id = request.id.clone();
-                                    let response = route(Arc::clone(&handler), request);
-                                    // Dropping the route stops local hashing at its next
-                                    // chunk or terminates the sandbox helper; dropping
-                                    // `cancellation` afterwards releases the id.
-                                    Box::pin(async move {
-                                        tokio::select! {
-                                            biased;
-                                            _ = cancellation.cancelled() => Some(RpcServerOutboundMessage::Error {
-                                                request_id,
-                                                error: invalid_request("fs/checksumFile cancelled".into()),
-                                            }),
-                                            message = response => message,
-                                        }
-                                    })
+                                    checksum_cancellation = Some(cancellation);
+                                    route(Arc::clone(&handler), request)
                                 }
                                 Err(error) => Box::pin(async move {
                                     Some(RpcServerOutboundMessage::Error { request_id: request.id, error })
@@ -701,46 +695,61 @@ async fn run_connection_with_shutdown(
                         let operation = async move {
                             // Dropping the sender also releases successors during cancellation.
                             let _completion = completion_tx;
-                            if let Some(predecessor) = predecessor {
-                                tokio::select! {
-                                    _ = request_cancelled.cancelled() => return false,
-                                    _ = predecessor => {}
+                            let checksum_request_id = capability_request_id.clone();
+                            let execute = async {
+                                if let Some(predecessor) = predecessor {
+                                    predecessor.await;
                                 }
-                            }
-                            let _read_permit = if let Some(capacity) = read_capacity {
-                                tokio::select! {
-                                    _ = request_cancelled.cancelled() => return false,
-                                    permit = capacity.acquire_owned() => match permit {
+                                let read_permit = if let Some(capacity) = read_capacity {
+                                    match capacity.acquire_owned().await {
                                         Ok(permit) => Some(permit),
-                                        Err(_) => return false,
-                                    },
-                                }
-                            } else { None };
-                            let message = if let Err(error) = capability_handler
-                                .revalidate_capabilities(capability_revision.as_deref())
-                            {
-                                // The unpolled response owns RAII process/checksum
-                                // reservations. HTTP reservations live in the handler.
-                                drop(response);
-                                if let Some(request_id) = reserved_http {
-                                    capability_handler
-                                        .release_rejected_http_body_stream(
-                                            &request_id, &capability_request_id,
-                                        )
-                                        .await;
-                                }
-                                Some(RpcServerOutboundMessage::Error {
-                                    request_id: capability_request_id, error,
-                                })
-                            } else {
-                                tokio::select! {
-                                    message = response => message,
-                                    _ = request_cancelled.cancelled() => {
-                                        request_span.record("result", "disconnected");
-                                        request_metrics.set_result("disconnected");
-                                        return false;
+                                        Err(_) => return Err(()),
                                     }
-                                }
+                                } else {
+                                    None
+                                };
+                                let message = if let Err(error) = capability_handler
+                                    .revalidate_capabilities(capability_revision.as_deref())
+                                {
+                                    // The unpolled response owns RAII process reservations.
+                                    // HTTP reservations live in the handler.
+                                    drop(response);
+                                    if let Some(request_id) = reserved_http {
+                                        capability_handler
+                                            .release_rejected_http_body_stream(
+                                                &request_id, &capability_request_id,
+                                            )
+                                            .await;
+                                    }
+                                    Some(RpcServerOutboundMessage::Error {
+                                        request_id: capability_request_id, error,
+                                    })
+                                } else {
+                                    response.await
+                                };
+                                Ok((message, read_permit))
+                            };
+                            let message = tokio::select! {
+                                biased;
+                                _ = request_cancelled.cancelled() => Err(()),
+                                _ = async {
+                                    match &checksum_cancellation {
+                                        Some(cancellation) => cancellation.cancelled().await,
+                                        None => std::future::pending().await,
+                                    }
+                                } => Ok((Some(RpcServerOutboundMessage::Error {
+                                    request_id: checksum_request_id,
+                                    error: invalid_request("fs/checksumFile cancelled".into()),
+                                }), None)),
+                                message = execute => message,
+                            };
+                            // Cancellation drops any queued or active checksum work before
+                            // releasing its admitted ID. The cohort still owns its response.
+                            drop(checksum_cancellation);
+                            let Ok((message, _read_permit)) = message else {
+                                request_span.record("result", "disconnected");
+                                request_metrics.set_result("disconnected");
+                                return false;
                             };
                             let result = request_result(&message);
                             if let Some(message) = message
@@ -818,6 +827,10 @@ async fn run_connection_with_shutdown(
                         "closing exec-server connection after unexpected client response: {:?}",
                         response.id
                     );
+                    break;
+                }
+                codex_exec_server_protocol::JSONRPCMessage::UncorrelatedError { .. } => {
+                    warn!("closing exec-server connection after unexpected uncorrelated client error");
                     break;
                 }
                 codex_exec_server_protocol::JSONRPCMessage::Error(error) => {
@@ -902,7 +915,7 @@ fn request_span(
 
 fn request_result(message: &Option<RpcServerOutboundMessage>) -> &'static str {
     match message {
-        Some(RpcServerOutboundMessage::Error { .. }) => "error",
+        Some(RpcServerOutboundMessage::Error { .. } | RpcServerOutboundMessage::UncorrelatedError(_)) => "error",
         Some(
             RpcServerOutboundMessage::Response { .. } | RpcServerOutboundMessage::Notification(_),
         )

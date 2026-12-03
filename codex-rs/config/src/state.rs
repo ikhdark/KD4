@@ -10,6 +10,7 @@ use crate::ConfigLayerMetadata;
 use crate::ConfigLayerSource;
 use crate::ProfileV2Name;
 use codex_file_system::ExecutorFileSystem;
+use codex_file_system::FileSystemDiscoveryIdentity;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -92,7 +93,7 @@ impl ConfigLayerEntry {
     pub fn new_with_raw_toml(
         name: ConfigLayerSource,
         config: TomlValue,
-        raw_toml: String,
+        raw_toml: impl Into<std::sync::Arc<str>>,
         raw_toml_base_dir: AbsolutePathBuf,
     ) -> Self {
         let version = version_for_toml(&config);
@@ -138,9 +139,11 @@ impl ConfigLayerEntry {
     }
 
     pub fn raw_toml(&self) -> Option<&str> {
-        self.raw_toml
-            .as_ref()
-            .map(|raw_toml| raw_toml.contents.as_ref())
+        self.raw_toml_source().map(AsRef::as_ref)
+    }
+
+    pub(crate) fn raw_toml_source(&self) -> Option<&std::sync::Arc<str>> {
+        self.raw_toml.as_ref().map(|raw_toml| &raw_toml.contents)
     }
 
     pub fn raw_toml_base_dir(&self) -> Option<&AbsolutePathBuf> {
@@ -222,7 +225,7 @@ pub struct ProjectDiscoveryContext {
     /// Whether an ancestor of `cwd` held one of `project_root_markers`. When the
     /// loader did not record it, assume one was found (the conservative answer).
     has_project_root_marker: bool,
-    filesystem_identity: usize,
+    filesystem_identity: Option<FileSystemDiscoveryIdentity>,
 }
 
 impl ProjectDiscoveryContext {
@@ -242,7 +245,7 @@ impl ProjectDiscoveryContext {
             git_trust_root,
             active_project_lookup_keys: None,
             has_project_root_marker: true,
-            filesystem_identity: filesystem_identity(fs),
+            filesystem_identity: fs.discovery_identity(),
         }
     }
 
@@ -261,7 +264,11 @@ impl ProjectDiscoveryContext {
     }
 
     pub fn matches(&self, cwd: &AbsolutePathBuf, fs: &dyn ExecutorFileSystem) -> bool {
-        self.matches_cwd(cwd) && self.filesystem_identity == filesystem_identity(fs)
+        self.matches_cwd(cwd)
+            && self
+                .filesystem_identity
+                .as_ref()
+                .is_some_and(|identity| fs.discovery_identity().as_ref() == Some(identity))
     }
 
     pub fn matches_cwd(&self, cwd: &AbsolutePathBuf) -> bool {
@@ -291,10 +298,6 @@ impl ProjectDiscoveryContext {
     pub fn active_project_lookup_keys(&self) -> Option<&[String]> {
         self.active_project_lookup_keys.as_deref()
     }
-}
-
-fn filesystem_identity(fs: &dyn ExecutorFileSystem) -> usize {
-    std::ptr::from_ref(fs).cast::<()>() as usize
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -542,16 +545,24 @@ impl ConfigLayerStack {
             user_config,
         );
 
-        let mut layers = self.layers.clone();
-        if let Some(index) = layers.iter().position(|layer| {
+        let replaced_index = self.layers.iter().position(|layer| {
             matches!(
                 &layer.name,
                 ConfigLayerSource::User { file, .. } if file == config_toml
             )
-        }) {
-            user_layer.disabled_reason = layers[index].disabled_reason.clone();
-            layers.remove(index);
+        });
+        if let Some(index) = replaced_index {
+            user_layer.disabled_reason = self.layers[index].disabled_reason.clone();
         }
+        let mut layers =
+            Vec::with_capacity(self.layers.len() + usize::from(replaced_index.is_none()));
+        layers.extend(
+            self.layers
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| Some(*index) != replaced_index)
+                .map(|(_, layer)| layer.clone()),
+        );
         match layers
             .iter()
             .position(|layer| layer.name.precedence() > user_layer.name.precedence())
@@ -718,7 +729,7 @@ impl ConfigLayerStack {
 /// Ensures precedence ordering of config layers is correct. Returns the index
 /// of the active user config layer, if any.
 fn verify_layer_ordering(layers: &[ConfigLayerEntry]) -> std::io::Result<Option<usize>> {
-    if !layers.iter().map(|layer| &layer.name).is_sorted() {
+    if !layers.iter().map(|layer| layer.name.precedence()).is_sorted() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "config layers are not in correct precedence order",

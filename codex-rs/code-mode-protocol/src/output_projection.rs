@@ -1,5 +1,7 @@
 use codex_protocol::ToolName;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::hash::Hash;
 
 /// The two display encodings used by Code Mode's packEvidenceSequence.
 /// Callers choose whether to send this projection and account for its framing.
@@ -80,10 +82,10 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
     }
     // The task capsule projection composes with the generic rules below; a
     // result it does not apply to keeps exactly the generic projection.
-    let capsule = is_get_agent_task(tool)
+    let task_read = is_get_agent_task(tool);
+    let capsule = task_read
         .then(|| task_without_repeated_capsule_values(raw))
         .flatten();
-    let raw = capsule.as_ref().unwrap_or(raw);
     let local_text_tool = tool.namespace.is_none()
         && matches!(
             tool.name.as_str(),
@@ -92,12 +94,19 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
     if !local_text_tool && tool.namespace.is_none() && !tool.name.starts_with("mcp__") {
         // Plain-named task reads get the same first-attempt history rule as
         // namespaced ones; other plain tools stay unprojected.
-        let mut projected = capsule?;
+        let mut projected = capsule.or_else(|| {
+            // Do not introduce a new recipe for arbitrary flattened tool names.
+            (matches!(tool.name.as_str(),
+                "get_agent_task" | "agents__get_agent_task" | "agent_tasks__get_agent_task")
+                && first_attempt_history_is_redundant(raw.as_object()?))
+                .then(|| raw.clone())
+        })?;
         if let Some(object) = projected.as_object_mut() {
             omit_first_attempt_history(object);
         }
         return Some(projected);
     }
+    let raw = capsule.as_ref().unwrap_or(raw);
     let object = raw.as_object()?;
     // Registration is what lets a whole printed result show its source or
     // command text raw; an envelope with nothing to compact still needs it.
@@ -408,13 +417,10 @@ pub fn model_visible_error_text(text: &str) -> Option<String> {
 /// Reuse the display rule on an already-decoded, owned native failure envelope.
 pub fn omit_first_failure_history(projected: &mut serde_json::Map<String, Value>) -> bool {
     let Some(failure) = projected.get_mut("tool_failure") else { return false };
-    let has_branch_summary = failure["code"] == "invalid_input" && failure["message"]
-        .as_str().is_some_and(|message| message.ends_with("tool_failure.details.selector_branches."));
     let repeated_reason = omit_repeated_powershell_reason(failure);
-    let history = failure.get_mut("details").and_then(Value::as_object_mut).is_some_and(|details| {
-        let branches = has_branch_summary && details.shift_remove("selector_branches").is_some();
-        omit_first_attempt_history(details) || branches
-    });
+    // Selector summaries link to the full diagnostic; they do not duplicate it.
+    let history = failure.get_mut("details").and_then(Value::as_object_mut)
+        .is_some_and(omit_first_attempt_history);
     history || repeated_reason
 }
 
@@ -451,12 +457,46 @@ fn omit_repeated_powershell_reason(failure: &mut Value) -> bool {
 /// first attempt has none, so its advisory repeats only this call's identity
 /// and fixed policy text. Scripts and harness fingerprints keep the native field.
 fn omit_first_attempt_history(projected: &mut serde_json::Map<String, Value>) -> bool {
-    let omit = projected.get("operation_history").is_some_and(|history| {
-        history["previous_attempt_count"] == 0
-            && history["last_unsuccessful_attempt"].is_null()
-            && history["recovery_required"] != true
-    });
-    omit && projected.shift_remove("operation_history").is_some()
+    first_attempt_history_is_redundant(projected)
+        && projected.shift_remove("operation_history").is_some()
+}
+
+fn first_attempt_history_is_redundant(object: &serde_json::Map<String, Value>) -> bool {
+    let Some(history) = object.get("operation_history").and_then(Value::as_object) else {
+        return false;
+    };
+    let exact_keys = |value: &Value, keys: &[&str]| {
+        value.as_object().is_some_and(|object| {
+            object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
+        })
+    };
+    // Accept only the host's known first-attempt advisory shape. Preserve the
+    // entire value if a producer adds, renames or specializes a recovery fact.
+    if history.len() != 11 {
+        return false;
+    }
+    let (Some(instance), Some(origin)) = (
+        history.get("instance"),
+        history.get("parameters_and_original_result"),
+    ) else { return false };
+    exact_keys(instance, &[
+        "thread_id", "turn_id", "call_id", "source", "strategy", "operation",
+        "input_revision", "backend", "effective_input_known", "configuration_revision",
+        "observed_state_revision", "outcome", "failure_code", "fingerprint",
+    ])
+        && exact_keys(origin, &["thread_id", "turn_id", "call_id"])
+        && ["thread_id", "turn_id", "call_id"].into_iter().all(|key| origin[key] == instance[key])
+        && history.get("version").and_then(Value::as_u64) == Some(1)
+        && history.get("grouping").and_then(Value::as_str) == Some("typed_failure_context_not_proven_shared_cause")
+        && history.get("state_coverage").and_then(Value::as_str) == Some("observed_revisions_only_external_changes_unknown")
+        && history.get("previous_attempt_count").and_then(Value::as_u64) == Some(0)
+        && history.get("previous_unsuccessful_attempt_count").and_then(Value::as_u64) == Some(0)
+        && history.get("unchanged_unsuccessful_attempt_count").and_then(Value::as_u64) == Some(0)
+        && history.get("last_unsuccessful_attempt").is_some_and(Value::is_null)
+        && history.get("recovery_required").and_then(Value::as_bool) == Some(false)
+        && history.get("retry_policy").and_then(Value::as_str) == Some(
+            "memory_is_not_authorization_or_a_permanent_retry_ban; unchanged_uncertain_attempts_require_owner_recovery_first; changed_state_or_settled_no_effects_transient_failures_allow_reconsideration"
+        )
 }
 
 /// Keep each instrumented root's created executable and prepared shell startup.
@@ -588,13 +628,8 @@ pub fn printed_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
         // callable recovery recipe, which may cover several omitted ranges.
         if let (Some(selector), Some(recovery)) =
             (object.get("recovery_selector").filter(|value| value.is_object()), object.get("recovery"))
-            && recovery["tool"] == "read_tool_output"
-            && recovery.pointer("/arguments/artifact_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.is_empty())
-            && recovery.pointer("/arguments/selectors")
-                .and_then(Value::as_array)
-                .and_then(|selectors| selectors.first()) == Some(selector)
+            && command_recovery_selectors(recovery).and_then(|selectors| selectors.first())
+                == Some(selector)
         {
             object.shift_remove("recovery_selector");
         }
@@ -611,6 +646,12 @@ fn compact_selector_bindings(raw: &Value, projected: &mut Value) {
     let Some(bindings) = projected.get_mut("selector_bindings").and_then(Value::as_array_mut) else {
         return;
     };
+    // Native symbol/enclosing bindings resolve to exact byte selectors.
+    // Index all such results (even incomplete ones) so duplicates remain
+    // ambiguous. Keep exact matching for any other selector representation.
+    let by_range = unique_indices(results.iter().enumerate().filter_map(|(index, result)| {
+        exact_byte_selector_key(result.get("selector")?).map(|key| (index, key))
+    }));
     // The native tool sorts, merges and normalizes reads; bind by the echoed
     // selector, never the request order. Refuse ambiguous or incomplete
     // matches, even if one of the duplicated results is itself complete.
@@ -634,12 +675,16 @@ fn compact_selector_bindings(raw: &Value, projected: &mut Value) {
         {
             continue;
         }
-        let mut matching = results.iter().enumerate()
-            .filter(|(_, result)| result.get("selector") == Some(selector));
-        let Some((index, result)) = matching.next() else {
-            continue;
+        let index = if let Some(key) = exact_byte_selector_key(selector) {
+            by_range.get(&key).copied().flatten()
+        } else {
+            unique_match(results.iter().enumerate()
+                .filter(|(_, result)| result.get("selector") == Some(selector)))
+                .map(|(index, _)| index)
         };
-        if matching.next().is_some() || result["status"] != "ok" || result["complete"] != true
+        let Some(index) = index else { continue; };
+        let result = &results[index];
+        if result["status"] != "ok" || result["complete"] != true
             || !(result.get("text").is_some_and(Value::is_string)
                 || result.get("data_base64").is_some_and(Value::is_string))
         {
@@ -650,11 +695,39 @@ fn compact_selector_bindings(raw: &Value, projected: &mut Value) {
     }
 }
 
+fn exact_byte_selector_key(selector: &Value) -> Option<(u64, u64)> {
+    let selector = selector.as_object()?;
+    if selector.len() != 3 || selector.get("kind")?.as_str()? != "bytes" {
+        return None;
+    }
+    Some((selector.get("start")?.as_u64()?, selector.get("end")?.as_u64()?))
+}
+
+fn unique_indices<K: Eq + Hash>(
+    keys: impl Iterator<Item = (usize, K)>,
+) -> HashMap<K, Option<usize>> {
+    let mut by_key = HashMap::new();
+    for (index, key) in keys {
+        by_key.entry(key).and_modify(|slot| *slot = None).or_insert(Some(index));
+    }
+    by_key
+}
+
+fn unique_match<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn is_listing_tool(tool: &ToolName) -> bool {
+    // The native inspect_files list operation and its standalone compatibility
+    // tool both have plain registered names. An MCP tool can reuse either name.
+    tool.namespace.is_none() && matches!(tool.name.as_str(), "list_files" | "inspect_files")
+}
+
 /// A whole listing has room for a column header; a partial listing has the
 /// same entry format, but still needs all its original coverage diagnostics.
 fn is_listing(tool: &ToolName, raw: &Value) -> bool {
-    tool.namespace.is_none()
-        && matches!(tool.name.as_str(), "list_files" | "inspect_files")
+    is_listing_tool(tool)
         && raw["effective_walk_options"].is_object()
         && raw["path"].is_string()
         && raw["entries"].is_array()
@@ -748,6 +821,24 @@ fn take_shared_listing_columns(table: &mut Value, keep: &[&str]) -> Option<Value
     Some(Value::Object(common.into_iter().map(|(_, key, value)| (key, value)).collect()))
 }
 
+fn command_recovery_selectors(recovery: &Value) -> Option<&[Value]> {
+    if recovery["tool"] != "read_tool_output"
+        || recovery.pointer("/arguments/artifact_id").and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    let selectors = recovery.pointer("/arguments/selectors")?.as_array()?;
+    (!selectors.is_empty() && selectors.iter().all(|selector| match selector["kind"].as_str() {
+        Some("bytes") => matches!(exact_byte_selector_key(selector), Some((start, end)) if start < end),
+        Some("lines") => matches!(
+            (selector["start"].as_u64(), selector["end"].as_u64()),
+            (Some(start), Some(end)) if start > 0 && start <= end
+        ),
+        _ => false,
+    })).then_some(selectors.as_slice())
+}
+
 /// Whole-command display can share an exact copy of the drained log and
 /// duplicate recovery calls. Scripts keep the separate streams and receipts.
 fn compact_command_log_aliases(raw: &Value, printed: &mut serde_json::Map<String, Value>) {
@@ -760,8 +851,7 @@ fn compact_command_log_aliases(raw: &Value, printed: &mut serde_json::Map<String
         printed.shift_remove("retained_output");
     }
     let repeated_recovery = printed.get("recovery").is_some_and(|recovery| {
-        recovery["tool"] == "read_tool_output"
-            && recovery.pointer("/arguments/selectors").is_some_and(Value::is_array)
+        command_recovery_selectors(recovery).is_some()
             && printed.get("output_reference").is_some_and(|reference| {
                 reference["capture_complete"] == true
                     && reference["retrieval_availability"] == "available"
@@ -1175,34 +1265,29 @@ fn compact_complete_read(raw: &Value, printed: &mut serde_json::Map<String, Valu
         row.shift_remove("complete");
         compact_structured_row(row);
         compact_outline_row(row);
-        // Hydrated search ranges resolve against their parent, so those rows stay as they are.
-        if raw["read_mode"] == "byte_ranges" {
-            // The requested end can be beyond EOF; complete selection
-            // does not then mean the entire requested interval was read.
-            if let (Some(selector), Some(actual)) = (row.get("selector"), row.get("canonical_range"))
-                && selector["kind"] == "bytes"
-                && actual.as_object().is_some_and(|fields| fields.len() == 2)
-                && actual["start"].is_u64() && actual["end"].is_u64()
-                && selector["start"] == actual["start"] && selector["end"] == actual["end"]
-            {
-                row.shift_remove("canonical_range");
-            }
+        // A complete selection need not cover the file or encode source
+        // offsets (for example, a line window). Keep independent coordinates.
+        let Some((start, end)) = row.get("selector").and_then(exact_byte_selector_key) else {
             continue;
-        }
-        if row.get("text").is_none() {
-            continue;
-        }
-        let selector = row.get("selector");
-        let whole_bytes = whole_source
-            && selector.is_some_and(|selector| {
-                selector["kind"] == "bytes"
-                    && selector["start"] == 0
-                    && selector["end"] == raw["canonical_bytes"]
+        };
+        let range_is_alias = row.get("canonical_range").and_then(Value::as_object)
+            .is_some_and(|range| {
+                range.len() == 2 && range.get("start").and_then(Value::as_u64) == Some(start)
+                    && range.get("end").and_then(Value::as_u64) == Some(end)
             });
-        if whole_bytes {
+        if range_is_alias {
+            row.shift_remove("canonical_range");
+        }
+        // For the lone whole-file text slice the UTF-8 text itself supplies
+        // both offsets. A raw encoded byte read still keeps the byte selector.
+        if raw["read_mode"] != "byte_ranges"
+            && whole_source && range_is_alias && start == 0
+            && raw["canonical_bytes"].as_u64() == Some(end)
+            && row.get("text").and_then(Value::as_str)
+                .is_some_and(|text| u64::try_from(text.len()).ok() == Some(end))
+        {
             row.shift_remove("selector");
         }
-        row.shift_remove("canonical_range");
     }
 }
 
@@ -1247,23 +1332,20 @@ fn compact_outline_row(row: &mut serde_json::Map<String, Value>) {
 
 /// A clean structured page prints its rows and the selector fields that were not defaults.
 fn compact_structured_row(row: &mut serde_json::Map<String, Value>) {
-    let is_empty = |value: &Value| value.as_array().is_some_and(Vec::is_empty);
-    if let Some(selector) = row
-        .get_mut("selector")
-        .and_then(Value::as_object_mut)
+    let Some(selector) = row.get_mut("selector").and_then(Value::as_object_mut)
         .filter(|selector| selector.get("kind").is_some_and(|kind| kind == "structured"))
-    {
-        selector.retain(|key, value| match key.as_str() {
-            "fields" | "filters" => !is_empty(value),
-            "pointer" => value != "",
-            "malformed_rows" => value != "error",
-            "start_row" => value != 1,
-            "max_rows" => value != 100,
-            _ => true,
-        });
-    }
-    let structured = row.get("selector").and_then(|selector| selector.get("kind"))
-        .is_some_and(|kind| kind == "structured");
+    else {
+        return;
+    };
+    let is_empty = |value: &Value| value.as_array().is_some_and(Vec::is_empty);
+    selector.retain(|key, value| match key.as_str() {
+        "fields" | "filters" => !is_empty(value),
+        "pointer" => value != "",
+        "malformed_rows" => value != "error",
+        "start_row" => value != 1,
+        "max_rows" => value != 100,
+        _ => true,
+    });
     let Some(page) = row
         .get_mut("value")
         .and_then(Value::as_object_mut)
@@ -1271,8 +1353,7 @@ fn compact_structured_row(row: &mut serde_json::Map<String, Value>) {
     else {
         return;
     };
-    let compact_values = structured
-        && page.get("coverage_complete").is_some_and(|value| value == true)
+    let compact_values = page.get("coverage_complete").is_some_and(|value| value == true)
         && page.get("rows_exhausted").is_some_and(|value| value == true)
         && page.get("malformed_rows").is_some_and(|value| value == 0)
         && page.get("errors").is_none_or(is_empty);
@@ -1292,61 +1373,91 @@ fn compact_structured_row(row: &mut serde_json::Map<String, Value>) {
 /// Only complete, exhausted typed pages arrive here. Every encoding keeps
 /// input row identities, field presence, and exact JSON values recoverable.
 fn compact_clean_structured_page(page: &mut serde_json::Map<String, Value>) {
-    if !page.get("rows").and_then(Value::as_array).is_some_and(|rows| (8..=256).contains(&rows.len())) {
-        compact_consecutive_page_rows(page);
-        return;
-    }
-    let mut sparse = page.clone();
-    pack_sparse_page_values(&mut sparse);
-    pack_complete_page_columns(page);
-    if page.get("value_columns").is_some() {
-        pack_shared_page_columns(page);
-        pack_page_string_dictionaries(page);
+    if page.get("rows").and_then(Value::as_array).is_some_and(|rows| (8..=256).contains(&rows.len())) {
+        // Genuinely sparse rows cannot also meet the uniform-column rule.
+        if !pack_sparse_page_values(page) {
+            pack_complete_page_columns(page);
+            if page.get("value_columns").is_some() {
+                pack_shared_page_columns(page);
+                pack_page_string_dictionaries(page);
+            }
+        }
     }
     compact_consecutive_page_rows(page);
-    compact_consecutive_page_rows(&mut sparse);
-    if serde_json::to_string(&sparse).map_or(usize::MAX, |v| v.len())
-        < serde_json::to_string(page).map_or(0, |v| v.len())
-    {
-        *page = sparse;
-    }
 }
 
-fn pack_sparse_page_values(page: &mut serde_json::Map<String, Value>) {
-    let Some(rows) = page.get("rows").and_then(Value::as_array).filter(|r| (8..=256).contains(&r.len())) else {
-        return;
-    };
-    let mut keys = Vec::<String>::new();
-    let mut positions = std::collections::HashMap::new();
-    let mut packed = Vec::new();
-    let mut sparse = false;
-    let mut previous_count = None;
-    for row in rows {
-        let Some(mut row) = row.as_object().cloned() else { return; };
-        if !row.get("row").is_some_and(Value::is_u64) { return; }
-        let Some(Value::Object(values)) = row.shift_remove("value") else { return; };
-        sparse |= previous_count.replace(values.len()).is_some_and(|n| n != values.len());
-        let mut pairs = Vec::with_capacity(values.len());
-        for (key, value) in values {
-            if !key.starts_with('/') { return; }
-            let position = *positions.entry(key.clone()).or_insert_with(|| {
-                let position = keys.len();
-                keys.push(key);
-                position
-            });
-            // Each pair explicitly distinguishes a present null from an
-            // omitted field, unlike filling every cell with null.
-            pairs.push(serde_json::json!([position, value]));
+/// Count the exact compact encoding without allocating a serialized body.
+fn encoded_json_len(value: &impl serde::Serialize) -> usize {
+    #[derive(Default)]
+    struct Counter(usize);
+
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
         }
-        if keys.len() > 64 { return; }
-        row.insert("value".into(), Value::Array(pairs));
-        packed.push(Value::Object(row));
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
-    sparse |= previous_count.is_some_and(|width| width < keys.len());
-    if sparse && keys.len() >= 2 && !page.contains_key("sparse_value_columns") {
-        page.insert("rows".into(), Value::Array(packed));
-        page.insert("sparse_value_columns".into(), serde_json::json!(keys));
+
+    let mut counter = Counter::default();
+    serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.0)
+}
+
+fn pack_sparse_page_values(page: &mut serde_json::Map<String, Value>) -> bool {
+    if page.contains_key("sparse_value_columns") || page.contains_key("value_columns") {
+        return false;
     }
+    let Some(rows) = page.get_mut("rows").and_then(Value::as_array_mut) else { return false; };
+    let mut positions = HashMap::new();
+    let mut keys = Vec::new();
+    let mut presence_count = None;
+    let mut sparse = false;
+    let mut literal_bytes = 0usize;
+    let mut positional_bytes = 0usize;
+    for row in rows.iter() {
+        if !row["row"].is_u64() { return false; }
+        let Some(values) = row["value"].as_object() else { return false; };
+        sparse |= presence_count.replace(values.len()).is_some_and(|n| n != values.len());
+        for key in values.keys() {
+            if !key.starts_with('/') { return false; }
+            let (position, key_bytes) = *positions.entry(key.as_str()).or_insert_with(|| {
+                let position = keys.len();
+                keys.push(key.as_str());
+                (position, encoded_json_len(key))
+            });
+            if keys.len() > 64 { return false; }
+            // Object key + colon versus pair brackets + index + comma.
+            // Values, row metadata and the surrounding delimiters are unchanged.
+            literal_bytes = literal_bytes.saturating_add(key_bytes.saturating_add(1));
+            positional_bytes = positional_bytes.saturating_add(if position < 10 { 4 } else { 5 });
+        }
+    }
+    sparse |= presence_count.is_some_and(|width| width < keys.len());
+    let header = "sparse_value_columns";
+    if !sparse || keys.len() < 2 || positional_bytes
+        .saturating_add(encoded_json_len(&header))
+        .saturating_add(encoded_json_len(&keys))
+        .saturating_add(2) >= literal_bytes
+    {
+        return false;
+    }
+
+    let keys: Vec<String> = keys.into_iter().map(str::to_owned).collect();
+    let positions: HashMap<_, _> = keys.iter().enumerate().map(|(i, key)| (key.as_str(), i)).collect();
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        if let Some(Value::Object(values)) = row.shift_remove("value") {
+            // Each pair distinguishes a present null from an omitted field.
+            let pairs = values.into_iter().map(|(key, value)| {
+                Value::Array(vec![Value::from(positions[key.as_str()]), value])
+            }).collect();
+            row.insert("value".into(), Value::Array(pairs));
+        }
+    }
+    page.insert(header.into(), serde_json::json!(keys));
+    true
 }
 
 fn pack_shared_page_columns(page: &mut serde_json::Map<String, Value>) {
@@ -1354,29 +1465,66 @@ fn pack_shared_page_columns(page: &mut serde_json::Map<String, Value>) {
     let Some(columns) = page.get("value_columns").and_then(Value::as_array) else { return; };
     let Some(rows) = page.get("rows").and_then(Value::as_array) else { return; };
     let Some(first) = rows.first().and_then(|r| r["value"].as_array()) else { return; };
-    let mut keep = Vec::new();
-    let mut shared = serde_json::Map::new();
+    if !rows.iter().all(|row| row["value"].as_array().is_some_and(|values| values.len() == columns.len())) {
+        return;
+    }
+    let mut shared = Vec::new();
+    let mut key_bytes = 0usize;
+    let mut value_bytes = 0usize;
     for (column, key) in columns.iter().enumerate() {
-        let (Some(field), Some(sample)) = (key.as_str(), first.get(column)) else { return; };
-        if rows.iter().all(|row| row["value"].get(column) == Some(sample)) {
-            shared.insert(field.to_owned(), sample.clone());
-        } else {
-            keep.push(column);
+        let Some(field) = key.as_str() else { return; };
+        let sample = &first[column];
+        if rows.iter().all(|row| row["value"].get(column)
+            .is_some_and(|value| exact_shared_value(value, sample))) {
+            shared.push((column, field, sample));
+            key_bytes = key_bytes.saturating_add(encoded_json_len(key));
+            value_bytes = value_bytes.saturating_add(encoded_json_len(sample));
         }
     }
     if shared.is_empty() { return; }
-    let mut packed = page.clone();
-    packed.insert("value_shared_fields".into(), Value::Object(shared));
-    packed.insert("value_columns".into(), Value::Array(keep.iter().map(|&i| columns[i].clone()).collect()));
-    let Some(packed_rows) = packed.get_mut("rows").and_then(Value::as_array_mut) else { return; };
-    for row in packed_rows {
-        let Some(values) = row["value"].as_array() else { return; };
-        row["value"] = Value::Array(keep.iter().map(|&i| values[i].clone()).collect());
+    let commas_removed = shared.len().min(columns.len().saturating_sub(1));
+    let removed = key_bytes.saturating_add(commas_removed).saturating_add(
+        value_bytes.saturating_add(commas_removed).saturating_mul(rows.len()),
+    );
+    let header = "value_shared_fields";
+    let added = encoded_json_len(&header).saturating_add(3 + 2 * shared.len())
+        .saturating_add(key_bytes).saturating_add(value_bytes);
+    if added >= removed { return; }
+
+    let mut keep = vec![true; columns.len()];
+    let shared = shared.into_iter().map(|(column, field, sample)| {
+        keep[column] = false;
+        (field.to_owned(), sample.clone())
+    }).collect();
+    let retain_columns = |values: &mut Vec<Value>| {
+        let mut flags = keep.iter();
+        values.retain(|_| flags.next() == Some(&true));
+    };
+    if let Some(columns) = page.get_mut("value_columns").and_then(Value::as_array_mut) {
+        retain_columns(columns);
     }
-    if serde_json::to_string(&packed).map_or(usize::MAX, |v| v.len())
-        < serde_json::to_string(page).map_or(0, |v| v.len())
-    {
-        *page = packed;
+    if let Some(rows) = page.get_mut("rows").and_then(Value::as_array_mut) {
+        for values in rows.iter_mut().filter_map(|row| row["value"].as_array_mut()) {
+            retain_columns(values);
+        }
+    }
+    page.insert(header.into(), Value::Object(shared));
+}
+
+fn exact_shared_value(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => {
+            // IEEE equality also equates -0.0 and 0.0: their exact encodings
+            // differ and this distinction can be visible to the consumer.
+            left == right && left.as_f64().map(f64::to_bits) == right.as_f64().map(f64::to_bits)
+        }
+        (Value::Array(left), Value::Array(right)) => left.len() == right.len()
+            && left.iter().zip(right).all(|(left, right)| exact_shared_value(left, right)),
+        (Value::Object(left), Value::Object(right)) => left.len() == right.len()
+            && left.iter().zip(right).all(|((key, left), (other, right))| {
+                key == other && exact_shared_value(left, right)
+            }),
+        _ => left == right,
     }
 }
 
@@ -1384,14 +1532,13 @@ fn pack_page_string_dictionaries(page: &mut serde_json::Map<String, Value>) {
     if page.contains_key("value_string_dictionaries") { return; }
     let Some(columns) = page.get("value_columns").and_then(Value::as_array) else { return; };
     let Some(rows) = page.get("rows").and_then(Value::as_array) else { return; };
-    let mut packed = page.clone();
-    let mut dictionaries = serde_json::Map::new();
+    let mut candidates = Vec::new();
+    let mut saved = 0usize;
     for (column, field) in columns.iter().enumerate() {
         let Some(field) = field.as_str() else { return; };
-        let Some(strings) = rows.iter().map(|row| row["value"].get(column)?.as_str()).collect::<Option<Vec<_>>>() else {
-            continue;
-        };
-        let mut lookup = std::collections::HashMap::new();
+        let Some(strings) = rows.iter().map(|row| row["value"].get(column)?.as_str())
+            .collect::<Option<Vec<_>>>() else { continue; };
+        let mut lookup = HashMap::new();
         let mut dictionary = Vec::new();
         let mut indices = Vec::with_capacity(strings.len());
         for string in strings.iter().copied() {
@@ -1402,24 +1549,33 @@ fn pack_page_string_dictionaries(page: &mut serde_json::Map<String, Value>) {
             }));
         }
         if dictionary.len() == strings.len() { continue; }
-        let values = serde_json::json!(dictionary);
-        let encoded_bytes = values.to_string().len()
-            + serde_json::json!(indices).to_string().len()
-            + serde_json::json!(field).to_string().len() + 2;
-        if encoded_bytes >= serde_json::json!(strings).to_string().len() { continue; }
-        let Some(packed_rows) = packed.get_mut("rows").and_then(Value::as_array_mut) else { return; };
-        for (row, index) in packed_rows.iter_mut().zip(indices) {
+        let entry_bytes = encoded_json_len(&field).saturating_add(1)
+            .saturating_add(encoded_json_len(&dictionary));
+        let old_values = encoded_json_len(&strings);
+        let new_values = encoded_json_len(&indices);
+        let delta = old_values.saturating_sub(new_values.saturating_add(entry_bytes));
+        if delta <= 1 { continue; }
+        saved = saved.saturating_add(delta);
+        candidates.push((column, field, dictionary, indices));
+    }
+
+    // Page comma + field name + colon + braces + dictionary entry commas.
+    let header = "value_string_dictionaries";
+    if candidates.is_empty() || saved <= encoded_json_len(&header).saturating_add(3 + candidates.len()) {
+        return;
+    }
+    let candidates: Vec<_> = candidates.into_iter().map(|(column, field, values, indices)| {
+        (column, field.to_owned(), serde_json::json!(values), indices)
+    }).collect();
+    let Some(rows) = page.get_mut("rows").and_then(Value::as_array_mut) else { return; };
+    let mut dictionaries = serde_json::Map::new();
+    for (column, field, dictionary, indices) in candidates {
+        for (row, index) in rows.iter_mut().zip(indices) {
             row["value"][column] = Value::from(index);
         }
-        dictionaries.insert(field.to_string(), values);
+        dictionaries.insert(field, dictionary);
     }
-    if dictionaries.is_empty() { return; }
-    packed.insert("value_string_dictionaries".into(), Value::Object(dictionaries));
-    if serde_json::to_string(&packed).map_or(usize::MAX, |v| v.len())
-        < serde_json::to_string(page).map_or(0, |v| v.len())
-    {
-        *page = packed;
-    }
+    page.insert(header.into(), Value::Object(dictionaries));
 }
 
 fn compact_consecutive_page_rows(page: &mut serde_json::Map<String, Value>) {
@@ -1443,48 +1599,29 @@ fn compact_consecutive_page_rows(page: &mut serde_json::Map<String, Value>) {
 /// Use positional values only on uniform exact pages. Do not drop row
 /// identities, fields, or sparse/malformed data. Native values are unchanged.
 fn pack_complete_page_columns(page: &mut serde_json::Map<String, Value>) {
-    let Some(rows) = page.get("rows").and_then(Value::as_array) else {
-        return;
-    };
-    if !(8..=256).contains(&rows.len()) || page.contains_key("value_columns") {
-        return;
-    }
-    let Some(first) = rows[0].get("value").and_then(Value::as_object) else {
-        return;
-    };
+    if page.contains_key("value_columns") { return; }
+    let Some(rows) = page.get_mut("rows").and_then(Value::as_array_mut) else { return; };
+    let Some(first) = rows[0].get("value").and_then(Value::as_object) else { return; };
     if !(2..=32).contains(&first.len()) || first.keys().any(|key| !key.starts_with('/')) {
         return;
     }
-    let keys: Vec<_> = first.keys().map(|key| Value::String(key.clone())).collect();
+    let keys: Vec<_> = first.keys().cloned().collect();
     // Delimiters and values are unchanged; only the repeated JSON field
     // names and colons are removed. Charge the one-time array and field label.
-    let header = Value::Array(keys);
-    let dictionary_bytes = header.to_string().len();
-    if (dictionary_bytes.saturating_sub(1)) * (rows.len() - 1) < 160 {
+    if encoded_json_len(&keys).saturating_sub(1).saturating_mul(rows.len() - 1) < 160
+        || !rows.iter().all(|row| row["value"].as_object().is_some_and(|values| {
+            values.len() == keys.len() && keys.iter().all(|key| values.contains_key(key))
+        }))
+    {
         return;
     }
-    let keys: Vec<_> = first.keys().collect();
-    let mut projected = Vec::with_capacity(rows.len());
-    for row in rows {
-        let Some(mut row) = row.as_object().cloned() else {
-            return;
-        };
-        let Some(Value::Object(values)) = row.shift_remove("value") else {
-            return;
-        };
-        if values.len() != keys.len() { return; }
-        let Some(values) = keys
-            .iter()
-            .map(|key| values.get(*key).cloned())
-            .collect::<Option<Vec<_>>>()
-        else {
-            return;
-        };
-        row.insert("value".into(), Value::Array(values));
-        projected.push(Value::Object(row));
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        if let Some(Value::Object(mut values)) = row.shift_remove("value") {
+            let values = keys.iter().filter_map(|key| values.shift_remove(key)).collect();
+            row.insert("value".into(), Value::Array(values));
+        }
     }
-    page.insert("rows".into(), Value::Array(projected));
-    page.insert("value_columns".into(), header);
+    page.insert("value_columns".into(), serde_json::json!(keys));
 }
 
 /// A settled result whose print can drop what only matters when something went wrong: every
@@ -1503,8 +1640,7 @@ impl RoutineSuccess {
     fn of(tool: &ToolName, raw: &Value) -> Option<Self> {
         let is_true = |key: &str| raw.get(key) == Some(&Value::Bool(true));
         let is_empty = |key: &str| raw[key].as_array().is_some_and(Vec::is_empty);
-        // Listings arrive under either name or the inspect_files namespace; this field is theirs.
-        if raw.get("effective_walk_options").is_some() {
+        if is_listing_tool(tool) && raw["effective_walk_options"].is_object() {
             return (is_true("complete")
                 && raw["truncated"] == false
                 && raw["limits_clamped"] == false
@@ -1535,7 +1671,7 @@ impl RoutineSuccess {
                     // The last poll shows only its own delta; the retained log holds the rest.
                     (tool.name == "write_stdin"
                         && is_true("retained_artifact_complete")
-                        && raw.get("recovery").is_some())
+                        && raw.get("recovery").and_then(command_recovery_selectors).is_some())
                     .then_some(Self::FinishedPoll)
                 }
             }
@@ -1622,17 +1758,9 @@ impl RoutineSuccess {
                     }
                 }
                 if matches!(self, Self::FinishedPoll) {
-                    // `recovery` is the one route to the whole log; these only restate it.
-                    remove(
-                        printed,
-                        &[
-                            "output_reference",
-                            "raw_output_artifact_id",
-                            "raw_output_artifact_bytes",
-                            "recovery_selector",
-                            "recovery_scope",
-                        ],
-                    );
+                    // The exact gap selector and the reference's bounded tail can
+                    // recover different ranges. Keep both; remove only proven aliases.
+                    compact_command_artifact_aliases(printed);
                     // A drained poll can have a complete script-only transcript
                     // and an empty displayed chunk. Keep the native route unless
                     // the displayed output already contains the exact transcript.
@@ -1642,9 +1770,18 @@ impl RoutineSuccess {
                         })
                     {
                         printed.shift_remove("recovery");
+                        if printed.get("recovery_scope").is_some_and(|scope| scope == "retained_command_log") {
+                            printed.shift_remove("recovery_scope");
+                        }
                     }
-                } else if printed.get("output").and_then(Value::as_str).is_some_and(str::is_empty) {
-                    // Nothing was printed, so there is nothing to recover.
+                } else if printed.get("output").and_then(Value::as_str).is_some_and(str::is_empty)
+                    && printed.get("output_reference").is_some_and(|reference| {
+                        reference["retrieval_availability"] == "unavailable"
+                            && reference["artifact_id"].is_null()
+                            && reference["retained_bytes"] == 0
+                    })
+                {
+                    // An empty display does not by itself prove an empty artifact.
                     printed.shift_remove("output_reference");
                 }
             }
@@ -1923,18 +2060,24 @@ fn generic_patch_summary(text: &str, changes: &[Value]) -> bool {
         })
 }
 
-/// A written path names a resolved one when equal to it, or to its trailing
-/// components, ignoring separator spelling and ASCII case (Windows paths).
+/// The committed summary can use relative spelling while the change records
+/// use resolved paths. Compare exact components; case can distinguish files
+/// even on Windows, and backslash can be a filename byte on Unix.
 fn names_resolved_path(written: &str, resolved: &str) -> bool {
-    let normalize = |path: &str| path.replace('\\', "/").to_ascii_lowercase();
-    let (written, resolved) = (normalize(written), normalize(resolved));
+    let windows = matches!(resolved.as_bytes(), [drive, b':', b'/' | b'\\', ..]
+        if drive.is_ascii_alphabetic()) || resolved.starts_with("\\\\");
+    let (written, resolved) = if windows {
+        (std::borrow::Cow::Owned(written.replace('\\', "/")),
+         std::borrow::Cow::Owned(resolved.replace('\\', "/")))
+    } else {
+        (std::borrow::Cow::Borrowed(written), std::borrow::Cow::Borrowed(resolved))
+    };
     let written = written.strip_prefix("./").unwrap_or(&written);
     !written.is_empty()
         && !written.split('/').any(|component| component == "..")
         && (resolved == written
-            || resolved
-                .strip_suffix(written)
-                .is_some_and(|head| head.ends_with('/')))
+            || (!written.starts_with('/')
+                && resolved.strip_suffix(written).is_some_and(|head| head.ends_with('/'))))
 }
 
 /// A compact plan receipt includes the identities needed for the next update.
@@ -2016,12 +2159,12 @@ fn compact_submitted_receipt(tool: &ToolName, raw: &Value) -> Option<Value> {
         && paths.iter().all(Value::is_string)
         && !display.contains_key("changed_paths_from_declared_changes")
     {
-        let indices: Option<Vec<_>> = paths.iter().map(|path| {
-            let mut matches = changes.iter().enumerate()
-                .filter(|(_, change)| change.get("path") == Some(path));
-            let (index, _) = matches.next()?;
-            matches.next().is_none().then_some(index)
-        }).collect();
+        let by_path = unique_indices(changes.iter().enumerate().filter_map(|(index, change)| {
+            change["path"].as_str().map(|path| (index, path))
+        }));
+        let indices: Option<Vec<_>> = paths.iter()
+            .map(|path| by_path.get(path.as_str()?).copied().flatten())
+            .collect();
         if let Some(indices) = indices
             && serde_json::to_string(&indices).ok()?.len().saturating_add(23)
                 < serde_json::to_string(paths).ok()?.len()
@@ -2031,11 +2174,14 @@ fn compact_submitted_receipt(tool: &ToolName, raw: &Value) -> Option<Value> {
         }
     }
     if let Some(results) = receipt.get("criterion_results").and_then(Value::as_array) {
+        let by_id = unique_indices(results.iter().enumerate().filter_map(|(index, result)| {
+            result["criterion_id"].as_str().map(|id| (index, id))
+        }));
         compact_completion_proof_references(
-            &mut display, results, "criterion_source_inspection_references", "source_inspection",
+            &mut display, results, &by_id, "criterion_source_inspection_references", "source_inspection",
         );
         compact_completion_proof_references(
-            &mut display, results, "criterion_execution_references", "execution",
+            &mut display, results, &by_id, "criterion_execution_references", "execution",
         );
     }
     let display = Value::Object(display);
@@ -2080,6 +2226,9 @@ fn compact_receipt_call_ids(projected: &mut Value) {
     let Some(results) = receipt.get("criterion_results").and_then(Value::as_array) else {
         return;
     };
+    let by_call = unique_indices(results.iter().enumerate().filter_map(|(index, result)| {
+        result.pointer("/evidence_ref/call_id")?.as_str().map(|id| (index, id))
+    }));
     let mut rows = ids.clone();
     for id in &mut rows {
         // A proof reference and a declared call have different roles. Encode
@@ -2087,17 +2236,10 @@ fn compact_receipt_call_ids(projected: &mut Value) {
         let Some(text) = id.as_str().filter(|text| text.len() >= 36) else {
             continue;
         };
-        let mut matching = results.iter().enumerate().filter(|(_, item)| {
-            item.pointer("/evidence_ref/call_id").and_then(Value::as_str) == Some(text)
-        });
-        let Some((index, _)) = matching.next() else {
-            continue;
-        };
-        if matching.next().is_none() {
-            let alias = serde_json::json!({"call_id_from_criterion_result": index});
-            if alias.to_string().len() < id.to_string().len() {
-                *id = alias;
-            }
+        let Some(Some(index)) = by_call.get(text) else { continue; };
+        let alias = serde_json::json!({"call_id_from_criterion_result": index});
+        if alias.to_string().len() < id.to_string().len() {
+            *id = alias;
         }
     }
     if &rows != ids {
@@ -2108,6 +2250,7 @@ fn compact_receipt_call_ids(projected: &mut Value) {
 fn compact_completion_proof_references(
     display: &mut serde_json::Map<String, Value>,
     results: &[Value],
+    by_id: &HashMap<&str, Option<usize>>,
     array: &str,
     ref_key: &str,
 ) {
@@ -2115,20 +2258,21 @@ fn compact_completion_proof_references(
         return;
     };
     for reference in references.iter_mut().filter_map(Value::as_object_mut) {
-        let (Some(id @ Value::String(_)), Some(proof @ Value::Object(_))) =
-            (reference.get("criterion_id"), reference.get(ref_key))
+        let (Some(id), Some(proof @ Value::Object(_))) =
+            (reference.get("criterion_id").and_then(Value::as_str), reference.get(ref_key))
         else {
             continue;
         };
-        let mut matches = results.iter().enumerate().filter(|(_, result)| {
-            result.get("criterion_id") == Some(id) && result.get("evidence_ref") == Some(proof)
-        });
-        let Some((index, _)) = matches.next() else {
-            continue;
+        // Match the whole typed proof, not just a reused identifier. If
+        // an ID is repeated, distinguish exact duplicates from differing proofs.
+        let index = match by_id.get(id) {
+            Some(Some(index)) => (results[*index].get("evidence_ref") == Some(proof)).then_some(*index),
+            Some(None) => unique_match(results.iter().enumerate().filter(|(_, result)| {
+                result["criterion_id"].as_str() == Some(id) && result.get("evidence_ref") == Some(proof)
+            })).map(|(index, _)| index),
+            None => None,
         };
-        // Match the whole typed proof, not a reused call ID. Preserve
-        // ambiguous rows and every detail not present in the same receipt.
-        if matches.next().is_none()
+        if let Some(index) = index
             && !reference.contains_key("evidence_ref_from_criterion_result")
             && proof.to_string().len() > 64
         {
@@ -2178,6 +2322,9 @@ fn grouped_findings_without_repeated_evidence(tool: &ToolName, raw: &Value) -> O
         }
         match first.entry(evidence) {
             std::collections::hash_map::Entry::Occupied(entry) => {
+                if report["result"].get("evidence_same_as").is_some() {
+                    return None;
+                }
                 duplicates.push((index, *entry.get()));
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -2188,16 +2335,37 @@ fn grouped_findings_without_repeated_evidence(tool: &ToolName, raw: &Value) -> O
     if duplicates.is_empty() {
         return None;
     }
-    let mut projected = raw.clone();
-    for (index, first) in duplicates {
-        let result = projected["reports"][index]["result"].as_object_mut()?;
-        if result.contains_key("evidence_same_as") {
-            return None;
+    let mut duplicates = duplicates.into_iter().peekable();
+    let projected_reports = reports.iter().enumerate().map(|(index, report)| {
+        let Some(&(duplicate, first)) = duplicates.peek() else {
+            return Some(report.clone());
+        };
+        if index != duplicate {
+            return Some(report.clone());
         }
-        result.shift_remove("evidence");
-        result.insert("evidence_same_as".into(), Value::String(format!("/reports/{first}/result/evidence")));
-    }
-    Some(projected)
+        duplicates.next();
+        let projected = report.as_object()?.iter().map(|(key, value)| {
+            let value = if key == "result" {
+                let mut fields: serde_json::Map<_, _> = value.as_object()?.iter()
+                    .filter(|(key, _)| key.as_str() != "evidence")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                fields.insert("evidence_same_as".into(),
+                    Value::String(format!("/reports/{first}/result/evidence")));
+                Value::Object(fields)
+            } else {
+                value.clone()
+            };
+            Some((key.clone(), value))
+        }).collect::<Option<_>>()?;
+        Some(Value::Object(projected))
+    }).collect::<Option<Vec<_>>>()?;
+    let mut projected_reports = Some(Value::Array(projected_reports));
+    let projected = raw.as_object()?.iter().map(|(key, value)| {
+        let value = if key == "reports" { projected_reports.take()? } else { value.clone() };
+        Some((key.clone(), value))
+    }).collect::<Option<_>>()?;
+    Some(Value::Object(projected))
 }
 
 /// A task read prints its assignment and that assignment's immutable capsule.

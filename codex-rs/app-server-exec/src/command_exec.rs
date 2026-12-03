@@ -37,6 +37,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use codex_app_server_rpc::connection_rpc_gate::ConnectionRpcGate;
+use codex_app_server_rpc::error_code::capacity_error;
 use codex_app_server_rpc::error_code::internal_error;
 use codex_app_server_rpc::error_code::invalid_params;
 use codex_app_server_rpc::error_code::invalid_request;
@@ -56,6 +57,11 @@ const OUTPUT_CHUNK_SIZE_HINT: usize = 64 * 1024;
 const OUTPUT_DELIVERY_MAX_QUEUED_BYTES: usize = 256 * 1024;
 const OUTPUT_DELIVERY_QUEUE_ITEMS: usize = 256;
 const OUTPUT_DELIVERY_EVENT_OVERHEAD_BYTES: usize = 1024;
+// Leaves ample room for a coalesced output batch and its envelope, and for
+// the connection's control RPC envelope even with JSON escaping.
+const MAX_COMMAND_PROCESS_ID_BYTES: usize = 8 * 1024;
+pub(crate) const EXEC_SESSIONS_PER_CONNECTION: usize = 128;
+pub(crate) const EXEC_SESSIONS_PER_SERVER: usize = 1024;
 
 pub(crate) struct OutputByteCap {
     limit: Option<usize>,
@@ -105,22 +111,55 @@ pub(crate) async fn request_terminate_off_runtime(session: &Arc<ProcessHandle>) 
         })
 }
 
+pub(crate) enum NativeExitObservation {
+    Exited(i32),
+    Lost,
+}
+
 pub(crate) async fn observe_process_exit(
-    session: Arc<ProcessHandle>,
+    session: &ProcessHandle,
     exit_rx: oneshot::Receiver<i32>,
-) -> Result<i32, &'static str> {
-    if let Some(code) = session.exit_code() { return Ok(code); }
-    if let Ok(code) = exit_rx.await { return Ok(code); }
-    if !session.exit_observation_lost() {
-        tracing::error!(cleanup_pending = true, "native exit observer failed; retaining process ownership until confirmed exit");
+) -> NativeExitObservation {
+    if let Some(code) = session.exit_code() {
+        return NativeExitObservation::Exited(code);
     }
+    match exit_rx.await.ok().or_else(|| session.exit_code()) {
+        Some(code) => NativeExitObservation::Exited(code),
+        None => NativeExitObservation::Lost,
+    }
+}
+
+/// A closed exit-status channel is not a custody receipt. Only an observed
+/// root status or confirmed native tree termination can settle this owner.
+pub(crate) async fn recover_unobserved_process_exit(session: &Arc<ProcessHandle>) -> Option<i32> {
+    let mut can_terminate = true;
+    let mut warned = false;
     loop {
-        if let Some(code) = session.exit_code() { return Ok(code); }
-        if session.exit_observation_lost() {
-            return Err("native process exit status is unavailable; descendant shutdown is unconfirmed");
+        if let Some(code) = session.exit_code() {
+            return Some(code);
         }
-        if let Err(error) = request_terminate_off_runtime(&session).await {
-            tracing::warn!(%error, "native exit recovery termination failed");
+        if session.termination_is_confirmed() {
+            return None;
+        }
+        if can_terminate {
+            match request_terminate_off_runtime(session).await {
+                Ok(()) if session.termination_is_confirmed() => return session.exit_code(),
+                Ok(()) => {}
+                Err(error) => {
+                    if !warned {
+                        tracing::warn!(%error, cleanup_pending = true,
+                            "native exit recovery could not confirm termination");
+                        warned = true;
+                    }
+                    can_terminate = error.kind() != std::io::ErrorKind::Unsupported;
+                    if !can_terminate && session.exit_observation_lost() {
+                        // Unix ECHILD disarms numeric group control permanently:
+                        // signalling a recycled PID/PGID would be unsafe. Keep
+                        // the owner and reservation until the server is torn down.
+                        return std::future::pending().await;
+                    }
+                }
+            }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -146,10 +185,16 @@ pub(crate) trait ConnectionSessionKey: Eq + std::hash::Hash {
 /// another connection's process keys under the shared admission lock.
 pub(crate) struct ConnectionSessionMap<K, V> {
     connections: HashMap<ConnectionId, HashMap<K, V>>,
+    len: usize,
 }
 
 impl<K, V> Default for ConnectionSessionMap<K, V> {
-    fn default() -> Self { Self { connections: HashMap::new() } }
+    fn default() -> Self {
+        Self {
+            connections: HashMap::new(),
+            len: 0,
+        }
+    }
 }
 
 impl<K: ConnectionSessionKey, V> ConnectionSessionMap<K, V> {
@@ -158,13 +203,26 @@ impl<K: ConnectionSessionKey, V> ConnectionSessionMap<K, V> {
         self.connections.get(&key.connection_id())?.get(key)
     }
     pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
-        self.connections.entry(key.connection_id()).or_default().insert(key, value)
+        let previous = self
+            .connections
+            .entry(key.connection_id())
+            .or_default()
+            .insert(key, value);
+        if previous.is_none() {
+            self.len += 1;
+        }
+        previous
     }
     pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
         let connection_id = key.connection_id();
         let entries = self.connections.get_mut(&connection_id)?;
         let removed = entries.remove(key);
-        if entries.is_empty() { self.connections.remove(&connection_id); }
+        if removed.is_some() {
+            self.len -= 1;
+        }
+        if entries.is_empty() {
+            self.connections.remove(&connection_id);
+        }
         removed
     }
     /// Names the bound a new entry owned by `connection_id` would exceed, so an
@@ -175,7 +233,7 @@ impl<K: ConnectionSessionKey, V> ConnectionSessionMap<K, V> {
         per_connection: usize,
         per_server: usize,
     ) -> Option<&'static str> {
-        if self.connections.values().map(HashMap::len).sum::<usize>() >= per_server {
+        if self.len >= per_server {
             Some("server")
         } else if self
             .connections
@@ -187,14 +245,14 @@ impl<K: ConnectionSessionKey, V> ConnectionSessionMap<K, V> {
             None
         }
     }
-    fn connection_values_mut(&mut self, connection_id: ConnectionId) -> impl Iterator<Item = &mut V> {
+    pub(crate) fn connection_values_mut(
+        &mut self,
+        connection_id: ConnectionId,
+    ) -> impl Iterator<Item = &mut V> {
         self.connections
             .get_mut(&connection_id)
             .into_iter()
             .flat_map(HashMap::values_mut)
-    }
-    pub(crate) fn remove_connection(&mut self, connection_id: ConnectionId) -> Vec<V> {
-        self.connections.remove(&connection_id).unwrap_or_default().into_values().collect()
     }
 }
 
@@ -302,6 +360,7 @@ struct SpawnProcessOutputParams {
     process_id: Option<String>,
     output_rx: mpsc::Receiver<Vec<u8>>,
     stdio_timeout_rx: watch::Receiver<bool>,
+    abandon_capture: CancellationToken,
     delivery_relay: Option<OutputDeliveryRelay>,
     stream: CommandExecOutputStream,
     stream_output: bool,
@@ -397,6 +456,14 @@ impl CommandExecManager {
                 "command/exec tty or streaming requires a client-supplied processId",
             ));
         }
+        if process_id
+            .as_ref()
+            .is_some_and(|id| id.len() > MAX_COMMAND_PROCESS_ID_BYTES)
+        {
+            return Err(invalid_params(format!(
+                "command/exec processId must be at most {MAX_COMMAND_PROCESS_ID_BYTES} UTF-8 bytes"
+            )));
+        }
         let process_id = process_id.map_or_else(
             || {
                 InternalProcessId::Generated(
@@ -447,6 +514,17 @@ impl CommandExecManager {
                             "duplicate active command/exec process id: {}",
                             process_key.process_id.error_repr(),
                         )));
+                    }
+                    if let Some(scope) = sessions.admission_limit(
+                        process_key.connection_id,
+                        EXEC_SESSIONS_PER_CONNECTION,
+                        EXEC_SESSIONS_PER_SERVER,
+                    ) {
+                        return Err(capacity_error(
+                            "commandExecCapacity",
+                            scope,
+                            "command capacity reached; wait for a command to exit or terminate one before retrying",
+                        ));
                     }
                     sessions.insert(
                         process_key.clone(),
@@ -571,12 +649,7 @@ impl CommandExecManager {
             tty,
             ..
         } = session;
-        // Unsupported PTY close must not admit the payload from the same RPC.
-        if tty && params.close_stdin {
-            return Err(invalid_request(
-                "terminal input cannot be half-closed; pipe EOF is not Ctrl-D",
-            ));
-        }
+        validate_stdin_close(tty, params.close_stdin)?;
         let busy = || invalid_request("command/exec stdin write queue is full; retry after a pending write completes");
         let slot = write_slots.try_acquire_owned().map_err(|_| busy())?;
         let write_permit = write_tx.try_reserve_owned().map_err(|error| match error {
@@ -739,8 +812,10 @@ async fn run_command(params: RunCommandParams) {
         exit_rx,
     } = spawned;
     let session = Arc::new(session);
-    let native_exit = observe_process_exit(Arc::clone(&session), exit_rx);
-    tokio::pin!(native_exit);
+    let native_exit = observe_process_exit(&session, exit_rx);
+    let recovery = recover_unobserved_process_exit(&session);
+    tokio::pin!(native_exit, recovery);
+    let mut observation_lost = false;
     let mut expiration_outcome = None;
     let mut termination_deadline = None;
     let mut termination_reported = false;
@@ -765,10 +840,12 @@ async fn run_command(params: RunCommandParams) {
         (None, None, None)
     };
 
+    let abandon_capture = CancellationToken::new();
     let stdout_handle = spawn_process_output(SpawnProcessOutputParams {
         process_id: process_id.clone(),
         output_rx: stdout_rx,
         stdio_timeout_rx: stdio_timeout_rx.clone(),
+        abandon_capture: abandon_capture.clone(),
         delivery_relay: delivery_relay.clone(),
         stream: CommandExecOutputStream::Stdout,
         stream_output: stream_stdout_stderr,
@@ -778,6 +855,7 @@ async fn run_command(params: RunCommandParams) {
         process_id: process_id.clone(),
         output_rx: stderr_rx,
         stdio_timeout_rx,
+        abandon_capture: abandon_capture.clone(),
         delivery_relay: delivery_relay.clone(),
         stream: CommandExecOutputStream::Stderr,
         stream_output: stream_stdout_stderr,
@@ -787,17 +865,22 @@ async fn run_command(params: RunCommandParams) {
     let exit_code = loop {
         tokio::select! {
             biased;
-            exit = &mut native_exit => {
-                break exit.map(|code| if matches!(expiration_outcome, Some(ExecExpirationOutcome::TimedOut)) {
-                    EXEC_TIMEOUT_EXIT_CODE
-                } else { code });
+            exit = &mut native_exit, if !observation_lost => {
+                match exit {
+                    NativeExitObservation::Exited(code) => break Some(code),
+                    NativeExitObservation::Lost => {
+                        observation_lost = true;
+                        termination_deadline = Some(tokio::time::Instant::now());
+                    }
+                }
             }
+            exit = &mut recovery, if observation_lost && termination_reported => break exit,
             _ = async { if let Some(delivery) = termination_delivery.as_mut() { delivery.await; } },
                 if termination_delivery.is_some() => {
                 termination_delivery = None;
             }
-            outcome = &mut expiration, if expiration_outcome.is_none() => {
-                if let Some(code) = session.exit_code() { break Ok(code); }
+            outcome = &mut expiration, if expiration_outcome.is_none() && !observation_lost => {
+                if let Some(code) = session.exit_code() { break Some(code); }
                 expiration_outcome = Some(outcome);
                 termination_error = request_terminate_off_runtime(&session).await.err().map(|error| error.to_string());
                 termination_deadline = Some(tokio::time::Instant::now() + codex_app_server_rpc::outgoing_message::RESOURCE_DELIVERY_TIMEOUT);
@@ -812,24 +895,40 @@ async fn run_command(params: RunCommandParams) {
                 // A failed kill remains retryable in ProcessHandle. Report an
                 // honest unknown outcome, but keep this run, process ID, native
                 // waiter and admission owned until exit is actually observed.
-                let retry_error = request_terminate_off_runtime(&session).await.err().map(|error| error.to_string());
-                termination_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+                let retry_error = if observation_lost {
+                    // Recovery now owns automatic termination requests.
+                    termination_deadline = None;
+                    None
+                } else {
+                    let error = request_terminate_off_runtime(&session)
+                        .await
+                        .err()
+                        .map(|error| error.to_string());
+                    termination_deadline =
+                        Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                    error
+                };
                 if termination_reported { continue; }
-                let mut error = internal_error("command expiration requested termination, but process exit is not confirmed; cleanup remains pending; do not repeat the command");
+                let reason = if observation_lost {
+                    "native command exit observation was lost"
+                } else {
+                    "command expiration requested termination, but process exit is not confirmed"
+                };
+                let mut error = internal_error(format!(
+                    "{reason}; cleanup remains pending; do not repeat the command"
+                ));
                 error.data = Some(serde_json::json!({
                     "kind": "process_exit_unconfirmed", "cleanupPending": true,
                     "terminationError": retry_error.or_else(|| termination_error.take()),
                 }));
-                let settled = if outgoing.has_separate_notification_lane()
-                    && let Some(relay) = &delivery_relay
-                {
-                    // The exceptional early response is terminal too. Seal
-                    // only this command's stream, while supervision continues.
+                // Even on a single outgoing lane, the local relay can still
+                // enqueue more deltas. Settle it before admitting the terminal
+                // error. On split lanes it also waits for route publication.
+                if let Some(relay) = &delivery_relay {
                     relay.seal();
-                    output_settled.take()
-                } else {
-                    None
-                };
+                }
+                abandon_capture.cancel();
+                let settled = output_settled.take();
                 let outgoing = Arc::clone(&outgoing);
                 let request_id = request_id.clone();
                 termination_delivery = Some(Box::pin(async move {
@@ -859,7 +958,9 @@ async fn run_command(params: RunCommandParams) {
                     },
                     None => {
                         control_open = false;
-                        let _ = request_terminate_off_runtime(&session).await;
+                        if !observation_lost {
+                            let _ = request_terminate_off_runtime(&session).await;
+                        }
                     }
                 }
             }
@@ -928,19 +1029,22 @@ async fn run_command(params: RunCommandParams) {
         }
     };
 
-    if expiration_outcome.is_none() {
+    if (!observation_lost && expiration_outcome.is_none())
+        || (observation_lost && session.termination_is_confirmed())
+    {
         session.finish();
     }
     if termination_reported {
         if let Some(delivery) = termination_delivery { delivery.await; }
         return;
     }
-    let exit_code = match exit_code {
-        Ok(code) => code,
-        Err(message) => {
-            outgoing.send_error(request_id, internal_error(message)).await;
-            return;
-        }
+    let Some(exit_code) = exit_code else {
+        return;
+    };
+    let exit_code = if matches!(expiration_outcome, Some(ExecExpirationOutcome::TimedOut)) {
+        EXEC_TIMEOUT_EXIT_CODE
+    } else {
+        exit_code
     };
     let stdout_truncated = stdout_capture
         .as_ref()
@@ -1101,7 +1205,9 @@ impl OutputDeliveryRelay {
         notification: CommandExecOutputDeltaNotification,
         accounted_payload_bytes: usize,
     ) -> Result<(), ()> {
-        if accounted_payload_bytes > OUTPUT_DELIVERY_MAX_QUEUED_BYTES {
+        if self.stop_admission.is_cancelled()
+            || accounted_payload_bytes > OUTPUT_DELIVERY_MAX_QUEUED_BYTES
+        {
             return Err(());
         }
         let accounted_payload_bytes: u32 = accounted_payload_bytes.try_into().map_err(|_| ())?;
@@ -1148,6 +1254,7 @@ fn spawn_process_output(
         process_id,
         mut output_rx,
         mut stdio_timeout_rx,
+        abandon_capture,
         mut delivery_relay,
         stream,
         mut stream_output,
@@ -1163,9 +1270,19 @@ fn spawn_process_output(
             .map(|relay| Arc::clone(&relay.capacity_changed)).unwrap_or_default();
         let mut cap = OutputByteCap::new(output_bytes_cap);
         let mut drain_timed_out = false;
+        let mut capture_abandoned = false;
         // Every loop exit decides whether the pipe reached EOF.
         let reached_eof;
         loop {
+            if !capture_abandoned && abandon_capture.is_cancelled() {
+                // The exceptional terminal error has no output suffix. Keep
+                // draining the native pipes without spooling further output.
+                capture_abandoned = true;
+                delivery_relay = None;
+                stream_output = false;
+                buffer = Vec::new();
+                delivered_prefix = 0;
+            }
             if delivery_relay.as_ref().is_some_and(|relay| relay.tx.is_closed()) {
                 delivery_relay = None;
                 stream_output = false;
@@ -1221,6 +1338,7 @@ fn spawn_process_output(
                 }
             }
             let chunk = tokio::select! {
+                _ = abandon_capture.cancelled(), if !capture_abandoned => continue,
                 _ = &mut capacity_ready, if stream_output && (delivered_prefix < buffer.len() || pending_cap_signal) => continue,
                 chunk = output_rx.recv() => match chunk {
                     Some(chunk) => chunk,
@@ -1231,7 +1349,7 @@ fn spawn_process_output(
             };
             // Once excess is observed, drain a bounded batch without copying
             // bytes the cap can never retain. Equality alone is not truncation.
-            let discard = cap.truncated();
+            let discard = capture_abandoned || cap.truncated();
             let chunk = coalesce_output_batch(chunk, &mut output_rx, discard);
             if discard { continue; }
             let (capped_chunk, cap_reached) = cap.accept(&chunk);
@@ -1281,6 +1399,16 @@ fn spawn_process_output(
             reached_eof,
         }
     })
+}
+
+/// Reject unsupported PTY close before admitting any payload from the same RPC.
+pub(crate) fn validate_stdin_close(tty: bool, close_stdin: bool) -> Result<(), JSONRPCErrorError> {
+    if tty && close_stdin {
+        return Err(invalid_request(
+            "terminal input cannot be half-closed; pipe EOF is not Ctrl-D",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_stdin_delta_length(delta_base64: &str) -> Result<(), JSONRPCErrorError> {

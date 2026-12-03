@@ -25,7 +25,7 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use crate::connection::JsonRpcConnection;
 use crate::connection::JsonRpcConnectionEvent;
@@ -52,6 +52,7 @@ pub(crate) fn process_start_cancelled_before_launch(message: String) -> JSONRPCE
 
 const MAX_IN_FLIGHT_REGULAR_CALLS: usize = 1024;
 const RESERVED_CLEANUP_CALLS: usize = 1;
+pub(crate) const TERMINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub(crate) enum RpcCallError {
@@ -80,7 +81,6 @@ type NotificationRoute<S> =
 #[derive(Clone, Copy)]
 enum RpcCallTimeout {
     None,
-    After(Duration),
     // Carry the caller's original cutoff through registration and publication.
     Before { deadline: Instant, budget: Duration },
 }
@@ -108,17 +108,26 @@ pub(crate) enum RpcServerOutboundMessage {
         request_id: RequestId,
         error: JSONRPCErrorError,
     },
+    UncorrelatedError(JSONRPCErrorError),
     Notification(JSONRPCNotification),
 }
 
 #[derive(Clone)]
 pub(crate) struct RpcNotificationSender {
     outgoing_tx: mpsc::Sender<RpcServerOutboundMessage>,
+    connection_shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl RpcNotificationSender {
-    pub(crate) fn new(outgoing_tx: mpsc::Sender<RpcServerOutboundMessage>) -> Self {
-        Self { outgoing_tx }
+    pub(crate) fn new(
+        outgoing_tx: mpsc::Sender<RpcServerOutboundMessage>,
+        connection_shutdown: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        Self { outgoing_tx, connection_shutdown }
+    }
+
+    pub(crate) fn disconnect_for_replay(&self) {
+        self.connection_shutdown.cancel();
     }
 
     pub(crate) fn same_channel(&self, other: &Self) -> bool {
@@ -307,6 +316,7 @@ pub(crate) struct RpcClient {
     capability_revision: std::sync::RwLock<Option<String>>,
     transport_tasks: Vec<JoinHandle<()>>,
     transport: JsonRpcTransport,
+    close_requested: CancellationToken,
     reader_task: JoinHandle<()>,
 }
 
@@ -321,58 +331,96 @@ impl RpcClient {
         } = connection;
         let pending = Arc::new(Mutex::new(HashMap::<RequestId, PendingRequest>::new()));
         let closed = Arc::new(AtomicBool::new(false));
-        let (event_tx, event_rx) = mpsc::channel(128);
+        // Keep one slot exclusively for an ordered terminal notification.
+        let (event_tx, event_rx) = mpsc::channel(129);
+        let terminal_slot = event_tx.clone().try_reserve_owned().ok();
+        let close_requested = CancellationToken::new();
+        let close_for_reader = close_requested.clone();
+        let mut disconnected_for_reader = disconnected_rx.clone();
 
         let pending_for_reader = Arc::clone(&pending);
         let closed_for_reader = Arc::clone(&closed);
         let transport_for_reader = transport.clone();
         let reader_task = tokio::spawn(async move {
+            let shutdown = async move {
+                tokio::select! {
+                    _ = close_for_reader.cancelled() => {},
+                    _ = disconnected_for_reader.wait_for(|closed| *closed) => {},
+                }
+            };
+            tokio::pin!(shutdown);
+            let mut drain_until = None;
             let disconnect_reason = loop {
-                let Some(event) = incoming_rx.recv().await else {
-                    break None;
+                let event = if let Some(deadline) = drain_until {
+                    match tokio::time::timeout_at(deadline, incoming_rx.recv()).await {
+                        Ok(event) => event,
+                        Err(_) => break Some("exec-server terminal drain timed out".into()),
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown => {
+                            drain_until = Some(Instant::now() + TERMINAL_DRAIN_TIMEOUT);
+                            continue;
+                        }
+                        event = incoming_rx.recv() => event,
+                    }
                 };
+                let Some(event) = event else { break None };
                 match event {
+                    JsonRpcConnectionEvent::Message(JSONRPCMessage::Notification(notification)) => {
+                        let event = RpcClientEvent::Notification(notification);
+                        if drain_until.is_some() {
+                            // Shutdown must still resolve already received replies.
+                            // An undrained consumer cannot block that work.
+                            let _ = event_tx.try_send(event);
+                        } else {
+                            tokio::select! {
+                                biased;
+                                result = event_tx.reserve() => match result {
+                                    Ok(slot) => slot.send(event),
+                                    Err(_) => {
+                                        drain_until = Some(Instant::now() + TERMINAL_DRAIN_TIMEOUT);
+                                        transport_for_reader.terminate();
+                                        incoming_rx.close();
+                                    }
+                                },
+                                _ = &mut shutdown => {
+                                    drain_until = Some(Instant::now() + TERMINAL_DRAIN_TIMEOUT);
+                                    let _ = event_tx.try_send(event);
+                                }
+                            }
+                        }
+                    }
                     JsonRpcConnectionEvent::Message(message) => {
-                        if let Err(err) =
-                            handle_server_message(&pending_for_reader, &event_tx, message).await
-                        {
-                            // Preserve responses already received before terminating a
-                            // failed notification consumer or invalid protocol stream.
-                            while let Ok(event) = incoming_rx.try_recv() {
-                                if let JsonRpcConnectionEvent::Message(
+                        if let Err(err) = handle_server_message(&pending_for_reader, message).await {
+                            // Drain only the replies already queued before this protocol
+                            // failure; concurrent input must not extend the drain.
+                            incoming_rx.close();
+                            let accepted = incoming_rx.len();
+                            for _ in 0..accepted {
+                                if let Ok(JsonRpcConnectionEvent::Message(
                                     message @ (JSONRPCMessage::Response(_)
                                     | JSONRPCMessage::Error(_)),
-                                ) = event
+                                )) = incoming_rx.try_recv()
                                 {
-                                    let _ = handle_server_message(
-                                        &pending_for_reader,
-                                        &event_tx,
-                                        message,
-                                    )
-                                    .await;
+                                    let _ = handle_server_message(&pending_for_reader, message).await;
                                 }
                             }
                             break Some(err);
                         }
                     }
-                    JsonRpcConnectionEvent::MalformedMessage { reason } => {
-                        break Some(reason);
-                    }
-                    JsonRpcConnectionEvent::Disconnected { reason } => {
-                        break reason;
-                    }
+                    JsonRpcConnectionEvent::MalformedMessage { reason, .. } => break Some(reason),
+                    JsonRpcConnectionEvent::Disconnected { reason } => break reason,
                 }
             };
 
             closed_for_reader.store(true, Ordering::Release);
             drain_pending(&pending_for_reader).await;
-            // Transport cleanup must not wait for the event consumer to catch up.
             transport_for_reader.terminate();
-            let _ = event_tx
-                .send(RpcClientEvent::Disconnected {
-                    reason: disconnect_reason,
-                })
-                .await;
+            if let Some(slot) = terminal_slot {
+                slot.send(RpcClientEvent::Disconnected { reason: disconnect_reason });
+            }
         });
 
         (
@@ -388,6 +436,7 @@ impl RpcClient {
                 capability_revision: std::sync::RwLock::new(None),
                 transport_tasks,
                 transport,
+                close_requested,
                 reader_task,
             },
             event_rx,
@@ -438,6 +487,7 @@ impl RpcClient {
 
     pub(crate) fn request_transport_close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.close_requested.cancel();
         self.transport.terminate();
         for task in &self.transport_tasks {
             task.abort();
@@ -505,9 +555,22 @@ impl RpcClient {
         P: Serialize,
         T: DeserializeOwned,
     {
+        let deadline = Instant::now() + call_timeout;
         let _call_slot = self.acquire_regular_call_slot()?;
-        self.call_inner(method, params, RpcCallTimeout::After(call_timeout), None)
-            .await
+        let call = self.call_inner(
+            method, params, RpcCallTimeout::Before { deadline, budget: call_timeout }, None,
+        );
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => Err(rpc_timeout(method, call_timeout)),
+            result = call => {
+                if Instant::now() >= deadline {
+                    Err(rpc_timeout(method, call_timeout))
+                } else {
+                    result
+                }
+            }
+        }
     }
 
     pub(crate) async fn call_for_cleanup<P, T>(
@@ -644,6 +707,7 @@ impl RpcClient {
                     | crate::protocol::HTTP_REQUEST_CANCEL_METHOD
                     | crate::protocol::FS_CHECKSUM_FILE_CANCEL_METHOD
                     | crate::protocol::FS_CLOSE_METHOD
+                    | crate::protocol::FS_SETTLE_PATCH_PARENTS_METHOD
             ) {
                 None
             } else {
@@ -692,21 +756,7 @@ impl RpcClient {
             response_rx.await.map_err(|_| RpcCallError::Closed)?
         };
 
-        // Queue admission is part of the same deadline as response delivery.
-        // Otherwise a stalled transport can strand cleanup before its response
-        // timer even starts. Dropping a pending send also keeps an expired request
-        // from being queued later when the transport recovers.
-        let response = match call_timeout {
-            RpcCallTimeout::None | RpcCallTimeout::Before { .. } => exchange.await,
-            RpcCallTimeout::After(call_timeout) => match timeout(call_timeout, exchange).await {
-                Ok(response) => response,
-                Err(_) => Err(RpcCallError::TimedOut {
-                    method: method.to_string(),
-                    timeout: call_timeout,
-                }),
-            },
-        };
-        let response = match response {
+        let response = match exchange.await {
             Ok(response) => response,
             Err(error) => {
                 self.pending.lock().await.remove(&request_id);
@@ -777,9 +827,20 @@ pub(crate) fn encode_server_message(
                 error,
             })
         }
+        RpcServerOutboundMessage::UncorrelatedError(error) => {
+            JSONRPCMessage::UncorrelatedError { id: (), error }
+        }
         RpcServerOutboundMessage::Notification(notification) => {
             JSONRPCMessage::Notification(notification)
         }
+    }
+}
+
+pub(crate) fn parse_error(message: String) -> JSONRPCErrorError {
+    JSONRPCErrorError {
+        code: -32700,
+        data: None,
+        message,
     }
 }
 
@@ -860,7 +921,6 @@ where
 
 async fn handle_server_message(
     pending: &Mutex<HashMap<RequestId, PendingRequest>>,
-    event_tx: &mpsc::Sender<RpcClientEvent>,
     message: JSONRPCMessage,
 ) -> Result<(), String> {
     match message {
@@ -874,15 +934,10 @@ async fn handle_server_message(
                 let _ = pending.send(Err(RpcCallError::Server(error)));
             }
         }
-        JSONRPCMessage::Notification(notification) => {
-            // Saturation is ordinary bounded backpressure, not a reason to lose
-            // notifications and replay a session. No pending-request lock is held
-            // while the single ordered consumer catches up.
-            event_tx
-                .send(RpcClientEvent::Notification(notification))
-                .await
-                .map_err(|_| "exec-server notification consumer closed".to_string())?;
+        JSONRPCMessage::UncorrelatedError { error, .. } => {
+            tracing::warn!(code = error.code, "exec-server reported an uncorrelated protocol error");
         }
+        JSONRPCMessage::Notification(_) => {}
         JSONRPCMessage::Request(request) => {
             return Err(format!(
                 "unexpected JSON-RPC request from remote server: {}",

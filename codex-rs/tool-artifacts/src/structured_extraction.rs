@@ -1,5 +1,8 @@
 //! Bounded, read-only row extraction shared by files and retained command logs.
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::mem::size_of;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Cursor;
@@ -11,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use serde::Deserialize;
 use serde::Serialize;
+use serde::ser::SerializeMap;
 use serde_json::Value;
 use serde_json::json;
 
@@ -132,6 +136,9 @@ fn matches(row: &Value, filter: &Filter) -> Result<bool, String> {
     Ok(match filter.op {
         Operator::Exists => field.is_some(),
         Operator::Missing => field.is_none(),
+        // Equality and contains compare JSON representations (for example,
+        // 1 and 1.0 need not be equal). Relational operators instead order
+        // numeric values by magnitude. Preserve existing filter compatibility.
         Operator::Eq => field
             .zip(filter.value.as_ref())
             .is_some_and(|(a, b)| a == b),
@@ -186,13 +193,13 @@ fn jsonl_row(reader: &mut impl BufRead) -> Option<Result<Value, String>> {
 
 enum Rows<'a, R> {
     Jsonl(R),
-    Document(Box<dyn Iterator<Item = Result<Value, String>> + 'a>),
+    Document(Box<dyn Iterator<Item = Result<Cow<'a, Value>, String>> + 'a>),
 }
 
-impl<R: BufRead> Rows<'_, R> {
-    fn next(&mut self) -> Option<Result<Value, String>> {
+impl<'a, R: BufRead> Rows<'a, R> {
+    fn next(&mut self) -> Option<Result<Cow<'a, Value>, String>> {
         match self {
-            Self::Jsonl(reader) => jsonl_row(reader),
+            Self::Jsonl(reader) => jsonl_row(reader).map(|row| row.map(Cow::Owned)),
             Self::Document(rows) => rows.next(),
         }
     }
@@ -227,7 +234,7 @@ fn rows<'a, R: BufRead + 'a>(
     if format == Format::Jsonl {
         let mut reader = reader;
         // A JSONL row is one line: skip earlier rows without buffering or
-        // parsing them, so paging through a log stays linear.
+        // parsing them. This streaming path starts at byte zero on each call.
         for _ in 0..skip {
             if cancelled(cancellation) {
                 return Err("structured selection cancelled".into());
@@ -259,9 +266,9 @@ fn rows<'a, R: BufRead + 'a>(
             .ok_or("JSON rows pointer was not found")?
             .take();
         return match selected {
-            Value::Array(rows) => Ok(Rows::Document(Box::new(rows.into_iter().skip(skip).map(Ok)))),
+            Value::Array(rows) => Ok(Rows::Document(Box::new(rows.into_iter().skip(skip).map(|row| Ok(Cow::Owned(row)))))),
             row @ Value::Object(_) => {
-                Ok(Rows::Document(Box::new(std::iter::once(row).skip(skip).map(Ok))))
+                Ok(Rows::Document(Box::new(std::iter::once(row).skip(skip).map(|row| Ok(Cow::Owned(row))))))
             }
             _ => Err("JSON rows pointer must select an array or object".into()),
         };
@@ -292,13 +299,13 @@ fn rows<'a, R: BufRead + 'a>(
     }
     Ok(Rows::Document(Box::new(records.map(move |record| {
         let record = record.map_err(|error| error.to_string())?;
-        Ok(Value::Object(
+        Ok(Cow::Owned(Value::Object(
             headers
                 .iter()
                 .zip(record.iter())
                 .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
                 .collect(),
-        ))
+        )))
     }))))
 }
 
@@ -367,6 +374,25 @@ pub(crate) fn select_cancellable(
     )
 }
 
+/// A command-log owner may position a pinned JSONL reader at the validated
+/// start row. Row numbers, filters and pagination stay with this owner.
+pub(crate) fn select_positioned_jsonl<R: BufRead>(
+    selector: ToolOutputSelector,
+    coverage_complete: bool,
+    cancellation: Option<&CancellationToken>,
+    capacity: impl FnOnce(&ToolOutputSelectorResult) -> usize,
+    open_at_row: impl FnOnce(usize) -> Result<R, String>,
+) -> ToolOutputSelectorResult {
+    select_from(selector, coverage_complete, cancellation, capacity,
+        |format, _, start_row| {
+            if format != Format::Jsonl {
+                return Err("positioned command-log selection requires JSONL".into());
+            }
+            open_at_row(start_row).map(Rows::Jsonl)
+        },
+    )
+}
+
 /// Pure checkpoints owned by one immutable observation, never by a path or a
 /// caller-provided offset. The on-wire continuation still carries start_row.
 #[derive(Default)]
@@ -375,8 +401,71 @@ pub(crate) struct SnapshotRows {
     delimited: [Mutex<BTreeMap<usize, csv::Position>>; 2],
 }
 
-const MAX_CACHED_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHED_JSON_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHED_JSON_TREE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RECORD_CHECKPOINTS: usize = 1024;
+
+/// Reserve for the lazy tree at snapshot admission, not after readers already
+/// share the snapshot. The same bound below controls whether a parse is kept.
+pub(crate) fn snapshot_json_retention_reservation(source_bytes: usize) -> usize {
+    if source_bytes <= MAX_CACHED_JSON_SOURCE_BYTES {
+        MAX_CACHED_JSON_TREE_BYTES
+    } else {
+        0
+    }
+}
+
+fn fits_json_retention(
+    parsed: &Result<Value, String>,
+    mut remaining: usize,
+    cancellation: Option<&CancellationToken>,
+) -> bool {
+    fn charge(remaining: &mut usize, bytes: usize) -> bool {
+        if let Some(left) = remaining.checked_sub(bytes) {
+            *remaining = left;
+            true
+        } else {
+            false
+        }
+    }
+
+    // Value slots are charged to their owning container. Stop on the first
+    // exhausted budget; the walk itself uses only a stack of JSON depth.
+    fn walk(value: &Value, remaining: &mut usize, cancellation: Option<&CancellationToken>) -> bool {
+        if cancelled(cancellation) {
+            return false;
+        }
+        match value {
+            Value::Array(rows) => {
+                charge(remaining, rows.capacity().saturating_mul(size_of::<Value>()))
+                    && rows.iter().all(|row| walk(row, remaining, cancellation))
+            }
+            Value::Object(entries) => {
+                // Map does not expose capacity. Allow for spare capacity, its
+                // index/allocator overhead, and the inline key and Value slots.
+                const PER_ENTRY: usize = 4 * size_of::<(String, Value)>() + 64;
+                charge(remaining, entries.len().saturating_mul(PER_ENTRY))
+                    && entries.iter().all(|(key, value)| {
+                        charge(remaining, key.capacity()) && walk(value, remaining, cancellation)
+                    })
+            }
+            Value::String(value) => charge(remaining, value.capacity()),
+            // arbitrary_precision Numbers own their lexical string. Account for
+            // allocation growth although its exact capacity is not exposed.
+            Value::Number(value) => charge(
+                remaining,
+                value.as_str().len().saturating_mul(2).saturating_add(16),
+            ),
+            Value::Null | Value::Bool(_) => true,
+        }
+    }
+
+    charge(&mut remaining, size_of::<Result<Value, String>>())
+        && match parsed {
+            Ok(value) => walk(value, &mut remaining, cancellation),
+            Err(error) => charge(&mut remaining, error.capacity()),
+        }
+}
 
 fn cancelled(token: Option<&CancellationToken>) -> bool {
     token.is_some_and(CancellationToken::is_cancelled)
@@ -422,33 +511,38 @@ fn snapshot_rows<'a>(
         return Err("JSON/CSV/TSV extraction supports at most 16 MiB; use JSONL for streaming logs".into());
     }
     if format == Format::Json {
-        let parse = || parse_snapshot_json(bytes, cancellation);
-        let document = if let Some(cache) = cache.filter(|_| bytes.len() <= MAX_CACHED_JSON_BYTES) {
-            if let Some(ready) = cache.json.get() {
-                ready.as_ref().map_err(Clone::clone)?
-            } else {
-                let parsed = parse();
-                // Never publish a cancellation-dependent failure in immutable state.
-                if cancelled(cancellation) {
-                    return Err("structured selection cancelled".into());
-                }
-                cache.json.get_or_init(|| parsed).as_ref().map_err(Clone::clone)?
-            }
+        let reservation = snapshot_json_retention_reservation(bytes.len());
+        let cache = cache.filter(|_| reservation != 0);
+        let ready = if let Some(ready) = cache.and_then(|cache| cache.json.get()) {
+            Cow::Borrowed(ready.as_ref().map_err(Clone::clone)?)
         } else {
-            let mut document: Value = parse()?;
-            let selected = document.pointer_mut(pointer)
-                .ok_or("JSON rows pointer was not found")?.take();
-            return match selected {
-                Value::Array(rows) => Ok(Rows::Document(Box::new(rows.into_iter().skip(start_row - 1).map(Ok)))),
-                row @ Value::Object(_) => Ok(Rows::Document(Box::new(std::iter::once(row).skip(start_row - 1).map(Ok)))),
-                _ => Err("JSON rows pointer must select an array or object".into()),
-            };
+            let parsed = parse_snapshot_json(bytes, cancellation);
+            let retain = cache.is_some() && fits_json_retention(&parsed, reservation, cancellation);
+            // Never publish a cancellation-dependent failure in immutable state.
+            if cancelled(cancellation) {
+                return Err("structured selection cancelled".into());
+            }
+            if let Some(cache) = cache.filter(|_| retain) {
+                Cow::Borrowed(cache.json.get_or_init(|| parsed).as_ref().map_err(Clone::clone)?)
+            } else {
+                Cow::Owned(parsed?)
+            }
         };
-        return match document.pointer(pointer).ok_or("JSON rows pointer was not found")? {
-            Value::Array(rows) => Ok(Rows::Document(Box::new(rows.iter().skip(start_row - 1).cloned().map(Ok)))),
-            row @ Value::Object(_) => Ok(Rows::Document(Box::new(std::iter::once(row).skip(start_row - 1).cloned().map(Ok)))),
-            _ => Err("JSON rows pointer must select an array or object".into()),
+        let rows: Box<dyn Iterator<Item = Result<Cow<'a, Value>, String>> + 'a> = match ready {
+            Cow::Borrowed(document) => match document.pointer(pointer) {
+                Some(Value::Array(rows)) => Box::new(rows.iter().skip(start_row - 1).map(|row| Ok(Cow::Borrowed(row)))),
+                Some(row @ Value::Object(_)) => Box::new(std::iter::once(row).skip(start_row - 1).map(|row| Ok(Cow::Borrowed(row)))),
+                Some(_) => return Err("JSON rows pointer must select an array or object".into()),
+                None => return Err("JSON rows pointer was not found".into()),
+            },
+            Cow::Owned(mut document) => match document.pointer_mut(pointer).map(Value::take) {
+                Some(Value::Array(rows)) => Box::new(rows.into_iter().skip(start_row - 1).map(|row| Ok(Cow::Owned(row)))),
+                Some(row @ Value::Object(_)) => Box::new(std::iter::once(row).skip(start_row - 1).map(|row| Ok(Cow::Owned(row)))),
+                Some(_) => return Err("JSON rows pointer must select an array or object".into()),
+                None => return Err("JSON rows pointer was not found".into()),
+            },
         };
+        return Ok(Rows::Document(rows));
     }
     let mut csv = csv::ReaderBuilder::new()
         .delimiter(if format == Format::Tsv { b'\t' } else { b',' })
@@ -495,9 +589,9 @@ fn snapshot_rows<'a>(
         match csv.read_record(&mut record) {
             Ok(false) => None,
             Err(error) => Some(Err(error.to_string())),
-            Ok(true) => Some(Ok(Value::Object(headers.iter().zip(record.iter())
+            Ok(true) => Some(Ok(Cow::Owned(Value::Object(headers.iter().zip(record.iter())
                 .map(|(key, value)| (key.to_owned(), Value::String(value.to_owned())))
-                .collect()))),
+                .collect())))),
         }
     }))))
 }
@@ -569,6 +663,71 @@ pub(crate) fn select_snapshot(
         selector, coverage_complete, cancellation, capacity,
         |format, pointer, start_row| snapshot_rows(snapshot, line_starts, cache, cancellation, format, pointer, start_row),
     )
+}
+
+struct BorrowedFields<'a>(Vec<(&'a str, &'a Value)>);
+
+impl Serialize for BorrowedFields<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut object = serializer.serialize_map(Some(self.0.len()))?;
+        for (field, value) in &self.0 {
+            object.serialize_entry(field, value)?;
+        }
+        object.end()
+    }
+}
+
+#[derive(Serialize)]
+struct ProjectedRow<T> {
+    row: usize,
+    value: T,
+}
+
+#[derive(Serialize)]
+struct MalformedRow<'a> {
+    row: usize,
+    message: &'a str,
+}
+
+fn fit_entry(
+    entry: &impl Serialize,
+    available: usize,
+    occupied: bool,
+    cancellation: Option<&CancellationToken>,
+) -> Option<usize> {
+    struct BudgetWriter<'a> {
+        remaining: usize,
+        cancellation: Option<&'a CancellationToken>,
+    }
+
+    impl Write for BudgetWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if cancelled(self.cancellation) {
+                return Err(std::io::Error::other("structured selection cancelled"));
+            }
+            self.remaining = self.remaining.checked_sub(buf.len())
+                .ok_or_else(|| std::io::Error::other("structured entry exceeds budget"))?;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = BudgetWriter {
+        remaining: available.checked_sub(usize::from(occupied))?,
+        cancellation,
+    };
+    serde_json::to_writer(&mut writer, entry).ok()?;
+    Some(available - writer.remaining)
+}
+
+fn result_entry(number: usize, key: &str, value: Value) -> Value {
+    Value::Object([
+        ("row".to_owned(), Value::from(number)),
+        (key.to_owned(), value),
+    ].into_iter().collect())
 }
 
 fn select_from<'a, R: BufRead>(
@@ -647,7 +806,8 @@ fn select_from<'a, R: BufRead>(
         {
             return invalid(error.clone());
         }
-        let (error_entry, entry) = match row {
+        let available = capacity - entry_bytes;
+        let (error_entry, admitted) = match row {
             Ok(row) => {
                 let matched = filters.iter().try_fold(true, |matched, filter| {
                     if matched { matches(&row, filter) } else { Ok(false) }
@@ -660,20 +820,38 @@ fn select_from<'a, R: BufRead>(
                     page.rows_scanned += 1;
                     continue;
                 }
-                let projected = if fields.is_empty() {
-                    row
+                let occupied = !page.rows.is_empty();
+                let admitted = if fields.is_empty() {
+                    let entry = ProjectedRow { row: number, value: row.as_ref() };
+                    fit_entry(&entry, available, occupied, cancellation)
+                        .map(|bytes| (bytes, result_entry(number, "value", row.into_owned())))
                 } else {
-                    Value::Object(
-                        fields
-                            .iter()
-                            .filter_map(|field| {
-                                row.pointer(field)
-                                    .map(|value| (field.clone(), value.clone()))
-                            })
-                            .collect(),
-                    )
+                    let mut selected = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    for field in fields {
+                        if cancelled(cancellation) {
+                            return invalid("structured selection cancelled".into());
+                        }
+                        if seen.insert(field.as_str())
+                            && let Some(value) = row.pointer(field)
+                        {
+                            selected.push((field.as_str(), value));
+                        }
+                    }
+                    let entry = ProjectedRow { row: number, value: BorrowedFields(selected) };
+                    fit_entry(&entry, available, occupied, cancellation).and_then(|bytes| {
+                        // Clone only after admission; every copy now fits on the page.
+                        let mut projected = serde_json::Map::new();
+                        for (key, value) in entry.value.0 {
+                            if cancelled(cancellation) {
+                                return None;
+                            }
+                            projected.insert(key.to_owned(), value.clone());
+                        }
+                        Some((bytes, result_entry(number, "value", Value::Object(projected))))
+                    })
                 };
-                (false, json!({"row":number, "value":projected}))
+                (false, admitted)
             }
             Err(error) => {
                 if *malformed_rows == MalformedRows::Error {
@@ -684,18 +862,16 @@ fn select_from<'a, R: BufRead>(
                     page.rows_scanned += 1;
                     continue;
                 }
-                (true, json!({"row":number,"message":error}))
+                let entry = MalformedRow { row: number, message: &error };
+                let admitted = fit_entry(&entry, available, !page.errors.is_empty(), cancellation)
+                    .map(|bytes| (bytes, result_entry(number, "message", Value::String(error))));
+                (true, admitted)
             }
         };
-        let occupied = if error_entry {
-            !page.errors.is_empty()
-        } else {
-            !page.rows.is_empty()
-        };
-        let bytes = serde_json::to_string(&entry)
-            .map_or(usize::MAX, |text| text.len())
-            .saturating_add(usize::from(occupied));
-        if entry_bytes.saturating_add(bytes) > capacity {
+        if cancelled(cancellation) {
+            return invalid("structured selection cancelled".into());
+        }
+        let Some((bytes, entry)) = admitted else {
             if page.entries() > 0 {
                 return page.result(&selector, coverage_complete, Some(number));
             }
@@ -712,7 +888,7 @@ fn select_from<'a, R: BufRead>(
                 "projected row {number} cannot fit the remaining response budget; select fewer fields, request this selector without siblings, or use exact bytes/lines"
             ));
             return result;
-        }
+        };
         entry_bytes += bytes;
         page.rows_scanned += 1;
         if error_entry {

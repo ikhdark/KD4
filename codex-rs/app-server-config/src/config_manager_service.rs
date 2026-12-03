@@ -299,7 +299,7 @@ impl ConfigManager {
         let mut config_edits = Vec::new();
 
         for (key_path, value, strategy) in edits.into_iter() {
-            let segments = parse_key_path(&key_path).map_err(|message| {
+            let mut segments = parse_key_path(&key_path).map_err(|message| {
                 ConfigManagerError::write(ConfigWriteErrorCode::ConfigValidationError, message)
             })?;
             if !value.is_null() {
@@ -324,6 +324,7 @@ impl ConfigManager {
                 ConfigManagerError::write(ConfigWriteErrorCode::ConfigValidationError, message)
             })?;
 
+            let upsert = matches!(strategy, MergeStrategy::Upsert);
             apply_merge(&mut user_config, &segments, parsed_value.as_ref(), strategy).map_err(
                 |err| match err {
                     MergeError::Validation(message) => ConfigManagerError::write(
@@ -365,13 +366,12 @@ impl ConfigManager {
                 config_edits.push(edit);
             }
 
-            let mut semantic_segments = segments;
-            if is_multi_agent_v2_feature_path(&semantic_segments)
-                && parsed_value.as_ref().is_some_and(|value| value.as_bool().is_some())
-            {
-                semantic_segments.push("enabled".to_string());
-            }
-            parsed_segments.push(semantic_segments);
+            record_edit_paths(
+                &mut parsed_segments,
+                &mut segments,
+                parsed_value.as_ref(),
+                upsert,
+            );
         }
 
         // hooks/list returns an opaque declaration/content approval value for plugin
@@ -461,7 +461,9 @@ impl ConfigManager {
             codex_protocol::timing::client_probe::record(711, observation, 0, 0, 0, [0; 4]);
             manager.with_current_policy(policy_generation, || ())?;
             let prepared = builder.prepare_blocking_with_config();
-            manager.with_current_policy(policy_generation, || prepared.and_then(|commit| commit()))
+            manager.commit_config_with_current_policy(policy_generation, || {
+                prepared.and_then(|commit| commit())
+            })
         })
             .await
             .map_err(|err| ConfigManagerError::io("config persistence task failed", std::io::Error::other(err)))?
@@ -474,9 +476,6 @@ impl ConfigManager {
             ));
         };
 
-        // Successful writes must be visible to the next per-cwd read, even
-        // when no live thread exists to receive a runtime config refresh.
-        self.invalidate_load_cache();
         codex_protocol::timing::client_probe::record(712, observation, 0, 0, 0, [0; 4]);
 
         // The locked writer projected the exact serialized commit as the loader
@@ -573,8 +572,8 @@ fn explain_config_paths(
         .zip(traces)
         .map(|((path, segments), (mut steps, _))| {
             let (resolution, fallback) = match value_at_semantic_path(&effective, segments) {
-                Some(value) if value.is_table() || value.is_array() => {
-                    // A container can combine multiple layers; it has no single winner.
+                Some(value) if value.is_table() => {
+                    // Tables can merge across layers; arrays are replaced by a single supplier.
                     for step in &mut steps {
                         if step["state"] == "won" || step["state"] == "overridden" {
                             step["state"] = json!("containerCandidate");
@@ -995,6 +994,32 @@ fn override_message(layer: &ConfigLayerSource) -> String {
         ConfigLayerSource::LegacyManagedConfigTomlFromMdm => {
             "Overridden by legacy managed configuration from MDM".to_string()
         }
+    }
+}
+
+fn record_edit_paths(
+    edits: &mut Vec<Vec<String>>,
+    segments: &mut Vec<String>,
+    value: Option<&TomlValue>,
+    upsert: bool,
+) {
+    // Upsert inherits existing siblings. Use only the request's leaves, never
+    // the final merged table, to choose which settings can be overridden.
+    if upsert && let Some(TomlValue::Table(table)) = value {
+        for (key, child) in table {
+            segments.push(key.clone());
+            record_edit_paths(edits, segments, Some(child), upsert);
+            segments.pop();
+        }
+        return;
+    }
+
+    if is_multi_agent_v2_feature_path(segments) && value.is_some_and(|value| value.is_bool()) {
+        segments.push("enabled".to_string());
+        edits.push(segments.clone());
+        segments.pop();
+    } else {
+        edits.push(segments.clone());
     }
 }
 

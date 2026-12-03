@@ -157,7 +157,7 @@ impl<M: Clone> PluginLoadOutcome<M> {
                 continue;
             };
             for path in &plugin.skill_roots {
-                if seen_paths.insert(path.clone()) {
+                if seen_paths.insert(path) {
                     skill_roots.push(PluginSkillRoot {
                         path: path.clone(),
                         plugin_id: plugin.config_name.clone(),

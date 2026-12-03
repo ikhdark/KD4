@@ -3,12 +3,14 @@ use std::collections::HashSet;
 
 use codex_core_skills::injection::ToolMentionKind;
 use codex_core_skills::injection::extract_tool_mentions;
+#[cfg(windows)]
+use codex_core_skills::injection::host_skill_paths_match;
 use codex_core_skills::injection::normalize_skill_path;
 use codex_core_skills::injection::tool_kind_for_path;
 use codex_protocol::user_input::UserInput;
 
 use crate::catalog::SkillAuthority;
-use crate::catalog::SkillCatalog;
+use crate::catalog::SharedSkillCatalog;
 use crate::catalog::SkillCatalogEntry;
 use crate::catalog::SkillPackageId;
 
@@ -92,7 +94,7 @@ impl<'a> SkillMentions<'a> {
 
     pub(crate) fn resolve(
         self,
-        catalog: &SkillCatalog,
+        catalog: &SharedSkillCatalog,
         complete: bool,
     ) -> Result<(Vec<SkillCatalogEntry>, Vec<String>), Vec<String>> {
         let catalog = CanonicalSkillCatalog::new(catalog);
@@ -151,10 +153,20 @@ fn select_by_path(
     seen: &mut HashSet<SkillCatalogEntryKey>,
     selected: &mut Vec<SkillCatalogEntry>,
 ) -> bool {
-    let mut matches = catalog.entries.iter().filter(|entry| entry.matches(path));
-    if let Some(entry) = matches.next()
-        && matches.next().is_none()
-    {
+    let mut matches = catalog.entries.iter().filter(|entry| {
+        if let Some(locator) = entry.entry.main_prompt.host_catalog_locator()
+            && locator == path.0
+        {
+            return true;
+        }
+        // Count aliases and exact matches together. Preferring native spelling
+        // before checking aliases could hide a different enabled owner.
+        entry.matches(path) || entry.matches_native_alias(path)
+    });
+    if let Some(entry) = matches.next() {
+        if matches.next().is_some() {
+            return false;
+        }
         push_selected(entry.entry, seen, selected);
         return true;
     }
@@ -186,7 +198,7 @@ struct CanonicalSkillCatalog<'a> {
 }
 
 impl<'a> CanonicalSkillCatalog<'a> {
-    fn new(catalog: &'a SkillCatalog) -> Self {
+    fn new(catalog: &'a SharedSkillCatalog) -> Self {
         Self {
             entries: catalog
                 .entries
@@ -221,12 +233,32 @@ impl<'a> CanonicalSkillCatalogEntry<'a> {
         }
     }
 
+    fn matches_native_alias(&self, path: CanonicalSkillPath<'_>) -> bool {
+        #[cfg(windows)]
+        {
+            self.entry.authority.kind == crate::catalog::SkillSourceKind::Host
+                && std::iter::once(self.main_prompt)
+                    .chain(self.selection_paths.iter().copied())
+                    .any(|candidate| host_skill_paths_match(candidate.0, path.0))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
     fn matches(&self, path: CanonicalSkillPath<'_>) -> bool {
         self.main_prompt.0 == path.0
             || self.id.0 == path.0
             || self
                 .display_path
-                .is_some_and(|candidate| candidate.0 == path.0)
+                .is_some_and(|candidate| {
+                    candidate.0 == path.0
+                        && (!cfg!(windows)
+                            || self.entry.main_prompt.host_skill_index().is_none()
+                            || candidate == self.main_prompt)
+                })
             || self
                 .selection_paths
                 .iter()

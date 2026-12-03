@@ -27,7 +27,6 @@ use crate::auth::AuthKeyringBackendKind;
 use crate::auth::PreparedAuthCommit;
 use crate::callback_params::LoginCallbackResult;
 use crate::callback_params::login_callback_result_from_state;
-use crate::default_client::create_raw_auth_client;
 use crate::default_client::create_raw_auth_client_pool;
 use crate::default_client::originator;
 use crate::outbound_proxy::AuthRouteConfig;
@@ -44,8 +43,10 @@ use chrono::Utc;
 use http::HeaderValue;
 use http::Response;
 use http::StatusCode;
+use http::header::CACHE_CONTROL;
 use http::header::CONTENT_TYPE;
 use http::header::LOCATION;
+use http::header::REFERRER_POLICY;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
@@ -487,6 +488,8 @@ async fn serve_callback_connection(
 fn callback_response(status: StatusCode, body: impl Into<Bytes>) -> CallbackResponse {
     let mut response = Response::new(Full::new(body.into()));
     *response.status_mut() = status;
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     response
 }
 
@@ -584,9 +587,8 @@ async fn process_request(
             if let Some(error_code) = params.get("error") {
                 let error_description = params.get("error_description").map(String::as_str);
                 let message = oauth_callback_error_message(error_code, error_description);
-                eprintln!("OAuth callback error: {message}");
                 warn!(
-                    error_code,
+                    error_category = oauth_error_category(Some(error_code)),
                     has_error_description = error_description.is_some_and(|s| !s.trim().is_empty()),
                     "oauth callback returned error"
                 );
@@ -633,18 +635,10 @@ async fn process_request(
                             /*error_description*/ None,
                         );
                     }
-                    // Obtain API key via token-exchange and persist
-                    let api_key = obtain_api_key(
-                        &opts.issuer,
-                        &opts.client_id,
-                        &tokens.id_token,
-                        &opts.auth_route_config,
-                    )
-                    .await
-                    .ok();
+                    // ChatGPT auth uses OAuth tokens. API-key login uses its own
+                    // credential path, so do not request a key during OAuth login.
                     if let Err(err) = persist_tokens_async(
                         opts,
-                        api_key.clone(),
                         tokens.id_token.clone(),
                         tokens.access_token.clone(),
                         tokens.refresh_token.clone(),
@@ -688,7 +682,6 @@ async fn process_request(
                     }
                 }
                 Err(err) => {
-                    eprintln!("Token exchange error: {err}");
                     error!("login callback token exchange failed");
                     login_error_response(
                         &format!("Token exchange failed: {err}"),
@@ -720,16 +713,6 @@ async fn process_request(
                 result: Ok(()),
             }
         }
-        "/cancel" if callback_completed => HandledRequest::Response(
-            text_response(StatusCode::OK, "Login already completed"),
-        ),
-        "/cancel" => HandledRequest::ResponseAndExit {
-            response: text_response(StatusCode::OK, "Login cancelled"),
-            result: Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Login cancelled",
-            )),
-        },
         _ => HandledRequest::Response(text_response(StatusCode::NOT_FOUND, "Not Found")),
     }
 }
@@ -1045,8 +1028,9 @@ async fn exchange_code_for_tokens_unbounded(
         }
         warn!(
             %status,
-            error_code = detail.error_code.as_deref().unwrap_or("unknown"),
-            error_message = detail.error_message.as_deref().unwrap_or("unknown"),
+            error_category = oauth_error_category(detail.error_code.as_deref()),
+            has_error_message = detail.error_message.is_some(),
+            truncated,
             "oauth token exchange returned non-success status"
         );
         return Err(io::Error::other(format!(
@@ -1055,6 +1039,7 @@ async fn exchange_code_for_tokens_unbounded(
     }
 
     let tokens: TokenResponse = resp.json().await.map_err(io::Error::other)?;
+    crate::token_data::validate_chatgpt_tokens(&tokens.access_token, Some(&tokens.refresh_token))?;
     info!(%status, "oauth token exchange succeeded");
     Ok(ExchangedTokens {
         id_token: tokens.id_token,
@@ -1066,13 +1051,14 @@ async fn exchange_code_for_tokens_unbounded(
 /// Persists exchanged credentials using the configured local auth store.
 pub(crate) async fn persist_tokens_async(
     opts: &ServerOptions,
-    api_key: Option<String>,
     id_token: String,
     access_token: String,
     refresh_token: String,
     prepared: Arc<PreparedAuthCommit>,
     admission: Option<Arc<std::sync::atomic::AtomicU8>>,
 ) -> io::Result<()> {
+    // Reject incomplete credentials before the durable login commit can be admitted.
+    crate::token_data::validate_chatgpt_tokens(&access_token, Some(&refresh_token))?;
     // Reuse existing synchronous logic but run it off the async runtime.
     let oauth_context = (opts.issuer != DEFAULT_ISSUER || opts.client_id != crate::auth::CLIENT_ID)
         .then(|| crate::auth::OAuthContext {
@@ -1083,22 +1069,17 @@ pub(crate) async fn persist_tokens_async(
         context.endpoint("/oauth/token")?;
     }
     tokio::task::spawn_blocking(move || {
-        let mut tokens = TokenData {
-            id_token: parse_chatgpt_jwt_claims(&id_token).map_err(io::Error::other)?,
+        let id_token = parse_chatgpt_jwt_claims(&id_token).map_err(io::Error::other)?;
+        let tokens = TokenData {
+            account_id: id_token.chatgpt_account_id.clone(),
+            id_token,
             access_token,
             refresh_token,
-            account_id: None,
         };
-        if let Some(acc) = jwt_auth_claims(&id_token)
-            .get("chatgpt_account_id")
-            .and_then(|v| v.as_str())
-        {
-            tokens.account_id = Some(acc.to_string());
-        }
         let auth = AuthDotJson {
             oauth_context,
             auth_mode: Some(AuthMode::Chatgpt),
-            openai_api_key: api_key,
+            openai_api_key: None,
             tokens: Some(tokens),
             last_refresh: Some(Utc::now()),
             agent_identity: None,
@@ -1203,11 +1184,24 @@ fn oauth_callback_error_message(error_code: &str, error_description: Option<&str
     format!("Sign-in failed: {error_code}")
 }
 
-/// Extracts token endpoint error detail for both structured logging and caller-visible errors.
-///
-/// Parsed JSON fields are safe to log individually. If the response is not JSON, the raw body is
-/// preserved only for the returned error path so the CLI/browser can still surface the backend
-/// detail, while the structured log path continues to use the explicitly parsed safe fields above.
+fn oauth_error_category(code: Option<&str>) -> &'static str {
+    match code {
+        None => "missing",
+        Some("access_denied") => "access_denied",
+        Some("invalid_client") => "invalid_client",
+        Some("invalid_grant") => "invalid_grant",
+        Some("invalid_request") => "invalid_request",
+        Some("invalid_scope") => "invalid_scope",
+        Some("server_error") => "server_error",
+        Some("temporarily_unavailable") => "temporarily_unavailable",
+        Some("unauthorized_client") => "unauthorized_client",
+        Some("unsupported_grant_type") => "unsupported_grant_type",
+        Some("unsupported_response_type") => "unsupported_response_type",
+        Some(_) => "other",
+    }
+}
+
+/// Extracts caller-visible detail. Never log these server-supplied strings verbatim.
 fn parse_token_endpoint_error(body: &str) -> TokenEndpointErrorDetail {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -1262,9 +1256,7 @@ fn parse_token_endpoint_error(body: &str) -> TokenEndpointErrorDetail {
     }
 
     // Preserve non-JSON token-endpoint bodies for the returned error so CLI/browser flows still
-    // surface the backend detail users and admins need, but keep that text out of structured logs
-    // by only logging explicitly parsed fields above and avoiding `%err` logging at the callback
-    // layer.
+    // surface the backend detail users and admins need without copying it into structured logs.
     TokenEndpointErrorDetail {
         error_code: None,
         error_message: None,
@@ -1326,54 +1318,4 @@ fn html_escape(input: &str) -> String {
     escaped
 }
 
-/// Exchanges an authenticated ID token for an API-key style access token.
-pub(crate) async fn obtain_api_key(
-    issuer: &str,
-    client_id: &str,
-    id_token: &str,
-    auth_route_config: &AuthRouteConfig,
-) -> io::Result<String> {
-    const OPTIONAL_API_KEY_TIMEOUT: Duration = Duration::from_secs(5);
-    tokio::time::timeout(
-        OPTIONAL_API_KEY_TIMEOUT,
-        exchange_id_token_for_api_key(issuer, client_id, id_token, auth_route_config),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "optional API key exchange timed out"))?
-}
 
-async fn exchange_id_token_for_api_key(
-    issuer: &str,
-    client_id: &str,
-    id_token: &str,
-    auth_route_config: &AuthRouteConfig,
-) -> io::Result<String> {
-    #[derive(serde::Deserialize)]
-    struct ExchangeResp {
-        access_token: String,
-    }
-    let token_endpoint = format!("{}/oauth/token", issuer.trim_end_matches('/'));
-    let client = create_raw_auth_client(&token_endpoint, auth_route_config).await?;
-    let resp = client
-        .post(token_endpoint)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "grant_type={}&client_id={}&requested_token={}&subject_token={}&subject_token_type={}",
-            urlencoding::encode("urn:ietf:params:oauth:grant-type:token-exchange"),
-            urlencoding::encode(client_id),
-            urlencoding::encode("openai-api-key"),
-            urlencoding::encode(id_token),
-            urlencoding::encode("urn:ietf:params:oauth:token-type:id_token")
-        ))
-        .send()
-        .await
-        .map_err(io::Error::other)?;
-    if !resp.status().is_success() {
-        return Err(io::Error::other(format!(
-            "api key exchange failed with status {}",
-            resp.status()
-        )));
-    }
-    let body: ExchangeResp = resp.json().await.map_err(io::Error::other)?;
-    Ok(body.access_token)
-}

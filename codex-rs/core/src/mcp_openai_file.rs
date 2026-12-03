@@ -67,17 +67,19 @@ impl OpenAiFileStagingBudget {
 }
 
 pub(crate) struct PreparedOpenAiArguments {
+    // None means pass through the original input without copying it here.
     pub(crate) arguments: Option<JsonValue>,
     cleanup: Option<OpenAiUploadCleanup>,
 }
 
 impl PreparedOpenAiArguments {
-    pub(crate) fn into_dispatch(
+    pub(crate) fn into_dispatch<'a>(
         self,
-        dispatch_started: &AtomicBool,
-    ) -> (Option<JsonValue>, OpenAiDispatchCustody<'_>) {
+        original: Option<&JsonValue>,
+        dispatch_started: &'a AtomicBool,
+    ) -> (Option<JsonValue>, OpenAiDispatchCustody<'a>) {
         (
-            self.arguments,
+            self.arguments.or_else(|| original.cloned()),
             OpenAiDispatchCustody {
                 cleanup: self.cleanup,
                 dispatch_started,
@@ -192,30 +194,25 @@ impl Drop for OpenAiUploadCleanup {
 pub(crate) async fn prepare_mcp_tool_arguments_for_openai_files(
     sess: &Session,
     step_context: &StepContext,
-    arguments_value: Option<JsonValue>,
+    arguments_value: Option<&JsonValue>,
     openai_file_input_params: Option<&[String]>,
 ) -> Result<PreparedOpenAiArguments, String> {
-    let passthrough = |arguments| PreparedOpenAiArguments {
-        arguments,
+    let passthrough = || PreparedOpenAiArguments {
+        arguments: None,
         cleanup: None,
     };
     let Some(params) = openai_file_input_params else {
-        return Ok(passthrough(arguments_value));
+        return Ok(passthrough());
     };
-    let Some(arguments) = arguments_value.as_ref().and_then(JsonValue::as_object) else {
-        return Ok(passthrough(arguments_value));
+    let Some(arguments) = arguments_value.and_then(JsonValue::as_object) else {
+        return Ok(passthrough());
     };
     let requires_upload = params
         .iter()
         .filter_map(|key| arguments.get(key))
-        .any(|value| {
-            value.is_string()
-                || value.as_array().is_some_and(|values| {
-                    !values.is_empty() && values.iter().all(JsonValue::is_string)
-                })
-        });
+        .any(openai_file_value_requires_upload);
     if !requires_upload {
-        return Ok(passthrough(arguments_value));
+        return Ok(passthrough());
     }
     // Authentication failure must not first stage local file contents.
     let auth = sess.services.auth_manager.auth().await;
@@ -250,7 +247,7 @@ pub(crate) async fn prepare_mcp_tool_arguments_for_openai_files(
         retry_on_drop: true,
     };
     let mut rewritten_arguments = arguments.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (mut tx, rx) = tokio::sync::oneshot::channel();
     sess.terminal_tasks.spawn(async move {
         let result = async {
             let mut fields = Vec::new();
@@ -275,6 +272,7 @@ pub(crate) async fn prepare_mcp_tool_arguments_for_openai_files(
             let mut failure = None;
             loop {
                 if tx.is_closed() && failure.is_none() {
+                    pending = Default::default();
                     failure = Some("file preparation cancelled before MCP dispatch".to_string());
                 }
                 while failure.is_none() && uploads.len() < MAX_CONCURRENT_OPENAI_FILE_UPLOADS {
@@ -286,12 +284,21 @@ pub(crate) async fn prepare_mcp_tool_arguments_for_openai_files(
                     let clients = owner.clients.clone();
                     uploads.push(async move {
                         let result =
-                            upload_staged_openai_file(&base_url, auth.as_ref(), &clients, staged)
+                            upload_staged_openai_file(&base_url, auth, &clients, staged)
                                 .await;
                         (field_index, index, result)
                     });
                 }
-                let Some((field_index, index, result)) = uploads.next().await else {
+                let next = tokio::select! {
+                    biased;
+                    () = tx.closed(), if failure.is_none() => {
+                        pending = Default::default();
+                        failure = Some("file preparation cancelled before MCP dispatch".to_string());
+                        continue;
+                    }
+                    next = uploads.next() => next,
+                };
+                let Some((field_index, index, result)) = next else {
                     break;
                 };
                 match result {
@@ -308,7 +315,10 @@ pub(crate) async fn prepare_mcp_tool_arguments_for_openai_files(
                                 message.push('\n');
                                 message.push_str(&error);
                             }
-                            None => failure = Some(error),
+                            None => {
+                                pending = Default::default();
+                                failure = Some(error);
+                            }
                         }
                     }
                 }
@@ -349,6 +359,14 @@ pub(crate) async fn prepare_mcp_tool_arguments_for_openai_files(
         .map_err(|error| format!("file preparation worker failed: {error}"))?
 }
 
+fn openai_file_value_requires_upload(value: &JsonValue) -> bool {
+    value.is_string()
+        || value.as_array().is_some_and(|values| {
+            values.iter().any(JsonValue::is_string)
+                && values.iter().all(|value| value.is_string() || value.is_null())
+        })
+}
+
 async fn stage_argument_value_for_openai_files(
     step_context: &StepContext,
     field_name: &str,
@@ -368,10 +386,7 @@ async fn stage_argument_value_for_openai_files(
             staging_budget.record_file(staged.contents.len())?;
             Ok(Some(StagedOpenAiArgument::Single(staged)))
         }
-        JsonValue::Array(values) => {
-            if values.iter().any(|value| !(value.is_string() || value.is_null())) {
-                return Ok(None);
-            }
+        JsonValue::Array(values) if openai_file_value_requires_upload(value) => {
             let mut staged_files = Vec::with_capacity(values.len());
             for (index, value) in values.iter().enumerate() {
                 let Some(file_path) = value.as_str() else {
@@ -415,6 +430,7 @@ async fn stage_openai_file(
         ));
     };
     validate_relative_file_path(turn_environment.cwd(), file_path).map_err(contextualize_error)?;
+    let windows_path = turn_environment.cwd().infer_path_convention() == Some(PathConvention::Windows);
     let path_uri = turn_environment
         .cwd()
         .join(file_path)
@@ -450,7 +466,7 @@ async fn stage_openai_file(
             contextualize_error(message)
         })?;
     let file_name = file_path
-        .rsplit(['/', '\\'])
+        .rsplit(|separator| separator == '/' || (windows_path && separator == '\\'))
         .find(|component| !component.is_empty())
         .unwrap_or("file")
         .to_string();
@@ -501,7 +517,7 @@ fn validate_relative_file_path(
 
 async fn upload_staged_openai_file(
     base_url: &str,
-    auth: &dyn codex_api::AuthProvider,
+    auth: codex_api::SharedAuthProvider,
     http_clients: &codex_http_client::RouteAwareClientPool,
     staged: StagedOpenAiFile,
 ) -> Result<(JsonValue, String), (String, Option<String>)> {

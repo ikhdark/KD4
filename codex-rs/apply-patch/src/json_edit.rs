@@ -1,12 +1,13 @@
 //! Revision-bound JSON edits. Only changed lexical spans are serialized; the
 //! surrounding document never passes through a Value round trip.
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt;
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use sha2::Digest;
-use sha2::Sha256;
 
 use crate::ApplyPatchError;
 use crate::SourceHashRef;
@@ -16,6 +17,8 @@ use codex_utils_path_uri::PathUri;
 
 // Match the whole-source read_file snapshot limit and bound lexical-tree memory.
 const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DEPTH: usize = 128;
+const MAX_ERROR_REASON_CHARS: usize = 200;
 const MAX_NODES: usize = 256 * 1024;
 const MAX_OPERATIONS: usize = 1024;
 // Each edit may scan or shift much more text than it replaces.
@@ -23,15 +26,38 @@ const MAX_EDIT_WORK_BYTES: usize = 256 * 1024 * 1024;
 
 /// Retain the actionable location without echoing an unbounded type or field.
 pub(crate) fn bounded_json_error(error: &serde_json::Error) -> String {
-    let rendered = error.to_string();
-    let reason = rendered
-        .rsplit_once(" at line ")
-        .map_or(rendered.as_str(), |(reason, _)| reason);
-    let (reason, suffix) = match reason.char_indices().nth(200) {
-        Some((end, _)) => (&reason[..end], "…"),
-        None => (reason, ""),
+    struct Reason {
+        text: String,
+        remaining_chars: usize,
+    }
+
+    impl fmt::Write for Reason {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let mut chars = text.char_indices();
+            if let Some((end, _)) = chars.nth(self.remaining_chars) {
+                self.text.push_str(&text[..end]);
+                return Err(fmt::Error);
+            }
+            self.remaining_chars -= text.chars().count();
+            self.text.push_str(text);
+            Ok(())
+        }
+    }
+
+    let location = format!(" at line {} column {}", error.line(), error.column());
+    let mut reason = Reason {
+        text: String::new(),
+        remaining_chars: MAX_ERROR_REASON_CHARS + location.len(),
     };
-    format!("{reason}{suffix} at line {} column {}", error.line(), error.column())
+    if write!(reason, "{error}").is_ok() && reason.text.ends_with(&location) {
+        reason.text.truncate(reason.text.len() - location.len());
+    }
+    if let Some((end, _)) = reason.text.char_indices().nth(MAX_ERROR_REASON_CHARS) {
+        reason.text.truncate(end);
+        reason.text.push('…');
+    }
+    reason.text.push_str(&location);
+    reason.text
 }
 
 pub(crate) fn is_json_chunk(chunk: &UpdateFileChunk) -> bool {
@@ -44,6 +70,7 @@ pub(crate) fn is_json_chunk(chunk: &UpdateFileChunk) -> bool {
 pub(crate) fn apply(
     path: &PathUri,
     source: &str,
+    current: &str,
     chunks: &[UpdateFileChunk],
     newline: &str,
 ) -> Result<String, ApplyPatchError> {
@@ -61,8 +88,7 @@ pub(crate) fn apply(
         .and_then(|context| context.strip_prefix("codex-json sha256:"))
         .ok_or_else(|| invalid(format!("expected @@ codex-json {}", SourceHashRef::FORM)))?;
     let hash = SourceHashRef::parse(hash).map_err(|error| invalid(format!("codex-json: {error}")))?;
-    let current = hex::encode(Sha256::digest(source.as_bytes()));
-    if !hash.matches(&current) {
+    if !hash.matches(current) {
         return Err(ApplyPatchError::RevisionGuardMismatch(format!(
             "{}: codex-json source hash changed (current sha256:{current}); re-read and reconcile before editing",
             path.inferred_native_path_string(),
@@ -95,8 +121,8 @@ fn apply_operations(source: &str, chunk: &UpdateFileChunk, newline: &str) -> Res
         return Err(format!("codex-json supports at most {MAX_OPERATIONS} operations"));
     }
     drop(operations_tree);
-    let operations: Vec<Operation> =
-        serde_json::from_str(&payload).map_err(|error| format!("invalid JSON operations: {error}"))?;
+    let operations: Vec<Operation> = serde_json::from_str(&payload)
+        .map_err(|error| format!("invalid JSON operations: {}", bounded_json_error(&error)))?;
     if operations.is_empty() {
         return Err("codex-json operation array must not be empty".into());
     }
@@ -139,7 +165,7 @@ fn apply_operations(source: &str, chunk: &UpdateFileChunk, newline: &str) -> Res
     // The original tree and every re-indexed subtree were checked for decoded
     // duplicate keys; verify the complete final document's JSON framing too.
     serde_json::from_str::<&RawValue>(&result)
-        .map_err(|error| format!("invalid JSON candidate: {error}"))?;
+        .map_err(|error| format!("invalid JSON candidate: {}", bounded_json_error(&error)))?;
     Ok(result)
 }
 
@@ -197,7 +223,7 @@ fn parse(source: &str, depth: usize, node_limit: usize) -> Result<(usize, Node),
     // RawValue validates JSON syntax without normalizing numbers or strings.
     // Walk its delimiters once to capture offsets; only object keys need
     // decoding, to reject duplicate keys with different escape spellings.
-    let raw: &RawValue = serde_json::from_str(source).map_err(|error| error.to_string())?;
+    let raw: &RawValue = serde_json::from_str(source).map_err(|error| bounded_json_error(&error))?;
     let text = raw.get();
     let start = text.as_ptr() as usize - source.as_ptr() as usize;
     let mut parser = LexicalParser {
@@ -241,8 +267,8 @@ impl LexicalParser<'_> {
     }
 
     fn node(&mut self, depth: usize) -> Result<Node, String> {
-        if depth > 128 {
-            return Err("JSON nesting exceeds 128 levels".into());
+        if depth > MAX_DEPTH {
+            return Err(format!("JSON nesting exceeds {MAX_DEPTH} levels"));
         }
         let before = self.remaining_nodes;
         self.remaining_nodes = before
@@ -262,9 +288,15 @@ impl LexicalParser<'_> {
                     let key = if object {
                         self.string();
                         let key: String = serde_json::from_str(&self.text[entry_start..self.cursor])
-                            .map_err(|error| error.to_string())?;
+                            .map_err(|error| bounded_json_error(&error))?;
                         if !keys.insert(key.clone()) {
-                            return Err(format!("ambiguous duplicate JSON key {key:?}"));
+                            const KEY_EXCERPT_BYTES: usize = 96;
+                            let excerpt = &key[..key.floor_char_boundary(KEY_EXCERPT_BYTES.min(key.len()))];
+                            let truncated = if excerpt.len() < key.len() { "…" } else { "" };
+                            return Err(format!(
+                                "ambiguous duplicate JSON key {excerpt:?}{truncated} ({} decoded bytes) at byte {entry_start} of the JSON value",
+                                key.len()
+                            ));
                         }
                         self.whitespace();
                         self.cursor += 1; // Colon.
@@ -342,31 +374,40 @@ fn replace_indexed_node(node: &mut Node, path: &[usize], replacement: Node) -> O
     Some(())
 }
 
-fn pointer(path: &str) -> Result<Vec<String>, String> {
+fn pointer(path: &str) -> Result<Vec<Cow<'_, str>>, String> {
     if path.is_empty() {
         return Ok(Vec::new());
     }
     let path = path
         .strip_prefix('/')
         .ok_or("JSON pointer must be empty or start with /")?;
-    path.split('/')
-        .map(|token| {
-            let mut decoded = String::new();
-            let mut chars = token.chars();
-            while let Some(ch) = chars.next() {
-                decoded.push(if ch == '~' {
-                    match chars.next() {
-                        Some('0') => '~',
-                        Some('1') => '/',
-                        _ => return Err("invalid JSON pointer escape; use ~0 or ~1".into()),
-                    }
-                } else {
-                    ch
-                });
+    // Count at most one component beyond the deepest possible target before
+    // allocating decoded tokens. Escaped slashes are not component separators.
+    let tokens: Vec<_> = path.split('/').take(MAX_DEPTH + 1).collect();
+    if tokens.len() > MAX_DEPTH {
+        return Err(format!("JSON pointer nesting exceeds {MAX_DEPTH} levels"));
+    }
+    tokens.into_iter().map(decode_pointer_token).collect()
+}
+
+fn decode_pointer_token(token: &str) -> Result<Cow<'_, str>, String> {
+    if !token.contains('~') {
+        return Ok(Cow::Borrowed(token));
+    }
+    let mut decoded = String::new();
+    let mut chars = token.chars();
+    while let Some(ch) = chars.next() {
+        decoded.push(if ch == '~' {
+            match chars.next() {
+                Some('0') => '~',
+                Some('1') => '/',
+                _ => return Err("invalid JSON pointer escape; use ~0 or ~1".into()),
             }
-            Ok(decoded)
-        })
-        .collect()
+        } else {
+            ch
+        });
+    }
+    Ok(Cow::Owned(decoded))
 }
 
 fn array_index(token: &str, len: usize, add: bool) -> Result<usize, String> {
@@ -433,7 +474,7 @@ fn edit(
         let index = if parent.object {
             children
                 .iter()
-                .position(|entry| entry.key.as_ref() == Some(token))
+                .position(|entry| entry.key.as_deref() == Some(token.as_ref()))
                 .ok_or("JSON pointer parent does not exist")?
         } else {
             array_index(token, children.len(), false)?
@@ -450,7 +491,7 @@ fn edit(
     let index = if parent.object {
         children
             .iter()
-            .position(|entry| entry.key.as_ref() == Some(last))
+            .position(|entry| entry.key.as_deref() == Some(last.as_ref()))
     } else {
         Some(array_index(last, children.len(), add)?)
     };
@@ -515,7 +556,7 @@ fn edit(
             .unwrap_or(": ");
         format!(
             "{}{colon}{value}",
-            serde_json::to_string(last).map_err(|error| error.to_string())?
+            serde_json::to_string(last.as_ref()).map_err(|error| bounded_json_error(&error))?
         )
     } else {
         value.to_owned()

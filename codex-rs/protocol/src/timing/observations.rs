@@ -36,14 +36,206 @@ const LANE_SUFFIXES: [&str; 4] = ["", "-mobile", "-lifecycle", "-request"];
 const LANE_LIMITS: [usize; 4] = [MAX_BYTES, MAX_BYTES, 64 * 1024, 4 * 1024 * 1024];
 const OVERFLOW_RESERVE: usize = 1024;
 
-// Writers share the receipt namespace, not a lock or a disk queue.
-// File order is tracked independently by each lane's lane_seq.
+// One atomic reserves the global receipt sequence and a bounded async lane
+// ticket together. A ticket orders rows even if a producer is descheduled
+// before sending. Keep the two lane cursors and close bits below the sequence.
+const CURSOR_BITS: u32 = 9;
+const QUEUE_CAPACITY: usize = 1 << (CURSOR_BITS - 1);
+const CURSOR_MASK: u64 = (1 << CURSOR_BITS) - 1;
+const LANE_BITS: u32 = CURSOR_BITS + 1;
+const SEQUENCE_SHIFT: u32 = 2 * LANE_BITS;
+const SEQUENCE_STEP: u64 = 1 << SEQUENCE_SHIFT;
+const NO_LOSS: u64 = u64::MAX;
+static SEQUENCER: AtomicU64 = AtomicU64::new(0);
+
 fn next_sequence() -> Option<u64> {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    SEQUENCE
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |seq| seq.checked_add(1))
+    // At 44 bits, the sequence limit is far beyond the total events that
+    // can fit in a process's bounded journal segments.
+    SEQUENCER
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+            state.checked_add(SEQUENCE_STEP)
+        })
         .ok()
-        .map(|previous| previous + 1)
+        .map(|old| (old >> SEQUENCE_SHIFT) + 1)
+}
+
+#[derive(Clone, Copy)]
+enum AsyncLane {
+    Runtime,
+    Terminal,
+}
+
+impl AsyncLane {
+    fn shift(self) -> u32 {
+        match self {
+            Self::Runtime => 0,
+            Self::Terminal => LANE_BITS,
+        }
+    }
+
+    fn tail(self, state: u64) -> u64 {
+        (state >> self.shift()) & CURSOR_MASK
+    }
+
+    fn close_bit(self) -> u64 {
+        1 << (self.shift() + CURSOR_BITS)
+    }
+}
+
+struct AsyncHandoffState {
+    lane: AsyncLane,
+    released: AtomicU64,
+    first_loss_ns: AtomicU64,
+    writer_stopped: AtomicBool,
+}
+
+impl AsyncHandoffState {
+    fn new(lane: AsyncLane) -> Self {
+        Self {
+            lane,
+            released: AtomicU64::new(0),
+            first_loss_ns: AtomicU64::new(NO_LOSS),
+            writer_stopped: AtomicBool::new(false),
+        }
+    }
+
+    fn available(&self) -> bool {
+        SEQUENCER.load(Ordering::Acquire) & self.lane.close_bit() == 0
+            && !self.writer_stopped.load(Ordering::Acquire)
+    }
+
+    fn reserve(&self, at_ns: u64) -> Option<(u64, u64)> {
+        let mut old = SEQUENCER.load(Ordering::Acquire);
+        loop {
+            if old & self.lane.close_bit() != 0 || self.writer_stopped.load(Ordering::Acquire) {
+                return None;
+            }
+            let ticket = self.lane.tail(old);
+            let released = self.released.load(Ordering::Acquire);
+            // Outstanding tickets include producers descheduled before send.
+            // A half-range bound makes occupied ring slots unambiguous.
+            let queued = ticket.wrapping_sub(released) & CURSOR_MASK;
+            let full = queued == QUEUE_CAPACITY as u64;
+            let advanced = old.checked_add(SEQUENCE_STEP).filter(|_| !full);
+            let new = if let Some(advanced) = advanced {
+                let shift = self.lane.shift();
+                (advanced & !(CURSOR_MASK << shift)) | (((ticket + 1) & CURSOR_MASK) << shift)
+            } else {
+                old | self.lane.close_bit()
+            };
+            match SEQUENCER.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) if advanced.is_some() => return Some((new >> SEQUENCE_SHIFT, ticket)),
+                Ok(_) => {
+                    self.publish_loss(at_ns);
+                    return None;
+                }
+                Err(current) => old = current,
+            }
+        }
+    }
+
+    fn note_loss(&self, at_ns: u64) {
+        let bit = self.lane.close_bit();
+        if SEQUENCER.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+            self.publish_loss(at_ns);
+        }
+    }
+
+    fn publish_loss(&self, at_ns: u64) {
+        self.first_loss_ns.store(at_ns.min(NO_LOSS - 1), Ordering::Release);
+    }
+}
+
+struct AsyncHandoff<T> {
+    sender: mpsc::SyncSender<(u64, T)>,
+    state: Arc<AsyncHandoffState>,
+    worker: thread::Thread,
+}
+
+impl<T> AsyncHandoff<T> {
+    fn available(&self) -> bool {
+        self.state.available()
+    }
+
+    fn note_loss(&self, at_ns: u64) {
+        self.state.note_loss(at_ns);
+        self.worker.unpark();
+    }
+
+    fn send(&self, at_ns: u64, row: impl FnOnce(u64, Receipt) -> T) -> Option<Receipt> {
+        let reservation = self.state.reserve(at_ns);
+        let Some((sequence, ticket)) = reservation else {
+            self.worker.unpark();
+            return None;
+        };
+        let receipt = receipt_for(sequence, at_ns, at_ns);
+        if self.sender.try_send((ticket, row(sequence, receipt.clone()))).is_err() {
+            // Capacity is reserved before try_send. A handoff failure cannot
+            // be bridged by pending later tickets (e.g. the writer exited).
+            self.state.writer_stopped.store(true, Ordering::Release);
+            self.worker.unpark();
+            return None;
+        }
+        self.worker.unpark();
+        Some(receipt)
+    }
+}
+
+struct AsyncReader<T> {
+    receiver: mpsc::Receiver<(u64, T)>,
+    state: Arc<AsyncHandoffState>,
+    pending: [Option<T>; QUEUE_CAPACITY],
+    head: u64,
+}
+
+enum AsyncRead<T> {
+    Row(T),
+    Loss(u64),
+    Closed,
+}
+
+impl<T> AsyncReader<T> {
+    fn new(receiver: mpsc::Receiver<(u64, T)>, state: Arc<AsyncHandoffState>) -> Self {
+        Self {
+            receiver,
+            state,
+            pending: std::array::from_fn(|_| None),
+            head: 0,
+        }
+    }
+
+    fn read(&mut self) -> AsyncRead<T> {
+        loop {
+            if self.state.writer_stopped.load(Ordering::Acquire) {
+                return AsyncRead::Closed;
+            }
+            if let Some(row) = self.pending[self.head as usize % QUEUE_CAPACITY].take() {
+                self.head = (self.head + 1) & CURSOR_MASK;
+                self.state.released.store(self.head, Ordering::Release);
+                return AsyncRead::Row(row);
+            }
+            match self.receiver.try_recv() {
+                Ok((ticket, row)) => {
+                    self.pending[ticket as usize % QUEUE_CAPACITY] = Some(row);
+                    continue;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return AsyncRead::Closed,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            let packed = SEQUENCER.load(Ordering::Acquire);
+            if packed & self.state.lane.close_bit() != 0
+                && self.state.lane.tail(packed) == self.head
+            {
+                let loss = self.state.first_loss_ns.load(Ordering::Acquire);
+                if loss != NO_LOSS {
+                    return AsyncRead::Loss(loss);
+                }
+            }
+            // A sender or the close winner unparks after publishing. Only
+            // the writer can wait for an earlier reservation to arrive.
+            thread::park();
+        }
+    }
 }
 
 struct SynchronousLane {
@@ -481,7 +673,12 @@ impl Lane {
             } else {
                 data["row_bytes"] = json!(len);
             }
-            let _ = self.write_gap(sequence, receipt, target, &data, unavailable_lanes);
+            if target.suffix == TERMINAL_SUFFIX {
+                // The terminal overflow must not borrow a dropped receipt's ID.
+                let _ = self.write_async_gap(target, &data);
+            } else {
+                let _ = self.write_gap(sequence, receipt, target, &data, unavailable_lanes);
+            }
             return None;
         }
         self.append(row.buffer.bytes, receipt, target.limit)
@@ -534,36 +731,27 @@ impl Lane {
         reason: &str,
         target: &LaneTarget<'_>,
     ) -> Option<()> {
-        self.stopped = true;
-        let sequence = next_sequence()?;
-        let at_ns = runtime_async_now();
-        let receipt = make_receipt(sequence, at_ns, at_ns)?;
         let data = json!({"reason":reason, "first_dropped_at_ns":first_dropped_at_ns,
             "last_retained_event_id":self.last_id});
-        self.write_gap(sequence, &receipt, target, &data, &[])
+        self.write_async_gap(target, &data)
+    }
+
+    fn write_async_gap(&mut self, target: &LaneTarget<'_>, data: &Value) -> Option<()> {
+        self.stopped = true;
+        let sequence = next_sequence()?;
+        let at_ns = occurrence_now()?;
+        let receipt = receipt_for(sequence, at_ns, at_ns);
+        self.write_gap(sequence, &receipt, target, data, &[])
     }
 }
 
 const RUNTIME_ASYNC_LANE: &str = "runtime-async";
 const RUNTIME_ASYNC_SUFFIX: &str = "-async";
-const RUNTIME_ASYNC_QUEUE_CAPACITY: usize = 256;
 const MAX_RUNTIME_ASYNC_ROW_BYTES: usize = 64 * 1024;
 const MAX_RUNTIME_ASYNC_DEPTH: usize = 32;
-const NO_RUNTIME_ASYNC_LOSS: u64 = u64::MAX;
 static RUNTIME_ASYNC: OnceLock<Option<RuntimeAsyncSink>> = OnceLock::new();
 
-struct RuntimeAsyncSink {
-    sender: mpsc::SyncSender<RuntimeAsyncRow>,
-    state: Arc<RuntimeAsyncState>,
-    worker: thread::Thread,
-}
-
-struct RuntimeAsyncState {
-    // Serializes admission order with receipt allocation, not with disk work.
-    admission: Mutex<()>,
-    first_loss_ns: AtomicU64,
-    writer_stopped: AtomicBool,
-}
+type RuntimeAsyncSink = AsyncHandoff<RuntimeAsyncRow>;
 
 struct RuntimeAsyncRow {
     sequence: u64,
@@ -571,6 +759,13 @@ struct RuntimeAsyncRow {
     kind: String,
     scope: [String; 3],
     data: Value,
+    span_timing: RuntimeSpanTiming,
+}
+
+enum RuntimeSpanTiming {
+    Event,
+    Start(Arc<AtomicU64>),
+    Finish(Arc<AtomicU64>),
 }
 
 /// Prepare at startup or scope binding, outside a hot observer. Returns false
@@ -582,12 +777,8 @@ pub fn prepare_runtime_async_lane() -> bool {
             let directory = journal_directory()?.to_path_buf();
             let _ = super::process_clock_domain_id();
             let rollover = rollover_enabled();
-            let (sender, receiver) = mpsc::sync_channel(RUNTIME_ASYNC_QUEUE_CAPACITY);
-            let state = Arc::new(RuntimeAsyncState {
-                admission: Mutex::new(()),
-                first_loss_ns: AtomicU64::new(NO_RUNTIME_ASYNC_LOSS),
-                writer_stopped: AtomicBool::new(false),
-            });
+            let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+            let state = Arc::new(AsyncHandoffState::new(AsyncLane::Runtime));
             let worker_state = Arc::clone(&state);
             let worker = thread::Builder::new()
                 .name("runtime-async-observations".into())
@@ -597,8 +788,7 @@ pub fn prepare_runtime_async_lane() -> bool {
                             lane,
                             &directory,
                             rollover,
-                            &receiver,
-                            &worker_state,
+                            AsyncReader::new(receiver, Arc::clone(&worker_state)),
                         );
                     }
                     worker_state.writer_stopped.store(true, Ordering::Release);
@@ -645,6 +835,18 @@ fn enqueue_runtime_at(
     operation: &str,
     data: Value,
 ) -> Option<Receipt> {
+    enqueue_runtime_row(at_ns, kind, thread, turn, operation, data, RuntimeSpanTiming::Event)
+}
+
+fn enqueue_runtime_row(
+    at_ns: u64,
+    kind: &str,
+    thread: &str,
+    turn: &str,
+    operation: &str,
+    data: Value,
+    span_timing: RuntimeSpanTiming,
+) -> Option<Receipt> {
     let sink = runtime_async_sink()?;
     let mut budget = MAX_RUNTIME_ASYNC_ROW_BYTES - 512; // fixed row envelope
     if kind == "capture_overflow"
@@ -659,56 +861,14 @@ fn enqueue_runtime_at(
     }
     let kind = kind.to_owned();
     let scope = [thread.to_owned(), turn.to_owned(), operation.to_owned()];
-    let Ok(admission) = sink.state.admission.try_lock() else {
-        sink.note_loss(at_ns);
-        return None;
-    };
-    if !sink.available() {
-        return None;
-    }
-    // The availability check orders this in-flight admission before any
-    // racing loss. The writer settles it before deciding the prefix ended.
-    let Some(sequence) = next_sequence() else {
-        sink.note_loss(at_ns);
-        return None;
-    };
-    let receipt = make_receipt(sequence, at_ns, occurrence_now()?)?;
-    if let Err(_rejected) = sink.sender.try_send(RuntimeAsyncRow {
+    sink.send(at_ns, |sequence, receipt| RuntimeAsyncRow {
         sequence,
-        receipt: receipt.clone(),
+        receipt,
         kind,
         scope,
         data,
-    }) {
-        sink.note_loss(at_ns);
-        return None;
-    }
-    drop(admission);
-    sink.worker.unpark();
-    Some(receipt)
-}
-
-impl RuntimeAsyncSink {
-    fn available(&self) -> bool {
-        self.state.first_loss_ns.load(Ordering::Acquire) == NO_RUNTIME_ASYNC_LOSS
-            && !self.state.writer_stopped.load(Ordering::Acquire)
-    }
-
-    fn note_loss(&self, at_ns: u64) {
-        if self
-            .state
-            .first_loss_ns
-            .compare_exchange(
-                NO_RUNTIME_ASYNC_LOSS,
-                at_ns,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            self.worker.unpark();
-        }
-    }
+        span_timing,
+    })
 }
 
 fn charge_runtime_async_bytes(budget: &mut usize, bytes: usize) -> Option<()> {
@@ -749,26 +909,31 @@ fn charge_runtime_async_value(budget: &mut usize, value: &Value, depth: usize) -
     Some(())
 }
 
-fn runtime_async_now() -> u64 {
-    u64::try_from(super::process_monotonic_ns())
-        .unwrap_or(u64::MAX)
-        .min(NO_RUNTIME_ASYNC_LOSS - 1)
+fn make_receipt(sequence: u64, at_ns: u64, ordered_at_ns: u64) -> Option<Receipt> {
+    (at_ns <= ordered_at_ns).then(|| receipt_for(sequence, at_ns, ordered_at_ns))
 }
 
-fn make_receipt(sequence: u64, at_ns: u64, ordered_at_ns: u64) -> Option<Receipt> {
-    (at_ns <= ordered_at_ns).then(|| Receipt {
+fn receipt_for(sequence: u64, at_ns: u64, ordered_at_ns: u64) -> Receipt {
+    Receipt {
         id: format!("{}:{sequence}", super::process_clock_domain_id()),
         at_ns,
         ordered_at_ns,
-    })
+    }
+}
+
+fn order_async_receipt(receipt: &mut Receipt, previous_at_ns: &mut u64) {
+    // A previous ticket's occurrence was captured before this ticket was
+    // acquired. Clamping to that occurrence keeps file order nondecreasing
+    // without advancing a start past the point when its owner could proceed.
+    *previous_at_ns = (*previous_at_ns).max(receipt.at_ns);
+    receipt.ordered_at_ns = *previous_at_ns;
 }
 
 fn write_runtime_async_lane(
     mut lane: Lane,
     directory: &Path,
     rollover: bool,
-    receiver: &mpsc::Receiver<RuntimeAsyncRow>,
-    state: &RuntimeAsyncState,
+    mut reader: AsyncReader<RuntimeAsyncRow>,
 ) {
     let target = LaneTarget {
         directory,
@@ -777,22 +942,20 @@ fn write_runtime_async_lane(
         limit: MAX_BYTES,
         rollover,
     };
-    let mut first_loss = None;
+    let mut previous_at_ns = 0;
     loop {
-        if first_loss.is_none() {
-            let loss = state.first_loss_ns.load(Ordering::Acquire);
-            if loss != NO_RUNTIME_ASYNC_LOSS {
-                // Wait only on the writer, once, for the producer already
-                // inside admission. No later producer can extend the prefix.
-                let _admission = state
-                    .admission
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                first_loss = Some(loss);
-            }
-        }
-        match receiver.try_recv() {
-            Ok(pending) => {
+        match reader.read() {
+            AsyncRead::Row(mut pending) => {
+                order_async_receipt(&mut pending.receipt, &mut previous_at_ns);
+                match pending.span_timing {
+                    RuntimeSpanTiming::Event => {}
+                    RuntimeSpanTiming::Start(start) => {
+                        start.store(pending.receipt.ordered_at_ns, Ordering::Relaxed);
+                    }
+                    RuntimeSpanTiming::Finish(start) => {
+                        pending.data["start_ns"] = start.load(Ordering::Relaxed).into();
+                    }
+                }
                 let facts = EventFacts::new(
                     &pending.kind,
                     pending.scope.each_ref().map(String::as_str),
@@ -811,40 +974,23 @@ fn write_runtime_async_lane(
                     break;
                 }
             }
-            Err(mpsc::TryRecvError::Empty) => {
-                if let Some(first_dropped_at_ns) = first_loss {
-                    let _ = lane.write_handoff_gap(
-                        first_dropped_at_ns, "runtime_async_handoff_loss", &target,
-                    );
-                    break;
-                }
-                thread::park();
+            AsyncRead::Loss(first_dropped_at_ns) => {
+                let _ = lane.write_handoff_gap(
+                    first_dropped_at_ns, "runtime_async_handoff_loss", &target,
+                );
+                break;
             }
-            Err(mpsc::TryRecvError::Disconnected) => break,
+            AsyncRead::Closed => break,
         }
     }
 }
 
 const TERMINAL_LANE: &str = "terminal";
 const TERMINAL_SUFFIX: &str = "-terminal";
-const TERMINAL_QUEUE_CAPACITY: usize = 256;
 const MAX_TERMINAL_ID_BYTES: usize = 4096;
-const NO_TERMINAL_LOSS: u64 = u64::MAX;
 static TERMINAL: OnceLock<Option<TerminalSink>> = OnceLock::new();
 
-struct TerminalSink {
-    sender: mpsc::SyncSender<TerminalRow>,
-    state: Arc<TerminalSinkState>,
-    worker: thread::Thread,
-}
-
-struct TerminalSinkState {
-    // Only producers own this on the live path; the writer uses it once to
-    // settle the admitted prefix after loss. A producer never waits for it.
-    admission: Mutex<()>,
-    first_loss_ns: AtomicU64,
-    writer_stopped: AtomicBool,
-}
+type TerminalSink = AsyncHandoff<TerminalRow>;
 
 struct TerminalRow {
     sequence: u64,
@@ -864,17 +1010,15 @@ pub fn prepare_terminal_lane() -> bool {
             // Even the first producer can read the initialized process clock.
             let _ = super::process_clock_domain_id();
             let rollover = rollover_enabled();
-            let (sender, receiver) = mpsc::sync_channel(TERMINAL_QUEUE_CAPACITY);
-            let state = Arc::new(TerminalSinkState {
-                admission: Mutex::new(()),
-                first_loss_ns: AtomicU64::new(NO_TERMINAL_LOSS),
-                writer_stopped: AtomicBool::new(false),
-            });
+            let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+            let state = Arc::new(AsyncHandoffState::new(AsyncLane::Terminal));
             let worker_state = Arc::clone(&state);
             let worker = thread::Builder::new()
                 .name("terminal-observations".into())
                 .spawn(move || {
-                    let _ = write_terminal_lane(directory, rollover, receiver, &worker_state);
+                    let _ = write_terminal_lane(
+                        directory, rollover, AsyncReader::new(receiver, Arc::clone(&worker_state)),
+                    );
                     worker_state.writer_stopped.store(true, Ordering::Release);
                 })
                 .ok()?;
@@ -896,23 +1040,7 @@ pub fn terminal_enabled() -> bool {
     terminal_sink().is_some()
 }
 
-impl TerminalSink {
-    fn available(&self) -> bool {
-        self.state.first_loss_ns.load(Ordering::Acquire) == NO_TERMINAL_LOSS
-            && !self.state.writer_stopped.load(Ordering::Acquire)
-    }
-
-    fn note_loss(&self, at_ns: u64) {
-        self.state.first_loss_ns.fetch_min(at_ns, Ordering::AcqRel);
-        self.worker.unpark();
-    }
-
-    fn note_loss_now(&self) {
-        if let Ok(at_ns) = u64::try_from(super::process_monotonic_ns()) {
-            self.note_loss(at_ns);
-        }
-    }
-
+impl AsyncHandoff<TerminalRow> {
     fn enqueue(
         &self,
         thread: &str,
@@ -921,13 +1049,6 @@ impl TerminalSink {
         observation: TerminalObservation,
     ) -> Option<Receipt> {
         let at_ns = occurrence_now()?;
-        let Ok(_admission) = self.state.admission.try_lock() else {
-            self.note_loss(at_ns);
-            return None;
-        };
-        if !self.available() {
-            return None;
-        }
         if [thread, turn, operation]
             .into_iter()
             .any(|id| id.len() > MAX_TERMINAL_ID_BYTES)
@@ -935,40 +1056,33 @@ impl TerminalSink {
             self.note_loss(at_ns);
             return None;
         }
-        let sequence = next_sequence()?;
-        let receipt = make_receipt(sequence, at_ns, occurrence_now()?)?;
-        if self
-            .sender
-            .try_send(TerminalRow {
-                sequence,
-                receipt: receipt.clone(),
-                thread: thread.into(),
-                turn: turn.into(),
-                operation: operation.into(),
-                observation,
-            })
-            .is_err()
-        {
-            self.note_loss(at_ns);
-            return None;
-        }
-        self.worker.unpark();
-        Some(receipt)
+        let thread = thread.into();
+        let turn = turn.into();
+        let operation = operation.into();
+        self.send(at_ns, |sequence, receipt| TerminalRow {
+            sequence,
+            receipt,
+            thread,
+            turn,
+            operation,
+            observation,
+        })
     }
 }
 
 /// A terminal outcome could not acquire its exact scope without waiting.
 pub fn note_terminal_scope_loss() {
-    if let Some(sink) = terminal_sink() {
-        sink.note_loss_now();
+    if let Some(sink) = terminal_sink()
+        && let Some(at_ns) = occurrence_now()
+    {
+        sink.note_loss(at_ns);
     }
 }
 
 fn write_terminal_lane(
     directory: PathBuf,
     rollover: bool,
-    receiver: mpsc::Receiver<TerminalRow>,
-    state: &TerminalSinkState,
+    mut reader: AsyncReader<TerminalRow>,
 ) -> Option<()> {
     let mut lane = Lane::open(&directory, TERMINAL_SUFFIX)?;
     let target = LaneTarget {
@@ -978,33 +1092,33 @@ fn write_terminal_lane(
         limit: MAX_BYTES,
         rollover,
     };
+    let mut previous_at_ns = 0;
     loop {
-        // On loss, write only the already admitted FIFO prefix, then one gap.
-        // Checking the queue under admission once on this path prevents a
-        // producer already inside enqueue from being overtaken by the gap.
-        let first_loss_ns = state.first_loss_ns.load(Ordering::Acquire);
-        let pending = if first_loss_ns == NO_TERMINAL_LOSS {
-            receiver.try_recv()
-        } else {
-            let _admission = state.admission.lock().ok()?;
-            receiver.try_recv()
-        };
-        match pending {
-            Ok(pending) => {
-                let (kind, data) = pending.observation.into_parts();
+        match reader.read() {
+            AsyncRead::Row(mut pending) => {
+                order_async_receipt(&mut pending.receipt, &mut previous_at_ns);
+                let (kind, data) = pending.observation.into_parts(pending.receipt.ordered_at_ns);
                 let facts = EventFacts::new(
                     kind, [&pending.thread, &pending.turn, &pending.operation], &data, &[],
                 );
+                let written = PreparedRow::new(&facts).and_then(|row| {
+                    lane.write(row, pending.sequence, &pending.receipt, &target, &[])
+                });
                 // If a start cannot be retained, the writer cannot advance to
                 // its finish. No retry or later row can bridge a file failure.
-                lane.write(PreparedRow::new(&facts)?, pending.sequence, &pending.receipt, &target, &[])?;
+                if written.is_none() {
+                    if !lane.stopped {
+                        let _ = lane.write_handoff_gap(
+                            pending.receipt.at_ns, "row_serialization_failed", &target,
+                        );
+                    }
+                    return None;
+                }
             }
-            Err(mpsc::TryRecvError::Empty) if first_loss_ns != NO_TERMINAL_LOSS => {
-                let first_dropped_at_ns = state.first_loss_ns.load(Ordering::Acquire);
+            AsyncRead::Loss(first_dropped_at_ns) => {
                 return lane.write_handoff_gap(first_dropped_at_ns, "terminal_handoff_loss", &target);
             }
-            Err(mpsc::TryRecvError::Empty) => thread::park(),
-            Err(mpsc::TryRecvError::Disconnected) => return None,
+            AsyncRead::Closed => return None,
         }
     }
 }
@@ -1146,16 +1260,20 @@ enum TerminalObservation {
         persist: bool,
     },
     AgentJoined(AgentJoinObservation),
-    Start(TerminalSpanKind),
+    Start {
+        kind: TerminalSpanKind,
+        file_at_ns: Arc<AtomicU64>,
+    },
     Finish {
         kind: TerminalSpanKind,
         start: Receipt,
+        file_at_ns: Arc<AtomicU64>,
         end: TerminalEnd,
     },
 }
 
 impl TerminalObservation {
-    fn into_parts(self) -> (&'static str, Value) {
+    fn into_parts(self, at_ns: u64) -> (&'static str, Value) {
         match self {
             Self::Core { outcome, persist } => (
                 "core_terminal",
@@ -1168,12 +1286,15 @@ impl TerminalObservation {
                 },
             ),
             Self::AgentJoined(join) => ("agent_joined", json!(join)),
-            Self::Start(kind) => kind.started(),
-            Self::Finish { kind, start, end } => {
+            Self::Start { kind, file_at_ns } => {
+                file_at_ns.store(at_ns, Ordering::Relaxed);
+                kind.started()
+            }
+            Self::Finish { kind, start, file_at_ns, end } => {
                 let (outcome, facts) = end.into_parts();
                 (
                     kind.finished_kind(),
-                    json!({"start_event_id":start.id, "start_ns":start.ordered_at_ns, "outcome":outcome, "facts":facts}),
+                    json!({"start_event_id":start.id, "start_ns":file_at_ns.load(Ordering::Relaxed), "outcome":outcome, "facts":facts}),
                 )
             }
         }
@@ -1190,6 +1311,7 @@ pub struct DurableRolloutSpan(QueuedTerminalSpan);
 
 struct QueuedTerminalSpan {
     start: Option<Receipt>,
+    file_at_ns: Arc<AtomicU64>,
     kind: TerminalSpanKind,
     thread: String,
     turn: String,
@@ -1236,14 +1358,17 @@ impl DurableRolloutSpan {
 
 impl QueuedTerminalSpan {
     fn start(kind: TerminalSpanKind, thread: &str, turn: &str) -> Option<Self> {
-        let start = terminal_sink()?.enqueue(
+        let sink = terminal_sink()?;
+        let file_at_ns = Arc::new(AtomicU64::new(0));
+        let start = sink.enqueue(
             thread,
             turn,
             kind.operation(turn),
-            TerminalObservation::Start(kind),
+            TerminalObservation::Start { kind, file_at_ns: Arc::clone(&file_at_ns) },
         )?;
         Some(Self {
             start: Some(start),
+            file_at_ns,
             kind,
             thread: thread.into(),
             turn: turn.into(),
@@ -1261,6 +1386,7 @@ impl QueuedTerminalSpan {
                 TerminalObservation::Finish {
                     kind: self.kind,
                     start,
+                    file_at_ns: Arc::clone(&self.file_at_ns),
                     end,
                 },
             );
@@ -1280,37 +1406,44 @@ impl Drop for QueuedTerminalSpan {
 pub struct Span {
     start: Option<Receipt>,
     operation_started_ns: Option<u64>,
-    record_event: RecordSpanEvent,
+    queued_file_at_ns: Option<Arc<AtomicU64>>,
     kind: String,
     thread: String,
     turn: String,
     operation: String,
 }
 
-type RecordSpanEvent = fn(u64, &str, &str, &str, &str, Value) -> Option<Receipt>;
-
 impl Span {
     pub fn start(kind: &str, thread: &str, turn: &str, operation: &str, data: Value) -> Self {
-        Self::start_with(record_at, kind, thread, turn, operation, data)
+        Self::start_with(false, kind, thread, turn, operation, data)
     }
 
     /// Start, finish, and abandon on the prepared runtime-async lane. A finish
     /// relates to an admitted start, not necessarily to a retained start.
     pub fn start_queued(kind: &str, thread: &str, turn: &str, operation: &str, data: Value) -> Self {
-        Self::start_with(enqueue_runtime_at, kind, thread, turn, operation, data)
+        Self::start_with(true, kind, thread, turn, operation, data)
     }
 
     fn start_with(
-        record_event: RecordSpanEvent,
+        queued: bool,
         kind: &str,
         thread: &str,
         turn: &str,
         operation: &str,
         data: Value,
     ) -> Self {
+        let mut queued_file_at_ns = None;
         let start = if selection().requested {
             occurrence_now().and_then(|at_ns| {
-                record_event(at_ns, &format!("{kind}_started"), thread, turn, operation, data)
+                let started = format!("{kind}_started");
+                if queued {
+                    let file_at_ns = Arc::new(AtomicU64::new(0));
+                    let timing = RuntimeSpanTiming::Start(Arc::clone(&file_at_ns));
+                    queued_file_at_ns = Some(file_at_ns);
+                    enqueue_runtime_row(at_ns, &started, thread, turn, operation, data, timing)
+                } else {
+                    record_at(at_ns, &started, thread, turn, operation, data)
+                }
             })
         } else {
             None
@@ -1319,7 +1452,7 @@ impl Span {
             return Self {
                 start: None,
                 operation_started_ns: None,
-                record_event,
+                queued_file_at_ns: None,
                 kind: String::new(),
                 thread: String::new(),
                 turn: String::new(),
@@ -1329,7 +1462,7 @@ impl Span {
         let mut span = Self {
             operation_started_ns: None,
             start,
-            record_event,
+            queued_file_at_ns,
             kind: kind.into(),
             thread: thread.into(),
             turn: turn.into(),
@@ -1354,14 +1487,15 @@ impl Span {
                 // Keep the start receipt timestamp as independent evidence.
                 facts["operation_started_ns"] = operation_started_ns.into();
             }
-            let _ = (self.record_event)(
-                at_ns,
-                &format!("{}_finished", self.kind),
-                &self.thread,
-                &self.turn,
-                &self.operation,
-                facts,
-            );
+            let finished = format!("{}_finished", self.kind);
+            if let Some(file_at_ns) = self.queued_file_at_ns.take() {
+                let _ = enqueue_runtime_row(
+                    at_ns, &finished, &self.thread, &self.turn, &self.operation, facts,
+                    RuntimeSpanTiming::Finish(file_at_ns),
+                );
+            } else {
+                let _ = record_at(at_ns, &finished, &self.thread, &self.turn, &self.operation, facts);
+            }
         }
     }
 }

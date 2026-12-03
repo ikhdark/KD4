@@ -1,8 +1,9 @@
 //! Advisory, attempt-scoped edit provenance. Declarations never gate mutation.
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditIntent {
     pub path: String,
@@ -11,7 +12,7 @@ pub struct EditIntent {
     pub base_revision: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditIntentRegion {
     pub start: u64,
@@ -28,6 +29,8 @@ pub struct EditIntentWarning {
     pub competing: EditIntent,
     /// Different baselines have incomparable coordinates: warn conservatively.
     pub same_base_revision: bool,
+    /// Additional distinct declaration pairs with the same competing attempt.
+    pub omitted_overlaps: usize,
 }
 
 impl LocalAgentTaskStore {
@@ -47,20 +50,26 @@ impl LocalAgentTaskStore {
             ));
         }
         let root = context.repo_root;
+        let normalization_root = root.clone();
         let intents = tokio::task::spawn_blocking(move || {
             if intents.len() > 128 {
                 return Err(StoreError::InvalidAssignment("at most 128 edit intents per declaration".into()));
             }
-            intents.into_iter().map(|mut intent| {
-                intent.path = crate::normalize_repo_path(&root, &intent.path)?;
+            let mut seen = HashSet::new();
+            let mut unique = Vec::new();
+            for mut intent in intents {
+                intent.path = crate::normalize_repo_path(&normalization_root, &intent.path)?;
                 if intent.base_revision.trim().is_empty() || intent.base_revision.len() > 256
                     || intent.base_revision.contains(['\0', '\r', '\n'])
                     || intent.region.as_ref().is_some_and(|r| r.start == 0 || r.end < r.start)
                 {
                     return Err(StoreError::InvalidAssignment("edit intent needs a bounded nonempty base revision and a valid inclusive region".into()));
                 }
-                Ok(intent)
-            }).collect::<StoreResult<Vec<_>>>()
+                if seen.insert(intent.clone()) {
+                    unique.push(intent);
+                }
+            }
+            Ok::<_, StoreError>(unique)
         }).await.map_err(|e| StoreError::CorruptData(e.to_string()))??;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let assignment = load_assignment_tx(&mut tx, assignment_id).await?;
@@ -78,54 +87,89 @@ impl LocalAgentTaskStore {
                 "edit intents require the current active unsealed attempt".into(),
             ));
         }
-        // Terminal/superseded attempts no longer own intents. Persisted history
-        // remains in observations; deleting declarations grants nobody authority.
-        sqlx::query("DELETE FROM edit_intents WHERE attempt_id IN (
-            SELECT a.attempt_id FROM attempts a WHERE a.state <> ? OR a.sealed_at IS NOT NULL
-            OR a.ordinal <> (SELECT MAX(b.ordinal) FROM attempts b WHERE b.assignment_id = a.assignment_id))")
-            .bind(encode(&AttemptState::Active)?).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM edit_intents WHERE attempt_id = ?")
             .bind(expected_attempt_id.to_string())
             .execute(&mut *tx)
             .await?;
-        let rows = sqlx::query("SELECT i.body_json, a.assignment_id, a.attempt_id, b.agent_path, b.thread_id
-            FROM edit_intents i JOIN attempts a USING (attempt_id)
-            JOIN assignment_repositories r USING (assignment_id)
+        if intents.is_empty() {
+            tx.commit().await?;
+            self.notify_wake_waiters();
+            return Ok(Vec::new());
+        }
+        // Drive both selection and lazy retirement from attempts that actually
+        // have intents. Unrelated historical attempts are not visited.
+        let rows = sqlx::query("SELECT i.body_json, a.assignment_id, a.attempt_id, b.agent_path, b.thread_id,
+            (a.state = ? AND a.sealed_at IS NULL AND NOT EXISTS (
+                SELECT 1 FROM attempts newer WHERE newer.assignment_id = a.assignment_id
+                  AND newer.ordinal > a.ordinal
+            )) AS live
+            FROM edit_intents i CROSS JOIN attempts a ON a.attempt_id = i.attempt_id
+            CROSS JOIN assignment_repositories r ON r.assignment_id = a.assignment_id
             LEFT JOIN agent_task_bindings b ON b.assignment_id = a.assignment_id AND b.attempt_id = a.attempt_id
             WHERE r.workspace_id = ? ORDER BY a.assignment_id, i.ordinal")
+            .bind(encode(&AttemptState::Active)?)
             .bind(&context.assignment.workspace_id).fetch_all(&mut *tx).await?;
-        let mut warnings = Vec::new();
+        let mut stale = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut contenders = Vec::new();
         for row in rows {
-            let competing: EditIntent = decode(&row.get::<String, _>("body_json"))?;
-            for declared in &intents {
-                // Canonical repository paths already resolve aliases; Windows
-                // case folding conservatively includes case-sensitive folders.
-                let same_path = if cfg!(windows) {
-                    declared.path.eq_ignore_ascii_case(&competing.path)
-                } else {
-                    declared.path == competing.path
-                };
-                let same_base = declared.base_revision == competing.base_revision;
-                let overlap = !same_base
-                    || match (&declared.region, &competing.region) {
-                        (Some(left), Some(right)) => {
-                            left.start <= right.end && right.start <= left.end
-                        }
+            let attempt_id = row.get::<String, _>("attempt_id");
+            if !row.get::<bool, _>("live") {
+                stale.insert(attempt_id);
+                continue;
+            }
+            let attempt_id = AttemptId::parse(&attempt_id)?;
+            let intent: EditIntent = decode(&row.get::<String, _>("body_json"))?;
+            if seen.insert((attempt_id, intent.clone())) {
+                contenders.push((
+                    AssignmentId::parse(&row.get::<String, _>("assignment_id"))?,
+                    attempt_id,
+                    row.get::<Option<String>, _>("agent_path"),
+                    row.get::<Option<String>, _>("thread_id"),
+                    intent,
+                ));
+            }
+        }
+        for attempt_id in stale {
+            sqlx::query("DELETE FROM edit_intents WHERE attempt_id = ?")
+                .bind(attempt_id).execute(&mut *tx).await?;
+        }
+        let (intents, warnings) = tokio::task::spawn_blocking(move || {
+            let paths = intents.iter().map(|intent| intent.path.clone())
+                .chain(contenders.iter().map(|row| row.4.path.clone())).collect::<Vec<_>>();
+            let keys = crate::repo_path_identity_keys(&root, &paths)?;
+            let mut by_path = HashMap::<&str, Vec<&EditIntent>>::new();
+            for (intent, key) in intents.iter().zip(&keys) {
+                by_path.entry(key.as_str()).or_default().push(intent);
+            }
+            let mut by_peer = BTreeMap::<_, EditIntentWarning>::new();
+            for ((assignment_id, attempt_id, agent_path, thread_id, competing), key) in
+                contenders.into_iter().zip(keys.iter().skip(intents.len()))
+            {
+                let Some(declarations) = by_path.get(key.as_str()) else { continue; };
+                for &declared in declarations {
+                    let same_base = declared.base_revision == competing.base_revision;
+                    let overlap = !same_base || match (&declared.region, &competing.region) {
+                        (Some(left), Some(right)) => left.start <= right.end && right.start <= left.end,
                         _ => true,
                     };
-                if same_path && overlap {
-                    warnings.push(EditIntentWarning {
-                        assignment_id: AssignmentId::parse(&row.get::<String, _>("assignment_id"))?,
-                        attempt_id: AttemptId::parse(&row.get::<String, _>("attempt_id"))?,
-                        agent_path: row.get("agent_path"),
-                        thread_id: row.get("thread_id"),
+                    if !overlap { continue; }
+                    by_peer.entry((assignment_id, attempt_id)).and_modify(|warning| {
+                        warning.omitted_overlaps += 1;
+                    }).or_insert_with(|| EditIntentWarning {
+                        assignment_id,
+                        attempt_id,
+                        agent_path: agent_path.clone(),
+                        thread_id: thread_id.clone(),
                         declared: declared.clone(),
                         competing: competing.clone(),
                         same_base_revision: same_base,
+                        omitted_overlaps: 0,
                     });
                 }
             }
-        }
+            Ok::<_, StoreError>((intents, by_peer.into_values().collect::<Vec<_>>()))
+        }).await.map_err(|error| StoreError::CorruptData(error.to_string()))??;
         for (ordinal, intent) in intents.iter().enumerate() {
             sqlx::query(
                 "INSERT INTO edit_intents (attempt_id, ordinal, body_json) VALUES (?, ?, ?)",
@@ -136,9 +180,17 @@ impl LocalAgentTaskStore {
             .execute(&mut *tx)
             .await?;
         }
-        // Durable provenance reaches both tasks, including recipients currently
-        // cold or owned by another process. The public handler additionally
-        // queues advisory messages for reachable live peers.
+        // One durable representative per affected peer, not one per pair.
+        // The declaring task gets one summary and the caller receives every
+        // peer's representative and omitted-count (used for live delivery).
+        if !warnings.is_empty() {
+            let overlaps: usize = warnings.iter().map(|warning| 1 + warning.omitted_overlaps).sum();
+            append_observation_tx(
+                &mut tx, &assignment, expected_attempt_id, ObservationKind::Editing,
+                format!("Advisory edit-intent overlap: {overlaps} overlaps with {} active attempts. Declarations are not locks or overwrite permission.", warnings.len()),
+                None,
+            ).await?;
+        }
         for warning in &warnings {
             let summary = format!(
                 "Advisory edit-intent overlap: assignment {assignment_id}, attempt {expected_attempt_id} and assignment {}, attempt {}: {}. Declarations are not locks or overwrite permission. {}",
@@ -147,25 +199,10 @@ impl LocalAgentTaskStore {
                 warning.declared.path,
                 encode(warning)?
             );
-            append_observation_tx(
-                &mut tx,
-                &assignment,
-                expected_attempt_id,
-                ObservationKind::Editing,
-                summary.clone(),
-                None,
-            )
-            .await?;
             let competing = load_assignment_tx(&mut tx, warning.assignment_id).await?;
             append_observation_tx(
-                &mut tx,
-                &competing,
-                warning.attempt_id,
-                ObservationKind::Editing,
-                summary,
-                None,
-            )
-            .await?;
+                &mut tx, &competing, warning.attempt_id, ObservationKind::Editing, summary, None,
+            ).await?;
         }
         tx.commit().await?;
         self.notify_wake_waiters();

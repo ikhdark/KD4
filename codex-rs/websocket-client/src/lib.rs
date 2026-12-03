@@ -20,6 +20,7 @@ use rustls::ClientConfig;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::WebSocketStream as TungsteniteStream;
 use tokio_tungstenite::tungstenite::Error as WebSocketError;
@@ -28,6 +29,8 @@ use tokio_tungstenite::tungstenite::client::uri_mode;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Connects WebSockets using the outbound proxy policy resolved by application configuration.
 ///
@@ -78,18 +81,30 @@ impl WebSocketConnector {
     }
 
     /// Connects a WebSocket after resolving the request destination through the configured proxy
-    /// policy.
+    /// policy, using the default connection setup timeout.
     pub async fn connect(
         &self,
         request: Request,
         config: WebSocketConfig,
+    ) -> Result<(WebSocketConnection, Response), WebSocketError> {
+        self.connect_with_deadline(request, config, Instant::now() + DEFAULT_CONNECT_TIMEOUT)
+            .await
+    }
+
+    /// Connects using an absolute deadline shared by proxy resolution, transport selection and
+    /// the WebSocket upgrade. Pass the enclosing setup deadline when the caller has one.
+    pub async fn connect_with_deadline(
+        &self,
+        request: Request,
+        config: WebSocketConfig,
+        deadline: Instant,
     ) -> Result<(WebSocketConnection, Response), WebSocketError> {
         // Reject unsupported schemes (including URLs with explicit ports)
         // before proxy discovery or admission of a physical dispatch.
         uri_mode(request.uri())?;
         let (proxy_route, route_decision) = self
             .http_client_factory
-            .resolve_proxy_route_with_deadline(request.uri().to_string(), None)
+            .resolve_proxy_route_with_deadline(request.uri().to_string(), Some(deadline))
             .await
             .map_err(WebSocketError::Io)?;
         tracing::debug!(
@@ -109,6 +124,7 @@ impl WebSocketConnector {
             proxy_route,
             self.tcp_nodelay,
             self.direct_route_only,
+            deadline,
         ))
         .await
         .map_err(|error| {

@@ -128,7 +128,11 @@ pub(crate) async fn run_codex_thread_interactive(
     // cascades, while child termination or either forwarder failing tears down the
     // other direction as well.
     let delegate_liveness = cancel_token.child_token();
-    cancel_delegate_when_session_loop_terminates(&codex, delegate_liveness.clone());
+    let completed = CancellationToken::new();
+    let completion_failed = CancellationToken::new();
+    cancel_delegate_when_session_loop_terminates(
+        &codex, delegate_liveness.clone(), completed.clone(), completion_failed.clone(),
+    );
     let cancel_token_events = delegate_liveness.clone();
     let cancel_token_ops = delegate_liveness;
 
@@ -145,6 +149,9 @@ pub(crate) async fn run_codex_thread_interactive(
             parent_session_clone,
             parent_ctx_clone,
             cancel_token_events,
+            cancel_token,
+            completed,
+            completion_failed,
         )
         .await;
     });
@@ -167,10 +174,17 @@ pub(crate) async fn run_codex_thread_interactive(
 fn cancel_delegate_when_session_loop_terminates(
     codex: &Codex,
     delegate_liveness: CancellationToken,
+    completed: CancellationToken,
+    completion_failed: CancellationToken,
 ) {
     let session_loop_termination = codex.session_loop_termination.clone();
     tokio::spawn(async move {
-        let _ = session_loop_termination.await;
+        if session_loop_termination.await.is_err() {
+            completion_failed.cancel();
+        }
+        // A failed join also ends the producer. Deliver the events it accepted
+        // before exit; native teardown runs after the bounded forwarding drain.
+        completed.cancel();
         delegate_liveness.cancel();
     });
 }
@@ -331,114 +345,138 @@ async fn bridge_one_shot_events(
     child_cancel.cancel();
 }
 
+// Limit forwarded human interactions retained by one delegate. At capacity
+// the child event queue supplies bounded backpressure rather than losing prompts.
+const MAX_DELEGATE_INTERACTIONS: usize = 4;
+
 async fn forward_events(
     codex: Arc<Codex>,
     tx_sub: Sender<Event>,
     parent_session: Arc<Session>,
     parent_ctx: Arc<TurnContext>,
     cancel_token: CancellationToken,
+    parent_cancel: CancellationToken,
+    completed: CancellationToken,
+    completion_failed: CancellationToken,
 ) {
+    let mut interactions = tokio::task::JoinSet::new();
     let cancelled = cancel_token.cancelled();
     tokio::pin!(cancelled);
 
-    loop {
+    let producer_drained = loop {
         tokio::select! {
+            biased;
+            _ = parent_cancel.cancelled() => {
+                shutdown_delegate(&codex).await;
+                break false;
+            }
+            _ = completed.cancelled() => {
+                drain_completed_events(&codex, &tx_sub, &parent_cancel, None).await;
+                break true;
+            }
             _ = &mut cancelled => {
                 shutdown_delegate(&codex).await;
-                break;
+                break false;
             }
-            event = codex.next_event() => {
+            joined = interactions.join_next(), if !interactions.is_empty() => {
+                if let Some(Err(error)) = joined {
+                    tracing::warn!(%error, "delegate interaction owner failed");
+                    cancel_token.cancel();
+                }
+            }
+            event = codex.next_event(), if interactions.len() < MAX_DELEGATE_INTERACTIONS => {
                 let event = match event {
                     Ok(event) => event,
-                    Err(_) => break,
+                    Err(_) => break false,
                 };
-                match event {
-                    Event {
-                        id: _,
-                        msg:
-                            EventMsg::TokenCount(_)
-                            | EventMsg::SessionConfigured(_)
-                            | EventMsg::McpStartupUpdate(_)
-                            | EventMsg::McpStartupComplete(_),
-                    } => {}
-                    Event {
-                        id,
-                        msg: EventMsg::ExecApprovalRequest(event),
-                    } => {
-                        // Initiate approval via parent session; do not surface to consumer.
-                        handle_exec_approval(
-                            &codex,
-                            id,
-                            &parent_session,
-                            &parent_ctx,
-                            event,
-                            &cancel_token,
-                        )
-                        .await;
-                    }
-                    Event {
-                        msg: EventMsg::ApplyPatchApprovalRequest(event),
-                        ..
-                    } => {
-                        handle_patch_approval(
-                            &codex,
-                            &parent_session,
-                            &parent_ctx,
-                            event,
-                            &cancel_token,
-                        )
-                        .await;
-                    }
-                    Event {
-                        msg: EventMsg::RequestPermissions(event),
-                        ..
-                    } => {
-                        handle_request_permissions(
-                            &codex,
-                            &parent_session,
-                            &parent_ctx,
-                            event,
-                            &cancel_token,
-                        )
-                        .await;
-                    }
-                    Event {
-                        msg: EventMsg::RequestUserInput(event),
-                        ..
-                    } => {
-                        handle_request_user_input(
-                            &codex,
-                            &parent_session,
-                            &parent_ctx,
-                            event,
-                            &cancel_token,
-                        )
-                        .await;
-                    }
-                    Event {
-                        msg: EventMsg::ElicitationRequest(event),
-                        ..
-                    } => {
-                        handle_elicitation_request(
-                            &codex,
-                            &parent_session,
-                            &parent_ctx,
-                            event,
-                            &cancel_token,
-                        )
-                        .await;
-                    }
-                    other => {
-                        if !forward_event_or_shutdown(&codex, &tx_sub, &cancel_token, other).await
-                        {
-                            break;
-                        }
+                if is_delegate_interaction(&event.msg) {
+                    interactions.spawn(forward_interaction(
+                        Arc::clone(&codex),
+                        Arc::clone(&parent_session),
+                        Arc::clone(&parent_ctx),
+                        cancel_token.clone(),
+                        event,
+                    ));
+                } else if !is_filtered_child_event(&event.msg) {
+                    match forward_event_or_shutdown(
+                        &codex, &tx_sub, &cancel_token, &parent_cancel, &completed, event,
+                    ).await {
+                        EventForward::Sent => {}
+                        EventForward::ProducerDrained => break true,
+                        EventForward::Stopped => break false,
                     }
                 }
             }
         }
-    }
+    };
     cancel_token.cancel();
+    if producer_drained && completion_failed.is_cancelled() {
+        shutdown_delegate(&codex).await;
+    }
+    // Give already registered requests their usual cancellation path. The
+    // parent Session's drop guards own cleanup if the bounded join expires.
+    let _ = timeout(Duration::from_millis(500), async {
+        while interactions.join_next().await.is_some() {}
+    })
+    .await;
+}
+
+fn is_delegate_interaction(msg: &EventMsg) -> bool {
+    matches!(
+        msg,
+        EventMsg::ExecApprovalRequest(_)
+            | EventMsg::ApplyPatchApprovalRequest(_)
+            | EventMsg::RequestPermissions(_)
+            | EventMsg::RequestUserInput(_)
+            | EventMsg::ElicitationRequest(_)
+    )
+}
+
+fn is_filtered_child_event(msg: &EventMsg) -> bool {
+    matches!(
+        msg,
+        EventMsg::TokenCount(_)
+            | EventMsg::SessionConfigured(_)
+            | EventMsg::McpStartupUpdate(_)
+            | EventMsg::McpStartupComplete(_)
+    )
+}
+
+async fn forward_interaction(
+    codex: Arc<Codex>,
+    parent_session: Arc<Session>,
+    parent_ctx: Arc<TurnContext>,
+    cancel_token: CancellationToken,
+    event: Event,
+) {
+    match event.msg {
+        EventMsg::ExecApprovalRequest(request) => {
+            handle_exec_approval(&codex, event.id, &parent_session, &parent_ctx, request, &cancel_token)
+                .await;
+        }
+        EventMsg::ApplyPatchApprovalRequest(request) => {
+            handle_patch_approval(&codex, &parent_session, &parent_ctx, request, &cancel_token).await;
+        }
+        EventMsg::RequestPermissions(request) => {
+            handle_request_permissions(&codex, &parent_session, &parent_ctx, request, &cancel_token)
+                .await;
+        }
+        EventMsg::RequestUserInput(request) => {
+            handle_request_user_input(&codex, &parent_session, &parent_ctx, request, &cancel_token)
+                .await;
+        }
+        EventMsg::ElicitationRequest(request) => {
+            handle_elicitation_request(&codex, &parent_session, &parent_ctx, request, &cancel_token)
+                .await;
+        }
+        _ => unreachable!("the delegate admits only interaction events here"),
+    }
+}
+
+// Child call IDs are local to their origin; pending requests on the shared
+// parent must never overwrite each other or consume a child's response ID.
+fn delegate_parent_interaction_id() -> String {
+    format!("delegate-{}", uuid::Uuid::new_v4())
 }
 
 /// Ask the delegate to stop and drain its events so background sends do not hit a closed channel.
@@ -484,21 +522,66 @@ async fn shutdown_delegate(codex: &Codex) {
     .await;
 }
 
+enum EventForward {
+    Sent,
+    ProducerDrained,
+    Stopped,
+}
+
 async fn forward_event_or_shutdown(
     codex: &Codex,
     tx_sub: &Sender<Event>,
     cancel_token: &CancellationToken,
+    parent_cancel: &CancellationToken,
+    completed: &CancellationToken,
     event: Event,
-) -> bool {
-    match codex_mcp::event_queue::send_event(tx_sub, event)
-        .or_cancel(cancel_token)
-        .await
-    {
-        Ok(Ok(())) => true,
-        _ => {
-            shutdown_delegate(codex).await;
-            false
+) -> EventForward {
+    let send = codex_mcp::event_queue::send_event(tx_sub, event.clone());
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        _ = parent_cancel.cancelled() => {}
+        result = &mut send => {
+            if result.is_ok() {
+                return EventForward::Sent;
+            }
         }
+        _ = completed.cancelled() => {
+            drop(send);
+            drain_completed_events(codex, tx_sub, parent_cancel, Some(event)).await;
+            return EventForward::ProducerDrained;
+        }
+        _ = cancel_token.cancelled() => {}
+    }
+    cancel_token.cancel();
+    shutdown_delegate(codex).await;
+    EventForward::Stopped
+}
+
+async fn drain_completed_events(
+    codex: &Codex,
+    tx_sub: &Sender<Event>,
+    parent_cancel: &CancellationToken,
+    pending: Option<Event>,
+) {
+    let drain = async {
+        // Child-loop completion has already stopped normal production. Do not
+        // wait on a still-live Sender held by the proxy or on old human input.
+        let queued = codex.rx_event.len();
+        for event in pending.into_iter().chain((0..queued).map_while(|_| codex.rx_event.try_recv().ok())) {
+            if is_filtered_child_event(&event.msg) || is_delegate_interaction(&event.msg) {
+                continue;
+            }
+            if codex_mcp::event_queue::send_event(tx_sub, event).await.is_err() {
+                return false;
+            }
+        }
+        true
+    };
+    match timeout(Duration::from_millis(500), drain.or_cancel(parent_cancel)).await {
+        Ok(Ok(true)) | Ok(Err(_)) => {}
+        Ok(Ok(false)) => tracing::warn!("delegate terminal events undeliverable: receiver closed"),
+        Err(_) => tracing::warn!("delegate terminal event drain exceeded its delivery deadline"),
     }
 }
 
@@ -545,9 +628,9 @@ async fn handle_exec_approval(
     cancel_token: &CancellationToken,
 ) {
     let approval_id_for_op = event.effective_approval_id();
+    let parent_approval_id = delegate_parent_interaction_id();
     let ExecApprovalRequestEvent {
         call_id,
-        approval_id,
         environment_id,
         command,
         cwd,
@@ -563,7 +646,7 @@ async fn handle_exec_approval(
         parent_session.request_command_approval(
             parent_ctx,
             call_id,
-            approval_id,
+            Some(parent_approval_id.clone()),
             environment_id,
             command,
             cwd_uri.unwrap_or_else(|| PathUri::from_abs_path(&cwd)),
@@ -574,7 +657,7 @@ async fn handle_exec_approval(
             available_decisions,
         ),
         parent_session,
-        &approval_id_for_op,
+        &parent_approval_id,
         cancel_token,
     )
     .await;
@@ -604,16 +687,16 @@ async fn handle_patch_approval(
         grant_root,
         ..
     } = event;
-    let approval_id = call_id.clone();
-
+    let parent_approval_id = delegate_parent_interaction_id();
     let decision = {
-        let decision =
-            parent_session.request_patch_approval(parent_ctx, call_id, changes, reason, grant_root);
-        await_approval_with_cancel(decision, parent_session, &approval_id, cancel_token).await
+        let decision = parent_session.request_patch_approval(
+            parent_ctx, parent_approval_id.clone(), changes, reason, grant_root,
+        );
+        await_approval_with_cancel(decision, parent_session, &parent_approval_id, cancel_token).await
     };
     let _ = codex
         .submit(Op::PatchApproval {
-            id: approval_id,
+            id: call_id,
             decision,
         })
         .or_cancel(cancel_token)
@@ -629,6 +712,7 @@ async fn handle_request_user_input(
 ) {
     let call_id = event.call_id;
     let id = event.turn_id;
+    let parent_call_id = delegate_parent_interaction_id();
     let args = RequestUserInputArgs {
         questions: event.questions,
         auto_resolution_ms: None,
@@ -637,7 +721,7 @@ async fn handle_request_user_input(
         parent_session
             .request_user_input_with_outcome(
                 parent_ctx,
-                call_id.clone(),
+                parent_call_id.clone(),
                 args,
                 event.auto_resolution_ms,
             )
@@ -649,21 +733,28 @@ async fn handle_request_user_input(
         response_fut,
         parent_session,
         &parent_ctx.sub_id,
-        &call_id,
+        &parent_call_id,
         cancel_token,
     )
     .await;
-    // The interrupted answer is terminal delivery, not work to cancel with its owner.
-    // Bound admission so a stalled child cannot hold delegate shutdown indefinitely.
-    let _ = timeout(
-        Duration::from_millis(500),
-        codex.submit(Op::UserInputAnswer {
-            id,
-            call_id: Some(call_id),
-            response,
-        }),
-    )
-    .await;
+    let answer = codex.submit(Op::UserInputAnswer {
+        id,
+        call_id: Some(call_id),
+        response,
+    });
+    tokio::pin!(answer);
+    let accepted = tokio::select! {
+        biased;
+        result = &mut answer => result.is_ok(),
+        () = cancel_token.cancelled() => {
+            // Continue the same admission future; a new submission could
+            // duplicate an answer already delivered to the child.
+            matches!(timeout(Duration::from_millis(500), &mut answer).await, Ok(Ok(_)))
+        }
+    };
+    if !accepted {
+        cancel_token.cancel();
+    }
 }
 
 fn protocol_elicitation_id(id: &codex_protocol::mcp::RequestId) -> rmcp::model::RequestId {
@@ -688,23 +779,12 @@ async fn handle_elicitation_request(
     let request = parent_session.request_mcp_server_elicitation(
         parent_ctx,
         event.server_name.clone(),
-        rmcp_id.clone(),
+        rmcp_id,
         event.request.clone(),
     );
     let response = tokio::select! {
         biased;
-        _ = cancel_token.cancelled() => {
-            let _ = parent_session.resolve_elicitation(
-                event.server_name.clone(),
-                rmcp_id,
-                codex_rmcp_client::ElicitationResponse {
-                    action: codex_rmcp_client::ElicitationAction::Cancel,
-                    content: None,
-                    meta: None,
-                },
-            ).await;
-            None
-        },
+        _ = cancel_token.cancelled() => None,
         outcome = request => outcome.response,
     };
     let (decision, content, meta) = response.map_or(
@@ -740,6 +820,7 @@ async fn handle_request_permissions(
     cancel_token: &CancellationToken,
 ) {
     let call_id = event.call_id;
+    let parent_call_id = delegate_parent_interaction_id();
     let args = RequestPermissionsArgs {
         environment_id: event.environment_id,
         reason: event.reason,
@@ -748,13 +829,13 @@ async fn handle_request_permissions(
     let cwd = event.cwd.unwrap_or_else(|| parent_ctx.cwd().clone());
     let response_fut = parent_session.request_permissions_for_cwd(
         parent_ctx,
-        call_id.clone(),
+        parent_call_id.clone(),
         args,
         cwd,
         cancel_token.clone(),
     );
     let response =
-        await_request_permissions_with_cancel(response_fut, parent_session, &call_id, cancel_token)
+        await_request_permissions_with_cancel(response_fut, parent_session, &parent_call_id, cancel_token)
             .await;
     let _ = codex
         .submit(Op::RequestPermissionsResponse {

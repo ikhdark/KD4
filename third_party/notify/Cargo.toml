@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.91"
 name = "notify"
-version = "9.0.0-rc.5"
+version = "9.0.0"
 authors = [
     "Félix Saparelli <me@passcod.name>",
     "Daniel Faust <hessijames@gmail.com>",
@@ -78,7 +78,7 @@ version = "0.2.191"
 version = "0.4.35"
 
 [dependencies.notify-types]
-version = "2.2.0"
+version = "2.3.1"
 
 [dependencies.tokio]
 version = "1.54.1"
@@ -93,11 +93,11 @@ version = "2.5.0"
 version = "0.8.19"
 features = ["xxh3"]
 
-[target.'cfg(any(target_os="linux", target_os="android"))'.dependencies.inotify]
+[target.'cfg(target_os="android")'.dependencies.inotify]
 version = "0.11.5"
 default-features = false
 
-[target.'cfg(any(target_os="linux", target_os="android"))'.dependencies.mio]
+[target.'cfg(target_os="android")'.dependencies.mio]
 version = "1.2.4"
 features = ["os-ext"]
 
@@ -164,5 +164,6 @@ features = [
     "Win32_Security",
     "Win32_System_WindowsProgramming",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
 ]
 

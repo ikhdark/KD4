@@ -990,7 +990,11 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
     turn_context: &TurnContext,
     kept_generations: usize,
     projected_pressure: Option<ProjectedPromptPressure>,
+    cancellation_token: &CancellationToken,
 ) -> bool {
+    if cancellation_token.is_cancelled() {
+        return false;
+    }
     let mut observation = RetirementAttemptObservation::new(
         sess,
         turn_context,
@@ -1158,13 +1162,19 @@ async fn retire_consumed_tool_outputs_for_context_pressure(
     }
     // The chosen checkpoint is owned; release the original snapshot before appending it.
     drop(candidate);
-    if let Err(error) = sess
-        .record_conversation_items(turn_context, &[checkpoint])
-        .await
-    {
-        warn!(target: "codex_core::session::turn", %error, "context-pressure retirement was not recorded; compacting instead");
-        observation.outcome = "publication_failed";
-        return false;
+    match sess.record_conversation_items_unless_cancelled(
+        turn_context, &[checkpoint], cancellation_token,
+    ).await {
+        Ok(true) => {}
+        Ok(false) => {
+            observation.outcome = "cancelled";
+            return false;
+        }
+        Err(error) => {
+            warn!(target: "codex_core::session::turn", %error, "context-pressure retirement was not recorded; compacting instead");
+            observation.outcome = "publication_failed";
+            return false;
+        }
     }
     // The rewrite starts a new prefix, so proactive carrying restarts too.
     observation.published = true;
@@ -1226,20 +1236,28 @@ async fn retire_after_failed_local_compaction(
     turn_context: &TurnContext,
     retire_consumed_outputs: ConsumedOutputRetirement,
     local_error: CodexErr,
+    cancellation_token: &CancellationToken,
 ) -> CodexResult<ContextPressureRelief> {
     let ConsumedOutputRetirement::Eligible { projected_pressure } = retire_consumed_outputs else {
         return Err(local_error);
     };
     if matches!(local_error, CodexErr::Interrupted | CodexErr::TurnAborted)
         || crate::responses_retry::is_retry_wait_budget_exhausted(&local_error)
-        || !retire_consumed_tool_outputs_for_context_pressure(
+    {
+        return Err(local_error);
+    }
+    let retired = retire_consumed_tool_outputs_for_context_pressure(
             sess,
             turn_context,
             FAILED_COMPACTION_KEPT_GENERATIONS,
             projected_pressure,
+            cancellation_token,
         )
-        .await
-    {
+        .await;
+    if cancellation_token.is_cancelled() {
+        return Err(CodexErr::TurnAborted);
+    }
+    if !retired {
         return Err(local_error);
     }
     sess.send_event(
@@ -1276,6 +1294,9 @@ pub(super) fn run_auto_compact<'a>(
     // Bound the compaction future at the shared dispatch boundary. Otherwise
     // each pre-sampling/planning frame embeds every compaction implementation.
     Box::pin(async move {
+        if cancellation_token.is_cancelled() {
+            return Err(CodexErr::TurnAborted);
+        }
         let turn_context = &step_context.turn;
         let budget_turn_context = Arc::clone(turn_context);
         // Each caller reports a returned failure once, at its terminal boundary.
@@ -1290,10 +1311,18 @@ pub(super) fn run_auto_compact<'a>(
                 turn_context,
                 CONTEXT_PRESSURE_KEPT_GENERATIONS,
                 projected_pressure,
+                cancellation_token,
             )
             .await
         {
-            return Ok(ContextPressureRelief::RoutineRetirement);
+            return if cancellation_token.is_cancelled() {
+                Err(CodexErr::TurnAborted)
+            } else {
+                Ok(ContextPressureRelief::RoutineRetirement)
+            };
+        }
+        if cancellation_token.is_cancelled() {
+            return Err(CodexErr::TurnAborted);
         }
         tracing::debug!(
             target: "codex_core::session::turn",
@@ -1341,7 +1370,7 @@ pub(super) fn run_auto_compact<'a>(
             )
             .await;
             if let Err(remote_error) = remote_result {
-                if matches!(remote_error, CodexErr::TurnAborted)
+                if matches!(remote_error, CodexErr::Interrupted | CodexErr::TurnAborted)
                     || crate::responses_retry::is_retry_wait_budget_exhausted(&remote_error)
                 {
                     return Err(remote_error);
@@ -1355,9 +1384,13 @@ pub(super) fn run_auto_compact<'a>(
                         turn_context,
                         FAILED_COMPACTION_KEPT_GENERATIONS,
                         projected_pressure,
+                        cancellation_token,
                     )
                     .await
                 {
+                    if cancellation_token.is_cancelled() {
+                        return Err(CodexErr::TurnAborted);
+                    }
                     sess.send_event(
                         turn_context,
                         EventMsg::Warning(WarningEvent {
@@ -1369,6 +1402,9 @@ pub(super) fn run_auto_compact<'a>(
                     )
                     .await;
                     return Ok(ContextPressureRelief::FallbackRetirement);
+                }
+                if cancellation_token.is_cancelled() {
+                    return Err(CodexErr::TurnAborted);
                 }
                 if !crate::compact::model_fallback::should_retry_with_local_compaction(&remote_error)
                 {
@@ -1434,6 +1470,7 @@ pub(super) fn run_auto_compact<'a>(
                             turn_context,
                             retire_consumed_outputs,
                             previous_error,
+                            cancellation_token,
                         )
                         .await;
                     };

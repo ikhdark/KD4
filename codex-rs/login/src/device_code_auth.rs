@@ -25,7 +25,7 @@ const MAX_DEVICE_CODE_LIFETIME: Duration = Duration::from_secs(15 * 60);
 const POLL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TRANSIENT_BACKOFF: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DeviceCode {
     pub verification_url: String,
     pub user_code: String,
@@ -33,6 +33,16 @@ pub struct DeviceCode {
     interval: Duration,
     deadline: Instant,
     prepared: std::sync::Arc<crate::auth::PreparedAuthCommit>,
+    options: ServerOptions,
+}
+
+impl std::fmt::Debug for DeviceCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceCode")
+            .field("interval", &self.interval)
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Deserialize)]
@@ -285,11 +295,16 @@ fn print_device_code_prompt(device_code: &DeviceCode) {
 pub async fn request_device_code(opts: &ServerOptions) -> std::io::Result<DeviceCode> {
     let mut opts = opts.clone();
     normalize_login_options(&mut opts)?;
-    let prepared = std::sync::Arc::new(crate::auth::PreparedAuthCommit::new(
-        &opts.codex_home,
-        opts.cli_auth_credentials_store_mode,
-        opts.auth_keyring_backend_kind,
-    )?);
+    let (opts, prepared) = tokio::task::spawn_blocking(move || {
+        let prepared = crate::auth::PreparedAuthCommit::new(
+            &opts.codex_home,
+            opts.cli_auth_credentials_store_mode,
+            opts.auth_keyring_backend_kind,
+        )?;
+        Ok::<_, io::Error>((opts, std::sync::Arc::new(prepared)))
+    })
+    .await
+    .map_err(io::Error::other)??;
     let base_url = opts.issuer.trim_end_matches('/');
     let client = create_raw_auth_client_pool(&opts.auth_route_config);
     let api_base_url = format!("{base_url}/api/accounts");
@@ -311,6 +326,7 @@ pub async fn request_device_code(opts: &ServerOptions) -> std::io::Result<Device
         interval: uc.interval,
         deadline,
         prepared,
+        options: opts,
     })
 }
 
@@ -325,7 +341,6 @@ impl PendingDeviceCodeLogin {
     pub async fn persist(self) -> std::io::Result<()> {
         crate::server::persist_tokens_async(
             &self.opts,
-            None,
             self.tokens.id_token,
             self.tokens.access_token,
             self.tokens.refresh_token,
@@ -351,6 +366,21 @@ pub async fn prepare_device_code_login(
     device_code: DeviceCode,
 ) -> std::io::Result<PendingDeviceCodeLogin> {
     normalize_login_options(&mut opts)?;
+    let acquired = &device_code.options;
+    if opts.codex_home != acquired.codex_home
+        || opts.issuer != acquired.issuer
+        || opts.client_id != acquired.client_id
+        || opts.forced_chatgpt_workspace_id != acquired.forced_chatgpt_workspace_id
+        || opts.cli_auth_credentials_store_mode != acquired.cli_auth_credentials_store_mode
+        || opts.auth_keyring_backend_kind != acquired.auth_keyring_backend_kind
+        || opts.auth_route_config != acquired.auth_route_config
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "device login options changed; request a new device code",
+        ));
+    }
+    let opts = acquired;
     let base_url = opts.issuer.trim_end_matches('/');
     let client = create_raw_auth_client_pool(&opts.auth_route_config);
     let api_base_url = format!("{base_url}/api/accounts");
@@ -382,7 +412,7 @@ pub async fn prepare_device_code_login(
     }
 
     Ok(PendingDeviceCodeLogin {
-        opts,
+        opts: device_code.options,
         tokens,
         prepared: device_code.prepared,
     })

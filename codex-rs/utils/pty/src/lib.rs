@@ -1,3 +1,6 @@
+#[cfg(not(windows))]
+compile_error!("KD4 process execution requires Windows");
+
 mod managed_process;
 pub mod environment_receipt;
 pub mod pipe;
@@ -35,6 +38,7 @@ pub use managed_process::run_windows_process_operation;
 pub use pipe::spawn_process as spawn_pipe_process;
 /// Spawn a non-interactive process using regular pipes, but close stdin immediately.
 pub use pipe::spawn_process_no_stdin as spawn_pipe_process_no_stdin;
+pub use process::MAX_PROCESS_DRIVER_FRAME_BYTES;
 pub use process::OutputCapture;
 /// Driver-backed process adapter used by integrations with their own process transport.
 pub use process::ProcessDriver;
@@ -53,6 +57,7 @@ pub use process::TerminalSize;
 pub use process::combine_output_receivers;
 /// Adapt an externally-driven process into the standard spawned-process handle.
 pub use process::spawn_from_driver;
+pub use process::spawn_from_driver_with_eof;
 /// Backwards-compatible alias for ProcessHandle.
 pub type ExecCommandSession = ProcessHandle;
 /// Backwards-compatible alias for SpawnedProcess.
@@ -75,8 +80,8 @@ pub use win::conpty::RawConPty;
 pub use windows_input::WindowsTtyInputNormalizer;
 
 /// Adds Windows process arguments without applying MSVCRT escaping to a
-/// `cmd.exe /c` script. `cmd.exe` parses its script using its own quoting rules,
-/// so the script must be appended as one raw, outer-quoted command line tail.
+/// `cmd.exe /c` or `cmd.exe /k` script. CMD uses its own quoting rules, so
+/// a single final script argument is appended as one raw, outer-quoted tail.
 #[cfg(windows)]
 pub fn configure_windows_command_args<S>(
     command: &mut std::process::Command,
@@ -99,6 +104,9 @@ pub fn configure_windows_command_args<S>(
     command.raw_arg(payload);
 }
 
+/// Returns the script index for a standalone CMD command switch followed by
+/// exactly one final argument. Other shapes use normal argument handling; a
+/// later switch-shaped script token cannot start another command boundary.
 #[cfg(windows)]
 pub fn windows_cmd_payload_index<S>(program: &std::ffi::OsStr, args: &[S]) -> Option<usize>
 where
@@ -112,9 +120,10 @@ where
         return None;
     }
 
-    let command_switch = args
-        .iter()
-        .position(|arg| arg.as_ref().eq_ignore_ascii_case("/c"))?;
+    let command_switch = args.iter().position(|arg| {
+        let arg = arg.as_ref();
+        arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k")
+    })?;
     let payload_index = command_switch + 1;
     (payload_index + 1 == args.len()).then_some(payload_index)
 }

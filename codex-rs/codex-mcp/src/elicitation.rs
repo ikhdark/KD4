@@ -33,8 +33,11 @@ use futures::future::FutureExt;
 use rmcp::model::ElicitationAction;
 use rmcp::model::RequestId;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+use tokio_util::sync::DropGuard;
 
 static NEXT_ELICITATION_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
+const ROUTED_REQUEST_ID_PREFIX: &str = "codex-mcp-elicitation-";
 
 type StartupReply = futures::future::BoxFuture<'static, ElicitationResponse>;
 
@@ -126,6 +129,7 @@ pub struct ElicitationRequestRouter {
 struct PendingElicitationRequest {
     router: ElicitationRequestRouter,
     key: (String, RequestId),
+    _lifetime: DropGuard,
 }
 
 impl Drop for PendingElicitationRequest {
@@ -154,6 +158,33 @@ impl ElicitationRequestRouter {
         }
     }
 
+    /// Track router-owned prompts until their MCP callback is dropped. A
+    /// queued event may reach the UI after cancellation removed the responder.
+    pub fn request_lifetime(
+        &self,
+        server_name: &str,
+        request_id: &ProtocolRequestId,
+    ) -> Option<CancellationToken> {
+        let ProtocolRequestId::String(id) = request_id else {
+            return None;
+        };
+        if !id.starts_with(ROUTED_REQUEST_ID_PREFIX) {
+            return None;
+        }
+        let key = (server_name.to_owned(), RequestId::String(id.clone().into()));
+        let lifetime = self.requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .map(|(_, lifetime)| lifetime.clone())
+            .unwrap_or_else(|| {
+                let lifetime = CancellationToken::new();
+                lifetime.cancel();
+                lifetime
+            });
+        Some(lifetime)
+    }
+
     async fn resolve(
         &self,
         server_name: String,
@@ -165,6 +196,7 @@ impl ElicitationRequestRouter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&(server_name, id))
             .ok_or_else(|| anyhow!("elicitation request not found"))?
+            .0
             .send(response)
             .map_err(|e| anyhow!("failed to send elicitation response: {e:?}"))
     }
@@ -293,7 +325,7 @@ impl ElicitationRequestManager {
                 }
 
                 let public_request_id = format!(
-                    "codex-mcp-elicitation-{}",
+                    "{ROUTED_REQUEST_ID_PREFIX}{}",
                     NEXT_ELICITATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
                 );
                 let routed_request_id = RequestId::String(public_request_id.clone().into());
@@ -372,16 +404,18 @@ impl ElicitationRequestManager {
                     ));
                 }
                 let (tx, rx) = oneshot::channel();
+                let lifetime = CancellationToken::new();
                 let pending_request = PendingElicitationRequest {
                     router: router.clone(),
                     key: (server_name.clone(), routed_request_id),
+                    _lifetime: lifetime.clone().drop_guard(),
                 };
                 {
                     let mut lock = router
                         .requests
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    lock.insert(pending_request.key.clone(), tx);
+                    lock.insert(pending_request.key.clone(), (tx, lifetime));
                 }
                 crate::event_queue::send_event(
                     &tx_event,
@@ -411,7 +445,8 @@ pub(crate) fn elicitation_is_rejected_by_policy(approval_policy: AskForApproval)
     }
 }
 
-type ResponderMap = HashMap<(String, RequestId), oneshot::Sender<ElicitationResponse>>;
+type ResponderMap =
+    HashMap<(String, RequestId), (oneshot::Sender<ElicitationResponse>, CancellationToken)>;
 
 fn validate_form_response(
     validator: Option<&jsonschema::Validator>,
@@ -450,6 +485,7 @@ fn can_auto_accept_elicitation(elicitation: &Elicitation) -> bool {
         }) => {
             // Auto-accept confirm/approval elicitations without schema requirements.
             requested_schema.properties.is_empty()
+                && requested_schema.required.as_ref().is_none_or(Vec::is_empty)
         }
         Elicitation::Mcp(_) | Elicitation::OpenAiForm { .. } => false,
     }

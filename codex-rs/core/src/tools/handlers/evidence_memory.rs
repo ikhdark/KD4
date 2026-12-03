@@ -1,6 +1,7 @@
 //! Bounded regression context for reads and committed edits, never admission.
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codex_file_system::{ExecutorFileSystem, FileMetadata, FileSystemSandboxContext, FindUpErrorPolicy};
@@ -25,7 +26,7 @@ const ANCHOR_SCAN_LIMIT: usize = 8;
 const NOTICE_BYTES: usize = 4096;
 const TURN_BYTES: usize = 8192;
 const EVIDENCE_RECHECK: Duration = Duration::from_secs(5);
-const LEDGER_NOTICE_INTRO: &str = "Recorded KDR verification ledger, not fresh source reconciliation. For each repository being analyzed, set `$RepoRoot` (Unix: `repo_root`) to that repository's absolute filesystem root, not a bare name, relative path, or file URI. Checkout-local ledgers are under .local/evidence/fixes/ or .codex/fix-evidence/. Use the selected source repository, not the ledger URI, to identify its root. When `repo_root` is listed, it gives that source root. From KDR run `.\\kdr.cmd fix-ledger status --repo $RepoRoot --unresolved --summary` in PowerShell (bare `kdr` is not assumed on PATH) or `sh ./kdr.sh fix-ledger status --repo \"$repo_root\" --unresolved --summary` on Unix. From another directory, invoke the discovered absolute kdr.cmd path with PowerShell's `&`. Status reconciles relevant drift without running behavioral checks. Work on task-relevant unresolved findings. Preserve verified fixes unless relevant changes or new behavioral evidence invalidate their proof. Overlap warnings never refuse edits, lock sessions or restrict normal writes. Only affected proof needs KDR reverification; closure requires passing KDR evidence for the declared contract. Missing coverage is unknown.\n";
+const LEDGER_NOTICE_INTRO: &str = "Recorded KDR verification ledger, not fresh source reconciliation. For each repository being analyzed, set `$RepoRoot` to that repository's absolute filesystem root, not a bare name, relative path, or file URI. Checkout-local ledgers are under .local/evidence/fixes/ or .codex/fix-evidence/. Use the selected source repository, not the ledger URI, to identify its root. When `repo_root` is listed, it gives that source root. From KDR run `.\\kdr.cmd fix-ledger status --repo $RepoRoot --unresolved --summary` in PowerShell (bare `kdr` is not assumed on PATH). From another directory, invoke the discovered absolute kdr.cmd path with PowerShell's `&`. Status reconciles relevant drift without running behavioral checks. Work on task-relevant unresolved findings. Preserve verified fixes unless relevant changes or new behavioral evidence invalidate their proof. Overlap warnings never refuse edits, lock sessions or restrict normal writes. Only affected proof needs KDR reverification; closure requires passing KDR evidence for the declared contract. Missing coverage is unknown.\n";
 
 /// A local KDA checkout retains its source root; only the evidence files move to KDR.
 async fn relocated_kda_store(
@@ -37,11 +38,7 @@ async fn relocated_kda_store(
         return Ok(None);
     }
     let Some(parent) = root.parent() else { return Ok(None); };
-    let launchers: &[&str] = if cfg!(windows) {
-        &["KDR/kdr.cmd", "kdr/kdr.cmd"]
-    } else {
-        &["KDR/kdr.sh", "kdr/kdr.sh"]
-    };
+    let launchers = ["KDR/kdr.cmd", "kdr/kdr.cmd"];
     let candidates = launchers
         .iter()
         .map(|launcher| parent.join(launcher).map_err(std::io::Error::other))
@@ -344,7 +341,8 @@ async fn record_ledger_overlap(req: &ApplyPatchRequest, turn: &TurnContext, chan
     let root_native = root.to_abs_path().ok()?;
     let relative = change.before_path.to_abs_path().ok()?.as_path().strip_prefix(root_native.as_path()).ok()?.to_string_lossy().replace('\\', "/");
     let after_relative = change.path.to_abs_path().ok()?.as_path().strip_prefix(root_native.as_path()).ok()?.to_string_lossy().replace('\\', "/");
-    let moved = !same_path(&relative, &after_relative);
+    let moved = relative != after_relative;
+    let before_identity = SourcePathIdentity::new(root_native.as_path(), &relative).await;
     let deadline = Instant::now() + Duration::from_millis(15);
     let before = codex_tool_artifacts::source::code_sections::function_bodies(&change.before_path.to_string(), &change.before, deadline);
     let after = codex_tool_artifacts::source::code_sections::function_bodies(&change.path.to_string(), &change.after, deadline);
@@ -354,11 +352,13 @@ async fn record_ledger_overlap(req: &ApplyPatchRequest, turn: &TurnContext, chan
         let mut conditions = Vec::new();
         for condition in fix["contract"].as_array().into_iter().flatten() {
             for scope in condition["scopes"].as_array().into_iter().flatten() {
-                if !scope["path"].as_str().is_some_and(|p| same_path(p, &relative)) { continue; }
+                if !scope["path"].as_str().is_some_and(|p| before_identity.matches(p)) { continue; }
                 let changed = if moved { Some(true) }
                 else if let Some(symbol) = scope["symbol"].as_str() {
                     match (BehaviorChange::body(&before, symbol), BehaviorChange::body(&after, symbol)) {
-                        (Some(old), Some(new)) => Some(old != new), (Some(_), None) => Some(true), _ => None,
+                        (Some(old), Some(new)) => Some(old != new),
+                        (Some(_), None) if BehaviorChange::symbol_absent(&after, symbol) => Some(true),
+                        _ => None,
                     }
                 } else if let Some(text) = scope["text"].as_str() {
                     (change.before.matches(text).take(2).count() == 1)
@@ -391,9 +391,14 @@ async fn record_ledger_overlap(req: &ApplyPatchRequest, turn: &TurnContext, chan
             other => Err(std::io::Error::other(format!("overlap publication incomplete: {other:?}"))),
         }
     }.await;
-    Some(json!({"kind":"fix_ledger_overlap","advisory_only":true,"overlap":observation,
-        "persistence":if saved.is_ok() { "recorded" } else { "unavailable" },"path":event_path.to_string(),
-        "error":saved.err().map(|error|error.to_string()),"source_edit_refused":false}))
+    let overlap_count = observation["overlaps"].as_array().map_or(0, Vec::len);
+    let affected_fix_count = observation["affected"].as_array().map_or(0, Vec::len);
+    Some(json!({"kind":"fix_ledger_overlap","advisory_only":true,
+        "overlap_count":overlap_count,"affected_fix_count":affected_fix_count,
+        "persistence":if saved.is_ok() { "recorded" } else { "unavailable" },
+        "path":saved.is_ok().then(|| event_path.to_string()),
+        "error":saved.err().map(|error|error.to_string().chars().take(512).collect::<String>()),
+        "source_edit_refused":false}))
 }
 
 struct Memory {
@@ -458,7 +463,8 @@ pub(crate) async fn history_replaced(turn: &TurnContext, items: &[ResponseItem])
     let mut state = memory.0.lock().await;
     let evicted: Vec<String> = state.reservation_notices.iter().filter(|(_, id)|
         !present.contains(*id) && state.notices.get(*id)
-            .is_some_and(|notice| notice["payload"]["phase"] == "source_read"))
+            .is_none_or(|notice| notice["payload"]["phase"] == "source_read"
+                && notice["status"] != "context_appending"))
         .map(|(key, _)| key.clone()).collect();
     tracing::debug!(present = present.len(), reservations = state.reservation_notices.len(), evicted = evicted.len(), bytes = state.bytes, "evidence advisory history replacement");
     for key in evicted { state.shown.remove(&key); state.reservation_notices.remove(&key); }
@@ -512,6 +518,79 @@ fn same_path(a: &str, b: &str) -> bool {
     if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
+// Evidence case aliases are accepted only where the opened parent confirms
+// case-insensitive lookup. A missing or inaccessible policy is not evidence.
+struct SourcePathIdentity<'a> {
+    exact: &'a str,
+    #[cfg(windows)]
+    insensitive: Vec<Option<codex_protocol::shell_environment::WindowsEnvironmentKey>>,
+}
+
+impl<'a> SourcePathIdentity<'a> {
+    async fn new(root: &Path, exact: &'a str) -> Self {
+        #[cfg(windows)]
+        let insensitive = {
+            let mut directory = root.to_owned();
+            let parts: Vec<_> = exact.split('/').map(str::to_owned).collect();
+            tokio::task::spawn_blocking(move || {
+                parts.into_iter().map(|part| {
+                    let key = matches!(codex_file_system::directory_case_sensitive(&directory), Ok(Some(false)))
+                        .then(|| codex_protocol::shell_environment::WindowsEnvironmentKey::new(std::ffi::OsStr::new(&part)));
+                    directory.push(part);
+                    key
+                }).collect::<Vec<_>>()
+            }).await.unwrap_or_default()
+        };
+        #[cfg(not(windows))]
+        let _ = root;
+        Self {
+            exact,
+            #[cfg(windows)]
+            insensitive,
+        }
+    }
+
+    fn matches(&self, other: &str) -> bool {
+        if self.exact == other {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if self.exact.split('/').count() != other.split('/').count() {
+                return false;
+            }
+            self.exact.split('/').zip(other.split('/')).enumerate().all(|(i, (exact, candidate))| {
+                exact == candidate || self.insensitive.get(i).and_then(Option::as_ref)
+                    .is_some_and(|key| *key == codex_protocol::shell_environment::WindowsEnvironmentKey::new(std::ffi::OsStr::new(candidate)))
+            })
+        }
+        #[cfg(not(windows))]
+        false
+    }
+}
+
+const MAX_FIX_ID_BYTES: usize = 240;
+
+fn valid_fix_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= MAX_FIX_ID_BYTES
+}
+
+fn valid_evidence_rows(value: &Value, constraints: &str) -> bool {
+    value.get("fixes").and_then(Value::as_array).is_some_and(|fixes| {
+        fixes.iter().all(|fix| {
+            fix.get("id").and_then(Value::as_str).is_some_and(valid_fix_id)
+                && fix.get(constraints).is_none_or(|conditions| {
+                    conditions.as_array().is_some_and(|conditions| {
+                        conditions.iter().all(|condition| {
+                            condition.get("id").and_then(Value::as_str)
+                                .is_some_and(|id| !id.trim().is_empty() && id.len() <= 120)
+                        })
+                    })
+                })
+        })
+    })
+}
+
 fn bounded(value: &Value, limit: usize) -> Value {
     value.as_str().map(|s| Value::String(s.chars().take(limit).collect())).unwrap_or(Value::Null)
 }
@@ -525,6 +604,10 @@ struct BehaviorChange<'a> {
 }
 
 impl BehaviorChange<'_> {
+    fn symbol_absent(bodies: &Option<Vec<(String, &str)>>, symbol: &str) -> bool {
+        bodies.as_ref().is_some_and(|rows| !rows.iter().any(|(name, _)| name == symbol))
+    }
+
     fn body<'a>(bodies: &'a Option<Vec<(String, &str)>>, symbol: &str) -> Option<&'a str> {
         let rows = bodies.as_ref()?;
         let mut matches = rows.iter().filter(|(name, _)| name == symbol);
@@ -533,7 +616,13 @@ impl BehaviorChange<'_> {
     }
 }
 
-fn constraints(fix: &Value, relative: &str, symbol: Option<&str>, change: Option<&BehaviorChange<'_>>) -> Vec<Value> {
+fn constraints(
+    fix: &Value,
+    relative: &SourcePathIdentity<'_>,
+    before: Option<&SourcePathIdentity<'_>>,
+    symbol: Option<&str>,
+    change: Option<&BehaviorChange<'_>>,
+) -> Vec<Value> {
     let mut result: Vec<Value> = fix["behavioral_constraints"].as_array().into_iter().flatten().filter_map(|constraint| {
         for key in ["id", "broken_behavior", "correction", "must_remain_true"] {
             constraint[key].as_str().filter(|s| !s.is_empty())?;
@@ -542,7 +631,7 @@ fn constraints(fix: &Value, relative: &str, symbol: Option<&str>, change: Option
         let mut assessments = Vec::new();
         for scope in scopes.iter().take(16) {
             let path_match = scope["path"].as_str().is_some_and(|path|
-                same_path(path, relative) || change.is_some_and(|c| same_path(path, &c.before_path)));
+                relative.matches(path) || before.is_some_and(|identity| identity.matches(path)));
             let target = scope["symbol"].as_str();
             let symbol_match = target.is_some_and(|s| change.is_some_and(|c|
                 BehaviorChange::body(&c.before, s).is_some() || BehaviorChange::body(&c.after, s).is_some()));
@@ -560,7 +649,7 @@ fn constraints(fix: &Value, relative: &str, symbol: Option<&str>, change: Option
                 let lost = anchors.is_some_and(|a| a.iter().take(ANCHOR_SCAN_LIMIT).filter_map(Value::as_str)
                     .filter(|s| !s.is_empty() && s.len() <= 256).any(|s|
                         old.unwrap_or(&c.change.before).contains(s) && !new.unwrap_or(&c.change.after).contains(s)));
-                if lost || (old.is_some() && new.is_none() && c.after.is_some()) {
+                if lost || (old.is_some() && target.is_some_and(|symbol| BehaviorChange::symbol_absent(&c.after, symbol))) {
                     ("potentially_invalidates", "protected anchor or function removed")
                 } else if c.before_path != c.path {
                     ("potentially_invalidates", "owner moved; linkage not established")
@@ -747,9 +836,9 @@ async fn lookup(
         root_memory.needs_rebuild = true;
     }
     root_memory.needs_rebuild |= root_memory.index.refresh(fs, &index_paths, FIX_REGISTRY_BYTES, sandbox,
-        |v| v["schema_version"] == 1 && v["fixes"].is_array(), false, bound_kd4).await;
+        |v| v["schema_version"] == 1 && valid_evidence_rows(v, "behavioral_constraints"), false, bound_kd4).await;
     root_memory.needs_rebuild |= root_memory.ledger.refresh(fs, &ledger_paths, LEDGER_VIEW_BYTES, sandbox,
-        |v| v["fixes"].is_array(), true, bound_kd4).await;
+        |v| valid_evidence_rows(v, "contract"), true, bound_kd4).await;
     let history_path = root_memory.index.current()
         .and_then(|(index, _)| index["benchmark_advisories"].as_str())
         .and_then(|link| root_memory.index.last_path.as_ref()?.parent()?.join(link).ok());
@@ -805,10 +894,13 @@ async fn lookup(
                         constraints.retain(|row| row["id"].as_str().is_none_or(|id| fix["retired_conditions"].get(id).is_none()));
                         for row in &rows {
                             if let Some(authored) = constraints.iter_mut().find(|c| c["id"] == row["id"]) {
-                                if !authored["verification"].is_array() { authored["verification"] = json!([]); }
-                                for target in row["verification"].as_array().into_iter().flatten() {
-                                    let targets = authored["verification"].as_array_mut()?;
-                                    if !targets.contains(target) { targets.push(target.clone()); }
+                                // Keep authored explanations and include current ledger scopes.
+                                for field in ["verification", "scopes"] {
+                                    if !authored[field].is_array() { authored[field] = json!([]); }
+                                    let entries = authored[field].as_array_mut()?;
+                                    for entry in row[field].as_array().into_iter().flatten() {
+                                        if !entries.contains(entry) { entries.push(entry.clone()); }
+                                    }
                                 }
                             } else { constraints.push(row.clone()); }
                         }
@@ -851,19 +943,25 @@ async fn lookup(
         before:codex_tool_artifacts::source::code_sections::function_bodies(&c.before_path.to_string(), &c.before, deadline),
         after:codex_tool_artifacts::source::code_sections::function_bodies(&c.path.to_string(), &c.after, deadline),
     });
-    let mut matches: Vec<Value> = memory.index["fixes"].as_array()?.iter().filter(|fix| {
-        !constraints(fix, &relative, symbol, behavior.as_ref()).is_empty()
+    let relative_identity = SourcePathIdentity::new(root_native.as_path(), &relative).await;
+    let mut before_identity = None;
+    if let Some(behavior) = &behavior {
+        before_identity = Some(SourcePathIdentity::new(root_native.as_path(), &behavior.before_path).await);
+    }
+    let mut matches: Vec<_> = memory.index["fixes"].as_array()?.iter().filter_map(|fix| {
+        let protected = constraints(fix, &relative_identity, before_identity.as_ref(), symbol, behavior.as_ref());
+        (!protected.is_empty()
             || fix["paths"].as_array().is_some_and(|paths| paths.iter().any(|p|
-                p.as_str().is_some_and(|p| same_path(p, &relative)
-                    || behavior.as_ref().is_some_and(|c| same_path(p, &c.before_path)))))
-    }).cloned().collect();
+                p.as_str().is_some_and(|p| relative_identity.matches(p)
+                    || before_identity.as_ref().is_some_and(|identity| identity.matches(p))))))
+            .then_some((fix, protected))
+    }).collect();
     let matching_fixes = matches.len();
-    let has_constraints = matches.iter().any(|fix|
-        !constraints(fix, &relative, symbol, behavior.as_ref()).is_empty());
+    let has_constraints = matches.iter().any(|(_, protected)| !protected.is_empty());
     // A modeled conflict must not lose its budget to unrelated path-only
     // history. Keep the full index linked and count that unknown coverage.
     if change.is_some() && has_constraints {
-        matches.retain(|fix| !constraints(fix, &relative, symbol, behavior.as_ref()).is_empty());
+        matches.retain(|(_, protected)| !protected.is_empty());
     }
     let unmodeled_path_matches = matching_fixes - matches.len();
     // Deferred owners need not be registered fixes. Keep this read-only
@@ -880,9 +978,9 @@ async fn lookup(
                 "next_action":bounded(&r["next_action"],240)})).collect()
     } else { Vec::new() };
     if matches.is_empty() && deferred.is_empty() && memory.unavailable.is_empty() { return None; }
-    let priority = |fix: &Value| {
+    let priority = |(fix, protected): &(&Value, Vec<Value>)| {
         if !fix["ledger_status"].is_null() { return -2; }
-        if !constraints(fix, &relative, symbol, behavior.as_ref()).is_empty() { return -1; }
+        if !protected.is_empty() { return -1; }
         fix["receipts"].as_array().into_iter().flatten().filter_map(|r| r["sha256"].as_str())
             .flat_map(|hash| memory.history.as_ref().and_then(|h| h["by_receipt_sha256"][hash].as_array()).into_iter().flatten())
             .map(|row| match row["status"].as_str().unwrap_or("") {
@@ -891,18 +989,17 @@ async fn lookup(
                 _ => 2,
             }).min().unwrap_or(3)
     };
-    matches.sort_by_key(priority);
+    matches.sort_by_cached_key(priority);
     if matches.len() > 3
         && let Some(index) = matches.iter().position(|fix| priority(fix) == 1)
         && index > 2
     { matches.swap(2, index); }
     let mut fixes = Vec::new();
     let mut reservations = Vec::new();
-    for fix in &matches {
-        let Some(id) = fix["id"].as_str().filter(|id| id.len() <= 240) else { continue; };
+    for (fix, selected_constraints) in &matches {
+        let Some(id) = fix["id"].as_str().filter(|id| valid_fix_id(id)) else { continue; };
         let reservation = format!("{root_key}:{evidence_revision}:{id}:{relative}:{}:{revision}", symbol.unwrap_or(""));
         if state.shown.contains(&reservation) { continue; }
-        let selected_constraints = constraints(fix, &relative, symbol, behavior.as_ref());
         let selected_ids: HashSet<&str> = selected_constraints.iter().filter_map(|c| c["id"].as_str()).collect();
         let target_hashes: HashSet<&str> = fix["behavioral_constraints"].as_array().into_iter().flatten()
             .filter(|c| c["id"].as_str().is_some_and(|id| selected_ids.contains(id)))
@@ -946,7 +1043,7 @@ async fn lookup(
         }
         // Edit receipts focus on conflicts, not repeat the read's metric body.
         if change.is_some() { benchmarks.clear(); }
-        let protected = constraints(fix, &relative, symbol, behavior.as_ref());
+        let protected = selected_constraints;
         let mut row = json!({"fix": id, "receipts": receipts,
             "receipts_omitted": fix["receipts"].as_array().map_or(0, |r| r.len().saturating_sub(receipts.len())),
             "behavioral_constraints":protected,
@@ -1067,9 +1164,15 @@ fn same_evidence_owner_state(previous: &Value, current: &Value) -> bool {
         .into_iter().all(|key| previous[key] == current[key])
 }
 
+const MAX_TRACKED_NOTICES: usize = 32;
+
+fn can_track_notice(state: &State, id: &str) -> bool {
+    state.notices.len() < MAX_TRACKED_NOTICES || state.notices.contains_key(id)
+}
+
 fn remember_notice(state: &mut State, id: String, payload: Value, status: &str,
     invocation: &ToolInvocation, environment_id: &str) {
-    if state.notices.len() < 32 || state.notices.contains_key(&id) {
+    if can_track_notice(state, &id) {
         state.notices.insert(id, json!({"payload":payload, "status":status,
             "call_id":invocation.call_id, "environment_id":environment_id}));
     }
@@ -1100,33 +1203,6 @@ pub(super) async fn source_read(invocation: &ToolInvocation, packet: &Value) -> 
     // No new tasks, processes or model calls for optional evidence.
     let found = tokio::time::timeout(Duration::from_millis(50), async {
         let mut state = ledger.0.lock().await;
-        let present = if !state.reservation_notices.is_empty() {
-            // Check under the same lock that installs reservations. Sample the
-            // completion queue first: a tool completion records the advisory in
-            // history before it removes that call's pending context.
-            let pending_calls: HashSet<String> = turn.pending_post_tool_contexts.lock().await
-                .keys().cloned().collect();
-            let current_history = invocation.session.clone_history().await;
-            let present_ids: HashSet<&str> = current_history.raw_items().iter().filter_map(|item| {
-                let ResponseItem::Message { role, content, .. } = item else { return None; };
-                if role != "developer" { return None; }
-                let [ContentItem::InputText { text }] = content.as_slice() else { return None; };
-                text.strip_prefix("<evidence_memory_advisory id=\"")?
-                    .split_once('"').map(|(id, _)| id)
-            }).collect();
-            // A turn can survive compaction. Keep pending deliveries reserved
-            // and release a reservation when its notice is no longer present.
-            let evicted: Vec<String> = state.reservation_notices.iter().filter(|(_, id)|
-                !present_ids.contains(id.as_str()) && state.notices.get(*id).is_some_and(|notice|
-                    matches!(notice["status"].as_str(), Some("context_recorded" | "context_reused"))
-                        || (notice["status"] == "context_queued"
-                            && !pending_calls.contains(notice["call_id"].as_str().unwrap_or("")))))
-                .map(|(key, _)| key.clone()).collect();
-            for key in evicted { state.shown.remove(&key); state.reservation_notices.remove(&key); }
-            Some(present_ids.len())
-        } else {
-            None
-        };
         // Acquisition is observable; model reading/understanding is not. Keep
         // only bounded provenance, never source bodies or a second file hash.
         if let Some(hash) = packet["source_sha256"].as_str() {
@@ -1139,6 +1215,34 @@ pub(super) async fn source_read(invocation: &ToolInvocation, packet: &Value) -> 
                     "coverage":"native_snapshot_acquisition; selected ranges only; not proof of model reading"}));
             } else { state.reads_omitted += 1; }
         }
+        // Budget cannot be regained by evicting a delivered notice. A pending
+        // refusal that refunds bytes will let the next source read reconcile
+        // presence normally. Acquisition above is still recorded either way.
+        if state.bytes >= TURN_BYTES { return None; }
+        let present = if !state.reservation_notices.is_empty() {
+            // Check under the same lock that installs reservations. Sample the
+            // completion queue first: a tool completion records the advisory in
+            // history before it removes that call's pending context.
+            let pending_calls: HashSet<String> = turn.pending_post_tool_contexts.lock().await
+                .keys().cloned().collect();
+            let advisories = invocation.session.retained_evidence_advisories().await;
+            let present_ids: HashSet<&str> = advisories.iter().filter_map(|text| {
+                text.strip_prefix("<evidence_memory_advisory id=\"")?
+                    .split_once('"').map(|(id, _)| id)
+            }).collect();
+            // A turn can survive compaction. Keep pending deliveries reserved
+            // and release a reservation when its notice is no longer present.
+            let evicted: Vec<String> = state.reservation_notices.iter().filter(|(_, id)|
+                !present_ids.contains(id.as_str()) && state.notices.get(*id).is_none_or(|notice|
+                    matches!(notice["status"].as_str(), Some("context_recorded" | "context_reused"))
+                        || (notice["status"] == "context_queued"
+                            && !pending_calls.contains(notice["call_id"].as_str().unwrap_or("")))))
+                .map(|(key, _)| key.clone()).collect();
+            for key in evicted { state.shown.remove(&key); state.reservation_notices.remove(&key); }
+            Some(present_ids.len())
+        } else {
+            None
+        };
         let symbol = packet["selector_bindings"].as_array().filter(|rows| rows.len() == 1)
             .and_then(|rows| rows[0]["qualified_name"].as_str());
         let found = lookup(&mut state, fs.as_ref(), &PathUri::from_abs_path(&path), &sandbox, symbol, None).await;
@@ -1147,17 +1251,14 @@ pub(super) async fn source_read(invocation: &ToolInvocation, packet: &Value) -> 
         // Consult accepted current history after lookup. Keep the lookup
         // serialized, but do not charge or install its keys before this await:
         // a dropped read must not leave a reservation without a notice.
-        let history = invocation.session.clone_history().await;
-        Some((state, candidate, history))
+        let advisories = invocation.session.retained_evidence_advisories().await;
+        Some((state, candidate, advisories))
     }).await.ok().flatten();
-    let (mut state, (text, reservations, id, payload), history) = found?;
+    let (mut state, (text, reservations, id, payload), advisories) = found?;
     let bytes = text.len();
     let availability_only = is_availability_only(&payload);
     // Reuse only retained history; eviction must permit redelivery.
-    let latest = history.raw_items().iter().rev().find_map(|item| {
-        let ResponseItem::Message { role, content, .. } = item else { return None; };
-        if role != "developer" { return None; }
-        let [ContentItem::InputText { text: present }] = content.as_slice() else { return None; };
+    let latest = advisories.iter().rev().find_map(|present| {
         let (previous_id, _) = present.strip_prefix("<evidence_memory_advisory id=\"")?.split_once('"')?;
         let previous: Value = serde_json::from_str(present.lines().nth(2)?).ok()?;
         if previous["phase"] != "source_read" || previous["index"] != payload["index"] {
@@ -1180,10 +1281,14 @@ pub(super) async fn source_read(invocation: &ToolInvocation, packet: &Value) -> 
     if let Some((retained_id, retained_text, retained_payload)) = reused {
         // Bind to the retained identity so eviction requalifies the keys,
         // without charging for a body this read did not inject.
-        reserve_notice(&mut state, &reservations, 0);
-        bind_notice(&mut state, &reservations, retained_id);
-        remember_notice(&mut state, retained_id.to_owned(), retained_payload, "context_reused",
-            invocation, &environment.environment_id);
+        // Beyond the review cache's capacity, reuse is still valid but
+        // must not suppress later reads through an untracked reservation.
+        if can_track_notice(&state, retained_id) {
+            reserve_notice(&mut state, &reservations, 0);
+            bind_notice(&mut state, &reservations, retained_id);
+            remember_notice(&mut state, retained_id.to_owned(), retained_payload, "context_reused",
+                invocation, &environment.environment_id);
+        }
         return Some(json!({"schema_version":1,"id":retained_id,"status":"context_reused",
             "bytes":0,"existing_bytes":retained_text.len(),"elapsed_ms":started.elapsed().as_secs_f64()*1000.0,
             "phase":"source_read"}));
@@ -1194,36 +1299,56 @@ pub(super) async fn source_read(invocation: &ToolInvocation, packet: &Value) -> 
     let item = ResponseItem::Message { id:Some(codex_protocol::ResponseItemId::with_suffix("evidence", &invocation.call_id)), role:"developer".into(),
         content:vec![ContentItem::InputText { text }], phase:None,
         internal_chat_message_metadata_passthrough:None };
+    if !can_track_notice(&state, &id) {
+        return None;
+    }
     let status = if matches!(invocation.source, ToolCallSource::Direct) {
         // No reservation is visible until the completion queue owns the body.
         turn.queue_post_tool_contexts(&invocation.call_id, vec![item]).await;
         reserve_notice(&mut state, &reservations, bytes);
         bind_notice(&mut state, &reservations, &id);
+        remember_notice(&mut state, id.clone(), payload, "context_queued",
+            invocation, &environment.environment_id);
         "context_queued"
     } else {
         reserve_notice(&mut state, &reservations, bytes);
         bind_notice(&mut state, &reservations, &id);
-        // Ordered append owns its commit independently of the calling future.
-        // Do not hold the ledger lock across it: compaction takes that lock.
-        drop(state);
-        let recorded = invocation.session.record_conversation_items_ordered(turn, &[item]).await.is_ok();
-        state = ledger.0.lock().await;
-        if recorded {
-            "context_recorded"
-        } else {
-            for key in reservations {
-                if state.reservation_notices.get(&key) == Some(&id) {
-                    state.shown.remove(&key);
-                    state.reservation_notices.remove(&key);
+        remember_notice(&mut state, id.clone(), payload, "context_appending",
+            invocation, &environment.environment_id);
+        let session = Arc::clone(&invocation.session);
+        let turn = Arc::clone(turn);
+        let notice_id = id.clone();
+        // One retained owner settles the reservation and publication even if
+        // the original caller stops observing. The ledger lock cannot cross
+        // the ordered append: compaction also needs it.
+        let append = session.terminal_tasks.spawn({
+            let session = Arc::clone(&session);
+            async move {
+                let recorded = session.record_conversation_items_ordered(&turn, &[item]).await.is_ok();
+                let ledger = turn.extension_data.get_or_init(EvidenceMemory::default);
+                let mut state = ledger.0.lock().await;
+                if recorded {
+                    if let Some(notice) = state.notices.get_mut(&notice_id) {
+                        notice["status"] = json!("context_recorded");
+                    }
+                    "context_recorded"
+                } else {
+                    for key in reservations {
+                        if state.reservation_notices.get(&key) == Some(&notice_id) {
+                            state.shown.remove(&key);
+                            state.reservation_notices.remove(&key);
+                        }
+                    }
+                    state.bytes = state.bytes.saturating_sub(bytes);
+                    state.notices.remove(&notice_id);
+                    "context_unavailable"
                 }
             }
-            state.bytes = state.bytes.saturating_sub(bytes);
-            "context_unavailable"
-        }
+        });
+        drop(state);
+        append.await.ok()?
     };
     tracing::debug!(advisory_id = %id, status, call_id = %invocation.call_id, "evidence advisory context publication");
-    remember_notice(&mut state, id.clone(), payload, status, invocation,
-        &environment.environment_id);
     Some(json!({"schema_version":1,"id":id,"status":status,"bytes":bytes,
         "elapsed_ms":started.elapsed().as_secs_f64()*1000.0,"phase":"source_read"}))
 }
@@ -1299,7 +1424,7 @@ pub(super) async fn before_patch(invocation: &ToolInvocation, raw: Option<&str>)
     };
     let mut seen = HashSet::new();
     let valid = assessments.iter().all(|row| {
-        row["fix"].as_str().is_some_and(|fix| !fix.is_empty() && fix.len() <= 128 && seen.insert(fix))
+        row["fix"].as_str().is_some_and(|fix| valid_fix_id(fix) && seen.insert(fix))
             && matches!(row["decision"].as_str(), Some("preserve" | "modify" | "reject"))
             && row["rationale"].as_str().is_some_and(|reason| !reason.trim().is_empty() && reason.len() <= 1024)
     });
@@ -1342,13 +1467,17 @@ pub(super) async fn before_patch(invocation: &ToolInvocation, raw: Option<&str>)
                 .find(|entry| entry["fix"] == fix) else { continue; };
             row["registered_fix"] = json!("in_selected_advisory_not_fresh_integrity_check");
             let receipts: Vec<&Value> = selected["receipts"].as_array().into_iter().flatten().collect();
-            row["receipts_omitted"] = json!(receipts.len().saturating_sub(4));
+            let advisory_omissions = selected["receipts_omitted"].as_u64();
+            let review_omissions = receipts.len().saturating_sub(4) as u64;
+            row["advisory_receipts_omitted"] = json!(advisory_omissions);
+            row["additional_receipts_omitted"] = json!(review_omissions);
+            row["receipts_omitted"] = json!(advisory_omissions.map(|count| count.saturating_add(review_omissions)));
             row["native_receipt_reads"] = json!(receipts.into_iter().take(4).map(|receipt| {
                 let path = receipt["path"].as_str().and_then(|path| directory.join(path).ok());
                 let read = path.as_ref().and_then(|path| state.reads.iter().rev().find(|read|
                     read["environment_id"] == notice["environment_id"]
                         && read["source_sha256"] == receipt["sha256"]
-                        && read["path"].as_str().is_some_and(|read| same_path(read, &path.to_string()))));
+                        && read["path"].as_str().is_some_and(|read| read == path.to_string())));
                 json!({"sha256":receipt["sha256"], "path":receipt["path"],
                     "status":if read.is_some() { "native_read_observed" } else { "not_observed" },
                     "observation":read})

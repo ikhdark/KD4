@@ -9,6 +9,7 @@
       "type": "string"
     }
   },
+  "description": "Legacy completion shape. KD4 compatibility setup requests do not start a provisioning task or emit this notification.",
   "properties": {
     "error": {
       "type": [

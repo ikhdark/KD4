@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::hash::BuildHasher;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex as StdMutex;
+use std::sync::Weak;
 use std::time::Duration;
 
 use tokio::io::AsyncRead;
@@ -16,12 +18,16 @@ use codex_http_client::TransportIntervalObserver;
 use codex_http_client::current_transport_interval_observer;
 use codex_http_client::proxy_bypasses_url;
 use futures::StreamExt;
+use futures::channel::oneshot;
 use futures::stream::FuturesUnordered;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
+use tokio::runtime::Handle;
+use tokio::runtime::Id;
 use tokio::time::Instant;
 use tokio::time::sleep_until;
+use tokio::time::timeout_at;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::client_async_with_config;
 use tokio_tungstenite::proxy::connect_via_proxy;
@@ -30,6 +36,7 @@ use tokio_tungstenite::tungstenite::error::TlsError;
 use tokio_tungstenite::tungstenite::error::UrlError;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
+use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::proxy::ProxyConfig;
 
@@ -38,6 +45,7 @@ use crate::ConnectionInner;
 use crate::TcpNodelay;
 
 const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+const FALLBACK_TRANSPORT_MAX_TIME: Duration = Duration::from_secs(5);
 
 /// Pre-established transport streams (TCP, any proxy CONNECT and destination TLS) that await a
 /// WebSocket upgrade. No upgrade bytes have been written to them: each upgrade sends its own
@@ -46,11 +54,15 @@ const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
 const WARM_STREAM_MAX_AGE: Duration = Duration::from_secs(10);
 /// Refill is speculative and detached from the foreground dial's budget.
 const WARM_STREAM_REFILL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pending and ready spares share this process-wide cap; a foreground dial never waits for one.
+const MAX_WARM_SLOTS: usize = 16;
+const MAX_RECENT_WARM_DEMAND: usize = 64;
 /// `0` keeps transport establishment demand-driven.
 const WARM_STREAM_POOL_ENV: &str = "CODEX_WEBSOCKET_TRANSPORT_POOL";
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash)]
 struct WarmStreamKey {
+    runtime: Id,
     route: OutboundProxyRoute,
     target: String,
     tls_config: usize,
@@ -60,22 +72,35 @@ struct WarmStreamKey {
 struct WarmStream {
     stream: Box<dyn AsyncIo>,
     ready_at: Instant,
+    consumed: oneshot::Sender<()>,
     // Pins the configuration whose address is part of the key.
     _tls_config: Arc<ClientConfig>,
 }
 
-// None reserves the key for a refill; Some is its single ready stream. The
-// stored Arc also identifies the refill that owns the slot's lifetime.
-type WarmStreamPool = HashMap<Arc<WarmStreamKey>, Option<WarmStream>>;
+struct RecentWarmDemand {
+    fingerprint: u64,
+    at: std::time::Instant,
+    // Keep the fingerprint's TLS allocation address unique without retaining the config.
+    _tls_config: Weak<ClientConfig>,
+}
+
+#[derive(Default)]
+struct WarmStreamPool {
+    // None reserves the key for a refill; Some is its single ready stream.
+    // The stored Arc also identifies the refill that owns the slot's lifetime.
+    slots: HashMap<Arc<WarmStreamKey>, Option<WarmStream>>,
+    recent_demand: VecDeque<RecentWarmDemand>,
+}
 
 static WARM_STREAMS: LazyLock<StdMutex<WarmStreamPool>> =
-    LazyLock::new(|| StdMutex::new(HashMap::new()));
+    LazyLock::new(|| StdMutex::new(WarmStreamPool::default()));
 
 fn warm_streams() -> std::sync::MutexGuard<'static, WarmStreamPool> {
     WARM_STREAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn warm_stream_key(
+    runtime: Id,
     request: &Request,
     tls_config: &Arc<ClientConfig>,
     route: &OutboundProxyRoute,
@@ -89,6 +114,7 @@ fn warm_stream_key(
     }
     let uri = request.uri();
     Some(WarmStreamKey {
+        runtime,
         route: route.clone(),
         target: format!("{}://{}:{}", uri.scheme_str()?, uri.host()?, websocket_port(request).ok()?),
         tls_config: Arc::as_ptr(tls_config) as usize,
@@ -101,11 +127,13 @@ fn take_warm_stream(key: &WarmStreamKey) -> Option<Box<dyn AsyncIo>> {
     // so polling and stream destruction don't hold up unrelated keys.
     let mut warm = {
         let mut pool = warm_streams();
-        if pool.get(key)?.is_none() {
+        if pool.slots.get(key)?.is_none() {
             return None;
         }
-        pool.remove(key).flatten()?
+        pool.slots.remove(key).flatten()?
     };
+    // Removing the slot also retires its expiry task, even if the stream is stale or not quiet.
+    drop(warm.consumed);
     (warm.ready_at.elapsed() <= WARM_STREAM_MAX_AGE && warm_stream_is_quiet(&mut warm.stream))
         .then_some(warm.stream)
 }
@@ -128,20 +156,45 @@ struct WarmRefill {
 }
 
 impl WarmRefill {
-    fn reserve(key: WarmStreamKey) -> Option<Self> {
+    fn reserve(key: WarmStreamKey, tls_config: &Arc<ClientConfig>) -> Option<Self> {
         let mut pool = warm_streams();
-        if pool.contains_key(&key) {
+        // One successful upgrade is not evidence of near-term reuse. Only warm a key
+        // after another successful upgrade inside the spare's useful lifetime.
+        let now = std::time::Instant::now();
+        while pool
+            .recent_demand
+            .front()
+            .is_some_and(|entry| now.duration_since(entry.at) >= WARM_STREAM_MAX_AGE)
+        {
+            pool.recent_demand.pop_front();
+        }
+        // History need not retain credential-bearing route URLs. A fingerprint collision
+        // can suggest a refill but never allow one slot's transport to satisfy another key.
+        let fingerprint = pool.slots.hasher().hash_one(&key);
+        let previous = pool.recent_demand.iter().position(|entry| entry.fingerprint == fingerprint);
+        if let Some(index) = previous {
+            pool.recent_demand.remove(index);
+        } else if pool.recent_demand.len() >= MAX_RECENT_WARM_DEMAND {
+            pool.recent_demand.pop_front();
+        }
+        pool.recent_demand.push_back(RecentWarmDemand {
+            fingerprint,
+            at: now,
+            _tls_config: Arc::downgrade(tls_config),
+        });
+        if previous.is_none() || pool.slots.len() >= MAX_WARM_SLOTS || pool.slots.contains_key(&key)
+        {
             return None;
         }
         let key = Arc::new(key);
-        pool.insert(Arc::clone(&key), None);
+        pool.slots.insert(Arc::clone(&key), None);
         Some(Self { key })
     }
 
     fn publish(&self, warm: WarmStream) -> bool {
         let mut pool = warm_streams();
         // Only this refill can replace its pending reservation with a stream.
-        let Some(slot @ None) = pool.get_mut(self.key.as_ref()) else {
+        let Some(slot @ None) = pool.slots.get_mut(self.key.as_ref()) else {
             return false;
         };
         *slot = Some(warm);
@@ -156,10 +209,11 @@ impl Drop for WarmRefill {
             // A taken stream releases the slot immediately. Its old timer
             // must not remove a newer reservation or stream for the same key.
             if pool
+                .slots
                 .get_key_value(self.key.as_ref())
                 .is_some_and(|(owner, _)| Arc::ptr_eq(owner, &self.key))
             {
-                pool.remove(self.key.as_ref())
+                pool.slots.remove(self.key.as_ref())
             } else {
                 None
             }
@@ -168,26 +222,24 @@ impl Drop for WarmRefill {
     }
 }
 
-/// Replaces a used stream for the next dial of the same destination. Only the destination
-/// URI is copied; no request header reaches a warm stream.
+/// Prepares a spare after a successful upgrade with demonstrated repeat demand.
+/// Only the destination URI is copied; no request header reaches a warm stream.
 fn schedule_warm_refill(
+    runtime: &Handle,
     key: WarmStreamKey,
-    request: &Request,
+    uri: Uri,
     tls_config: &Arc<ClientConfig>,
-    route: OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
 ) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let Ok(target) = Request::builder().uri(request.uri().clone()).body(()) else {
-        return;
-    };
     // Move the reservation into the task before its first poll so shutdown
     // releases the slot whether it is pending or has a ready stream.
-    let Some(refill) = WarmRefill::reserve(key) else {
+    let Some(refill) = WarmRefill::reserve(key, tls_config) else {
         return;
     };
+    let Ok(target) = Request::builder().uri(uri).body(()) else {
+        return;
+    };
+    let route = refill.key.route.clone();
     let tls_config = Arc::clone(tls_config);
     runtime.spawn(async move {
         let Ok(Ok(stream)) = tokio::time::timeout(
@@ -198,15 +250,19 @@ fn schedule_warm_refill(
         else {
             return;
         };
+        let ready_at = Instant::now();
+        let (consumed, taken) = oneshot::channel();
         if !refill.publish(WarmStream {
             stream,
-            ready_at: Instant::now(),
+            ready_at,
+            consumed,
             _tls_config: tls_config,
         }) {
             return;
         }
-        // The owner drops the unused socket on expiry or runtime shutdown.
-        tokio::time::sleep(WARM_STREAM_MAX_AGE).await;
+        // Expiry and runtime shutdown still drop the exact slot. Claiming it closes the
+        // sender, so the owner no longer sleeps for the original lifetime of the spare.
+        let _ = timeout_at(ready_at + WARM_STREAM_MAX_AGE, taken).await;
     });
 }
 
@@ -217,10 +273,19 @@ pub(crate) async fn connect(
     proxy_route: OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
     direct_route_only: bool,
+    deadline: Instant,
 ) -> Result<(ConnectionInner, bool, Response), WebSocketError> {
-    connect_route(request, config, tls_config, proxy_route, tcp_nodelay, direct_route_only)
-        .await
-        .map_err(redact_proxy_config_error)
+    connect_route(
+        request,
+        config,
+        tls_config,
+        proxy_route,
+        tcp_nodelay,
+        direct_route_only,
+        deadline,
+    )
+    .await
+    .map_err(redact_proxy_config_error)
 }
 
 /// The returned flag is true when the first TCP peer is a proxy.
@@ -231,6 +296,7 @@ async fn connect_route(
     proxy_route: OutboundProxyRoute,
     tcp_nodelay: TcpNodelay,
     direct_route_only: bool,
+    deadline: Instant,
 ) -> Result<(ConnectionInner, bool, Response), WebSocketError> {
     // Resolve the default environment path without rediscovering system policy.
     // Snapshot bypass matching below preserves the WebSocket transport contract.
@@ -246,8 +312,9 @@ async fn connect_route(
     };
 
     let observer = current_transport_interval_observer();
+    let runtime = Handle::current();
     let mut routes = routes.into_iter().peekable();
-    let (stream, proxied) = loop {
+    let (stream, proxied, warm_key) = loop {
         let route = routes.next().ok_or_else(invalid_proxy_config)?;
         let proxied = matches!(&route, OutboundProxyRoute::Proxy { no_proxy, .. }
             if !no_proxy.as_deref().is_some_and(|bypass| {
@@ -270,7 +337,11 @@ async fn connect_route(
                 )));
             }
         }
-        let warm_key = warm_stream_key(&request, &tls_config, &route, tcp_nodelay);
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(dial_timeout("WebSocket transport setup timed out"));
+        }
+        let warm_key = warm_stream_key(runtime.id(), &request, &tls_config, &route, tcp_nodelay);
         let warm_acquire = observer
             .as_ref()
             .zip(warm_key.as_ref())
@@ -289,26 +360,25 @@ async fn connect_route(
                 });
             }
             // Transport setup only; the upgrade below still carries this request's headers.
-            if let Some(key) = warm_key {
-                schedule_warm_refill(key, &request, &tls_config, route, tcp_nodelay);
-            }
-            break (stream, proxied);
+            break (stream, proxied, warm_key);
         }
-        match connect_routed_stream(
-            &request,
-            &tls_config,
-            route.clone(),
-            tcp_nodelay,
-            observer.as_ref(),
+
+        let remaining_routes = routes.len();
+        let candidate_deadline = if remaining_routes == 0 {
+            deadline
+        } else {
+            // A stalled candidate must leave time both for later routes and for the upgrade.
+            let shares = u32::try_from(remaining_routes + 2).unwrap_or(u32::MAX);
+            now + FALLBACK_TRANSPORT_MAX_TIME.min((deadline - now) / shares)
+        };
+        match timeout_at(
+            candidate_deadline,
+            connect_routed_stream(&request, &tls_config, route, tcp_nodelay, observer.as_ref()),
         )
         .await
+        .unwrap_or_else(|_| Err(dial_timeout("WebSocket transport setup timed out")))
         {
-            Ok(stream) => {
-                if let Some(key) = warm_key {
-                    schedule_warm_refill(key, &request, &tls_config, route, tcp_nodelay);
-                }
-                break (stream, proxied);
-            }
+            Ok(stream) => break (stream, proxied, warm_key),
             Err(error) if routes.peek().is_some()
                 && !codex_http_client::is_permanent_connection_error(&error) => continue,
             Err(error) => return Err(error),
@@ -318,14 +388,29 @@ async fn connect_route(
     // TCP, CONNECT and destination TLS have all succeeded before leaving the
     // candidate loop. Send the HTTP upgrade exactly once; never fail over on
     // an authorization/policy rejection or an ambiguous upgrade write.
+    if Instant::now() >= deadline {
+        return Err(dial_timeout("WebSocket upgrade timed out"));
+    }
+    let refill = warm_key.map(|key| (key, request.uri().clone()));
     let (stream, response) = observe_dial_interval(
         observer.as_ref(),
         "websocket_upgrade",
         "websocket_http_upgrade",
-        client_async_with_config(request, stream, Some(config)),
+        async {
+            timeout_at(deadline, client_async_with_config(request, stream, Some(config)))
+                .await
+                .unwrap_or_else(|_| Err(dial_timeout("WebSocket upgrade timed out")))
+        },
     )
     .await?;
+    if let Some((key, uri)) = refill {
+        schedule_warm_refill(&runtime, key, uri, &tls_config, tcp_nodelay);
+    }
     Ok((stream, proxied, response))
+}
+
+fn dial_timeout(message: &'static str) -> WebSocketError {
+    WebSocketError::Io(io::Error::new(io::ErrorKind::TimedOut, message))
 }
 
 async fn connect_routed_stream(

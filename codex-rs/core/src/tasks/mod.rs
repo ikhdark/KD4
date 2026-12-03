@@ -309,6 +309,11 @@ pub(crate) trait SessionTask: Send + Sync + 'static {
     /// surface it in telemetry and UI.
     fn kind(&self) -> TaskKind;
 
+    /// Whether this task will consume input prepared for a regular model turn.
+    fn consumes_initial_turn_input(&self) -> bool {
+        self.kind() == TaskKind::Regular
+    }
+
     /// Returns the tracing name for a spawned task span.
     fn span_name(&self) -> &'static str;
 
@@ -760,7 +765,7 @@ impl Session {
             Arc::clone(&turn_context.tool_call_acceptance),
         );
 
-        let regular = task_kind == TaskKind::Regular;
+        let regular = task.consumes_initial_turn_input();
         let child = turn_context.session_source.is_non_root_agent();
         let Some(selected) = self.input_queue
             .transfer_pending_input_to_turn_state(
@@ -861,7 +866,7 @@ impl Session {
                 let session = Arc::clone(self);
                 let ctx = Arc::clone(&turn_context);
                 let task_for_run = Arc::clone(&task);
-                let task_input = if task_kind == TaskKind::Regular {
+                let task_input = if regular {
                     self.input_queue
                         .prepare_initial_input(&turn.turn_state, input)
                         .await
@@ -2240,7 +2245,7 @@ impl Session {
                 reason,
                 completed_at: timing_snapshot.completed_at_unix_secs,
                 duration_ms: timing_snapshot.duration_ms,
-                timing: Some(timing),
+                timing: Some(Box::new(timing)),
             })
         } else {
             EventMsg::TurnComplete(TurnCompleteEvent {
@@ -2251,7 +2256,7 @@ impl Session {
                 completed_at: timing_snapshot.completed_at_unix_secs,
                 duration_ms: timing_snapshot.duration_ms,
                 time_to_first_token_ms: timing_snapshot.time_to_first_token_ms,
-                timing: Some(timing),
+                timing: Some(Box::new(timing)),
             })
         };
 
@@ -2691,7 +2696,7 @@ impl Session {
                 reason,
                 completed_at: timing_snapshot.completed_at_unix_secs,
                 duration_ms: timing_snapshot.duration_ms,
-                timing: Some(timing),
+                timing: Some(Box::new(timing)),
             })
         } else {
             let message =
@@ -2707,7 +2712,7 @@ impl Session {
                 completed_at: timing_snapshot.completed_at_unix_secs,
                 duration_ms: timing_snapshot.duration_ms,
                 time_to_first_token_ms: timing_snapshot.time_to_first_token_ms,
-                timing: Some(timing),
+                timing: Some(Box::new(timing)),
             })
         };
         self.input_queue

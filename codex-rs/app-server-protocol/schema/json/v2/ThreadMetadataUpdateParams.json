@@ -5,6 +5,7 @@
       "properties": {
         "branch": {
           "description": "Omit to leave the stored branch unchanged, set to `null` to clear it, or provide a non-empty string to replace it.",
+          "minLength": 1,
           "type": [
             "string",
             "null"
@@ -12,6 +13,7 @@
         },
         "originUrl": {
           "description": "Omit to leave the stored origin URL unchanged, set to `null` to clear it, or provide a non-empty string to replace it.",
+          "minLength": 1,
           "type": [
             "string",
             "null"
@@ -19,6 +21,7 @@
         },
         "sha": {
           "description": "Omit to leave the stored commit unchanged, set to `null` to clear it, or provide a non-empty string to replace it.",
+          "minLength": 1,
           "type": [
             "string",
             "null"

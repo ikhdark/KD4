@@ -17,6 +17,7 @@ use json_schema::prune_unreachable_local_definitions;
 use json_schema::write_json_schema;
 use schema_bundle::build_flat_v2_schema;
 use schema_bundle::build_schema_bundle;
+use schema_bundle::ensure_referenced_definitions_present;
 use typescript::filter_experimental_ts;
 use typescript::generate_index_ts;
 use typescript::prepare_ts_with_header;
@@ -358,13 +359,14 @@ pub(crate) fn generate_json_schema_values(experimental_api: bool) -> Result<BTre
 
     // Legacy v1 standalone roots were discarded before bundle assembly. Skip
     // them before building their graphs, but keep v1 dependencies of the
-    // allowlisted envelopes. Consecutive registrations of the exact same
-    // Rust type need only one standalone root.
+    // allowlisted envelopes. Each selection pass emits a standalone root
+    // once per exact Rust type name, in first-registration order.
     let selected = || {
-        let mut previous = None;
+        let mut emitted = HashSet::new();
         move |name: &'static str| {
-            let fresh = previous.replace(name) != Some(name);
-            fresh && name.strip_prefix("v1::").is_none_or(|root| JSON_V1_ALLOWLIST.contains(&root))
+            name.strip_prefix("v1::")
+                .is_none_or(|root| JSON_V1_ALLOWLIST.contains(&root))
+                && emitted.insert(name)
         }
     };
     schemas.extend(normalize_raw_schemas(export_selected_client_param_schemas(selected())?)?);
@@ -404,11 +406,26 @@ pub(crate) fn generate_json_schema_values(experimental_api: bool) -> Result<BTre
                 &method_types,
             );
         }
-        // Removing experimental fields disconnects their private definitions from
-        // these standalone roots. Keep the independent bundle entry points.
+        // Filtering and the normalization overrides can disconnect private
+        // definitions from these standalone roots. Keep bundle entry points.
         for path in [
+            "ClientRequest.json",
+            "ServerNotification.json",
+            "CommandExecutionRequestApprovalParams.json",
+            "ServerRequest.json",
             "v2/ConfigRequirementsReadResponse.json",
             "v2/ConfigReadResponse.json",
+            "v2/ThreadStartParams.json",
+            "v2/ThreadStartResponse.json",
+            "v2/ThreadForkResponse.json",
+            "v2/ThreadResumeResponse.json",
+            "v2/ThreadMetadataUpdateResponse.json",
+            "v2/ThreadStartedNotification.json",
+            "v2/ThreadUnarchiveResponse.json",
+            "v2/ThreadListResponse.json",
+            "v2/ThreadSearchResponse.json",
+            "v2/ThreadReadResponse.json",
+            "v2/ThreadRollbackResponse.json",
         ] {
             if let Some(schema) = tree.get_mut(Path::new(path)) {
                 prune_unreachable_local_definitions(schema);
@@ -420,6 +437,7 @@ pub(crate) fn generate_json_schema_values(experimental_api: bool) -> Result<BTre
             }
         }
     }
+    ensure_referenced_definitions_present(&bundle, "mixed", false)?;
     let flat_v2_bundle = build_flat_v2_schema(&bundle)?;
     tree.insert(
         PathBuf::from("codex_app_server_protocol.schemas.json"),
@@ -508,12 +526,15 @@ fn ensure_dir(dir: &Path) -> Result<()> {
 pub(crate) fn trim_trailing_line_whitespace(content: &str) -> String {
     let mut trimmed = String::with_capacity(content.len());
     for line in content.split_inclusive('\n') {
-        if let Some(line_without_newline) = line.strip_suffix('\n') {
-            trimmed.push_str(line_without_newline.trim_end_matches([' ', '\t']));
-            trimmed.push('\n');
+        let (body, ending) = if let Some(body) = line.strip_suffix("\r\n") {
+            (body, "\r\n")
+        } else if let Some(body) = line.strip_suffix('\n') {
+            (body, "\n")
         } else {
-            trimmed.push_str(line.trim_end_matches([' ', '\t']));
-        }
+            (line, "")
+        };
+        trimmed.push_str(body.trim_end_matches([' ', '\t']));
+        trimmed.push_str(ending);
     }
     trimmed
 }

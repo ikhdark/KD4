@@ -3,6 +3,7 @@ use serde_json::Value as JsonValue;
 use codex_code_mode_protocol::DEFAULT_IMAGE_DETAIL;
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
 use codex_code_mode_protocol::ImageDetail;
+use codex_code_mode_protocol::OutputAttribution;
 
 const IMAGE_HELPER_EXPECTS_MESSAGE: &str = "image expects a non-empty image URL string, an object with image_url and optional detail, or a raw MCP image block";
 const REMOTE_IMAGE_URL_ERROR: &str = "Tool call failed: remote image URLs are not supported in tool outputs. Pass a base64 data URI instead";
@@ -70,8 +71,9 @@ fn copy_string(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<'_, v8::String
 pub(super) fn serialize_output_text(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
+    attribution: &mut OutputAttribution,
 ) -> Result<String, String> {
-    serialize_output_text_with_limit(scope, value, MAX_PAYLOAD_BYTES)
+    serialize_output_text_impl(scope, value, MAX_PAYLOAD_BYTES, Some(attribution))
 }
 
 pub(super) fn serialize_output_text_with_limit(
@@ -79,8 +81,17 @@ pub(super) fn serialize_output_text_with_limit(
     value: v8::Local<'_, v8::Value>,
     max_bytes: usize,
 ) -> Result<String, String> {
+    serialize_output_text_impl(scope, value, max_bytes, None)
+}
+
+fn serialize_output_text_impl(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    max_bytes: usize,
+    attribution: Option<&mut OutputAttribution>,
+) -> Result<String, String> {
     let observation = super::display_metrics::Observation::start(scope, "text", max_bytes);
-    let result = serialize_output_text_with_limit_inner(scope, value, max_bytes);
+    let result = serialize_output_text_with_limit_inner(scope, value, max_bytes, attribution);
     if let Some(observation) = observation {
         observation.finish(scope, &result);
     }
@@ -91,6 +102,7 @@ fn serialize_output_text_with_limit_inner(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
     max_bytes: usize,
+    attribution: Option<&mut OutputAttribution>,
 ) -> Result<String, String> {
     if scope.is_execution_terminating() {
         return Err(EXECUTION_TERMINATED_MESSAGE.to_string());
@@ -110,8 +122,8 @@ fn serialize_output_text_with_limit_inner(
 
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let mut tc = tc.init();
-    if let Some(stringified) = super::output_projection::stringify_with_limit(&mut tc, value, max_bytes)? {
-        return bounded_string(&mut tc, stringified, max_bytes);
+    if let Some(text) = projected_text(&mut tc, value, max_bytes, attribution)? {
+        return Ok(text);
     }
     if tc.is_execution_terminating() {
         return Err(EXECUTION_TERMINATED_MESSAGE.to_string());
@@ -128,13 +140,49 @@ fn serialize_output_text_with_limit_inner(
     bounded_string(&mut tc, value, max_bytes)
 }
 
+fn projected_text(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    max_bytes: usize,
+    attribution: Option<&mut OutputAttribution>,
+) -> Result<Option<String>, String> {
+    let Some(attribution) = attribution else {
+        return super::output_projection::stringify_with_limit(scope, value, max_bytes)?
+            .map(|rendered| bounded_string(scope, rendered, max_bytes))
+            .transpose();
+    };
+    let Some((rendered, mut metadata)) =
+        super::output_projection::stringify_attributed_with_limit(scope, value, max_bytes)?
+    else {
+        return Ok(None);
+    };
+    let text = bounded_string(scope, rendered, max_bytes)?;
+    // Check offsets in the actual Rust UTF-8 text, which can contain the
+    // lossy substitution for lone JS surrogates. No label recognition.
+    metadata.source_frames.retain(|frame| {
+        frame.label_start < frame.body_start
+            && frame.body_start <= frame.body_end
+            && text.is_char_boundary(frame.label_start)
+            && text.is_char_boundary(frame.body_start)
+            && text.is_char_boundary(frame.body_end)
+    });
+    metadata.search_records.retain(|record| {
+        record.start < record.end
+            && text.is_char_boundary(record.start)
+            && text.is_char_boundary(record.end)
+    });
+    *attribution = metadata;
+    Ok(Some(text))
+}
+
 pub(super) fn serialize_console_text(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
     max_bytes: usize,
+    attribution: &mut OutputAttribution,
 ) -> Result<String, String> {
     let observation = super::display_metrics::Observation::start(scope, "console", max_bytes);
-    let result = serialize_console_text_inner(scope, value, max_bytes);
+    let result = serialize_console_text_inner(scope, value, max_bytes, attribution);
     if let Some(observation) = observation {
         observation.finish(scope, &result);
     }
@@ -145,6 +193,7 @@ fn serialize_console_text_inner(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
     max_bytes: usize,
+    attribution: &mut OutputAttribution,
 ) -> Result<String, String> {
     if scope.is_execution_terminating() {
         return Err(EXECUTION_TERMINATED_MESSAGE.to_string());
@@ -170,7 +219,7 @@ fn serialize_console_text_inner(
     }
     if has_evidence {
         tc.reset();
-        return serialize_output_text_with_limit(&mut tc, value, max_bytes);
+        return serialize_output_text_impl(&mut tc, value, max_bytes, Some(attribution));
     }
     tc.reset();
     if value.is_native_error()
@@ -191,8 +240,8 @@ fn serialize_console_text_inner(
     }
     tc.reset();
     if value.is_object() {
-        if let Some(stringified) = super::output_projection::stringify_with_limit(&mut tc, value, max_bytes)? {
-            return bounded_string(&mut tc, stringified, max_bytes);
+        if let Some(text) = projected_text(&mut tc, value, max_bytes, Some(attribution))? {
+            return Ok(text);
         }
         if tc.is_execution_terminating() {
             return Err(EXECUTION_TERMINATED_MESSAGE.to_string());
@@ -202,7 +251,7 @@ fn serialize_console_text_inner(
             return Ok("[unserializable object]".to_string());
         }
     }
-    serialize_output_text_with_limit(&mut tc, value, max_bytes)
+    serialize_output_text_impl(&mut tc, value, max_bytes, Some(attribution))
 }
 
 pub(super) fn normalize_output_image(
@@ -644,7 +693,9 @@ pub(super) fn value_to_error_text(
                         Some(if indexed.len() <= remaining { indexed } else { json })
                     })
             } else {
-                super::output_projection::stringify(&mut tc, attached)
+                super::output_projection::stringify_with_limit(&mut tc, attached, remaining)
+                    .ok()
+                    .flatten()
                     .and_then(|json| bounded_string(&mut tc, json, remaining).ok())
             };
             if tc.is_execution_terminating() {
@@ -652,10 +703,11 @@ pub(super) fn value_to_error_text(
             }
             tc.reset();
             if serialized.is_none() {
-                serialized =
-                    super::output_projection::json_codec(&mut tc, attached, "helper_evidence")
-                        .and_then(|value| v8::Local::<v8::String>::try_from(value).ok())
-                        .and_then(|json| bounded_string(&mut tc, json, remaining).ok());
+                serialized = super::output_projection::bounded_helper_evidence_json_codec(
+                    &mut tc, attached, remaining,
+                )
+                .and_then(|value| v8::Local::<v8::String>::try_from(value).ok())
+                .and_then(|json| bounded_string(&mut tc, json, remaining).ok());
                 if tc.is_execution_terminating() {
                     return EXECUTION_TERMINATED_MESSAGE.to_string();
                 }
@@ -688,10 +740,10 @@ pub(super) fn error_value<'s>(
     if scope.is_execution_terminating() {
         return v8::undefined(scope).into();
     }
-    let error = match v8::String::new(scope, message) {
-        Some(message) => v8::Exception::error(scope, message),
-        None => v8::undefined(scope).into(),
+    let Some(error_message) = v8::String::new(scope, message) else {
+        return v8::undefined(scope).into();
     };
+    let error = v8::Exception::error(scope, error_message);
     // The bridge keeps its existing string transport, but a native failure
     // envelope remains machine-readable on caught JavaScript exceptions.
     if let Ok(envelope) = serde_json::from_str::<JsonValue>(message)
@@ -701,11 +753,18 @@ pub(super) fn error_value<'s>(
         && let Some(json) = v8::String::new(scope, &failure.to_string())
         && let Some(value) = v8::json::parse(scope, json)
         && let Some(key) = v8::String::new(scope, "tool_failure")
-        && object.create_data_property(scope, key.into(), value) != Some(true)
-        && !scope.is_execution_terminating()
     {
-        // The original textual envelope is retained even on allocation failure.
-        tracing::warn!("failed to attach typed tool failure to native error");
+        if object.create_data_property(scope, key.into(), value) == Some(true) {
+            if message.len() <= 4096
+                && envelope.as_object().is_some_and(|fields| fields.len() == 1)
+                && envelope.to_string() == message
+            {
+                super::output_projection::register_native_failure_message(scope, error, error_message);
+            }
+        } else if !scope.is_execution_terminating() {
+            // The original textual envelope is retained even on allocation failure.
+            tracing::warn!("failed to attach typed tool failure to native error");
+        }
     }
     error
 }

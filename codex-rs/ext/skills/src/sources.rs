@@ -6,14 +6,15 @@ use std::sync::Mutex;
 use futures::StreamExt;
 use tokio::time::Instant;
 
+use crate::catalog::SharedSkillCatalog;
 use crate::catalog::SkillAuthority;
 use crate::catalog::SkillCatalog;
 use crate::catalog::SkillDiscoveryContinuation;
 use crate::catalog::SkillPackageId;
 use crate::catalog::SkillProviderError;
-use crate::catalog::SkillProviderResult;
 use crate::catalog::SkillReadResult;
 use crate::catalog::SkillSourceKind;
+use crate::catalog::provider_entry_refs;
 use crate::provider::OrchestratorSkillProvider;
 use crate::provider::SkillListQuery;
 use crate::provider::SkillProvider;
@@ -120,7 +121,7 @@ impl SkillProviders {
         &self,
         query: SkillListQuery,
         deadline: Option<Instant>,
-    ) -> SkillCatalog {
+    ) -> SharedSkillCatalog {
         self.list_matching(&query, deadline, |source| source.should_list(&query))
             .await
             .catalog
@@ -198,8 +199,8 @@ impl SkillProviders {
 
         // Keep the already published prefix stable even when providers finish or
         // continue independently. New entries are appended in registration order.
-        let mut merged = SkillCatalog {
-            entries: previous.map_or_else(Vec::new, |snapshot| snapshot.catalog.entries.clone()),
+        let mut merged = SharedSkillCatalog {
+            entries: previous.map_or_else(Default::default, |snapshot| snapshot.catalog.entries.clone()),
             ..Default::default()
         };
         // The next snapshot normally consumes the previous build index, not
@@ -216,18 +217,17 @@ impl SkillProviders {
         let mut sources = Vec::with_capacity(observations.len());
         let mut has_continuation = false;
         let mut all_continuations_blocked = true;
+        let mut additions = Vec::new();
         for (_, catalog, has_new_entries) in observations {
-            if has_new_entries {
-                merged.entries.extend(
-                    catalog
-                        .entries
-                        .iter()
-                        .filter(|entry| {
-                            entry_keys.insert((entry.authority.clone(), entry.id.clone()))
-                        })
-                        .cloned(),
-                );
-            }
+            let catalog = if has_new_entries {
+                let (catalog, records) = separate_provider_entries(catalog);
+                additions.extend(provider_entry_refs(records).filter(|entry| {
+                    entry_keys.insert((entry.authority.clone(), entry.id.clone()))
+                }));
+                catalog
+            } else {
+                catalog
+            };
             merged.warnings.extend(catalog.warnings.iter().cloned());
             merged.discovery_incomplete |= catalog.discovery_incomplete;
             if let Some(continuation) = &catalog.continuation {
@@ -236,6 +236,7 @@ impl SkillProviders {
             }
             sources.push(catalog);
         }
+        merged.entries.append(additions);
         // Only the private per-provider snapshots own the real cursors and page tails.
         merged.continuation = has_continuation.then(|| SkillDiscoveryContinuation {
             blocked: all_continuations_blocked,
@@ -285,8 +286,20 @@ impl SkillProviders {
                 })
             })
             .collect();
-        let mut catalog = SkillCatalog::default();
-        catalog.extend_refs(sources.iter().map(Arc::as_ref));
+        let mut catalog = SharedSkillCatalog::default();
+        let mut seen = HashSet::new();
+        let mut records = Vec::new();
+        for source in sources {
+            catalog.warnings.extend(source.warnings.iter().cloned());
+            catalog.discovery_incomplete |= source.discovery_incomplete;
+            if source.continuation.is_some() {
+                catalog.continuation = source.continuation.clone();
+            }
+            records.extend(provider_entry_refs(source).filter(|entry| {
+                seen.insert((entry.authority.clone(), entry.id.clone()))
+            }));
+        }
+        catalog.entries.append(records);
         ListedSkillCatalog { catalog, all_sources_failed }
     }
 
@@ -325,14 +338,14 @@ impl SkillProviders {
 }
 
 pub(crate) struct ListedSkillCatalog {
-    pub(crate) catalog: SkillCatalog,
+    pub(crate) catalog: SharedSkillCatalog,
     pub(crate) all_sources_failed: bool,
 }
 
 type CatalogEntryKeys = HashSet<(SkillAuthority, SkillPackageId)>;
 
 pub(crate) struct OrchestratorCatalogSnapshot {
-    pub(crate) catalog: Arc<SkillCatalog>,
+    pub(crate) catalog: Arc<SharedSkillCatalog>,
     sources: Vec<Arc<SkillCatalog>>,
     entry_keys: Mutex<Option<CatalogEntryKeys>>,
 }
@@ -347,6 +360,26 @@ impl OrchestratorCatalogSnapshot {
 
     pub(crate) fn can_retry_failed_discovery(&self) -> bool {
         self.sources.iter().any(|catalog| retryable_discovery(catalog))
+    }
+}
+
+// Entry buffers outlive their discovery pages; don't retain old continuation
+// tokens or buffered transports solely because their entries are still listed.
+fn separate_provider_entries(catalog: Arc<SkillCatalog>) -> (Arc<SkillCatalog>, Arc<SkillCatalog>) {
+    match Arc::try_unwrap(catalog) {
+        Ok(mut catalog) => {
+            let entries = std::mem::take(&mut catalog.entries);
+            (Arc::new(catalog), Arc::new(SkillCatalog { entries, ..Default::default() }))
+        }
+        Err(shared) => {
+            let metadata = SkillCatalog {
+                continuation: shared.continuation.clone(),
+                discovery_incomplete: shared.discovery_incomplete,
+                warnings: shared.warnings.clone(),
+                ..Default::default()
+            };
+            (Arc::new(metadata), shared)
+        }
     }
 }
 

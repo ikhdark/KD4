@@ -88,6 +88,7 @@ pub(super) fn revision(plan: &UpdatePlanArgs, lineage: &PlanLineage) -> Option<S
     // Struct field order is part of the old hash contract. JSON Value alone
     // would alphabetize nested fields and reject an authentic saved revision.
     let historical: Lineage = serde_json::from_value(serde_json::to_value(lineage).ok()?).ok()?;
-    let bytes = serde_json::to_vec(&(Some(plan), historical)).ok()?;
-    Some(hex::encode(Sha256::digest(bytes)))
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(crate::digest_writer::DigestWriter(&mut hasher), &(Some(plan), historical)).ok()?;
+    Some(hex::encode(hasher.finalize()))
 }

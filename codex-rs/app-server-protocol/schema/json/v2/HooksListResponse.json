@@ -46,6 +46,30 @@
       "type": "string"
     },
     "HookMetadata": {
+      "allOf": [
+        {
+          "properties": {
+            "sourcePath": {
+              "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax.",
+              "not": {
+                "anyOf": [
+                  {
+                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
+                  },
+                  {
+                    "not": {
+                      "pattern": "^\\\\\\\\\\?\\\\"
+                    },
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
+                  }
+                ],
+                "type": "string"
+              },
+              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\[^\\\\/]+(?:[\\\\/][^\\\\/]+|$))"
+            }
+          }
+        }
+      ],
       "properties": {
         "command": {
           "type": [
@@ -58,6 +82,8 @@
         },
         "displayOrder": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "enabled": {
@@ -101,7 +127,8 @@
         },
         "timeoutSec": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "trustStatus": {

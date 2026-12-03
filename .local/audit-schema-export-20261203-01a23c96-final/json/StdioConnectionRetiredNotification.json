@@ -1,0 +1,43 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "StdioConnectionRetiredReason": {
+      "enum": [
+        "outputBacklog"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Stdio transport control frame, sent only after a negotiated connection is retired. Parse it separately from application notifications and initialize again on the same pipes.",
+  "oneOf": [
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "transport/stdioConnectionRetired"
+          ],
+          "title": "Transport/stdioConnectionRetiredStdioConnectionRetiredNotificationMethod",
+          "type": "string"
+        },
+        "params": {
+          "properties": {
+            "reason": {
+              "$ref": "#/definitions/StdioConnectionRetiredReason"
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "Transport/stdioConnectionRetiredStdioConnectionRetiredNotification",
+      "type": "object"
+    }
+  ],
+  "title": "StdioConnectionRetiredNotification"
+}

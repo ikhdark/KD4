@@ -35,7 +35,7 @@ struct Args {
     #[arg(long, value_name = "RFC3339|UNIX")]
     from: Option<String>,
 
-    /// End timestamp (RFC3339 or unix seconds).
+    /// Inclusive end timestamp (RFC3339 or Unix seconds; integers include the full second).
     #[arg(long, value_name = "RFC3339|UNIX")]
     to: Option<String>,
 
@@ -75,8 +75,8 @@ struct Args {
 #[derive(Debug, Clone)]
 struct LogFilter {
     levels_upper: Vec<String>,
-    from_ts: Option<i64>,
-    to_ts: Option<i64>,
+    from_ts: Option<(i64, Option<i64>)>,
+    to_ts: Option<(i64, Option<i64>)>,
     module_like: Vec<String>,
     file_like: Vec<String>,
     thread_ids: Vec<String>,
@@ -201,14 +201,14 @@ fn build_filter(args: &Args) -> anyhow::Result<LogFilter> {
     })
 }
 
-fn parse_timestamp(value: &str) -> anyhow::Result<i64> {
+fn parse_timestamp(value: &str) -> anyhow::Result<(i64, Option<i64>)> {
     if let Ok(secs) = value.parse::<i64>() {
-        return Ok(secs);
+        return Ok((secs, None));
     }
 
     let dt = DateTime::parse_from_rfc3339(value)
         .with_context(|| format!("expected RFC3339 or unix seconds, got {value}"))?;
-    Ok(dt.timestamp())
+    Ok((dt.timestamp(), Some(i64::from(dt.timestamp_subsec_nanos()))))
 }
 
 async fn print_backfill(
@@ -276,8 +276,10 @@ fn to_log_query(
 ) -> LogQuery {
     LogQuery {
         levels_upper: filter.levels_upper.clone(),
-        from_ts: filter.from_ts,
-        to_ts: filter.to_ts,
+        from_ts: filter.from_ts.map(|(seconds, _)| seconds),
+        from_ts_nanos: filter.from_ts.and_then(|(_, nanos)| nanos),
+        to_ts: filter.to_ts.map(|(seconds, _)| seconds),
+        to_ts_nanos: filter.to_ts.and_then(|(_, nanos)| nanos),
         module_like: filter.module_like.clone(),
         file_like: filter.file_like.clone(),
         thread_ids: filter.thread_ids.clone(),

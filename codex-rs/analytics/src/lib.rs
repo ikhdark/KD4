@@ -2,6 +2,7 @@ mod accepted_lines;
 #[cfg(debug_assertions)]
 mod analytics_capture;
 mod client;
+mod dispatch;
 mod events;
 mod facts;
 mod reducer;

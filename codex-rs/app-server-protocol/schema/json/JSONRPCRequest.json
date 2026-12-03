@@ -34,6 +34,22 @@
     }
   },
   "description": "A request that expects a response.",
+  "not": {
+    "anyOf": [
+      {
+        "required": [
+          "result"
+        ],
+        "title": "ResultJSONRPCRequest"
+      },
+      {
+        "required": [
+          "error"
+        ],
+        "title": "ErrorJSONRPCRequest"
+      }
+    ]
+  },
   "properties": {
     "id": {
       "$ref": "#/definitions/RequestId"
@@ -51,7 +67,7 @@
           "type": "null"
         }
       ],
-      "description": "Optional W3C Trace Context for distributed tracing."
+      "description": "Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
     }
   },
   "required": [

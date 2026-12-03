@@ -97,6 +97,7 @@ impl LocalSecretsBackend {
     /// initialized.
     pub fn set(&self, scope: &SecretScope, name: &SecretName, value: &str) -> Result<()> {
         anyhow::ensure!(!value.is_empty(), "secret value must not be empty");
+        validate_scope_for_write(scope)?;
         self.set_values(std::iter::once((scope.canonical_key(name), value)))
     }
 
@@ -110,6 +111,7 @@ impl LocalSecretsBackend {
         let mut values = BTreeMap::new();
         for &(scope, name, value) in updates {
             anyhow::ensure!(!value.is_empty(), "secret value must not be empty");
+            validate_scope_for_write(scope)?;
             values.insert(scope.canonical_key(name), value);
         }
         self.set_values(values)
@@ -237,8 +239,9 @@ impl LocalSecretsBackend {
         };
         // Reads must never create a replacement key for existing ciphertext.
         // Only a writer holding the key initialization lock may initialize it.
+        let account = compute_keyring_account(&self.codex_home);
         let passphrase = self
-            .load_passphrase()?
+            .load_passphrase(&account)?
             .context("secrets key is missing from keyring")?;
         let plaintext = decrypt_with_passphrase(&ciphertext, &passphrase)?;
         let mut parsed: SecretsFile = serde_json::from_slice(&plaintext).with_context(|| {
@@ -269,22 +272,35 @@ impl LocalSecretsBackend {
         let plaintext = serde_json::to_vec(file).context("failed to serialize secrets file")?;
         let ciphertext = encrypt_with_passphrase(&plaintext, &passphrase)?;
         let path = self.secrets_path();
-        write_file_atomically(&path, &ciphertext)?;
+        if self.namespace == LocalSecretsNamespace::McpOAuth {
+            codex_file_system::write_credential_bytes_durably(&path, &ciphertext)
+                .context("failed to publish encrypted MCP OAuth credentials durably")?;
+        } else {
+            write_file_atomically(&path, &ciphertext)?;
+        }
         Ok(())
     }
 
-    fn load_passphrase(&self) -> Result<Option<SecretString>> {
-        let account = compute_keyring_account(&self.codex_home);
+    /// True if an encrypted credential mutation may already be installed.
+    pub fn write_may_be_published(error: &anyhow::Error) -> bool {
+        error.chain().any(|error| {
+            error.downcast_ref::<std::io::Error>()
+                .is_some_and(codex_file_system::atomic_write_error_was_published)
+        })
+    }
+
+    fn load_passphrase(&self, account: &str) -> Result<Option<SecretString>> {
         let loaded = self
             .keyring_store
-            .load(keyring_service(), &account)
+            .load(keyring_service(), account)
             .map_err(std::io::Error::from)
             .with_context(|| format!("failed to load secrets key from keyring for {account}"))?;
         Ok(loaded.map(SecretString::from))
     }
 
     fn load_or_create_passphrase(&self) -> Result<SecretString> {
-        match self.load_passphrase()? {
+        let account = compute_keyring_account(&self.codex_home);
+        match self.load_passphrase(&account)? {
             Some(existing) => Ok(existing),
             None => {
                 // Serialize first-time initialization across namespaces, then
@@ -292,11 +308,10 @@ impl LocalSecretsBackend {
                 // replaced by a new one.
                 let _lock =
                     try_lock_exclusive(&self.secrets_dir().join(SECRETS_KEY_INIT_LOCK_FILENAME))?;
-                if let Some(existing) = self.load_passphrase()? {
+                if let Some(existing) = self.load_passphrase(&account)? {
                     return Ok(existing);
                 }
                 let generated = generate_passphrase()?;
-                let account = compute_keyring_account(&self.codex_home);
                 self.keyring_store
                     .save(keyring_service(), &account, generated.expose_secret())
                     .map_err(std::io::Error::from)
@@ -382,6 +397,13 @@ fn decrypt_with_passphrase(ciphertext: &[u8], passphrase: &SecretString) -> Resu
     decrypt(&identity, ciphertext).context("failed to decrypt secrets file")
 }
 
+fn validate_scope_for_write(scope: &SecretScope) -> Result<()> {
+    if let SecretScope::Environment(id) = scope {
+        anyhow::ensure!(!id.trim().is_empty(), "environment id must not be empty");
+    }
+    Ok(())
+}
+
 fn parse_canonical_key(canonical_key: &str) -> Option<SecretListEntry> {
     let (scope_kind, remainder) = canonical_key.split_once('/')?;
     match scope_kind {
@@ -396,7 +418,8 @@ fn parse_canonical_key(canonical_key: &str) -> Option<SecretListEntry> {
             // Environment IDs are opaque; only secret names exclude slashes.
             let (environment_id, name) = remainder.rsplit_once('/')?;
             let name = SecretName::new(name).ok()?;
-            let scope = SecretScope::environment(environment_id.to_string()).ok()?;
+            // Decode exactly for get/list/delete, including legacy raw keys.
+            let scope = SecretScope::Environment(environment_id.to_string());
             Some(SecretListEntry { scope, name })
         }
         _ => None,

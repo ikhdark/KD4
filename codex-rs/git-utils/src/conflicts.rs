@@ -1,7 +1,6 @@
 //! Unmerged index entries are authoritative; worktree markers are only hints.
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::fs::File;
 use std::io::Read;
 use std::path::Component;
 use std::path::Path;
@@ -300,9 +299,10 @@ fn marker_sizes(
             return Err("Mismatched Git conflict-marker-size attributes".into());
         }
         let size = fields[2]
-            .parse::<usize>()
+            .parse::<i32>()
             .ok()
             .filter(|size| *size > 0)
+            .map(|size| size as usize)
             .unwrap_or(7);
         sizes.insert(entry.path.clone(), size);
     }
@@ -359,7 +359,7 @@ fn scan_markers(
     let limit = (CAPTURE_LIMIT + 1).min(*budget);
     let mut bytes = Vec::new();
     let read = (|| -> std::io::Result<bool> {
-        let mut file = File::open(absolute)?;
+        let mut file = codex_file_system::open_regular_file_no_follow(&absolute)?;
         let mut buffer = [0; 16 * 1024];
         while bytes.len() < limit {
             control.check()?;

@@ -1,12 +1,15 @@
+use super::super::files::check_cancel;
 use super::ExternalAgentSessionMigration;
 use super::ledger::load_import_ledger;
-use super::ledger::session_content_sha256;
 use super::now_unix_seconds;
-use super::summarize_session;
+use super::records::session_content_sha256;
+use super::records::summarize_session;
+use super::records::validate_session_source;
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 const SESSION_IMPORT_MAX_COUNT: usize = 50;
 const SESSION_IMPORT_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -14,7 +17,9 @@ const SESSION_IMPORT_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub fn detect_recent_sessions(
     external_agent_home: &Path,
     codex_home: &Path,
+    cancellation: &CancellationToken,
 ) -> io::Result<Vec<ExternalAgentSessionMigration>> {
+    check_cancel(cancellation)?;
     let projects_root = external_agent_home.join("projects");
     if !projects_root.is_dir() {
         return Ok(Vec::new());
@@ -22,10 +27,10 @@ pub fn detect_recent_sessions(
     let projects_root = fs::canonicalize(projects_root)?;
 
     let now = now_unix_seconds();
-    let ledger = load_import_ledger(codex_home)?;
-    let imported_hashes = ledger.imported_hashes_by_source();
+    let ledger = load_import_ledger(codex_home, cancellation)?;
     let mut file_candidates = Vec::new();
     for project_entry in fs::read_dir(&projects_root)? {
+        check_cancel(cancellation)?;
         let Ok(project_entry) = project_entry else {
             continue;
         };
@@ -37,6 +42,7 @@ pub fn detect_recent_sessions(
             continue;
         };
         for entry in entries {
+            check_cancel(cancellation)?;
             let Ok(entry) = entry else {
                 continue;
             };
@@ -44,9 +50,14 @@ pub fn detect_recent_sessions(
             if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
                 continue;
             }
-            let Ok(metadata) = entry.metadata() else {
+            // Follow aliases here; canonical confinement and the opened file
+            // type are checked again before reading.
+            let Ok(metadata) = fs::metadata(&path) else {
                 continue;
             };
+            if !metadata.is_file() {
+                continue;
+            }
             let Ok(modified_at) = metadata.modified() else {
                 continue;
             };
@@ -75,23 +86,31 @@ pub fn detect_recent_sessions(
     let mut migrations = Vec::new();
     let mut seen_sources = std::collections::HashSet::new();
     for (_modified_at, path) in file_candidates {
+        check_cancel(cancellation)?;
         // Resolve only candidates reached before the result limit, but still use
         // canonical identities for every ledger lookup.
         let Ok(source_path) = fs::canonicalize(&path) else {
             continue;
         };
-        if !source_path.starts_with(&projects_root) || !seen_sources.insert(source_path.clone()) {
+        if validate_session_source(&projects_root, &source_path).is_err()
+            || !seen_sources.insert(source_path.clone())
+        {
             continue;
         }
         // Content identity, not modification time, decides whether this version was imported.
-        if let Some(hashes) = imported_hashes.get(source_path.as_path()) {
-            match session_content_sha256(&source_path) {
-                Ok(content_sha256) if hashes.contains(content_sha256.as_str()) => continue,
+        if ledger.contains_source(&source_path) {
+            match session_content_sha256(&projects_root, &source_path, cancellation) {
+                Ok(content_sha256)
+                    if ledger.contains_fingerprint(&source_path, &content_sha256) =>
+                {
+                    continue;
+                }
                 Ok(_) => {}
                 Err(_) => continue,
             }
         }
-        let Ok(Some(summary)) = summarize_session(&source_path) else {
+        let Ok(Some(summary)) = summarize_session(&projects_root, &source_path, cancellation)
+        else {
             continue;
         };
         let migration = summary.migration;
@@ -104,6 +123,6 @@ pub fn detect_recent_sessions(
         }
     }
 
+    check_cancel(cancellation)?;
     Ok(migrations)
 }
-

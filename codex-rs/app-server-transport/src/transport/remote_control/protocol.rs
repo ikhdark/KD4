@@ -330,7 +330,7 @@ pub(super) fn normalize_remote_control_url(
         .map_err(|()| {
             io::Error::new(
                 ErrorKind::InvalidInput,
-                format!("invalid remote control URL `{remote_control_url}`"),
+                "invalid remote control WebSocket scheme",
             )
         })?;
 

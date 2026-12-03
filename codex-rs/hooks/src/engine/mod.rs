@@ -3,6 +3,8 @@ pub(crate) mod discovery;
 pub(crate) mod dispatcher;
 pub(crate) mod output_parser;
 mod plugin_fingerprint;
+#[cfg(windows)]
+mod plugin_snapshot;
 pub(crate) mod plugin_trust;
 
 use crate::events::common::ContextInjectingHookOutcome;
@@ -122,12 +124,12 @@ pub(crate) struct OncePerLimit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum RunScope {
+pub(crate) enum RunScope {
     Turn(ThreadId, String),
     Session(ThreadId),
 }
 
-type ScopedRuns = Mutex<HashMap<RunScope, HashSet<String>>>;
+pub(crate) type ScopedRuns = Mutex<HashMap<RunScope, HashSet<String>>>;
 
 /// Tracks whether this invocation can have effects, including launches whose
 /// result is no longer known to the caller.
@@ -175,7 +177,7 @@ pub(crate) struct ScopedRunGate<'a> {
 }
 
 impl<'a> ScopedRunGate<'a> {
-    fn new(
+    pub(crate) fn new(
         once_per: &'a HashMap<String, OncePerLimit>,
         scoped_runs: &'a ScopedRuns,
         session_id: ThreadId,
@@ -266,11 +268,11 @@ pub struct HookListEntry {
 
 #[derive(Clone)]
 pub(crate) struct ClaudeHooksEngine {
-    handlers: Vec<ConfiguredHandler>,
+    handlers: Arc<[ConfiguredHandler]>,
     warnings: Vec<String>,
     shell: CommandShell,
     output_spiller: Option<HookOutputSpiller>,
-    once_per: HashMap<String, OncePerLimit>,
+    once_per: Arc<HashMap<String, OncePerLimit>>,
     scoped_runs: Arc<ScopedRuns>,
 }
 
@@ -285,11 +287,11 @@ impl ClaudeHooksEngine {
     ) -> Self {
         if !enabled {
             return Self {
-                handlers: Vec::new(),
+                handlers: Arc::from([]),
                 warnings: Vec::new(),
                 shell,
                 output_spiller: Some(HookOutputSpiller::new()),
-                once_per: HashMap::new(),
+                once_per: Arc::new(HashMap::new()),
                 scoped_runs: Arc::new(Mutex::new(HashMap::new())),
             };
         }
@@ -302,11 +304,11 @@ impl ClaudeHooksEngine {
             discovery::DiscoveryMode::Runtime,
         );
         Self {
-            handlers: discovered.handlers,
+            handlers: discovered.handlers.into(),
             warnings: discovered.warnings,
             shell,
             output_spiller: Some(HookOutputSpiller::new()),
-            once_per: discovered.once_per,
+            once_per: Arc::new(discovered.once_per),
             scoped_runs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -396,7 +398,13 @@ impl ClaudeHooksEngine {
         tool_name: &str,
         matcher_aliases: &[String],
     ) -> PostToolUsePlan {
-        crate::events::post_tool_use::plan(&self.handlers, tool_name, matcher_aliases)
+        crate::events::post_tool_use::plan(
+            &self.handlers,
+            &self.once_per,
+            &self.scoped_runs,
+            tool_name,
+            matcher_aliases,
+        )
     }
 
     pub(crate) fn preview_planned_post_tool_use(
@@ -404,8 +412,7 @@ impl ClaudeHooksEngine {
         plan: &PostToolUsePlan,
         request: &PostToolUseRequest,
     ) -> Vec<HookRunSummary> {
-        let gate = self.scoped_run_gate(request.session_id, &request.turn_id);
-        crate::events::post_tool_use::preview(plan, &request.tool_use_id, &gate)
+        crate::events::post_tool_use::preview(plan, request)
     }
 
     pub(crate) async fn run_session_start(
@@ -467,9 +474,7 @@ impl ClaudeHooksEngine {
         request: PostToolUseRequest,
     ) -> PostToolUseOutcome {
         let session_id = request.session_id;
-        let gate = self.scoped_run_gate(session_id, &request.turn_id);
-        let mut outcome =
-            crate::events::post_tool_use::run(plan, &self.shell, request, &gate).await;
+        let mut outcome = crate::events::post_tool_use::run(plan, &self.shell, request).await;
         outcome.additional_contexts = self
             .maybe_spill_texts(session_id, outcome.additional_contexts)
             .await;

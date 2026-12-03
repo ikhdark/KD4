@@ -7,7 +7,6 @@
       "type": "boolean"
     },
     "stopReason": {
-      "default": null,
       "type": "string"
     },
     "suppressOutput": {
@@ -15,7 +14,6 @@
       "type": "boolean"
     },
     "systemMessage": {
-      "default": null,
       "type": "string"
     }
   },

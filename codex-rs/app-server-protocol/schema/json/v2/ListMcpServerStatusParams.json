@@ -26,12 +26,13 @@
           "type": "null"
         }
       ],
-      "description": "Controls how much MCP inventory data to fetch for each server. Defaults to `Full` when omitted."
+      "description": "Controls how much MCP inventory data to fetch for each server. Defaults to `Full` for compatibility. Use `toolsAndAuthOnly` if resources and resource templates are not needed."
     },
     "limit": {
-      "description": "Optional page size; defaults to a server-defined value.",
+      "description": "Maximum servers per page, from 0 to 100. Omission or null means 100; zero is accepted as a one-server page so pagination still makes progress.",
       "format": "uint32",
-      "minimum": 0.0,
+      "maximum": 100.0,
+      "minimum": 0,
       "type": [
         "integer",
         "null"

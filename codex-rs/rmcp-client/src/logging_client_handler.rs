@@ -140,10 +140,17 @@ impl ClientHandler for LoggingClientHandler {
         request: ElicitRequestParams,
         context: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, rmcp::ErrorData> {
-        (self.send_elicitation)(context.id, Elicitation::Mcp(request))
-            .await
-            .map(Into::into)
-            .map_err(|err| rmcp::ErrorData::internal_error(err.to_string(), None))
+        let RequestContext { ct, id, .. } = context;
+        tokio::select! {
+            biased;
+            () = ct.cancelled() => {
+                Err(rmcp::ErrorData::internal_error("MCP elicitation was cancelled", None))
+            }
+            result = (self.send_elicitation)(id, Elicitation::Mcp(request)) => {
+                result.map(Into::into)
+                    .map_err(|err| rmcp::ErrorData::internal_error(err.to_string(), None))
+            }
+        }
     }
 
     async fn on_cancelled(

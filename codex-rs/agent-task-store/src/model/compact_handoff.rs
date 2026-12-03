@@ -56,6 +56,7 @@ impl CompactHandoffContract {
     /// Check shape and declared scope only; this does not authenticate evidence
     /// references or imply that any reported finding or disposition is correct.
     pub fn parse_report(&self, summary: &str) -> Result<CompactHandoff, &'static str> {
+        self.validate()?;
         if summary.len() > 32 * 1024 {
             return Err("report exceeds the 32 KiB compact handoff limit");
         }

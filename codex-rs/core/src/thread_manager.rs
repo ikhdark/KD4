@@ -2,6 +2,7 @@ use crate::SkillsService;
 mod fork_history;
 mod removal;
 use crate::agent::AgentControl;
+use crate::agent::AgentRegistry;
 use crate::agent::control::AgentExecutionGuard;
 use crate::attestation::AttestationProvider;
 use crate::codex_thread::CodexThread;
@@ -424,6 +425,12 @@ fn effective_originator_value(
         .unwrap_or(default_originator)
 }
 
+struct ResumedRuntimeSetup {
+    settings: PersistedThreadSettings,
+    explicit_overrides: PersistedThreadSettingsOverrideMask,
+    recover_descendants: bool,
+}
+
 pub(crate) struct ResumeThreadWithHistoryOptions {
     pub(crate) config: Config,
     pub(crate) initial_history: InitialHistory,
@@ -438,16 +445,26 @@ enum ThreadRemovalPhase {
     Committed,
 }
 
+struct LoadedSpawnGraph {
+    revision: u64,
+    registries: HashMap<usize, Weak<AgentRegistry>>,
+    parents: HashMap<ThreadId, ThreadId>,
+    children: HashMap<ThreadId, Vec<ThreadId>>,
+}
+
 /// Shared, `Arc`-owned state for [`ThreadManager`]. This `Arc` is required to have a single
 /// `Arc` reference that can be downgraded to by `AgentControl` while preventing every single
 /// function to require an `Arc<&Self>`.
 pub(crate) struct ThreadManagerState {
     threads: Arc<RwLock<HashMap<ThreadId, Arc<CodexThread>>>>,
+    pub(crate) spawn_graph_revision: Arc<std::sync::atomic::AtomicU64>,
+    loaded_spawn_graph: std::sync::Mutex<Option<Arc<LoadedSpawnGraph>>>,
     pub(crate) model_http_clients: Arc<crate::client::SharedModelHttpClients>,
     root_service_tiers: std::sync::Mutex<
         HashMap<codex_protocol::SessionId, std::sync::Weak<arc_swap::ArcSwapOption<String>>>,
     >,
     thread_registry_leases: Arc<ThreadRegistryLeases>,
+    resume_leases: Arc<ThreadRegistryLeases>,
     removing_threads: Arc<std::sync::Mutex<HashMap<ThreadId, ThreadRemovalPhase>>>,
     thread_created_tx: broadcast::Sender<ThreadId>,
     thread_created_instances: std::sync::Mutex<HashMap<ThreadId, std::sync::Weak<CodexThread>>>,
@@ -785,9 +802,12 @@ impl ThreadManager {
         Self {
             state: Arc::new(ThreadManagerState {
                 threads: Arc::new(RwLock::new(HashMap::new())),
+                spawn_graph_revision: Default::default(),
+                loaded_spawn_graph: Default::default(),
                 model_http_clients: Default::default(),
                 root_service_tiers: Default::default(),
                 thread_registry_leases: Default::default(),
+                resume_leases: Default::default(),
                 thread_created_tx,
                 thread_created_instances: std::sync::Mutex::new(HashMap::new()),
                 removing_threads: Default::default(),
@@ -1049,7 +1069,7 @@ impl ThreadManager {
         // Read-only callers can traverse known edges while global certification
         // is withdrawn. Destructive callers enforce coverage at removal admission.
         self.state
-            .reconciled_agent_subtree(thread_id, Vec::new())
+            .reconciled_agent_subtree(thread_id, None)
             .await
     }
 
@@ -1062,7 +1082,7 @@ impl ThreadManager {
     ) -> CodexResult<(Vec<ThreadId>, usize)> {
         let children = self
             .state
-            .agent_subtree_children(root, Vec::new(), true)
+            .agent_subtree_children(root, None, true)
             .await?;
         let mut newest = std::collections::BTreeMap::new();
         let mut count = 1;
@@ -1158,6 +1178,7 @@ impl ThreadManager {
             options.thread_extension_init,
             options.supports_openai_form_elicitation,
             /*user_shell_override*/ None,
+            /*resume_setup*/ None,
         ))
         .await
     }
@@ -1268,6 +1289,26 @@ impl ThreadManager {
     #[instrument(level = "trace", skip_all)]
     pub async fn resume_thread_with_history_and_settings(
         &self,
+        config: Config,
+        initial_history: InitialHistory,
+        auth_manager: Arc<AuthManager>,
+        parent_trace: Option<W3cTraceContext>,
+        supports_openai_form_elicitation: bool,
+        reconstruction: ThreadSettingsReconstruction,
+    ) -> CodexResult<NewThread> {
+        let manager = Self { state: Arc::clone(&self.state) };
+        tokio::spawn(async move {
+            manager.resume_thread_owned(
+                config, initial_history, auth_manager, parent_trace,
+                supports_openai_form_elicitation, reconstruction,
+            ).await
+        })
+        .await
+        .map_err(|error| CodexErr::Fatal(format!("thread resume owner failed: {error}")))?
+    }
+
+    async fn resume_thread_owned(
+        &self,
         mut config: Config,
         initial_history: InitialHistory,
         auth_manager: Arc<AuthManager>,
@@ -1275,6 +1316,14 @@ impl ThreadManager {
         supports_openai_form_elicitation: bool,
         mut reconstruction: ThreadSettingsReconstruction,
     ) -> CodexResult<NewThread> {
+        let resume_entry = match &initial_history {
+            InitialHistory::Resumed(resumed) => Some(self.state.resume_leases.entry(resumed.conversation_id)),
+            _ => None,
+        };
+        let _resume_guard = match resume_entry.as_ref() {
+            Some(entry) => Some(entry.lock.lock().await),
+            None => None,
+        };
         let mut persisted_settings =
             resolve_persisted_thread_settings(&initial_history, &mut reconstruction);
         remove_explicit_overrides_and_retarget_roots(
@@ -1295,11 +1344,10 @@ impl ThreadManager {
             });
         self.validate_environment_selections(&environments)?;
         let agent_control = self.agent_control();
-        let recovery_control = agent_control.clone();
         let (session_source, thread_source) = initial_history
             .get_resumed_session_sources()
             .unwrap_or_else(|| (self.state.session_source.clone(), None));
-        let new_thread = Box::pin(self.state.spawn_thread_with_source(
+        Box::pin(self.state.spawn_thread_with_source(
             config,
             initial_history,
             DiagnosticOrigins::new(),
@@ -1320,72 +1368,13 @@ impl ThreadManager {
             /*thread_extension_init*/ ExtensionDataInit::default(),
             supports_openai_form_elicitation,
             /*user_shell_override*/ None,
+            Some(ResumedRuntimeSetup {
+                settings: persisted_settings,
+                explicit_overrides: reconstruction.explicit_overrides,
+                recover_descendants: true,
+            }),
         ))
-        .await?;
-        // Reattachment borrows the live runtime. Its current settings and lifetime
-        // belong to the original owner, not to this historical reconstruction.
-        if new_thread.was_already_running {
-            return Ok(new_thread);
-        }
-        if let Err(err) = self
-            .restore_reconstructed_runtime_settings(
-                &new_thread,
-                &persisted_settings,
-                reconstruction.explicit_overrides,
-                // Resume overrides remain runtime-only until the first turn starts. That turn
-                // records the authoritative context without making a read-only resume look like
-                // thread activity or advancing the rollout modification time.
-                /*persist_snapshot*/
-                false,
-            )
-            .await
-        {
-            if let Err(shutdown_err) = self
-                .state
-                .rollback_resumed_runtime(
-                    new_thread.thread_id,
-                    &new_thread.thread,
-                    /*shutdown_if_detached*/ true,
-                )
-                .await
-            {
-                warn!(
-                    "failed to shut down thread {} after settings reconstruction failed: {shutdown_err}",
-                    new_thread.thread_id
-                );
-            }
-            return Err(err);
-        }
-        if new_thread.thread.multi_agent_version() == Some(MultiAgentVersion::V2)
-            && new_thread
-                .thread
-                .session_source
-                .parent_thread_id()
-                .is_none()
-        {
-            recovery_control.register_session_root(new_thread.thread_id, None);
-            if let Err(error) = recovery_control
-                .restore_cold_descendants(new_thread.thread_id)
-                .await
-            {
-                if let Err(shutdown_err) = self
-                    .state
-                    .rollback_resumed_runtime(
-                        new_thread.thread_id,
-                        &new_thread.thread,
-                        /*shutdown_if_detached*/ true,
-                    )
-                    .await
-                {
-                    warn!(
-                        "failed to shut down thread {} after cold descendant recovery failed: {shutdown_err}",
-                        new_thread.thread_id
-                    );
-                }
-                return Err(error);
-            }
-        }
-        Ok(new_thread)
+        .await
     }
 
     /// Removes the thread from the manager's internal map, though the thread is stored
@@ -1459,19 +1448,37 @@ impl ThreadManager {
         thread_id: ThreadId,
         expected_thread: &Arc<CodexThread>,
     ) -> bool {
-        if !self
-            .state
-            .remove_thread_if_same(&thread_id, expected_thread)
-            .await
-        {
-            return false;
-        }
-        let shutdown = expected_thread.codex.shutdown_and_wait_for_terminals().await;
-        if let Err(err) = &shutdown {
-            warn!("failed to shut down rolled-back thread {thread_id}: {err}");
-        }
-        rollback_created_thread_persistence(&self.state.thread_store, thread_id).await
-            && shutdown.is_ok()
+        let state = Arc::clone(&self.state);
+        let expected_thread = Arc::clone(expected_thread);
+        // A caller that disconnects cannot cancel exact-generation retirement
+        // or permit a replacement to publish before persistence cleanup.
+        tokio::spawn(async move {
+            let lease = state.acquire_thread_registry_lease(thread_id).await;
+            if !state.threads.read().await.get(&thread_id)
+                .is_some_and(|thread| Arc::ptr_eq(thread, &expected_thread))
+            {
+                return false;
+            }
+            let retirement = async {
+                expected_thread.request_shutdown().await?;
+                expected_thread.confirm_orderly_retirement().await
+            }.await;
+            if let Err(err) = &retirement {
+                warn!("failed to shut down rolled-back thread {thread_id}: {err}");
+                return false;
+            }
+            if !rollback_created_thread_persistence(&state.thread_store, thread_id).await {
+                return false;
+            }
+            state.write_thread_map().await.remove(&thread_id);
+            state.forget_thread_created_instance_if_same(&thread_id, &expected_thread);
+            if AgentControl::is_v2_resident_thread(&expected_thread) {
+                lease.retire_v2_residency(&expected_thread);
+            }
+            true
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Roll back a resumed thread that failed before its creator could publish
@@ -1803,15 +1810,17 @@ impl ThreadManagerState {
             .root_service_tiers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tiers.retain(|_, tier| tier.strong_count() > 0);
-        tiers
-            .get(&session_id)
-            .and_then(std::sync::Weak::upgrade)
-            .unwrap_or_else(|| {
-                let tier = Arc::new(arc_swap::ArcSwapOption::default());
-                tiers.insert(session_id, Arc::downgrade(&tier));
-                tier
-            })
+        if let Some(tier) = tiers.get(&session_id).and_then(std::sync::Weak::upgrade) {
+            return tier;
+        }
+        // Reclaim before map growth, not on the hot lookup path. Allocation
+        // capacity amortizes the sweep across misses even if every root is live.
+        if tiers.len() == tiers.capacity() {
+            tiers.retain(|_, tier| tier.strong_count() > 0);
+        }
+        let tier = Arc::new(arc_swap::ArcSwapOption::default());
+        tiers.insert(session_id, Arc::downgrade(&tier));
+        tier
     }
 
     pub(crate) async fn enqueue_queue_only_communication(
@@ -1887,9 +1896,9 @@ impl ThreadManagerState {
     pub(crate) async fn reconciled_agent_subtree(
         &self,
         root: ThreadId,
-        extra_edges: Vec<(ThreadId, ThreadId)>,
+        extra_registry: Option<&Arc<AgentRegistry>>,
     ) -> CodexResult<Vec<ThreadId>> {
-        self.agent_subtree(root, extra_edges, true).await
+        self.agent_subtree(root, extra_registry, true).await
     }
 
     /// Best-effort membership for shutdown when durable reads fail. Callers must
@@ -1897,9 +1906,9 @@ impl ThreadManagerState {
     pub(crate) async fn retained_agent_subtree(
         &self,
         root: ThreadId,
-        extra_edges: Vec<(ThreadId, ThreadId)>,
+        extra_registry: Option<&Arc<AgentRegistry>>,
     ) -> CodexResult<Vec<ThreadId>> {
-        self.agent_subtree(root, extra_edges, false).await
+        self.agent_subtree(root, extra_registry, false).await
     }
 
     /// Retain loaded usage owners before publishing a completion that can
@@ -1908,9 +1917,9 @@ impl ThreadManagerState {
     pub(crate) async fn loaded_agent_subtree_snapshot(
         &self,
         root: ThreadId,
-        extra_edges: Vec<(ThreadId, ThreadId)>,
+        extra_registry: Option<&Arc<AgentRegistry>>,
     ) -> CodexResult<HashMap<ThreadId, Arc<CodexThread>>> {
-        let ids = self.retained_agent_subtree(root, extra_edges).await?;
+        let ids = self.retained_agent_subtree(root, extra_registry).await?;
         let threads = self.threads.read().await;
         Ok(ids
             .into_iter()
@@ -1921,72 +1930,136 @@ impl ThreadManagerState {
     async fn agent_subtree(
         &self,
         root: ThreadId,
-        extra_edges: Vec<(ThreadId, ThreadId)>,
+        extra_registry: Option<&Arc<AgentRegistry>>,
         use_durable_graph: bool,
     ) -> CodexResult<Vec<ThreadId>> {
-        let children = self.agent_subtree_children(root, extra_edges, use_durable_graph).await?;
+        Ok(self
+            .ordered_agent_subtree_levels(root, extra_registry, use_durable_graph)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    async fn ordered_agent_subtree_levels(
+        &self,
+        root: ThreadId,
+        extra_registry: Option<&Arc<AgentRegistry>>,
+        use_durable_graph: bool,
+    ) -> CodexResult<Vec<Vec<ThreadId>>> {
+        let children = self.agent_subtree_children(root, extra_registry, use_durable_graph).await?;
         Ok(Self::agent_subtree_levels(root, children)
-            .flat_map(|mut level| {
+            .map(|mut level| {
                 level.sort_by_key(ToString::to_string);
                 level
             })
             .collect())
     }
 
+    async fn write_thread_map(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, HashMap<ThreadId, Arc<CodexThread>>> {
+        let threads = self.threads.write().await;
+        // Invalidate under the exclusive guard, before changing membership.
+        self.spawn_graph_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+        threads
+    }
+
+    async fn loaded_spawn_graph(&self) -> Arc<LoadedSpawnGraph> {
+        use std::sync::atomic::Ordering;
+        let revision = self.spawn_graph_revision.load(Ordering::Acquire);
+        if let Some(snapshot) = self.loaded_spawn_graph.lock().unwrap_or_else(PoisonError::into_inner)
+            .as_ref().filter(|snapshot| snapshot.revision == revision).cloned()
+        {
+            return snapshot;
+        }
+        let threads = self.threads.read().await;
+        let revision = self.spawn_graph_revision.load(Ordering::Acquire);
+        let mut cache = self.loaded_spawn_graph.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(snapshot) = cache.as_ref().filter(|snapshot| snapshot.revision == revision) {
+            return Arc::clone(snapshot);
+        }
+        let mut registries = HashMap::new();
+        let mut parents = HashMap::new();
+        for thread in threads.values() {
+            let registry = thread.codex.session.services.agent_control.registry();
+            registries.entry(Arc::as_ptr(registry) as usize).or_insert_with(|| {
+                parents.extend(registry.known_spawn_edges().into_iter().map(|(parent, child)| (child, parent)));
+                Arc::downgrade(registry)
+            });
+        }
+        for (child, thread) in threads.iter() {
+            if !thread.session_source.is_internal()
+                && let SessionSource::SubAgent(SubAgentSource::ThreadSpawn { parent_thread_id, .. }) =
+                    &thread.session_source
+            {
+                // Loaded source takes precedence over retained registry entries.
+                parents.insert(*child, *parent_thread_id);
+            }
+        }
+        let mut children = HashMap::<ThreadId, Vec<ThreadId>>::new();
+        for (&child, &parent) in &parents {
+            children.entry(parent).or_default().push(child);
+        }
+        let snapshot = Arc::new(LoadedSpawnGraph { revision, registries, parents, children });
+        // A registry can mutate independently of the loaded thread map.
+        if self.spawn_graph_revision.load(Ordering::Acquire) == revision {
+            *cache = Some(Arc::clone(&snapshot));
+        }
+        snapshot
+    }
+
     async fn agent_subtree_children(
         &self,
         root: ThreadId,
-        extra_edges: Vec<(ThreadId, ThreadId)>,
+        extra_registry: Option<&Arc<AgentRegistry>>,
         use_durable_graph: bool,
     ) -> CodexResult<HashMap<ThreadId, Vec<ThreadId>>> {
-        let registries = {
-            let threads = self.threads.read().await;
-            let mut seen = HashSet::new();
-            threads
-                .values()
-                .filter_map(|thread| {
-                    let registry = thread.codex.session.services.agent_control.registry();
-                    seen.insert(Arc::as_ptr(registry))
-                        .then(|| Arc::clone(registry))
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut parents = extra_edges
+        let graph = self.loaded_spawn_graph().await;
+        // Known children shadow extra edges even if their current parent has
+        // moved outside this subtree.
+        let extra = extra_registry
+            .filter(|registry| {
+                // Most callers are themselves loaded. Their registry already
+                // contributed to the snapshot; do not copy its whole edge map.
+                !graph.registries.get(&(Arc::as_ptr(registry) as usize))
+                    .is_some_and(|known| known.as_ptr() == Arc::as_ptr(registry))
+            })
+            .map(|registry| registry.known_spawn_edges())
+            .unwrap_or_default()
             .into_iter()
+            .filter(|(_, child)| !graph.parents.contains_key(child))
             .map(|(parent, child)| (child, parent))
             .collect::<HashMap<_, _>>();
-        for registry in registries {
-            parents.extend(
-                registry
-                    .known_spawn_edges()
-                    .into_iter()
-                    .map(|(parent, child)| (child, parent)),
-            );
-        }
-        // A loaded source is newer evidence than a retained registry entry.
-        parents.extend(
-            self.list_live_thread_spawn_edges()
-                .await
-                .into_iter()
-                .map(|(parent, child)| (child, parent)),
-        );
-        let mut edges = parents
-            .into_iter()
-            .map(|(child, parent)| (parent, child))
-            .collect::<Vec<_>>();
-        if use_durable_graph && let Some(store) = self.agent_graph_store() {
-            edges = store
-                .list_reconciled_thread_spawn_edges(root, edges)
-                .await
-                .map_err(|err| {
-                    CodexErr::Fatal(format!(
-                        "failed to reconcile thread-spawn descendants: {err}"
-                    ))
-                })?;
+        let mut extra_children = HashMap::<_, Vec<_>>::new();
+        for (child, parent) in extra {
+            extra_children.entry(parent).or_default().push(child);
         }
         let mut children = HashMap::<ThreadId, Vec<ThreadId>>::new();
-        for (parent, child) in edges {
-            children.entry(parent).or_default().push(child);
+        if use_durable_graph && let Some(store) = self.agent_graph_store() {
+            let edges = store.list_indexed_reconciled_thread_spawn_edges(
+                root, &graph.children, &extra_children,
+            )
+                .await
+                .map_err(|err| CodexErr::Fatal(format!(
+                    "failed to reconcile thread-spawn descendants: {err}"
+                )))?;
+            for (parent, child) in edges {
+                children.entry(parent).or_default().push(child);
+            }
+            return Ok(children);
+        }
+        let mut visited = HashSet::from([root]);
+        let mut pending = vec![root];
+        while let Some(parent) = pending.pop() {
+            for &child in graph.children.get(&parent).into_iter().flatten()
+                .chain(extra_children.get(&parent).into_iter().flatten())
+            {
+                if visited.insert(child) {
+                    children.entry(parent).or_default().push(child);
+                    pending.push(child);
+                }
+            }
         }
         Ok(children)
     }
@@ -2127,7 +2200,7 @@ impl ThreadManagerState {
     /// Remove a thread from the manager by ID, returning it when present.
     pub(crate) async fn remove_thread(&self, thread_id: &ThreadId) -> Option<Arc<CodexThread>> {
         let _thread_registry_lease = self.acquire_thread_registry_lease(*thread_id).await;
-        let removed = self.threads.write().await.remove(thread_id);
+        let removed = self.write_thread_map().await.remove(thread_id);
         if let Some(thread) = removed.as_ref() {
             self.forget_thread_created_instance_if_same(thread_id, thread);
         }
@@ -2167,7 +2240,7 @@ impl ThreadManagerState {
         cleanup: impl FnOnce(),
     ) -> bool {
         let _thread_registry_lease = self.acquire_thread_registry_lease(*thread_id).await;
-        let mut threads = self.threads.write().await;
+        let mut threads = self.write_thread_map().await;
         if !threads
             .get(thread_id)
             .is_some_and(|thread| Arc::ptr_eq(thread, expected_thread))
@@ -2249,7 +2322,7 @@ impl ThreadManagerState {
     ) -> CodexResult<bool> {
         AgentControl::confirm_stopped_v2_residency(expected_thread)?;
         let thread_id = lease.entry.thread_id;
-        let mut threads = self.threads.write().await;
+        let mut threads = self.write_thread_map().await;
         let removed = threads
             .get(&thread_id)
             .is_some_and(|current| Arc::ptr_eq(current, expected_thread));
@@ -2313,7 +2386,7 @@ impl ThreadManagerState {
 
         let lease = self.acquire_thread_registry_lease(thread_id).await;
         let (removed_expected, replacement) = {
-            let mut threads = self.threads.write().await;
+            let mut threads = self.write_thread_map().await;
             match threads.get(&thread_id) {
                 Some(current) if Arc::ptr_eq(current, expected_thread) => {
                     if retirement.is_none() {
@@ -2660,6 +2733,7 @@ impl ThreadManagerState {
             /*thread_extension_init*/ ExtensionDataInit::default(),
             /*supports_openai_form_elicitation*/ false,
             /*user_shell_override*/ None,
+            /*resume_setup*/ None,
         ))
         .await
     }
@@ -2717,6 +2791,16 @@ impl ThreadManagerState {
     }
 
     pub(crate) async fn resume_thread_with_history_with_source(
+        self: &Arc<Self>,
+        options: ResumeThreadWithHistoryOptions,
+    ) -> CodexResult<NewThread> {
+        let owner = Arc::clone(self);
+        tokio::spawn(async move { owner.resume_child_owned(options).await })
+            .await
+            .map_err(|error| CodexErr::Fatal(format!("child resume owner failed: {error}")))?
+    }
+
+    async fn resume_child_owned(
         &self,
         options: ResumeThreadWithHistoryOptions,
     ) -> CodexResult<NewThread> {
@@ -2727,6 +2811,14 @@ impl ThreadManagerState {
             session_source,
             parent_thread_id,
         } = options;
+        let resume_entry = match &initial_history {
+            InitialHistory::Resumed(resumed) => Some(self.resume_leases.entry(resumed.conversation_id)),
+            _ => None,
+        };
+        let _resume_guard = match resume_entry.as_ref() {
+            Some(entry) => Some(entry.lock.lock().await),
+            None => None,
+        };
         // Restore the child's persisted identity and settings, not the sender's.
         let persisted = resolve_persisted_thread_settings(
             &initial_history,
@@ -2769,7 +2861,7 @@ impl ThreadManagerState {
             }
         }
         let thread_source = initial_history.get_resumed_thread_source();
-        let new_thread = Box::pin(self.spawn_thread_with_source(
+        Box::pin(self.spawn_thread_with_source(
             config,
             initial_history,
             DiagnosticOrigins::new(),
@@ -2790,36 +2882,13 @@ impl ThreadManagerState {
             /*thread_extension_init*/ ExtensionDataInit::default(),
             /*supports_openai_form_elicitation*/ false,
             /*user_shell_override*/ None,
+            Some(ResumedRuntimeSetup {
+                settings: persisted,
+                explicit_overrides: PersistedThreadSettingsOverrideMask::default(),
+                recover_descendants: false,
+            }),
         ))
-        .await?;
-        if new_thread.was_already_running {
-            return Ok(new_thread);
-        }
-        if let Err(error) = self
-            .restore_reconstructed_runtime_settings(
-                &new_thread,
-                &persisted,
-                PersistedThreadSettingsOverrideMask::default(),
-                false,
-            )
-            .await
-        {
-            if let Err(shutdown_err) = self
-                .rollback_resumed_runtime(
-                    new_thread.thread_id,
-                    &new_thread.thread,
-                    /*shutdown_if_detached*/ true,
-                )
-                .await
-            {
-                warn!(
-                    "failed to shut down thread {} after settings reconstruction failed: {shutdown_err}",
-                    new_thread.thread_id
-                );
-            }
-            return Err(error);
-        }
-        Ok(new_thread)
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2862,6 +2931,7 @@ impl ThreadManagerState {
             thread_extension_init,
             /*supports_openai_form_elicitation*/ false,
             /*user_shell_override*/ None,
+            /*resume_setup*/ None,
         ))
         .await
     }
@@ -2907,12 +2977,13 @@ impl ThreadManagerState {
             thread_extension_init,
             supports_openai_form_elicitation,
             user_shell_override,
+            /*resume_setup*/ None,
         ))
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn spawn_thread_with_source(
+    async fn spawn_thread_with_source(
         &self,
         mut config: Config,
         initial_history: InitialHistory,
@@ -2934,6 +3005,7 @@ impl ThreadManagerState {
         thread_extension_init: ExtensionDataInit,
         supports_openai_form_elicitation: bool,
         user_shell_override: Option<crate::shell::Shell>,
+        resume_setup: Option<ResumedRuntimeSetup>,
     ) -> CodexResult<NewThread> {
         let is_resumed_thread = matches!(&initial_history, InitialHistory::Resumed(_));
         let rollback_persistence_on_finalize_error = !is_resumed_thread && !config.ephemeral;
@@ -2942,7 +3014,7 @@ impl ThreadManagerState {
                 .acquire_thread_registry_lease(resumed.conversation_id)
                 .await;
             let stopped_thread = {
-                let threads = self.threads.write().await;
+                let threads = self.write_thread_map().await;
                 let thread = threads.get(&resumed.conversation_id).cloned();
                 match thread {
                     Some(thread) if thread.is_running() => {
@@ -3109,6 +3181,7 @@ impl ThreadManagerState {
                 thread_id,
                 tracked_session_source,
                 rollback_persistence_on_finalize_error,
+                resume_setup,
             )
             .await?;
         if is_resumed_thread {
@@ -3123,6 +3196,7 @@ impl ThreadManagerState {
         thread_id: ThreadId,
         session_source: SessionSource,
         rollback_persistence_on_error: bool,
+        resume_setup: Option<ResumedRuntimeSetup>,
     ) -> CodexResult<NewThread> {
         let event = match codex.next_event().await {
             Ok(event) => event,
@@ -3152,32 +3226,57 @@ impl ThreadManagerState {
             }
         };
 
+        let thread = Arc::new(CodexThread::new(
+            codex,
+            session_configured.clone(),
+            session_configured.rollout_path.clone(),
+            session_source,
+        ));
+        let new_thread = NewThread {
+            thread_id,
+            thread: Arc::clone(&thread),
+            session_configured,
+            was_already_running: false,
+        };
+        if let Some(setup) = resume_setup {
+            let restored = async {
+                // Historical resume is runtime-only until the first turn.
+                self.restore_reconstructed_runtime_settings(
+                    &new_thread, &setup.settings, setup.explicit_overrides, false,
+                ).await?;
+                if setup.recover_descendants
+                    && thread.multi_agent_version() == Some(MultiAgentVersion::V2)
+                    && thread.session_source.parent_thread_id().is_none()
+                {
+                    let control = &thread.codex.session.services.agent_control;
+                    control.register_session_root(thread_id, None);
+                    control.restore_cold_descendants(thread_id).await?;
+                }
+                Ok::<_, CodexErr>(())
+            }.await;
+            if let Err(error) = restored {
+                if let Err(shutdown_error) = thread.codex.shutdown_and_wait_for_terminals().await {
+                    warn!(%thread_id, %shutdown_error, "failed to shut down unpublished resumed thread");
+                }
+                return Err(error);
+            }
+        }
+
         let removal_blocked;
         let agent_close_blocked;
         {
             let _thread_registry_lease = self.acquire_thread_registry_lease(thread_id).await;
-            let mut threads = self.threads.write().await;
+            let mut threads = self.write_thread_map().await;
             {
-                let removing = self
-                    .removing_threads
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let removing = self.removing_threads.lock().unwrap_or_else(PoisonError::into_inner);
                 removal_blocked = removing.contains_key(&thread_id)
-                    || session_source
-                        .parent_thread_id()
-                        .is_some_and(|parent| removing.contains_key(&parent));
+                    || thread.session_source.parent_thread_id().is_some_and(|parent| removing.contains_key(&parent));
             }
-            agent_close_blocked = codex.session.services.agent_control.registry()
-                .is_closing_agent_or_parent(thread_id, session_source.parent_thread_id());
+            agent_close_blocked = thread.codex.session.services.agent_control.registry()
+                .is_closing_agent_or_parent(thread_id, thread.session_source.parent_thread_id());
             if !removal_blocked && !agent_close_blocked
                 && let std::collections::hash_map::Entry::Vacant(e) = threads.entry(thread_id)
             {
-                let thread = Arc::new(CodexThread::new(
-                    codex,
-                    session_configured.clone(),
-                    session_configured.rollout_path.clone(),
-                    session_source,
-                ));
                 if thread.multi_agent_version() == Some(MultiAgentVersion::V2) {
                     thread
                         .codex
@@ -3189,17 +3288,12 @@ impl ThreadManagerState {
                             Arc::clone(&thread.codex.session.input_queue),
                         );
                 }
-                e.insert(thread.clone());
-                return Ok(NewThread {
-                    thread_id,
-                    thread,
-                    session_configured,
-                    was_already_running: false,
-                });
+                e.insert(Arc::clone(&thread));
+                return Ok(new_thread);
             }
         }
 
-        if let Err(err) = codex.shutdown_and_wait_for_terminals().await {
+        if let Err(err) = thread.codex.shutdown_and_wait_for_terminals().await {
             warn!("failed to shut down duplicate thread {thread_id}: {err}");
         }
         if removal_blocked {

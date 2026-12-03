@@ -50,28 +50,53 @@ pub(crate) async fn queue_strict_refresh(
     config_manager
         .load_latest_config(/*fallback_cwd*/ None)
         .await?;
-    let thread_ids = thread_manager.list_thread_ids().await;
-    // Poll independent plans concurrently, but retain enumeration/error order.
-    // Dropping the stream on failure cancels unfinished planning; no refresh is
-    // published until every required plan has succeeded.
-    let mut plans = futures::stream::iter(thread_ids.into_iter().enumerate().map(|(index, thread_id)| async move {
+    let mut threads = thread_manager.list_thread_ids().await.into_iter().enumerate();
+    let plan = |index, thread_id| async move {
         let result = async {
-        let thread = thread_manager
-            .get_thread(thread_id)
-            .await
-            .map_err(|err| io::Error::other(format!("failed to load thread {thread_id}: {err}")))?;
-        let config = build_refresh_config(thread.as_ref(), config_manager, false)
-            .instrument(refresh_trace_span(refresh_id, Some(thread_id)))
-            .await?;
-        Ok::<_, io::Error>((thread_id, thread, config))
-        }.await;
+            let thread = thread_manager
+                .get_thread(thread_id)
+                .await
+                .map_err(|err| io::Error::other(format!("failed to load thread {thread_id}: {err}")))?;
+            let config = build_refresh_config(thread.as_ref(), config_manager, false)
+                .instrument(refresh_trace_span(refresh_id, Some(thread_id)))
+                .await?;
+            Ok::<_, io::Error>((thread_id, thread, config))
+        }
+        .await;
         (index, result)
-    }))
-    .buffer_unordered(REFRESH_PLAN_CONCURRENCY);
+    };
+    let mut plans = futures::stream::FuturesUnordered::new();
+    let mut pending = std::collections::BTreeMap::new();
     let mut ready = std::collections::BTreeMap::new();
     let mut refreshes = Vec::new();
     let mut next_index = 0;
-    while let Some((index, result)) = plans.next().await {
+    let mut failed = false;
+    loop {
+        // Fill only after inspecting the preceding completion. A failure
+        // makes all higher-index work irrelevant, even if an earlier plan
+        // still needs to finish to determine which error to report.
+        while !failed && plans.len() + ready.len() < REFRESH_PLAN_CONCURRENCY {
+            let Some((index, thread_id)) = threads.next() else {
+                break;
+            };
+            let (abort, registration) = futures::future::AbortHandle::new_pair();
+            pending.insert(index, abort);
+            plans.push(futures::future::Abortable::new(plan(index, thread_id), registration));
+        }
+        let Some(completion) = plans.next().await else {
+            break;
+        };
+        let Ok((index, result)) = completion else {
+            continue;
+        };
+        pending.remove(&index);
+        if result.is_err() {
+            failed = true;
+            for (_, abort) in pending.split_off(&(index + 1)) {
+                abort.abort();
+            }
+            drop(ready.split_off(&(index + 1)));
+        }
         ready.insert(index, result);
         while let Some(result) = ready.remove(&next_index) {
             refreshes.push(result?);

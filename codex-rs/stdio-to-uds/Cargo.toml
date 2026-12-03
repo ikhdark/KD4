@@ -23,6 +23,6 @@ tokio = { workspace = true, features = [
     "io-std",
     "io-util",
     "macros",
-    "rt-multi-thread",
+    "rt",
     "time",
 ] }

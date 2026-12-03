@@ -8,9 +8,14 @@ Usage:
 
 import argparse
 import json
+import os
 import re
+import stat
 import sys
+import tempfile
 from pathlib import Path
+
+from skill_frontmatter import read_frontmatter
 
 ACRONYMS = {
     "GH",
@@ -105,30 +110,10 @@ def generate_short_description(display_name):
 
 
 def read_frontmatter_name(skill_dir):
-    skill_md = Path(skill_dir) / "SKILL.md"
-    if not skill_md.exists():
-        print(f"[ERROR] SKILL.md not found in {skill_dir}")
-        return None
     try:
-        lines = skill_md.read_text(encoding="utf-8-sig").split("\n")
-    except (OSError, UnicodeDecodeError) as exc:
-        print(f"[ERROR] Cannot read SKILL.md: {exc}")
-        return None
-    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), 0)
-    if lines[0].strip() != "---" or end < 2:
-        print("[ERROR] Invalid SKILL.md frontmatter format.")
-        return None
-    frontmatter_text = "\n".join(lines[1:end])
-
-    import yaml
-
-    try:
-        frontmatter = yaml.safe_load(frontmatter_text)
-    except yaml.YAMLError as exc:
-        print(f"[ERROR] Invalid YAML frontmatter: {exc}")
-        return None
-    if not isinstance(frontmatter, dict):
-        print("[ERROR] Frontmatter must be a YAML dictionary.")
+        frontmatter = read_frontmatter(Path(skill_dir) / "SKILL.md")
+    except ValueError as exc:
+        print(f"[ERROR] {exc}")
         return None
     name = frontmatter.get("name", "")
     if not isinstance(name, str) or not name.strip():
@@ -163,6 +148,21 @@ def parse_interface_overrides(raw_overrides):
     return overrides, optional_order
 
 
+def replace_metadata(output_path, contents):
+    # Preserve symlinked metadata targets and the old file's permission bits.
+    output_path = output_path.resolve()
+    try:
+        mode = stat.S_IMODE(output_path.stat().st_mode)
+    except FileNotFoundError:
+        mode = None
+    with tempfile.TemporaryDirectory(prefix=".openai-yaml-", dir=output_path.parent) as scratch:
+        staged = Path(scratch) / output_path.name
+        staged.write_text(contents, encoding="utf-8")
+        if mode is not None:
+            staged.chmod(mode)
+        os.replace(staged, output_path)
+
+
 def write_openai_yaml(skill_dir, skill_name, raw_overrides):
     overrides, optional_order = parse_interface_overrides(raw_overrides)
     if overrides is None:
@@ -172,11 +172,17 @@ def write_openai_yaml(skill_dir, skill_name, raw_overrides):
     payload = None
     existing_interface = {}
     if output_path.exists():
-        import yaml
+        try:
+            import yaml
+        except ModuleNotFoundError as exc:
+            if exc.name != "yaml":
+                raise
+            print("[ERROR] PyYAML is required to update existing agents/openai.yaml.")
+            return None
 
         try:
             payload = yaml.safe_load(output_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        except (OSError, ValueError, RecursionError, OverflowError, yaml.YAMLError) as exc:
             print(f"[ERROR] Cannot read existing agents/openai.yaml: {exc}")
             return None
         if not isinstance(payload, dict) or not isinstance(
@@ -222,8 +228,6 @@ def write_openai_yaml(skill_dir, skill_name, raw_overrides):
         if value is not None:
             interface_lines.append(f"  {key}: {yaml_quote(value)}")
 
-    agents_dir = Path(skill_dir) / "agents"
-    agents_dir.mkdir(parents=True, exist_ok=True)
     # Codex reads skill metadata as UTF-8 regardless of the platform locale.
     if payload is None:
         contents = "\n".join(interface_lines) + "\n"
@@ -236,7 +240,12 @@ def write_openai_yaml(skill_dir, skill_name, raw_overrides):
             "short_description": short_description,
         }
         contents = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
-    output_path.write_text(contents, encoding="utf-8")
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        replace_metadata(output_path, contents)
+    except (OSError, UnicodeError, RuntimeError) as exc:
+        print(f"[ERROR] Cannot write agents/openai.yaml: {exc}")
+        return None
     print("[OK] Created agents/openai.yaml")
     return output_path
 

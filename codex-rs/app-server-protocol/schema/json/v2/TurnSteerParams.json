@@ -26,13 +26,17 @@
     "ByteRange": {
       "properties": {
         "end": {
+          "description": "Exclusive UTF-8 byte offset into the parent text. Queue admission checks ordering, bounds and UTF-8 character boundaries; Draft-07 checks the shape only.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "start": {
+          "description": "Inclusive UTF-8 byte offset into the parent text.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -253,13 +257,14 @@
       ]
     },
     "clientUserMessageId": {
+      "description": "Optional retry identity scoped to this thread and `expectedTurnId`. While an acceptance receipt is retained, retrying the same steering contents returns the original turn ID without appending input again. Reusing the identity with different contents is rejected. Requests without an identity are not deduplicated.",
       "type": [
         "string",
         "null"
       ]
     },
     "expectedTurnId": {
-      "description": "Required active turn id precondition. The request fails when it does not match the currently active turn.",
+      "description": "Required turn ID. New steering requires this to match the active turn. A retry with a retained acceptance receipt can return that turn's ID even if it is no longer active.",
       "type": "string"
     },
     "input": {

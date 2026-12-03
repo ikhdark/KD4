@@ -49,7 +49,7 @@ pub(super) fn run_prettier_batches(prettier: &Path, batches: Vec<&[PathBuf]>) ->
         command.args(["--write", "--log-level", "warn"]).args(batch);
         let mut formatter = FormatterChild::spawn(&mut command)
             .with_context(|| format!("Failed to invoke Prettier at {}", prettier.display()))?;
-        match wait_until(&mut formatter.child, started, timeout) {
+        match wait_until(|| formatter.try_wait(), started, timeout) {
             Ok(Some(status)) if status.success() => {}
             Ok(Some(status)) => return Err(anyhow!("Prettier failed with status {status}")),
             outcome => {
@@ -76,11 +76,6 @@ struct FormatterChild {
 
 impl FormatterChild {
     fn spawn(command: &mut Command) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
         #[cfg(windows)]
         let managed = {
             use std::os::windows::process::CommandExt;
@@ -109,17 +104,17 @@ impl FormatterChild {
         Ok(formatter)
     }
 
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
     fn stop(&mut self) -> io::Result<()> {
-        #[cfg(unix)]
-        let stop = codex_utils_pty::process_group::kill_process_group(self.child.id());
         #[cfg(windows)]
         let stop = self.managed.terminate();
-        #[cfg(not(any(unix, windows)))]
-        let stop = self.child.kill();
         if stop.is_err() {
             let _ = self.child.kill();
         }
-        if wait_until(&mut self.child, Instant::now(), REAP_TIMEOUT)?.is_none() {
+        if wait_until(|| self.child.try_wait(), Instant::now(), REAP_TIMEOUT)?.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "formatter did not exit after termination",
@@ -130,12 +125,12 @@ impl FormatterChild {
 }
 
 fn wait_until(
-    child: &mut Child,
+    mut try_wait: impl FnMut() -> io::Result<Option<ExitStatus>>,
     started: Instant,
     timeout: Duration,
 ) -> io::Result<Option<ExitStatus>> {
     loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = try_wait()? {
             return Ok(Some(status));
         }
         let remaining = timeout.saturating_sub(started.elapsed());

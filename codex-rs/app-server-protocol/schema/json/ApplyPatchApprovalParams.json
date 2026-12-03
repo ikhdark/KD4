@@ -51,6 +51,17 @@
                 "null"
               ]
             },
+            "move_path_uri": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/PathUri"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Canonical destination when the compatibility display path cannot round-trip."
+            },
             "type": {
               "enum": [
                 "update"
@@ -70,6 +81,9 @@
           "type": "object"
         }
       ]
+    },
+    "PathUri": {
+      "type": "string"
     },
     "ThreadId": {
       "type": "string"

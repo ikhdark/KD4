@@ -116,8 +116,15 @@ pub(crate) enum ToolEventFailure<'a> {
         formatted_output: Option<String>,
     },
     Message(String),
-    Denied {
+    PatchExecution {
         message: String,
+        delta: Option<&'a AppliedPatchDelta>,
+        output: Option<ExecToolCallOutput>,
+    },
+    Refused {
+        message: String,
+        permission_denied: bool,
+        before_execution: bool,
         applied_patch_delta: Option<&'a AppliedPatchDelta>,
     },
 }
@@ -447,6 +454,20 @@ impl ToolEmitter {
                 .await?;
             }
             (
+                Self::ApplyPatch { changes, environment_id, .. },
+                ToolEventStage::Failure(ToolEventFailure::PatchExecution { message, delta, output }),
+            ) => {
+                emit_patch_end(
+                    ctx,
+                    changes.clone(),
+                    output.as_ref().map_or_else(String::new, |value| value.stdout.text.clone()),
+                    output.as_ref().map_or_else(|| message.clone(), |value| value.stderr.text.clone()),
+                    PatchApplyStatus::Failed,
+                    delta.map(|delta| tracker_update_for_known_delta(environment_id.as_deref(), delta))
+                        .unwrap_or(TurnDiffTrackerUpdate::Invalidate),
+                ).await?;
+            }
+            (
                 Self::ApplyPatch {
                     changes,
                     ..
@@ -469,8 +490,10 @@ impl ToolEmitter {
                     environment_id,
                     ..
                 },
-                ToolEventStage::Failure(ToolEventFailure::Denied {
+                ToolEventStage::Failure(ToolEventFailure::Refused {
                     message,
+                    permission_denied,
+                    before_execution,
                     applied_patch_delta,
                 }),
             ) => {
@@ -479,12 +502,20 @@ impl ToolEmitter {
                     changes.clone(),
                     String::new(),
                     (*message).to_string(),
-                    PatchApplyStatus::Declined,
+                    if permission_denied && before_execution {
+                        PatchApplyStatus::Declined
+                    } else {
+                        PatchApplyStatus::Failed
+                    },
                     applied_patch_delta
                         .map(|delta| {
                             tracker_update_for_known_delta(environment_id.as_deref(), delta)
                         })
-                        .unwrap_or(TurnDiffTrackerUpdate::None),
+                        .unwrap_or(if before_execution {
+                            TurnDiffTrackerUpdate::None
+                        } else {
+                            TurnDiffTrackerUpdate::Invalidate
+                        }),
                 )
                 .await?;
             }
@@ -608,33 +639,26 @@ impl ToolEmitter {
                     applied_patch_delta,
                     formatted_output: Some(content.clone()),
                 };
-                let result = if exit_code == 0 {
+                let result = if exit_code == 0
+                    || (matches!(self, Self::Shell { .. })
+                        && exit_code == 1 && ctx.legacy_shell_search_no_match)
+                {
                     Ok(content)
                 } else {
                     Err(FunctionCallError::RespondToModel(content))
                 };
                 (event, result)
             }
-            Err(ToolError::Codex(CodexErr::Sandbox(SandboxErr::Timeout { output }))) => {
+            Err(ToolError::Codex(CodexErr::Sandbox(
+                SandboxErr::Timeout { output } | SandboxErr::Denied { output, .. },
+            ))) => {
                 let response = self.format_exec_output_for_model(&output, ctx);
-                let event = ToolEventStage::Failure(ToolEventFailure::Output {
-                    output: *output,
-                    formatted_output: Some(response.clone()),
-                });
-                let result = Err(FunctionCallError::RespondToModel(response));
-                (event, result)
-            }
-            Err(ToolError::Codex(CodexErr::Sandbox(SandboxErr::Denied { output, .. }))) => {
-                let response = self.format_exec_output_for_model(&output, ctx);
-                // apply_patch can be denied after it has already committed a
-                // known prefix. Reuse the output-bearing path so the visible
-                // item still fails while the turn diff consumes that prefix.
-                let event = match (self, applied_patch_delta) {
-                    (Self::ApplyPatch { .. }, Some(delta)) => ToolEventStage::Success {
-                        output: *output,
-                        applied_patch_delta: Some(delta),
-                        formatted_output: Some(response.clone()),
-                    },
+                let event = match self {
+                    Self::ApplyPatch { .. } => ToolEventStage::Failure(ToolEventFailure::PatchExecution {
+                        message: response.clone(),
+                        delta: applied_patch_delta,
+                        output: Some(*output),
+                    }),
                     _ => ToolEventStage::Failure(ToolEventFailure::Output {
                         output: *output,
                         formatted_output: Some(response.clone()),
@@ -646,13 +670,30 @@ impl ToolEmitter {
             Err(ToolError::Codex(err)) => {
                 let message = format!("execution error: {err}");
                 let message = self.bound_error_message(message);
-                let event = ToolEventStage::Failure(ToolEventFailure::Message(message.clone()));
+                let event = ToolEventStage::Failure(if matches!(self, Self::ApplyPatch { .. }) {
+                    ToolEventFailure::PatchExecution {
+                        message: message.clone(),
+                        delta: applied_patch_delta,
+                        output: None,
+                    }
+                } else {
+                    ToolEventFailure::Message(message.clone())
+                });
                 let result = Err(FunctionCallError::RespondToModel(message));
                 (event, result)
             }
             Err(ToolError::Rejected(msg)) => {
                 let bounded = self.bound_error_message(msg);
-                let event = ToolEventStage::Failure(ToolEventFailure::Message(bounded.clone()));
+                let event =
+                    if matches!(self, Self::ApplyPatch { .. }) && applied_patch_delta.is_some() {
+                        ToolEventStage::Failure(ToolEventFailure::PatchExecution {
+                            message: bounded.clone(),
+                            delta: applied_patch_delta,
+                            output: None,
+                        })
+                    } else {
+                        ToolEventStage::Failure(ToolEventFailure::Message(bounded.clone()))
+                    };
                 let result = Err(FunctionCallError::RespondToModel(bounded));
                 (event, result)
             }
@@ -665,14 +706,15 @@ impl ToolEmitter {
                     _ => std::mem::take(&mut failure.message),
                 };
                 failure.message = self.bound_error_message(display);
-                let event = if denied {
-                    ToolEventStage::Failure(ToolEventFailure::Denied {
-                        message: failure.message.clone(),
-                        applied_patch_delta,
-                    })
-                } else {
-                    ToolEventStage::Failure(ToolEventFailure::Message(failure.message.clone()))
-                };
+                let before_execution = failure.execution_state
+                    == codex_protocol::tool_failure::ToolExecutionState::NotStarted
+                    && failure.effects == codex_protocol::tool_failure::ToolEffectsState::None;
+                let event = ToolEventStage::Failure(ToolEventFailure::Refused {
+                    message: failure.message.clone(),
+                    permission_denied: denied,
+                    before_execution,
+                    applied_patch_delta,
+                });
                 (event, Err(FunctionCallError::Structured(failure)))
             }
             Err(ToolError::Denied(msg)) => {
@@ -689,24 +731,18 @@ impl ToolEmitter {
                     msg
                 };
                 let bounded = self.bound_error_message(normalized);
-                let event = ToolEventStage::Failure(ToolEventFailure::Denied {
+                let event = ToolEventStage::Failure(ToolEventFailure::Refused {
                     message: bounded.clone(),
+                    permission_denied: true,
+                    before_execution: false,
                     applied_patch_delta,
                 });
-                // Only the orchestrator denies a shell command, at approval and
-                // before its launch attempt, so nothing ran. A patch denial can
-                // follow applied changes and keeps the legacy unknown certainty.
-                let result = Err(match self {
-                    Self::Shell { .. } => FunctionCallError::structured(
-                        codex_protocol::tool_failure::ToolFailure::no_effects(
-                            codex_protocol::tool_failure::ToolFailureCode::PermissionDenied,
-                            bounded,
-                        ),
+                let result = Err(FunctionCallError::structured(
+                    codex_protocol::tool_failure::ToolFailure::new(
+                        codex_protocol::tool_failure::ToolFailureCode::PermissionDenied,
+                        bounded,
                     ),
-                    Self::ApplyPatch { .. } | Self::UnifiedExec { .. } => {
-                        FunctionCallError::RespondToModel(bounded)
-                    }
-                });
+                ));
                 (event, result)
             }
         };
@@ -807,15 +843,16 @@ async fn emit_exec_stage(
             formatted_output,
         }) => {
             let exit_code = ctx.observed_exit_code.unwrap_or(Some(output.exit_code));
+            let formatted_output = formatted_output.unwrap_or_else(|| {
+                format_exec_output_str(&output, ctx.turn.model_info.truncation_policy.into())
+            });
             let exec_result = ExecCommandResult {
-                stdout: output.stdout.text.clone(),
-                stderr: output.stderr.text.clone(),
-                aggregated_output: output.aggregated_output.text.clone(),
+                stdout: output.stdout.text,
+                stderr: output.stderr.text,
+                aggregated_output: output.aggregated_output.text,
                 exit_code,
                 duration: output.duration,
-                formatted_output: formatted_output.unwrap_or_else(|| {
-                    format_exec_output_str(&output, ctx.turn.model_info.truncation_policy.into())
-                }),
+                formatted_output,
                 status: if !failed
                     && !output.timed_out
                     && (exit_code == Some(0)
@@ -829,9 +866,11 @@ async fn emit_exec_stage(
                     ExecCommandStatus::Failed
                 },
             };
-            emit_exec_end(ctx, exec_input, exec_result).await?;
+            emit_exec_end(ctx, exec_input, exec_result, true).await?;
         }
-        ToolEventStage::Failure(ToolEventFailure::Message(message)) => {
+        ToolEventStage::Failure(
+            ToolEventFailure::Message(message) | ToolEventFailure::PatchExecution { message, .. }
+        ) => {
             let text = message.to_string();
             let exec_result = ExecCommandResult {
                 stdout: String::new(),
@@ -842,9 +881,9 @@ async fn emit_exec_stage(
                 formatted_output: text,
                 status: ExecCommandStatus::Failed,
             };
-            emit_exec_end(ctx, exec_input, exec_result).await?;
+            emit_exec_end(ctx, exec_input, exec_result, true).await?;
         }
-        ToolEventStage::Failure(ToolEventFailure::Denied { message, .. }) => {
+        ToolEventStage::Failure(ToolEventFailure::Refused { message, permission_denied, before_execution, .. }) => {
             let text = message.to_string();
             let exec_result = ExecCommandResult {
                 stdout: String::new(),
@@ -853,9 +892,13 @@ async fn emit_exec_stage(
                 exit_code: None,
                 duration: Duration::ZERO,
                 formatted_output: text,
-                status: ExecCommandStatus::Declined,
+                status: if permission_denied && before_execution {
+                    ExecCommandStatus::Declined
+                } else {
+                    ExecCommandStatus::Failed
+                },
             };
-            emit_exec_end(ctx, exec_input, exec_result).await?;
+            emit_exec_end(ctx, exec_input, exec_result, !before_execution).await?;
         }
     }
     Ok(())
@@ -865,10 +908,11 @@ async fn emit_exec_end(
     ctx: ToolEventCtx<'_>,
     exec_input: ExecCommandInput<'_>,
     exec_result: ExecCommandResult,
+    execution_possible: bool,
 ) -> CodexResult<()> {
     // Command outputs are not a file-change inventory. Keep caches conservative
     // independently of the argv classification used only for request reporting.
-    if exec_result.status != ExecCommandStatus::Declined {
+    if execution_possible {
         if let Some(tracker) = ctx.turn_diff_tracker {
             let classified_mutation = matches!(
                 command_mutation(exec_input.command, None),

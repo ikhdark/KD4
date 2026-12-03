@@ -182,16 +182,7 @@ fn format_inter_agent_completion_message_with_diagnostics(
             return Some(format_bounded_inter_agent_completion_message(
                 task_name,
                 sender,
-                last_agent_message
-                    .as_deref()
-                    .and_then(|message| {
-                        match without_protected_prefix(message, protected_host_summary) {
-                            // Host-only text is not an authored report.
-                            "" if !message.is_empty() => None,
-                            report => Some(report),
-                        }
-                    })
-                    .unwrap_or("No authored report was delivered."),
+                last_agent_message.as_deref().unwrap_or("No authored report was delivered."),
                 TYPED_COMPLETION_NEXT_ACTION,
                 receipt,
                 Some(&protected),
@@ -201,7 +192,7 @@ fn format_inter_agent_completion_message_with_diagnostics(
             return Some(format_bounded_inter_agent_completion_message(
                 task_name,
                 sender,
-                without_protected_prefix(message, protected_host_summary),
+                message,
                 TYPED_COMPLETION_NEXT_ACTION,
                 receipt,
                 protected_host_summary,
@@ -215,7 +206,7 @@ fn format_inter_agent_completion_message_with_diagnostics(
             return Some(format_bounded_inter_agent_completion_message(
                 task_name,
                 sender,
-                without_protected_prefix(message, protected_host_summary),
+                message,
                 TYPED_COMPLETION_NEXT_ACTION,
                 receipt,
                 protected_host_summary,
@@ -238,7 +229,7 @@ fn format_inter_agent_completion_message_with_diagnostics(
                 return Some(format_bounded_inter_agent_completion_message(
                     task_name,
                     sender,
-                    without_protected_prefix(error, protected_host_summary),
+                    error,
                     TYPED_COMPLETION_NEXT_ACTION,
                     receipt,
                     Some(&protected),
@@ -249,7 +240,7 @@ fn format_inter_agent_completion_message_with_diagnostics(
                 sender,
                 &format!(
                     "Agent errored: {}",
-                    without_protected_prefix(error, protected_host_summary)
+                    error
                 ),
                 ERROR_NEXT_ACTION,
                 receipt,
@@ -269,19 +260,6 @@ fn format_inter_agent_completion_message_with_diagnostics(
     ))
 }
 
-/// Older status projections may carry a host completion summary. Remove only
-/// its exact leading copy; completion notifications deliver the authored report.
-fn without_protected_prefix<'a>(text: &'a str, protected_host_summary: Option<&str>) -> &'a str {
-    match protected_host_summary
-        .filter(|summary| !summary.is_empty())
-        .and_then(|summary| text.strip_prefix(summary))
-    {
-        Some("") => "",
-        Some(rest) => rest.strip_prefix("\n\n").unwrap_or(text),
-        None => text,
-    }
-}
-
 /// Returns the rendered message and whether it carries the whole payload.
 fn format_bounded_inter_agent_completion_message(
     task_name: AgentPath,
@@ -294,11 +272,6 @@ fn format_bounded_inter_agent_completion_message(
     // Only host-owned input gets protected space. Matching authored text in an
     // omitted middle section cannot suppress or replace these facts.
     let mut protected = protected_host_summary.unwrap_or_default().to_string();
-    let payload = payload
-        .strip_prefix(protected.as_str())
-        .filter(|_| !protected.is_empty())
-        .map(|payload| payload.strip_prefix("\n\n").unwrap_or(payload))
-        .unwrap_or(payload);
     let render = |payload: &str, protected: &str| {
         let body = if protected.is_empty() {
             payload.to_string()

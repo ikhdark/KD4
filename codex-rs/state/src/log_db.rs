@@ -404,8 +404,15 @@ where
     // layout. Deep or verbose span context must not crowd the event out.
     let mut message = LogBodyPrefix::new(MAX_LOG_BODY_BYTES);
     let _ = DefaultFields::default().format_fields(Writer::new(&mut message), event);
+    if message.truncated {
+        let end = message.text.floor_char_boundary(MAX_LOG_BODY_BYTES - MARKER.len());
+        message.text.truncate(end);
+        message.text.push_str(MARKER);
+        return message.text;
+    }
     if let Some(scope) = ctx.event_scope(event) {
-        let mut context = LogBodyPrefix::new(MAX_LOG_BODY_BYTES - message.text.len());
+        let available = MAX_LOG_BODY_BYTES - message.text.len();
+        let mut context = LogBodyPrefix::new(available);
         for span in scope.from_root() {
             let extensions = span.extensions();
             let result = match extensions.get::<SpanLogContext>() {
@@ -418,21 +425,25 @@ where
                 break;
             }
         }
+        if !context.text.is_empty() && context.text.len() == available {
+            context.truncated = true;
+        }
+        if context.truncated {
+            // Preserve a complete event even if only a few bytes remain.
+            if available < MARKER.len() {
+                return message.text;
+            }
+            let budget = available.saturating_sub(MARKER.len() + 1);
+            context.text.truncate(context.text.floor_char_boundary(budget));
+        }
         if !context.text.is_empty() {
-            let _ = context.write_char(' ');
+            context.text.push(' ');
         }
-        let truncated = context.truncated || message.truncated;
         context.text.push_str(&message.text);
-        message.text = context.text;
-        message.truncated = truncated;
-    }
-    if message.truncated {
-        let mut end = message.text.len().min(MAX_LOG_BODY_BYTES - MARKER.len());
-        while !message.text.is_char_boundary(end) {
-            end -= 1;
+        if context.truncated {
+            context.text.push_str(MARKER);
         }
-        message.text.truncate(end);
-        message.text.push_str(MARKER);
+        return context.text;
     }
     message.text
 }

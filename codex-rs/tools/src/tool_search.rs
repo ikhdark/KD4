@@ -299,10 +299,12 @@ fn append_activation_description_paragraph(
         .as_bytes()
         .windows(3)
         .any(|word| match word[0].to_ascii_lowercase() {
+            b'a' => word.eq_ignore_ascii_case(b"asn"),
             b'c' => word.eq_ignore_ascii_case(b"can"),
             b'd' => word.eq_ignore_ascii_case(b"don") || word.eq_ignore_ascii_case(b"doe"),
+            b'i' => word.eq_ignore_ascii_case(b"ins") || word.eq_ignore_ascii_case(b"isn"),
             b'n' => word.eq_ignore_ascii_case(b"nev") || word.eq_ignore_ascii_case(b"not"),
-            b'i' => word.eq_ignore_ascii_case(b"ins"),
+            b'r' => word.eq_ignore_ascii_case(b"ren"),
             b'u' => word.eq_ignore_ascii_case(b"use"),
             _ => false,
         })
@@ -313,8 +315,12 @@ fn append_activation_description_paragraph(
 
     let description = strip_list_prefix(description).unwrap_or(description);
     let mut start = 0;
+    let mut literals = activation_literals(description).peekable();
     for (offset, punctuation) in description.match_indices(['.', ';', '!', '?']) {
         let punctuation_end = offset + punctuation.len();
+        if overlaps_literal(&mut literals, offset, punctuation_end) {
+            continue;
+        }
         let tail = &description[punctuation_end..];
         let tail_after_quotes = tail.trim_start_matches(['"', '\'', '”', '’']);
         let end = if punctuation == ";" {
@@ -347,34 +353,128 @@ fn activation_word(piece: &str) -> &str {
     piece.trim().trim_matches(['*', '_', '`', ',', '.', ';', '!', '?', ':', '(', ')'])
 }
 
+// Markdown code spans and quoted literals can contain words and punctuation
+// that look like proposition boundaries without being descriptive prose.
+fn activation_literals(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut marks = text.match_indices(['`', '"', '\'', '“', '”', '‘', '’']);
+    let backtick_end = |start: usize| {
+        start
+            + text.as_bytes()[start..]
+                .iter()
+                .take_while(|&&ch| ch == b'`')
+                .count()
+    };
+    let escaped = |start: usize| {
+        text.as_bytes()[..start]
+            .iter()
+            .rev()
+            .take_while(|&&ch| ch == b'\\')
+            .count()
+            % 2
+            != 0
+    };
+    std::iter::from_fn(move || {
+        while let Some((start, mark)) = marks.next() {
+            if escaped(start) {
+                continue;
+            }
+            if mark == "`" {
+                let opening_end = backtick_end(start);
+                let mut end = opening_end;
+                for (next, mark) in marks.by_ref() {
+                    if next < end || mark != "`" {
+                        continue;
+                    }
+                    end = backtick_end(next);
+                    if end - next == opening_end - start {
+                        return Some(start..end);
+                    }
+                }
+                return Some(start..text.len());
+            }
+            let close = match mark {
+                "“" => "”",
+                "‘" => "’",
+                "\"" | "'"
+                    if text[..start].chars().next_back().is_none_or(|ch| {
+                        ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | ':' | '=')
+                    }) =>
+                {
+                    mark
+                }
+                _ => continue,
+            };
+            for (next, mark) in marks.by_ref() {
+                if mark != close || escaped(next) {
+                    continue;
+                }
+                let end = next + mark.len();
+                // An apostrophe in a contraction is not the closing quote.
+                if matches!(mark, "'" | "’")
+                    && text[..next].ends_with(char::is_alphanumeric)
+                    && text[end..].starts_with(char::is_alphanumeric)
+                {
+                    continue;
+                }
+                return Some(start..end);
+            }
+        }
+        None
+    })
+}
+
+fn overlaps_literal(
+    literals: &mut std::iter::Peekable<impl Iterator<Item = std::ops::Range<usize>>>,
+    start: usize,
+    end: usize,
+) -> bool {
+    while literals.peek().is_some_and(|literal| literal.end <= start) {
+        literals.next();
+    }
+    literals.peek().is_some_and(|literal| literal.start < end)
+}
+
 fn is_external_tool_route(clause: &str, current_tool: Option<&str>) -> bool {
     let mut pieces = clause.split_whitespace();
     let Some(first) = pieces.next() else {
         return false;
     };
-    let first = activation_word(first);
-    let has_use = if first.eq_ignore_ascii_case("use") {
-        true
-    } else if ["for", "to", "instead", "please"]
-        .iter()
-        .any(|prefix| first.eq_ignore_ascii_case(prefix))
-    {
-        pieces
-            .by_ref()
-            .take_while(|piece| !activation_word(piece).eq_ignore_ascii_case("but"))
-            .any(|piece| activation_word(piece).eq_ignore_ascii_case("use"))
+    let first = if activation_word(first).eq_ignore_ascii_case("also") {
+        let Some(first) = pieces.next() else {
+            return false;
+        };
+        let first = activation_word(first);
+        if !first.eq_ignore_ascii_case("use") {
+            return false;
+        }
+        first
     } else {
-        false
+        activation_word(first)
     };
-    if !has_use {
-        return false;
+    if !first.eq_ignore_ascii_case("use") {
+        if !["for", "to", "instead", "please"]
+            .iter()
+            .any(|prefix| first.eq_ignore_ascii_case(prefix))
+        {
+            return false;
+        }
+        let mut literals = activation_literals(clause).peekable();
+        let mut end = 0;
+        let Some(after_use) = clause.split_inclusive(char::is_whitespace).find_map(|piece| {
+            let start = end;
+            end += piece.len();
+            (activation_word(piece).eq_ignore_ascii_case("use")
+                && !overlaps_literal(&mut literals, start, end))
+                .then(|| &clause[end..])
+        }) else {
+            return false;
+        };
+        pieces = after_use.split_whitespace();
     }
     let Some(mut raw_target) = pieces.next() else {
         return false;
     };
-    let mut pieces = pieces
-        .take_while(|piece| !activation_word(piece).eq_ignore_ascii_case("but"))
-        .peekable();
+    let mut pieces = pieces.peekable();
     let mut introduced_as_tool = false;
     if activation_word(raw_target).eq_ignore_ascii_case("the") {
         let mut phrase = pieces.clone();
@@ -411,7 +511,7 @@ fn is_external_tool_route(clause: &str, current_tool: Option<&str>) -> bool {
             return true;
         }
     }
-    let target = activation_word(raw_target);
+    let target = activation_word(raw_target).trim_matches(['"', '\'', '“', '”', '‘', '’']);
     if ["this", "it", "current", "same", "present"]
         .iter()
         .any(|local| target.eq_ignore_ascii_case(local))
@@ -433,7 +533,7 @@ fn is_external_tool_route(clause: &str, current_tool: Option<&str>) -> bool {
     let explicit_identifier = raw_target.trim_start_matches('*').starts_with('`')
         || target.contains(['_', '.', ':']);
     if (alternate && pieces.peek().is_some_and(|word| word.eq_ignore_ascii_case("tool")))
-        || (introduced_as_tool && (explicit_identifier || alternate))
+        || introduced_as_tool
     {
         return true;
     }
@@ -461,23 +561,26 @@ fn append_activation_clause(clause: &str, parts: &mut String, tool_name: Option<
     let mut offset = 0;
     let mut previous = ("", 0);
     let mut positive_start = 0;
-    let mut cutoff = if is_external_tool_route(clause, tool_name) {
-        0
-    } else {
-        clause.len()
+    let mut cutoff = clause.len();
+    let mut literals = activation_literals(clause).peekable();
+    let mut append_proposition = |start, end, cutoff| {
+        if cutoff > start && !is_external_tool_route(&clause[start..end], tool_name) {
+            push_search_part(parts, &clause[start..cutoff]);
+        }
     };
     for piece in clause.split_inclusive(char::is_whitespace) {
         let word = activation_word(piece);
         let end = offset + piece.len();
+        if overlaps_literal(&mut literals, offset, end) {
+            previous = ("", end);
+            offset = end;
+            continue;
+        }
         if !word.is_empty() {
-            if cutoff < clause.len() && word.eq_ignore_ascii_case("but") {
-                push_search_part(parts, &clause[positive_start..cutoff]);
+            if word.eq_ignore_ascii_case("but") {
+                append_proposition(positive_start, offset, cutoff.min(offset));
                 positive_start = end;
-                cutoff = if is_external_tool_route(&clause[end..], tool_name) {
-                    end
-                } else {
-                    clause.len()
-                };
+                cutoff = clause.len();
                 previous = ("", end);
                 offset = end;
                 continue;
@@ -495,18 +598,27 @@ fn append_activation_clause(clause: &str, parts: &mut String, tool_name: Option<
             let negative = contraction
                 || word.eq_ignore_ascii_case("cannot")
                 || word.eq_ignore_ascii_case("never");
-            let pair = word.eq_ignore_ascii_case("not")
-                && (["do", "does", "must", "should", "shall", "will", "may"]
-                    .iter()
-                    .any(|verb| previous.0.eq_ignore_ascii_case(verb))
-                    || (["is", "are", "was", "were"]
+            let negated_copula = [
+                "isn't", "isn’t", "aren't", "aren’t", "wasn't", "wasn’t", "weren't", "weren’t",
+            ]
+            .iter()
+            .any(|verb| word.eq_ignore_ascii_case(verb));
+            let passive_denial = (negated_copula
+                || (word.eq_ignore_ascii_case("not")
+                    && ["is", "are", "was", "were"]
                         .iter()
-                        .any(|verb| previous.0.eq_ignore_ascii_case(verb))
-                        && continues_with(&[
-                            "able", "capable", "allowed", "intended", "supported", "available",
-                            "permitted", "designed",
-                        ])));
-            if cutoff == clause.len()
+                        .any(|verb| previous.0.eq_ignore_ascii_case(verb))))
+                && continues_with(&[
+                    "able", "capable", "allowed", "intended", "supported", "available",
+                    "permitted", "designed",
+                ]);
+            let pair = word.eq_ignore_ascii_case("not")
+                && ["do", "does", "must", "should", "shall", "will", "may"]
+                    .iter()
+                    .any(|verb| previous.0.eq_ignore_ascii_case(verb));
+            if cutoff == clause.len() && passive_denial {
+                cutoff = positive_start;
+            } else if cutoff == clause.len()
                 && (negative || pair)
                 && !((pair || contraction) && continues_with(&["only"]))
             {
@@ -516,7 +628,7 @@ fn append_activation_clause(clause: &str, parts: &mut String, tool_name: Option<
         }
         offset = end;
     }
-    push_search_part(parts, &clause[positive_start..cutoff]);
+    append_proposition(positive_start, clause.len(), cutoff);
 }
 
 fn append_output_search_text(tool: &ResponsesApiTool, parts: &mut String) {

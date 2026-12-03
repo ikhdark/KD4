@@ -23,6 +23,7 @@ mod absolute_path_normalization;
 mod api_path_string;
 
 use absolute_path_normalization::path_uri_from_segments;
+use absolute_path_normalization::push_native_segment;
 
 pub use api_path_string::LegacyAppPathString;
 pub use api_path_string::LegacyAppPathStringError;
@@ -56,6 +57,8 @@ const WINDOWS_BAD_PATH_URI_PREFIX: &str = "file:///%00/bad/path/windows/";
 /// Serde represents a `PathUri` as its canonical URI string. Deserialization
 /// accepts only valid `file:` URI strings. These strings round-trip through
 /// their canonical URL form, including encoded non-UTF-8 path bytes.
+/// The generated TypeScript alias describes the wire string, not a validated
+/// URI. A native path is not a file URI; convert or validate before sending.
 ///
 /// [VS Code resources]: https://github.com/microsoft/vscode/blob/main/src/vs/base/common/resources.ts
 #[derive(Clone, Debug, PartialEq, Eq, Hash, TS)]
@@ -530,62 +533,36 @@ impl PathUri {
             return Ok(Self::from_unc_components(parts.iter().map(Cow::as_ref)));
         }
 
-        let mut url = self.0.clone();
-        // Canonical component sequences need no rebuild. The segment mutator
-        // removes a single trailing slash below; only repeated separators
-        // require us to rewrite the existing encoded path.
-        if self.encoded_path().contains("//") {
-            let mut normalized = String::with_capacity(self.encoded_path().len());
-            for part in self.encoded_path().split('/').filter(|part| !part.is_empty()) {
-                normalized.push('/');
-                normalized.push_str(part);
-            }
-            url.set_path(&normalized);
-        }
         let anchor_depth = usize::from(convention == PathConvention::Windows);
-        let mut depth = url
-            .path_segments()
-            .into_iter()
-            .flatten()
-            .filter(|segment| !segment.is_empty())
-            .count();
         let windows_root_relative = convention == PathConvention::Windows
             && matches!(path_bytes, [b'\\' | b'/', ..]);
-        let mut pipe_drive = false;
-        {
-            let Ok(mut segments) = url.path_segments_mut() else {
-                unreachable!("validated file URLs support hierarchical path segments");
-            };
-            segments.pop_if_empty();
-            if windows_root_relative {
-                while depth > anchor_depth {
-                    segments.pop();
-                    depth -= 1;
+        let inherited = if windows_root_relative { anchor_depth } else { usize::MAX };
+        let mut encoded = String::with_capacity(self.encoded_path().len().saturating_add(path.len()));
+        let mut starts = Vec::new();
+        for segment in self.encoded_path().split('/').filter(|part| !part.is_empty()).take(inherited) {
+            starts.push(encoded.len());
+            encoded.push('/');
+            encoded.push_str(segment);
+        }
+        for component in convention.path_segments(path) {
+            match component {
+                "" | "." => {}
+                ".." => {
+                    if starts.len() > anchor_depth && let Some(start) = starts.pop() {
+                        encoded.truncate(start);
+                    }
                 }
-            }
-            for component in convention.path_segments(path) {
-                match component {
-                    "" | "." => {}
-                    ".." => {
-                        if depth > anchor_depth {
-                            segments.pop();
-                            depth -= 1;
-                            if depth == 0 {
-                                pipe_drive = false;
-                            }
-                        }
-                    }
-                    component => {
-                        if depth == 0 && convention == PathConvention::Posix {
-                            pipe_drive = is_posix_drive_like(component.as_bytes())
-                                && component.ends_with('|');
-                        }
-                        segments.push(component);
-                        depth += 1;
-                    }
+                component => {
+                    starts.push(encoded.len());
+                    push_native_segment(&mut encoded, component);
                 }
             }
         }
+        let pipe_drive = convention == PathConvention::Posix
+            && encoded.as_bytes().get(1..starts.get(1).copied().unwrap_or(encoded.len()))
+                .is_some_and(|first| is_posix_drive_like(first) && first.ends_with(b"|"));
+        let mut url = self.0.clone();
+        url.set_path(if encoded.is_empty() { "/" } else { &encoded });
         let uri = Self::try_from(url)?;
         Ok(if convention == PathConvention::Posix {
             uri.preserve_posix_join(pipe_drive)
@@ -962,15 +939,53 @@ fn windows_path_units(bytes: &[u8]) -> Option<Vec<u16>> {
         .iter()
         .map(|pair| u16::from_le_bytes(*pair))
         .collect::<Vec<_>>();
-    if wide.contains(&0) {
-        return None;
-    }
-    let drive = matches!(wide.as_slice(), [drive, 58, separator, ..]
+    (!wide.contains(&0) && is_absolute_windows_path(&wide)).then_some(wide)
+}
+
+fn is_absolute_windows_path(wide: &[u16]) -> bool {
+    if matches!(wide, [drive, 58, separator, ..]
         if u8::try_from(*drive).is_ok_and(|c| c.is_ascii_alphabetic())
-            && is_windows_separator_unit(*separator));
-    let unc = matches!(wide.as_slice(), [first, second, ..]
-        if is_windows_separator_unit(*first) && is_windows_separator_unit(*second));
-    (drive || unc).then_some(wide)
+            && is_windows_separator_unit(*separator))
+    {
+        return true;
+    }
+    let [first, second, tail @ ..] = wide else {
+        return false;
+    };
+    if !is_windows_separator_unit(*first) || !is_windows_separator_unit(*second) {
+        return false;
+    }
+
+    let mut parts = tail.split(|c| is_windows_separator_unit(*c));
+    fn valid_root_component(part: Option<&[u16]>) -> bool {
+        part.is_some_and(|part| !matches!(part, [] | [46] | [46, 46]))
+    }
+
+    match parts.next() {
+        Some([46] | [63]) => {
+            // Device and verbatim paths have their own anchors, not an
+            // ordinary UNC server/share pair.
+            let target = parts.next();
+            if tail.first() == Some(&63)
+                && target.is_some_and(|part| {
+                    part.len() == 3
+                        && part.iter().zip(b"UNC").all(|(&unit, byte)| {
+                            u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(byte))
+                        })
+                })
+            {
+                return valid_root_component(parts.next()) && valid_root_component(parts.next());
+            }
+            if tail.first() == Some(&63)
+                && matches!(target, Some([drive, 58])
+                    if u8::try_from(*drive).is_ok_and(|c| c.is_ascii_alphabetic()))
+            {
+                return parts.next().is_some();
+            }
+            valid_root_component(target)
+        }
+        host => valid_root_component(host) && valid_root_component(parts.next()),
+    }
 }
 
 fn is_posix_drive_like(bytes: &[u8]) -> bool {
@@ -1025,17 +1040,53 @@ fn parse_windows_path(path: &str) -> Option<PathUri> {
         if is_windows_separator_byte(*first) && is_windows_separator_byte(*second))
     {
         let mut components = path[2..].split(is_windows_separator_char);
-        let host = components.next().filter(|host| !host.is_empty())?;
-        let share = components.next().filter(|share| !share.is_empty())?;
-        if path.contains('\0') || host.eq_ignore_ascii_case("localhost") {
+        let valid_anchor = |part: &&str| !matches!(*part, "" | "." | "..");
+        let host = components.next().filter(valid_anchor)?;
+        let share = components.next().filter(valid_anchor)?;
+        if path.contains('\0') {
             return Some(windows_opaque_path_uri(path));
         }
-        return path_uri_from_segments(
-            PathConvention::Windows,
-            Some(host),
-            std::iter::once(share).chain(components),
-        )
-        .or_else(|| Some(windows_opaque_path_uri(path)));
+        let ordinary = (!host.eq_ignore_ascii_case("localhost"))
+            .then(|| {
+                path_uri_from_segments(
+                    PathConvention::Windows,
+                    Some(host),
+                    std::iter::once(share).chain(components.clone()),
+                )
+            })
+            .flatten();
+        return ordinary.or_else(|| {
+            // Preserve the explicitly slash-leading native convention, but
+            // normalize ordinary UNC suffixes even on a non-Windows host.
+            // Never apply this normalization to the namespaces handled above.
+            let separator = if path.starts_with('/') { '/' } else { '\\' };
+            let mut normalized = String::new();
+            normalized.extend([separator, separator]);
+            normalized.push_str(host);
+            normalized.push(separator);
+            normalized.push_str(share);
+            let share_end = normalized.len();
+            let mut starts = Vec::new();
+            for part in components {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        if let Some(start) = starts.pop() {
+                            normalized.truncate(start);
+                        }
+                    }
+                    part => {
+                        starts.push(normalized.len());
+                        normalized.push(separator);
+                        normalized.push_str(part);
+                    }
+                }
+            }
+            if normalized.len() == share_end {
+                normalized.push(separator);
+            }
+            Some(windows_opaque_path_uri(&normalized))
+        });
     }
 
     None
@@ -1116,8 +1167,7 @@ pub enum PathUriParseError {
 
 /// Path syntax used to render a [`PathUri`] as an operating-system path.
 ///
-/// This describes path grammar rather than a specific operating system because
-/// Linux and macOS share the POSIX representation relevant here.
+/// This describes path grammar rather than a specific operating system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case")]

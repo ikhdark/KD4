@@ -4,6 +4,7 @@ use crate::provider::Provider;
 use crate::telemetry::TimedStreamResponse;
 use crate::telemetry::run_with_request_telemetry;
 use crate::telemetry::run_with_request_telemetry_non_idempotent;
+use bytes::Bytes;
 use codex_client::EncodedJsonBody;
 use codex_client::HttpTransport;
 use codex_client::Request;
@@ -17,8 +18,55 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::instrument;
+
+// Keep ordinary metadata responses inline. Large JSON jobs share one bound so
+// endpoint concurrency cannot turn spawn_blocking into an unbounded CPU queue.
+const INLINE_JSON_RESPONSE_BYTES: usize = 64 * 1024;
+static ENDPOINT_JSON_JOBS: Semaphore = Semaphore::const_new(2);
+
+struct JsonJob<T>(JoinHandle<T>);
+
+impl<T> Drop for JsonJob<T> {
+    fn drop(&mut self) {
+        // Discard queued work on cancellation. A started blocking task cannot be
+        // interrupted, so it must hold admission until it actually returns.
+        self.0.abort();
+    }
+}
+
+pub(super) async fn run_blocking_json<T, F>(prepare: impl FnOnce() -> F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ApiError> + Send + 'static,
+{
+    let permit = ENDPOINT_JSON_JOBS
+        .acquire()
+        .await
+        .expect("endpoint JSON semaphore is never closed");
+    let work = prepare();
+    let mut job = JsonJob(tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    }));
+    (&mut job.0)
+        .await
+        .map_err(|error| ApiError::Stream(format!("endpoint JSON worker failed: {error}")))?
+}
+
+pub(super) async fn process_json_response<T: Send + 'static>(
+    body: Bytes,
+    parse: impl FnOnce(Bytes) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    if body.len() <= INLINE_JSON_RESPONSE_BYTES {
+        parse(body)
+    } else {
+        run_blocking_json(move || move || parse(body)).await
+    }
+}
 
 pub(super) fn search_deadline_before_dispatch() -> ApiError {
     ApiError::ProviderFailure {

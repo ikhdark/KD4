@@ -22,6 +22,7 @@ async fn current_fingerprint(root: PathBuf, path: String) -> Option<(String, u64
         if !canonical.starts_with(&root) { return None; }
         let (mut file, before) = codex_file_system::open_confined_file_with_metadata(&root, &canonical).ok()?;
         if !before.is_file() || before.len() > MAX_SOURCE_BYTES { return None; }
+        let file_id = codex_file_system::file_identity(&file).ok()?;
         let mut digest = Sha256::new();
         let mut bytes = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
@@ -33,8 +34,9 @@ async fn current_fingerprint(root: PathBuf, path: String) -> Option<(String, u64
             digest.update(&buffer[..count]);
         }
         let after = file.metadata().ok()?;
-        let named = std::fs::metadata(&target).ok()?;
-        if bytes != before.len() || bytes != after.len()
+        let (named_file, named) = codex_file_system::open_confined_file_with_metadata(&root, &target).ok()?;
+        if codex_file_system::file_identity(&named_file).ok()? != file_id
+            || bytes != before.len() || bytes != after.len()
             || before.modified().ok()? != after.modified().ok()?
             || named.len() != after.len() || named.modified().ok()? != after.modified().ok()?
             || std::fs::canonicalize(&target).ok()? != canonical
@@ -65,18 +67,53 @@ pub(super) async fn assess_tx_with_freshness(
     cited_call_ids: &[String],
     allow_uncited: bool,
 ) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
-    if !effective_criteria(assignment, attempt.amendment.as_ref()).iter()
-        .any(|criterion| criterion.evidence_policy.as_ref()
-            .is_some_and(|policy| policy.kind != CriterionEvidenceRequirement::ReportOnly))
-    {
-        return Ok((Vec::new(), false));
+    assess_selected_tx(
+        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, None,
+    ).await
+}
+
+pub(super) async fn assess_selected_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment: &Assignment,
+    attempt: &Attempt,
+    results: &[CriterionResult],
+    cited_call_ids: &[String],
+    allow_uncited: bool,
+    selected: Option<&[String]>,
+) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
+    let mut cited = Vec::new();
+    let mut uncited = Vec::new();
+    let mut has_policies = false;
+    for criterion in effective_criteria(assignment, attempt.amendment.as_ref()) {
+        if selected.is_some_and(|ids| !ids.contains(&criterion.id)) {
+            continue;
+        }
+        let Some(policy) = criterion.evidence_policy.as_ref()
+            .filter(|policy| policy.kind != CriterionEvidenceRequirement::ReportOnly) else { continue; };
+        has_policies = true;
+        if let Some(reference) = results.iter().find(|result| result.criterion_id == criterion.id)
+            .and_then(|result| result.evidence_ref.as_ref())
+        {
+            cited.push(&reference.call_id);
+        } else if allow_uncited && let Some(requirement) = &policy.required_evidence {
+            uncited.push(requirement);
+        }
     }
-    let calls = sqlx::query_scalar::<_, String>(
-        "SELECT body_json FROM validation_calls WHERE attempt_id = ? ORDER BY julianday(json_extract(recorded_at, '$')), call_id",
-    ).bind(attempt.attempt_id.to_string()).fetch_all(&mut **transaction).await?
-        .into_iter().map(|body| super::decode::<ValidationCall>(&body)).collect::<StoreResult<Vec<_>>>()?;
-    assess_with_calls_tx(
-        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, &calls,
+    if !has_policies { return Ok((Vec::new(), false)); }
+    let calls = if cited.is_empty() && uncited.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar::<_, String>(
+            "SELECT body_json FROM validation_calls WHERE attempt_id = ?
+             AND (call_id IN (SELECT value FROM json_each(?))
+               OR json_extract(body_json, '$.command_summary') IN (SELECT value FROM json_each(?)))
+             ORDER BY julianday(json_extract(recorded_at, '$')), call_id",
+        ).bind(attempt.attempt_id.to_string()).bind(super::encode(&cited)?)
+         .bind(super::encode(&uncited)?).fetch_all(&mut **transaction).await?
+         .into_iter().map(|body| super::decode::<ValidationCall>(&body)).collect::<StoreResult<Vec<_>>>()?
+    };
+    assess_selected_with_calls_tx(
+        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, &calls, selected,
     ).await
 }
 
@@ -90,9 +127,25 @@ pub(super) async fn assess_with_calls_tx(
     allow_uncited: bool,
     calls: &[ValidationCall],
 ) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
+    assess_selected_with_calls_tx(
+        transaction, assignment, attempt, results, cited_call_ids, allow_uncited, calls, None,
+    ).await
+}
+
+async fn assess_selected_with_calls_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    assignment: &Assignment,
+    attempt: &Attempt,
+    results: &[CriterionResult],
+    cited_call_ids: &[String],
+    allow_uncited: bool,
+    calls: &[ValidationCall],
+    selected: Option<&[String]>,
+) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
     let criteria = effective_criteria(assignment, attempt.amendment.as_ref()).iter()
-        .filter(|criterion| criterion.evidence_policy.as_ref()
-            .is_some_and(|policy| policy.kind != CriterionEvidenceRequirement::ReportOnly))
+        .filter(|criterion| selected.is_none_or(|ids| ids.contains(&criterion.id))
+            && criterion.evidence_policy.as_ref()
+                .is_some_and(|policy| policy.kind != CriterionEvidenceRequirement::ReportOnly))
         .collect::<Vec<_>>();
     if criteria.is_empty() { return Ok((Vec::new(), false)); }
     let root = if criteria.iter().any(|criterion| criterion.evidence_policy.as_ref()
@@ -104,6 +157,7 @@ pub(super) async fn assess_with_calls_tx(
         ).bind(assignment.assignment_id.to_string()).fetch_optional(&mut **transaction).await?
     } else { None };
     let mut fingerprints = BTreeMap::new();
+    let mut native_fingerprints = crate::model::NativeInputFingerprints::new();
     let mut observes_live_source = false;
     let mut assessments = Vec::with_capacity(criteria.len());
     for criterion in criteria {
@@ -141,7 +195,9 @@ pub(super) async fn assess_with_calls_tx(
                     {
                         observes_live_source = true;
                         let root = std::path::Path::new(root);
-                        proof.verify_current(&expected, root, root, None).await
+                        proof.verify_current_in_observation(
+                            &expected, root, root, None, &mut native_fingerprints,
+                        ).await
                     }
                     _ => Err("missing cited successful attempt-owned native validation receipt or criterion binding"),
                 };

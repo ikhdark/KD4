@@ -2,6 +2,7 @@
 //! Opaque writers exclude everything; readers commute; native mutations commute
 //! only with disjoint endpoint/parent claims. Cancelled waiters remove their claims.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -233,6 +234,37 @@ pub(crate) struct NativeAdditions {
     directories: BTreeSet<PathBuf>,
 }
 
+#[cfg(unix)]
+fn is_single_link_file(_path: &Path, metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    metadata.nlink() == 1
+}
+
+#[cfg(windows)]
+fn is_single_link_file(path: &Path, _metadata: &std::fs::Metadata) -> bool {
+    use std::mem::MaybeUninit;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+
+    let Ok(file) = codex_file_system::open_regular_file_no_follow(path) else {
+        return false;
+    };
+    let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: the file owns this live handle and the output is correctly sized.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return false;
+    }
+    // SAFETY: GetFileInformationByHandle filled the buffer on success.
+    unsafe { info.assume_init() }.nNumberOfLinks == 1
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_single_link_file(_path: &Path, _metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
 impl NativeAdditions {
     /// Absent targets claim their parent; existing ordinary files claim their
     /// canonical endpoint. Renames, symlinks, directory creation, remote paths
@@ -242,8 +274,19 @@ impl NativeAdditions {
         if paths.is_empty() || paths.len() > 64 {
             return None;
         }
-        let root = tokio::fs::canonicalize(root).await.ok()?;
+        let root = root.to_path_buf();
+        let cwd = cwd.to_path_buf();
+        let paths = paths.to_vec();
+        // One filesystem worker per bounded footprint; cache parents shared
+        // by multiple endpoints. The post-admission probe still reads freshly.
+        tokio::task::spawn_blocking(move || Self::resolve_blocking(&root, &cwd, &paths))
+            .await.ok().flatten()
+    }
+
+    fn resolve_blocking(root: &Path, cwd: &Path, paths: &[PathBuf]) -> Option<Self> {
+        let root = std::fs::canonicalize(root).ok()?;
         let mut directories = BTreeSet::new();
+        let mut canonical_parents: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
         for path in paths {
             if path
                 .components()
@@ -270,7 +313,13 @@ impl NativeAdditions {
                     return None;
                 }
             }
-            let parent = tokio::fs::canonicalize(target.parent()?).await.ok()?;
+            let raw_parent = target.parent()?;
+            let parent = match canonical_parents.entry(raw_parent.to_path_buf()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(std::fs::canonicalize(raw_parent).ok()?).clone()
+                }
+            };
             let relative = parent.strip_prefix(&root).ok()?;
             if relative.components().any(|part| {
                 part.as_os_str()
@@ -284,10 +333,14 @@ impl NativeAdditions {
             if cfg!(windows) && !parent_text.is_ascii() {
                 return None;
             }
-            let resource = match tokio::fs::symlink_metadata(parent.join(name)).await {
+            let endpoint = parent.join(name);
+            let resource = match std::fs::symlink_metadata(&endpoint) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => parent,
-                Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-                    tokio::fs::canonicalize(parent.join(name)).await.ok()?
+                Ok(metadata) if metadata.is_file()
+                    && !metadata.file_type().is_symlink()
+                    && is_single_link_file(&endpoint, &metadata) =>
+                {
+                    std::fs::canonicalize(&endpoint).ok()?
                 }
                 _ => return None,
             };

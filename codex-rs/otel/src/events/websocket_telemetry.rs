@@ -5,11 +5,75 @@ use serde::de::SeqAccess;
 use serde::de::Visitor;
 use serde_json::Value;
 
-// Most keys are discarded. Borrow unescaped keys while still accepting escaped
-// spellings and owning the small set retained in the projection.
-#[derive(serde::Deserialize)]
-#[serde(transparent)]
-struct JsonKey<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+#[derive(Clone, Copy)]
+pub(super) enum EventKind {
+    Malformed,
+    Unknown,
+    Known(&'static str),
+    ServerTiming,
+    Failure(&'static str),
+}
+
+impl EventKind {
+    fn from_type(kind: &str) -> Self {
+        // Keep the names understood by the Responses stream consumer, plus its
+        // diagnostic events. Provider extensions get a single stable tag.
+        match kind {
+            "" => Self::Malformed,
+            "responsesapi.websocket_timing" => Self::ServerTiming,
+            "error" => Self::Failure("error"),
+            "response.failed" => Self::Failure("response.failed"),
+            "response.incomplete" => Self::Failure("response.incomplete"),
+            "codex.rate_limits" => Self::Known("codex.rate_limits"),
+            "codex.response.metadata" => Self::Known("codex.response.metadata"),
+            "response.metadata" => Self::Known("response.metadata"),
+            "response.created" => Self::Known("response.created"),
+            "response.queued" => Self::Known("response.queued"),
+            "response.in_progress" => Self::Known("response.in_progress"),
+            "response.compaction.compacting" => Self::Known("response.compaction.compacting"),
+            "response.completed" => Self::Known("response.completed"),
+            "response.output_item.done" => Self::Known("response.output_item.done"),
+            "response.output_item.added" => Self::Known("response.output_item.added"),
+            "response.output_text.delta" => Self::Known("response.output_text.delta"),
+            "response.refusal.delta" => Self::Known("response.refusal.delta"),
+            "response.refusal.done" => Self::Known("response.refusal.done"),
+            "response.custom_tool_call_input.delta" => Self::Known("response.custom_tool_call_input.delta"),
+            "response.function_call_arguments.delta" => Self::Known("response.function_call_arguments.delta"),
+            "response.reasoning_summary_text.delta" => Self::Known("response.reasoning_summary_text.delta"),
+            "response.reasoning_summary_text.done" => Self::Known("response.reasoning_summary_text.done"),
+            "response.reasoning_text.delta" => Self::Known("response.reasoning_text.delta"),
+            "response.reasoning_summary_part.added" => Self::Known("response.reasoning_summary_part.added"),
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(super) fn tag(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed_event",
+            Self::Unknown => "unknown",
+            Self::Known(kind) | Self::Failure(kind) => kind,
+            Self::ServerTiming => "responsesapi.websocket_timing",
+        }
+    }
+
+    pub(super) fn succeeded(self) -> bool {
+        !matches!(self, Self::Malformed | Self::Failure(_))
+    }
+}
+
+pub(super) struct Frame {
+    pub(super) kind: EventKind,
+    pub(super) timing: Option<serde_json::Map<String, Value>>,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            kind: EventKind::Malformed,
+            timing: None,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Projection {
@@ -20,111 +84,250 @@ enum Projection {
     Ignore,
 }
 
-pub(super) fn parse(text: &str) -> serde_json::Result<Value> {
+enum Projected {
+    Frame(Frame),
+    Timing(serde_json::Map<String, Value>),
+    EventType(EventKind),
+    Number(serde_json::Number),
+    Ignored,
+}
+
+pub(super) fn parse(text: &str) -> serde_json::Result<Frame> {
     let mut decoder = serde_json::Deserializer::from_str(text);
     let value = Projection::Root.deserialize(&mut decoder)?;
     decoder.end()?;
-    Ok(value)
+    Ok(match value {
+        Projected::Frame(frame) => frame,
+        _ => Frame::default(),
+    })
 }
 
 impl<'de> DeserializeSeed<'de> for Projection {
-    type Value = Value;
+    type Value = Projected;
 
-    fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<Value, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<Projected, D::Error> {
         decoder.deserialize_any(self)
     }
 }
 
 impl<'de> Visitor<'de> for Projection {
-    type Value = Value;
+    type Value = Projected;
 
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("a JSON value")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut retained = serde_json::Map::new();
-        let mut first_key = true;
-        while let Some(JsonKey(key)) = map.next_key::<JsonKey<'de>>()? {
-            // With serde_json's workspace-enabled arbitrary_precision feature,
-            // fractional/large numbers arrive as this synthetic one-entry map.
-            // Match Value's first-key handling without retaining payload trees.
-            if first_key && key == "$serde_json::private::Number" {
-                let encoded = map.next_value::<String>()?;
-                let number = encoded
-                    .parse::<serde_json::Number>()
-                    .map_err(serde::de::Error::custom)?;
-                return Ok(if matches!(self, Self::Number) {
-                    Value::Number(number)
-                } else {
-                    Value::Null
-                });
-            }
-            first_key = false;
-            let selection = match (self, key.as_ref()) {
-                (Self::Root, "type") => Self::EventType,
-                (Self::Root, "timing_metrics") => Self::Timing,
-                (Self::Timing, key)
-                    if super::session_telemetry::RESPONSES_API_TIMING_METRICS
-                        .iter()
-                        .any(|(field, _)| *field == key) =>
-                {
-                    Self::Number
-                }
-                _ => Self::Ignore,
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Projected, A::Error> {
+        if !matches!(self, Self::Root | Self::Timing) {
+            // Only the first key can be serde_json's synthetic number token.
+            match map.next_key_seed(FieldSelector {
+                projection: self,
+                first_key: true,
+            })? {
+                Some(Field::NumberToken) => return map.next_value_seed(NumberToken(self)),
+                Some(_) => map.next_value_seed(Self::Ignore)?,
+                None => return Ok(Projected::Ignored),
             };
-            let value = map.next_value_seed(selection)?;
-            if !matches!(selection, Self::Ignore) {
-                // Preserve Value's last-duplicate-key semantics, including wrong types.
-                retained.insert(key.into_owned(), value);
+            while map.next_key_seed(DiscardedKey)?.is_some() {
+                map.next_value_seed(Self::Ignore)?;
+            }
+            return Ok(Projected::Ignored);
+        }
+
+        let mut frame = Frame::default();
+        let mut timing = serde_json::Map::new();
+        let mut first_key = true;
+        while let Some(field) = map.next_key_seed(FieldSelector {
+            projection: self,
+            first_key,
+        })? {
+            first_key = false;
+            match field {
+                Field::NumberToken => return map.next_value_seed(NumberToken(self)),
+                Field::EventType => {
+                    frame.kind = match map.next_value_seed(Self::EventType)? {
+                        Projected::EventType(kind) => kind,
+                        _ => EventKind::Malformed,
+                    };
+                }
+                Field::Timing => {
+                    frame.timing = match map.next_value_seed(Self::Timing)? {
+                        Projected::Timing(timing) => Some(timing),
+                        _ => None,
+                    };
+                }
+                Field::TimingMetric(name) => {
+                    let value = match map.next_value_seed(Self::Number)? {
+                        Projected::Number(number) => Value::Number(number),
+                        _ => Value::Null,
+                    };
+                    timing.insert(name.to_owned(), value);
+                }
+                Field::Ignored => {
+                    map.next_value_seed(Self::Ignore)?;
+                }
             }
         }
-        Ok(Value::Object(retained))
+        // Assigning each selected field preserves Value's last-duplicate-key
+        // semantics, including an invalid type replacing a valid value.
+        Ok(match self {
+            Self::Root => Projected::Frame(frame),
+            Self::Timing => Projected::Timing(timing),
+            _ => Projected::Ignored,
+        })
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Value, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Projected, A::Error> {
         while sequence.next_element_seed(Self::Ignore)?.is_some() {}
-        Ok(Value::Null)
+        Ok(Projected::Ignored)
     }
 
-    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Value, E> {
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Projected, E> {
         Ok(if matches!(self, Self::EventType) {
-            Value::String(value.into())
+            Projected::EventType(EventKind::from_type(value))
         } else {
-            Value::Null
+            Projected::Ignored
         })
     }
 
-    fn visit_bool<E: serde::de::Error>(self, _value: bool) -> Result<Value, E> {
-        Ok(Value::Null)
+    fn visit_bool<E: serde::de::Error>(self, _value: bool) -> Result<Projected, E> {
+        Ok(Projected::Ignored)
     }
 
-    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Value, E> {
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Projected, E> {
         Ok(if matches!(self, Self::Number) {
-            Value::from(value)
+            Projected::Number(value.into())
         } else {
-            Value::Null
+            Projected::Ignored
         })
     }
 
-    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Value, E> {
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Projected, E> {
         Ok(if matches!(self, Self::Number) {
-            Value::from(value)
+            Projected::Number(value.into())
         } else {
-            Value::Null
+            Projected::Ignored
         })
     }
 
-    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Value, E> {
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Projected, E> {
         Ok(if matches!(self, Self::Number) {
-            Value::from(value)
+            serde_json::Number::from_f64(value).map_or(Projected::Ignored, Projected::Number)
         } else {
-            Value::Null
+            Projected::Ignored
         })
     }
 
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
-        Ok(Value::Null)
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Projected, E> {
+        Ok(Projected::Ignored)
     }
 }
 
+enum Field {
+    NumberToken,
+    EventType,
+    Timing,
+    TimingMetric(&'static str),
+    Ignored,
+}
+
+struct FieldSelector {
+    projection: Projection,
+    first_key: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for FieldSelector {
+    type Value = Field;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<Field, D::Error> {
+        decoder.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FieldSelector {
+    type Value = Field;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON object key")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Field, E> {
+        // The arbitrary_precision number token takes the same path as a first
+        // object key of this spelling; keep Value-compatible handling.
+        if self.first_key && key == "$serde_json::private::Number" {
+            return Ok(Field::NumberToken);
+        }
+        Ok(match (self.projection, key) {
+            (Projection::Root, "type") => Field::EventType,
+            (Projection::Root, "timing_metrics") => Field::Timing,
+            (Projection::Timing, key) => super::session_telemetry::RESPONSES_API_TIMING_METRICS
+                .iter()
+                .find(|(field, _)| *field == key)
+                .map_or(Field::Ignored, |(field, _)| Field::TimingMetric(field)),
+            _ => Field::Ignored,
+        })
+    }
+}
+
+// Keep strict key decoding: IgnoredAny does not require paired Unicode surrogates.
+struct DiscardedKey;
+
+impl<'de> DeserializeSeed<'de> for DiscardedKey {
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<(), D::Error> {
+        decoder.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DiscardedKey {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON object key")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _key: &str) -> Result<(), E> {
+        Ok(())
+    }
+}
+
+struct NumberToken(Projection);
+
+impl<'de> DeserializeSeed<'de> for NumberToken {
+    type Value = Projected;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, decoder: D) -> Result<Projected, D::Error> {
+        decoder.deserialize_string(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NumberToken {
+    type Value = Projected;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a string containing a JSON number")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Projected, E> {
+        // A real object can mimic the private token, so validate its string
+        // value even when the projection won't retain the number.
+        let number = value.parse::<serde_json::Number>().map_err(E::custom)?;
+        Ok(if matches!(self.0, Projection::Number) {
+            Projected::Number(number)
+        } else {
+            Projected::Ignored
+        })
+    }
+
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Projected, E> {
+        // The pinned serde_json from_str decoder borrows ordinary strings
+        // (or visits its scratch buffer for escapes). Only its synthetic
+        // arbitrary_precision number deserializer owns the already parsed text.
+        if matches!(self.0, Projection::Number) {
+            self.visit_str(&value)
+        } else {
+            Ok(Projected::Ignored)
+        }
+    }
+}

@@ -77,11 +77,17 @@ impl ExternalAuthBridge {
 
         let response: ChatgptAuthTokensRefreshResponse =
             serde_json::from_value(result).map_err(std::io::Error::other)?;
-        let auth = CodexAuth::from_external_chatgpt_tokens(
-            response.access_token.as_str(),
-            response.chatgpt_account_id.as_str(),
-            response.chatgpt_plan_type.as_deref(),
-        )?;
+        // CA/proxy validation can read local files. Publication follows
+        // validation and the existing account-ownership check.
+        let auth = tokio::task::spawn_blocking(move || {
+            CodexAuth::from_external_chatgpt_tokens(
+                response.access_token.as_str(),
+                response.chatgpt_account_id.as_str(),
+                response.chatgpt_plan_type.as_deref(),
+            )
+        })
+        .await
+        .map_err(std::io::Error::other)??;
         if let Some(expected) = context.previous_account_id.as_deref()
             && auth.get_account_id().as_deref() != Some(expected)
         {

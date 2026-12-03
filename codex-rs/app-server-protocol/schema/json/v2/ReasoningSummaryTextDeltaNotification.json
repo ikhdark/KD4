@@ -9,6 +9,8 @@
     },
     "summaryIndex": {
       "format": "int64",
+      "maximum": 9007199254740991.0,
+      "minimum": 0.0,
       "type": "integer"
     },
     "threadId": {

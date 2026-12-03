@@ -28,7 +28,6 @@ use windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList;
 use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
-use windows_sys::Win32::System::Threading::INFINITE;
 use windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList;
 use windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST;
 use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_HANDLE_LIST;
@@ -49,11 +48,6 @@ pub(super) struct Child {
 impl Child {
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         self.wait_for(0)
-    }
-
-    pub(super) fn wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        drop(self.stdin.take());
-        self.wait_for(INFINITE)
     }
 
     fn wait_for(&self, milliseconds: u32) -> io::Result<Option<ExitStatus>> {

@@ -211,10 +211,9 @@ impl CodeModeSessionDelegate for NoopCodeModeSessionDelegate {
     fn invoke_tool<'a>(
         &'a self,
         _invocation: CodeModeNestedToolCall,
-        cancellation: NestedCancellation,
+        _cancellation: NestedCancellation,
     ) -> ToolInvocationFuture<'a> {
-        Box::pin(async move {
-            cancellation.cancelled().await;
+        Box::pin(async {
             Err("code mode nested tools are unavailable".to_string())
         })
     }

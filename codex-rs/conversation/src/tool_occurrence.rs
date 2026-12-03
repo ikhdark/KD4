@@ -92,7 +92,12 @@ fn pairs_by_identity(
                 .entry((kind, id))
                 .and_modify(|old| *old = None)
                 .or_insert(Some(index));
-        } else if let Some(Some(source)) = pending.remove(&(kind, id)) {
+        } else if let std::collections::hash_map::Entry::Occupied(entry) = pending.entry((kind, id))
+            && let Some(source) = *entry.get()
+        {
+            // Once two calls overlap, outputs cannot prove which occurrence
+            // they settle, so the key stays quarantined for this history.
+            entry.remove();
             pairs[source] = Some(index);
             pairs[index] = Some(source);
         }

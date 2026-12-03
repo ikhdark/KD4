@@ -1,0 +1,41 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "EnvironmentShellInfo": {
+      "properties": {
+        "name": {
+          "description": "Stable shell name, for example `zsh`, `bash`, `powershell`, `sh`, or `cmd`.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Target-native shell executable path or command name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "path"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "cwd": {
+      "description": "Default working directory reported by the environment, as a canonical file URI.",
+      "pattern": "^file://[^/?#@\\s]*/[^?#\\s]*$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "shell": {
+      "$ref": "#/definitions/EnvironmentShellInfo"
+    }
+  },
+  "required": [
+    "cwd",
+    "shell"
+  ],
+  "title": "EnvironmentInfoResponse",
+  "type": "object"
+}

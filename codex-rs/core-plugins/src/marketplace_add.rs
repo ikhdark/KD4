@@ -154,7 +154,7 @@ fn add_marketplace_sync(
         ))
     })?;
 
-    let install_metadata = MarketplaceInstallMetadata::from_source(&source, &sparse_paths);
+    let install_metadata = MarketplaceInstallMetadata::from_source(&source, &sparse_paths)?;
     if let Some(existing) =
         installed_marketplace_root_for_source(codex_home, &install_root, &install_metadata)?
     {

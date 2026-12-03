@@ -154,12 +154,14 @@ fn prepare_available_skills(
     outcome: &SkillLoadOutcome,
     budget: SkillMetadataBudget,
 ) -> (Option<AvailableSkills>, bool) {
-    let skills = outcome.allowed_skills_for_implicit_invocation();
-    if skills.is_empty() {
+    let skills = outcome.skills.iter()
+        .filter(|skill| outcome.is_skill_allowed_for_implicit_invocation(skill));
+    let skill_lines = ordered_catalog_skill_lines(skills);
+    let count = skill_lines.len();
+    if count == 0 {
         return (None, true);
     }
-    let skill_lines = ordered_catalog_skill_lines(&skills);
-    (build_available_skills_from_lines(skill_lines, skills.len(), budget), false)
+    (build_available_skills_from_lines(skill_lines, count, budget), false)
 }
 
 fn record_prepared_skills_side_effects(
@@ -517,7 +519,15 @@ impl<'a> SkillLine<'a> {
 
     fn render_with_description(&self, description: &str) -> String {
         let empty = description.is_empty();
-        let name = codex_utils_string::xml_text(self.name);
+        // Escape a literal field separator in names without changing the
+        // XML text it represents. Existing delimiter-free names are unchanged.
+        let escaped_name = codex_utils_string::xml_text(self.name);
+        let escaped_separator = self.name.contains(" — ")
+            .then(|| escaped_name.to_string().replace('—', "&#8212;"));
+        let name: &dyn std::fmt::Display = match &escaped_separator {
+            Some(name) => name,
+            None => &escaped_name,
+        };
         let description = codex_utils_string::xml_text(description);
         let scope = self.scope;
         if empty {
@@ -667,22 +677,15 @@ fn render_lines_with_description_budget(
         .collect()
 }
 
-fn ordered_catalog_skill_lines(skills: &[SkillMetadata]) -> Vec<SkillLine<'_>> {
-    ordered_skills_for_budget(skills)
-        .into_iter()
-        .map(SkillLine::catalog)
-        .collect()
-}
-
-fn ordered_skills_for_budget(skills: &[SkillMetadata]) -> Vec<&SkillMetadata> {
-    let mut ordered = skills.iter().collect::<Vec<_>>();
+fn ordered_catalog_skill_lines<'a>(skills: impl Iterator<Item = &'a SkillMetadata>) -> Vec<SkillLine<'a>> {
+    let mut ordered = skills.collect::<Vec<_>>();
     ordered.sort_by(|a, b| {
         prompt_scope_rank(a.scope)
             .cmp(&prompt_scope_rank(b.scope))
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.path_to_skills_md.cmp(&b.path_to_skills_md))
     });
-    ordered
+    ordered.into_iter().map(SkillLine::catalog).collect()
 }
 
 fn prompt_scope_rank(scope: SkillScope) -> u8 {

@@ -72,6 +72,7 @@ pub(crate) struct ApprovalKey {
     environment_id: String,
     approval_scope_id: String,
     command: crate::command_canonicalization::ApprovalCommand,
+    environment_overrides: std::collections::BTreeMap<String, String>,
     cwd: AbsolutePathBuf,
     sandbox_permissions: SandboxPermissions,
     additional_permissions: Option<AdditionalPermissionProfile>,
@@ -120,7 +121,9 @@ async fn wait_for_command_stall(
             biased;
             changed = progress.changed() => {
                 if changed.is_err() {
-                    std::future::pending::<()>().await;
+                    // No more progress can arrive. Keep the existing silence deadline.
+                    deadline.await;
+                    return;
                 }
             }
             _ = &mut deadline => return,
@@ -155,6 +158,7 @@ impl Approvable<ShellRequest> for ShellRuntime {
                 .approval_scope_id()
                 .to_string(),
             command: approval_command_for_cache(&req.command_for_approval),
+            environment_overrides: req.explicit_env_overrides.clone().into_iter().collect(),
             cwd: req.cwd.clone(),
             sandbox_permissions: req.sandbox_permissions,
             additional_permissions: req.additional_permissions.clone(),
@@ -332,6 +336,8 @@ impl ToolRuntime<ShellRequest, ExecToolCallOutput> for ShellRuntime {
             .map_err(ToolError::Codex)?;
         let validation_resource = crate::validation_task::acquire_execution_resources(
             ctx, &req.command_for_approval, Some(req.cwd.as_path()),
+            (!req.turn_environment.environment.is_remote())
+                .then_some((env.command.as_slice(), &env.env)),
         ).await.map_err(ToolError::Rejected)?;
         crate::validation_task::begin_policy_attempt(ctx).await.map_err(ToolError::Rejected)?;
         let validation_attempt_started = Arc::new(AtomicBool::new(false));
@@ -405,18 +411,18 @@ impl ToolRuntime<ShellRequest, ExecToolCallOutput> for ShellRuntime {
             }
             _ => (execution.await, false),
         };
+        let attempt_started = validation_attempt_started.load(Ordering::Acquire);
+        self.last_validation_attempt_started |= req.validation_launch && attempt_started;
         let (out, raw_output) = out?;
         self.raw_output = Some(raw_output);
         let mut out = match out {
             Ok(out) => out,
             Err(CodexErr::Sandbox(SandboxErr::Timeout { output })) if stalled => *output,
             Err(err) => {
-                let attempt_started = validation_attempt_started.load(Ordering::Acquire);
                 // The direct launcher reports creation through `after_spawn`.
                 if !attempt_started {
                     crate::validation_task::policy_attempt_not_started(ctx).await;
                 }
-                self.last_validation_attempt_started |= req.validation_launch && attempt_started;
                 return Err(ToolError::Codex(err));
             }
         };

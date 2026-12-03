@@ -317,41 +317,32 @@ fn maybe_wrap_cmd_with_snapshot(
         .map(String::as_str)
         .chain([CODEX_THREAD_ID_ENV_VAR, CODEX_PERMISSION_PROFILE_ENV_VAR])
         .chain(SHELL_TRANSPORT_ENV_KEYS.iter().copied())
-        .collect::<Vec<_>>();
+        .map(cmd_environment_key)
+        .collect::<std::collections::BTreeSet<_>>();
 
+    let mut overlay = std::collections::BTreeMap::new();
     for (key, value) in snapshot_environment {
-        if restore_keys
-            .iter()
-            .any(|protected| cmd_environment_keys_equal(&key, protected))
-        {
-            continue;
+        let identity = cmd_environment_key(&key);
+        if !restore_keys.contains(&identity) {
+            // Keep the last snapshot row for each identity, including its spelling.
+            overlay.insert(identity, (key, value));
         }
-        env.retain(|candidate, _| !cmd_environment_keys_equal(candidate, &key));
-        env.insert(key, value);
+    }
+    if !overlay.is_empty() {
+        env.retain(|key, _| !overlay.contains_key(&cmd_environment_key(key)));
+        env.extend(overlay.into_values());
     }
     command.to_vec()
 }
 
-fn cmd_environment_keys_equal(left: &str, right: &str) -> bool {
-    if left.eq_ignore_ascii_case(right) {
-        return true;
-    }
-    #[cfg(windows)]
-    if !left.is_ascii() || !right.is_ascii() {
-        use windows_sys::Win32::Globalization::CompareStringOrdinal;
+#[cfg(windows)]
+fn cmd_environment_key(name: &str) -> codex_protocol::shell_environment::WindowsEnvironmentKey {
+    codex_protocol::shell_environment::WindowsEnvironmentKey::new(name.as_ref())
+}
 
-        let left = left.encode_utf16().collect::<Vec<_>>();
-        let right = right.encode_utf16().collect::<Vec<_>>();
-        let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
-        else {
-            return false;
-        };
-        // SAFETY: Both UTF-16 buffers are live and passed with their exact lengths.
-        // CSTR_EQUAL (2) is native case-insensitive ordinal equality.
-        return unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) }
-            == 2;
-    }
-    false
+#[cfg(not(windows))]
+fn cmd_environment_key(name: &str) -> String {
+    name.to_ascii_lowercase()
 }
 
 

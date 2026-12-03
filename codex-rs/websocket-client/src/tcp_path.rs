@@ -12,8 +12,8 @@ pub struct TcpPathState {
     pub proxied: bool,
     /// The peer's TCP stack has not acknowledged everything that was sent.
     pub unacknowledged: bool,
-    /// Bytes on Windows and segments on Linux. Only growth between two states of the same
-    /// connection is meaningful.
+    /// Retransmitted bytes. Only growth between two states of the same
+    /// TCP connection is meaningful.
     pub retransmitted: u64,
     pub received_bytes: u64,
     pub rtt_us: u64,
@@ -55,34 +55,7 @@ pub(crate) fn read(stream: &TcpStream, proxied: bool) -> Option<TcpPathState> {
     })
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn read(stream: &TcpStream, proxied: bool) -> Option<TcpPathState> {
-    use std::os::fd::AsRawFd;
-
-    // SAFETY: `tcp_info` holds only integers, for which zero is a valid value.
-    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
-    let mut length = size_of::<libc::tcp_info>() as libc::socklen_t;
-    // SAFETY: `stream` keeps the descriptor open for the whole call, and the kernel writes at
-    // most `length` bytes into `info`. Older kernels write fewer and leave the rest zero.
-    let status = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_INFO,
-            (&raw mut info).cast(),
-            &raw mut length,
-        )
-    };
-    (status == 0).then(|| TcpPathState {
-        proxied,
-        unacknowledged: info.tcpi_unacked > 0,
-        retransmitted: u64::from(info.tcpi_total_retrans),
-        received_bytes: info.tcpi_bytes_received,
-        rtt_us: u64::from(info.tcpi_rtt),
-    })
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 pub(crate) fn read(_stream: &TcpStream, _proxied: bool) -> Option<TcpPathState> {
     None
 }

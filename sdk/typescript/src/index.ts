@@ -1,5 +1,7 @@
 export type {
   ThreadEvent,
+  UnknownThreadEvent,
+  CommandOutputProgress,
   ThreadStartedEvent,
   TurnStartedEvent,
   TurnCompletedEvent,
@@ -17,6 +19,7 @@ export type {
 } from "./events";
 export type {
   ThreadItem,
+  UnknownThreadItem,
   AgentMessageItem,
   PlanItem,
   ReasoningItem,
@@ -36,7 +39,14 @@ export type {
 } from "./items";
 
 export { Thread, TurnRunError } from "./thread";
-export type { RunResult, RunStreamedResult, Input, UserInput } from "./thread";
+export type {
+  RunResult,
+  RunStreamedResult,
+  Input,
+  UserInput,
+  PartialCommandEvidence,
+  PartialTurnEvidence,
+} from "./thread";
 
 export { Codex } from "./codex";
 

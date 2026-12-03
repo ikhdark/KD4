@@ -4,7 +4,6 @@ use codex_app_server_protocol::ClientResponsePayload;
 use codex_app_server_protocol::InitializeParams;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::ServerResponse;
 use codex_plugin::PluginTelemetryMetadata;
 use codex_protocol::config_types::ModeKind;
@@ -485,7 +484,8 @@ pub(crate) enum AnalyticsFact {
         error_type: Option<AnalyticsJsonRpcError>,
     },
     ServerRequest {
-        request: Box<ServerRequest>,
+        request_id: RequestId,
+        review: Box<crate::reducer::PendingReviewState>,
     },
     ServerResponse {
         completed_at_ms: u64,
@@ -500,10 +500,44 @@ pub(crate) enum AnalyticsFact {
         completed_at_ms: u64,
         request_id: RequestId,
     },
-    Notification(Box<ServerNotification>),
+    Notification(Box<AnalyticsNotification>),
     // Facts that do not naturally exist on the app-server protocol surface, or
     // would require non-trivial protocol reshaping on this branch.
     Custom(CustomAnalyticsFact),
+}
+
+pub(crate) enum AnalyticsNotification {
+    TurnStarted { thread_id: String, turn_id: String, started_at: Option<i64> },
+    TurnCompleted {
+        thread_id: String,
+        turn_id: String,
+        status: codex_app_server_protocol::TurnStatus,
+        error: Option<codex_app_server_protocol::CodexErrorInfo>,
+        started_at: Option<i64>,
+        completed_at: Option<i64>,
+        duration_ms: Option<i64>,
+        timing: Option<TurnTiming>,
+        timing_completed_at_ms: Option<i64>,
+    },
+    ToolStarted {
+        thread_id: String,
+        turn_id: String,
+        started_at_ms: i64,
+        item: crate::reducer::AnalyticsToolItem,
+    },
+    ToolCompleted {
+        thread_id: String,
+        turn_id: String,
+        completed_at_ms: i64,
+        item: crate::reducer::AnalyticsToolItem,
+    },
+    SubAgentActivityCompleted { turn_id: String },
+    TurnDiffUpdated {
+        thread_id: String,
+        turn_id: String,
+        counts: crate::accepted_lines::AcceptedLineCounts,
+    },
+    Protocol(ServerNotification),
 }
 
 pub(crate) enum CustomAnalyticsFact {

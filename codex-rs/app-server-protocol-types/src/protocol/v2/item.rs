@@ -5,6 +5,7 @@ use super::McpToolCallResult;
 use super::NetworkApprovalContext;
 use super::NetworkPolicyAmendment;
 use super::UserInput;
+use super::command_exec::ExactOutputBase64;
 use super::shared::v2_enum_from_core;
 use crate::protocol::item_builders::command_actions_for_path_uri;
 use crate::protocol::item_builders::command_display_string_for_path_uri;
@@ -358,6 +359,7 @@ pub enum ThreadItem {
         #[ts(type = "number")]
         duration_ms: u64,
     },
+    #[schemars(schema_with = "image_generation_item_schema")]
     ImageGeneration(ImageGenerationItem),
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
@@ -398,6 +400,25 @@ pub enum ThreadItem {
         #[ts(optional)]
         omitted_text: Option<bool>,
     },
+}
+
+fn image_generation_item_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    use schemars::schema::Schema;
+
+    let mut schema = ImageGenerationItem::json_schema(generator).into_object();
+    // Keep the extension's field documentation and optionality; constrain
+    // only the inline image bytes exposed by this app-server variant.
+    let Some(Schema::Object(result)) = schema.object().properties.get_mut("result") else {
+        unreachable!("ImageGenerationItem.result has an inline nullable string schema");
+    };
+    result
+        .subschemas()
+        .all_of
+        .get_or_insert_with(Vec::new)
+        .push(Option::<ExactOutputBase64>::json_schema(generator));
+    schema.into()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
@@ -569,9 +590,10 @@ impl From<CoreTurnItem> for ThreadItem {
                         .agents_states
                         .into_iter()
                         .map(|(thread_id, status)| {
+                            let state = CollabAgentState::from(status);
                             let state = match historical.remove(&thread_id) {
-                                Some(completion) => completion.into(),
-                                None => status.into(),
+                                Some(completion) => state.with_historical_completion(completion),
+                                None => state,
                             };
                             (thread_id.to_string(), state)
                         })
@@ -609,7 +631,7 @@ impl From<CoreTurnItem> for ThreadItem {
                     id: image.id,
                     status: image.status,
                     revised_prompt: image.revised_prompt,
-                    result: image.result.map(std::sync::Arc::new),
+                    result: image.result,
                     error: image.error,
                     saved_path: image.saved_path,
                     provider_usage: image.provider_usage,
@@ -954,6 +976,22 @@ impl From<CoreLegacyTaskCompletionGate> for HistoricalTaskCompletionGate {
             reasons: value.reasons,
             evidence_path: value.evidence_path,
         }
+    }
+}
+
+impl CollabAgentState {
+    fn with_historical_completion(mut self, completion: CoreHistoricalAgentCompletion) -> Self {
+        // V1 derived the lifecycle and error string from this same wrapper.
+        // A matching error needs the archived result and text because the
+        // normalized Errored status carries neither. Otherwise current state wins.
+        if self.status == CollabAgentStatus::Errored
+            && self.message.as_deref() == completion.error.as_deref()
+        {
+            self.surfaced_result = completion.surfaced_result;
+            self.last_agent_message = completion.last_agent_message;
+        }
+        self.completion = Some(completion.completion.into());
+        self
     }
 }
 

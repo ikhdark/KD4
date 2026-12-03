@@ -5,6 +5,7 @@ use codex_core_skills::config_rules::skill_config_rules_from_stack;
 use codex_login::CodexAuth;
 use codex_plugin::PluginId;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use tracing::warn;
@@ -70,7 +71,7 @@ pub struct ToolSuggestDiscoverablePlugin {
 
 impl PluginsManager {
     pub async fn list_tool_suggest_discoverable_plugins(
-        &self,
+        self: &Arc<Self>,
         input: &ToolSuggestPluginDiscoveryInput,
         auth: Option<&CodexAuth>,
     ) -> anyhow::Result<Vec<ToolSuggestDiscoverablePlugin>> {
@@ -87,13 +88,6 @@ impl PluginsManager {
             )
             .await
             .context("failed to list plugin marketplaces for tool suggestions")?;
-        let remote_installed_marketplaces = if use_remote_global_catalog {
-            self.build_remote_installed_plugin_marketplaces_from_cache(&[
-                REMOTE_GLOBAL_MARKETPLACE_NAME,
-            ])
-        } else {
-            None
-        };
         let skill_config_rules = skill_config_rules_from_stack(&input.plugins.config_layer_stack);
 
         let mut curated = Vec::new();
@@ -181,7 +175,13 @@ impl PluginsManager {
                 }
             }
         }
-        if let Some(remote_installed_marketplaces) = remote_installed_marketplaces.as_ref() {
+        if use_remote_global_catalog
+            && let Some(remote_installed_marketplaces) = self
+                .remote_installed_plugin_marketplaces_for_suggestions(
+                    &input.plugins, auth, &[REMOTE_GLOBAL_MARKETPLACE_NAME],
+                )
+                .await
+        {
             let mut installed_app_connector_ids = self
                 .plugins_for_config(&input.plugins)
                 .await

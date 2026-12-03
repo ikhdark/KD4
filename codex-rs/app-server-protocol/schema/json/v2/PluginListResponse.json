@@ -109,10 +109,13 @@
           ]
         },
         "defaultPrompt": {
+          "default": null,
           "description": "Starter prompts for the plugin. Capped at 3 entries with a maximum of 128 characters per entry.",
           "items": {
+            "maxLength": 128,
             "type": "string"
           },
+          "maxItems": 3,
           "type": [
             "array",
             "null"
@@ -256,6 +259,34 @@
         "plugins"
       ],
       "type": "object"
+    },
+    "PluginRemoteErrorData": {
+      "properties": {
+        "reason": {
+          "$ref": "#/definitions/PluginRemoteErrorReason"
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "reason",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "PluginRemoteErrorReason": {
+      "enum": [
+        "authenticationRequired",
+        "unsupportedAuthMode",
+        "accessDenied",
+        "notFound",
+        "transient",
+        "invalidRequest",
+        "invalidResponse",
+        "internal"
+      ],
+      "type": "string"
     },
     "PluginShareContext": {
       "properties": {
@@ -426,7 +457,14 @@
               "type": "string"
             },
             "registry": {
-              "description": "Optional HTTPS registry URL. Authentication stays in the user's npm config.",
+              "default": null,
+              "description": "Optional HTTPS registry URL, without user info, a query, or a fragment. Authentication stays in the user's npm config.",
+              "format": "uri",
+              "not": {
+                "pattern": "\\s",
+                "type": "string"
+              },
+              "pattern": "^[Hh][Tt][Tt][Pp][Ss]://(?:\\[[0-9A-Fa-f:.]+\\]|[^:/\\\\\\s@?#\\[\\]]+)(?::[0-9]+)?(?:/[^\\\\\\s?#]*)?$",
               "type": [
                 "string",
                 "null"
@@ -538,7 +576,7 @@
           "type": "string"
         },
         "remotePluginId": {
-          "description": "Backend remote plugin identifier when available.",
+          "description": "Backend identifier for remote actions; always present for remote catalog entries. The configuration key in `id` is not a substitute.",
           "type": [
             "string",
             "null"
@@ -577,6 +615,25 @@
         "source"
       ],
       "type": "object"
+    },
+    "RemoteMarketplaceLoadErrorInfo": {
+      "properties": {
+        "error": {
+          "$ref": "#/definitions/PluginRemoteErrorData"
+        },
+        "message": {
+          "type": "string"
+        },
+        "remoteMarketplaceName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "error",
+        "message",
+        "remoteMarketplaceName"
+      ],
+      "type": "object"
     }
   },
   "properties": {
@@ -597,6 +654,13 @@
     "marketplaces": {
       "items": {
         "$ref": "#/definitions/PluginMarketplaceEntry"
+      },
+      "type": "array"
+    },
+    "remoteMarketplaceLoadErrors": {
+      "description": "Individual remote marketplace failures that did not prevent returning this inventory.",
+      "items": {
+        "$ref": "#/definitions/RemoteMarketplaceLoadErrorInfo"
       },
       "type": "array"
     }

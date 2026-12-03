@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -101,12 +102,7 @@ impl HttpClient for DiscoveryHttpClient {
             let headers = response
                 .headers()
                 .iter()
-                .filter_map(|(name, value)| {
-                    Some(HttpHeader {
-                        name: name.as_str().to_string(),
-                        value: value.to_str().ok()?.to_string(),
-                    })
-                })
+                .map(|(name, value)| HttpHeader::from_bytes(name.as_str(), value.as_bytes()))
                 .collect();
             Ok((
                 HttpRequestResponse {
@@ -209,6 +205,25 @@ pub async fn determine_streamable_http_auth_status_with_http_client(
     keyring_backend_kind: AuthKeyringBackendKind,
     http_client: Arc<dyn HttpClient>,
 ) -> Result<McpAuthState> {
+    determine_streamable_http_auth_status_with_lazy_client(
+        codex_home, server_name, url, bearer_token_env_var, http_headers,
+        env_http_headers, store_mode, keyring_backend_kind, || Ok(http_client),
+    ).await
+}
+
+/// Resolves the network client only when local credentials cannot settle the status.
+#[allow(clippy::too_many_arguments)]
+pub async fn determine_streamable_http_auth_status_with_lazy_client(
+    codex_home: &Path,
+    server_name: &str,
+    url: &str,
+    bearer_token_env_var: Option<&str>,
+    http_headers: Option<HashMap<String, String>>,
+    env_http_headers: Option<HashMap<String, String>>,
+    store_mode: OAuthCredentialsStoreMode,
+    keyring_backend_kind: AuthKeyringBackendKind,
+    http_client: impl FnOnce() -> Result<Arc<dyn HttpClient>>,
+) -> Result<McpAuthState> {
     let default_headers = match auth_status_before_discovery(
         codex_home,
         server_name,
@@ -230,7 +245,7 @@ pub async fn determine_streamable_http_auth_status_with_http_client(
         discover_streamable_http_oauth_with_headers_and_http_client(
             url,
             default_headers,
-            http_client,
+            http_client()?,
         )
         .await,
     )
@@ -430,14 +445,11 @@ async fn discover_streamable_http_oauth_with_manager(
 
 fn normalize_scopes(scopes_supported: Vec<String>) -> Option<Vec<String>> {
     let mut normalized = Vec::new();
-    for scope in scopes_supported {
+    let mut seen = HashSet::new();
+    for scope in &scopes_supported {
         let scope = scope.trim();
-        if scope.is_empty() {
-            continue;
-        }
-        let scope = scope.to_string();
-        if !normalized.contains(&scope) {
-            normalized.push(scope);
+        if !scope.is_empty() && seen.insert(scope) {
+            normalized.push(scope.to_owned());
         }
     }
 

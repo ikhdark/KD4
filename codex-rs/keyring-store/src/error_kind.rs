@@ -14,23 +14,6 @@ pub(super) fn classify(error: &CredentialStoreError) -> ErrorKind {
         if let Some(error) = error.downcast_ref::<std::sync::Arc<std::io::Error>>() {
             return error.kind();
         }
-        #[cfg(target_os = "macos")]
-        if let Some(error) = error.downcast_ref::<security_framework::base::Error>() {
-            return match error.code() {
-                -25291 => ErrorKind::NotConnected, // errSecNotAvailable
-                -25292 | -25293 => ErrorKind::PermissionDenied, // errSecReadOnly / errSecAuthFailed
-                -4 => ErrorKind::Unsupported,      // errSecUnimplemented
-                _ => ErrorKind::Other,
-            };
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(error) = error.downcast_ref::<secret_service::Error>() {
-            match error {
-                secret_service::Error::Locked => return ErrorKind::WouldBlock,
-                secret_service::Error::Unavailable => return ErrorKind::NotConnected,
-                _ => {}
-            }
-        }
         #[cfg(target_os = "windows")]
         if let Some(error) = error.downcast_ref::<keyring::windows::Error>() {
             return match error.0 {

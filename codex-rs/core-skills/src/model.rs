@@ -112,6 +112,7 @@ pub struct SkillLoadOutcome {
     pub errors: Vec<SkillError>,
     pub disabled_paths: HashSet<AbsolutePathBuf>,
     pub(crate) skill_roots: Vec<AbsolutePathBuf>,
+    pub(crate) discovery_dependencies: HashSet<AbsolutePathBuf>,
     pub(crate) skill_root_by_path: Arc<HashMap<AbsolutePathBuf, AbsolutePathBuf>>,
     pub(crate) file_systems_by_skill_path: SkillFileSystemsByPath,
     pub(crate) plugin_installations: Option<crate::PluginSkillSnapshots>,
@@ -120,11 +121,16 @@ pub struct SkillLoadOutcome {
     /// The turn's filesystem authority that discovered repository-scoped skills;
     /// reads of those skills stay under it. Host-owned scopes are unaffected.
     pub(crate) repository_sandbox: Option<codex_exec_server::FileSystemSandboxContext>,
-    pub(crate) implicit_skills_by_scripts_dir: Arc<HashMap<AbsolutePathBuf, SkillMetadata>>,
-    pub(crate) implicit_skills_by_doc_path: Arc<HashMap<AbsolutePathBuf, SkillMetadata>>,
+    pub(crate) implicit_skills_by_scripts_dir: Arc<HashMap<AbsolutePathBuf, usize>>,
+    pub(crate) implicit_skills_by_doc_path: Arc<HashMap<AbsolutePathBuf, usize>>,
 }
 
 impl SkillLoadOutcome {
+    /// True when a later read may recover previously unavailable discovery data.
+    pub fn has_retryable_read_failures(&self) -> bool {
+        self.has_retryable_read_failures
+    }
+
     pub fn is_skill_enabled(&self, skill: &SkillMetadata) -> bool {
         // Configured disabled native paths are host-owned, not remote aliases.
         skill.source.is_some() || !self.disabled_paths.contains(&skill.path_to_skills_md)
@@ -368,9 +374,14 @@ pub fn filter_skill_load_outcome_for_product(
     mut outcome: SkillLoadOutcome,
     restriction_product: Option<Product>,
 ) -> SkillLoadOutcome {
-    outcome
-        .skills
-        .retain(|skill| skill.matches_product_restriction_for_product(restriction_product));
+    let mut retained_indices = Vec::with_capacity(outcome.skills.len());
+    let mut next_index = 0;
+    outcome.skills.retain(|skill| {
+        let keep = skill.matches_product_restriction_for_product(restriction_product);
+        retained_indices.push(keep.then_some(next_index));
+        next_index += usize::from(keep);
+        keep
+    });
     let retained_paths: HashSet<AbsolutePathBuf> = outcome
         .skills
         .iter()
@@ -396,16 +407,18 @@ pub fn filter_skill_load_outcome_for_product(
         outcome
             .implicit_skills_by_scripts_dir
             .iter()
-            .filter(|(_, skill)| skill.matches_product_restriction_for_product(restriction_product))
-            .map(|(path, skill)| (path.clone(), skill.clone()))
+            .filter_map(|(path, index)| {
+                retained_indices.get(*index)?.map(|new_index| (path.clone(), new_index))
+            })
             .collect(),
     );
     outcome.implicit_skills_by_doc_path = Arc::new(
         outcome
             .implicit_skills_by_doc_path
             .iter()
-            .filter(|(_, skill)| skill.matches_product_restriction_for_product(restriction_product))
-            .map(|(path, skill)| (path.clone(), skill.clone()))
+            .filter_map(|(path, index)| {
+                retained_indices.get(*index)?.map(|new_index| (path.clone(), new_index))
+            })
             .collect(),
     );
     outcome

@@ -142,6 +142,9 @@ impl ConnectorSnapshot {
 
     /// Returns the package display names associated with one connector.
     pub fn plugin_display_names_for_connector_id(&self, connector_id: &str) -> &[String] {
+        let Some(connector_id) = crate::canonical_connector_id(connector_id) else {
+            return &[];
+        };
         self.plugin_display_names_by_connector_id
             .get(connector_id)
             .map(Vec::as_slice)
@@ -150,6 +153,9 @@ impl ConnectorSnapshot {
 
     /// Returns the stable package identities associated with one connector.
     pub fn plugin_ids_for_connector_id(&self, connector_id: &str) -> &[String] {
+        let Some(connector_id) = crate::canonical_connector_id(connector_id) else {
+            return &[];
+        };
         self.plugin_ids_by_connector_id
             .get(connector_id)
             .map(Vec::as_slice)

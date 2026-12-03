@@ -162,9 +162,7 @@ fn is_write_patch_constrained_to_writable_paths(
         out
     }
 
-    // Determine whether `path` is inside **any** writable root. Both `path`
-    // and roots are converted to absolute, normalized forms before the
-    // prefix check.
+    let write_access = file_system_sandbox_policy.prepare_access_with_cwd(native_cwd.as_path());
     let is_path_writable = |path: &PathUri| {
         // TODO(anp): Make sandbox policy path checks accept PathUri without host projection.
         let Ok(path) = path.to_abs_path() else {
@@ -173,7 +171,7 @@ fn is_write_patch_constrained_to_writable_paths(
         let abs = path.into_path_buf();
         let abs = normalize(&abs);
 
-        file_system_sandbox_policy.can_write_path_with_cwd(&abs, &native_cwd)
+        write_access.can_write_path(&abs)
     };
 
     for (path, change) in action.changes() {

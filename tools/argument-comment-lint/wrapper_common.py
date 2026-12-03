@@ -50,57 +50,82 @@ def repo_root() -> Path:
 
 def parse_wrapper_args(argv: Sequence[str]) -> ParsedWrapperArgs:
     parsed = ParsedWrapperArgs(lint_args=[], cargo_args=[])
-    after_separator = False
-    expect_value: str | None = None
-
-    for arg in argv:
-        if after_separator:
-            parsed.cargo_args.append(arg)
-            if (
-                arg in _TARGET_SELECTION_ARGS
-                or arg in _TARGET_SELECTION_WITH_VALUE
-                or arg.startswith(_TARGET_SELECTION_PREFIXES)
-            ):
-                parsed.has_cargo_target_selection = True
-            elif arg == "--package" or arg.startswith(_PACKAGE_SELECTION_PREFIXES):
-                parsed.has_package_selection = True
-            continue
-
+    lint_args, separator, cargo_args = list(argv), False, []
+    for i, arg in enumerate(lint_args):
         if arg == "--":
-            after_separator = True
-            continue
+            lint_args, cargo_args, separator = lint_args[:i], lint_args[i + 1 :], True
+            break
 
-        parsed.lint_args.append(arg)
+    manifests: list[str] = []
+    workspace = False
 
-        if expect_value is not None:
-            if expect_value == "manifest_path":
-                parsed.has_manifest_path = True
-            elif expect_value == "package_selection":
+    def normalize_selection(args: Sequence[str], *, forwarded: bool) -> list[str]:
+        nonlocal workspace
+        result: list[str] = []
+        offset = 0
+        value_options = {"-p", "--package"}
+        value_options |= _TARGET_SELECTION_WITH_VALUE if forwarded else {"--lib", "--lib-path"}
+        while offset < len(args):
+            arg = args[offset]
+            offset += 1
+            if arg == "--":
+                result.extend(args[offset - 1 :])
+                break
+            if arg == "--manifest-path":
+                if offset == len(args) or args[offset].startswith("-"):
+                    die("--manifest-path requires a value")
+                manifests.append(args[offset])
+                offset += 1
+                continue
+            if arg.startswith("--manifest-path="):
+                path = arg.partition("=")[2]
+                if not path:
+                    die("--manifest-path requires a value")
+                manifests.append(path)
+                continue
+            if arg == "--workspace" or (forwarded and arg == "--all"):
+                workspace = True
                 parsed.has_package_selection = True
-            elif expect_value == "library_selection":
-                parsed.has_library_selection = True
-            expect_value = None
-            continue
+                continue
 
-        if arg == "--manifest-path":
-            expect_value = "manifest_path"
-        elif arg.startswith("--manifest-path="):
-            parsed.has_manifest_path = True
-        elif arg in {"-p", "--package"}:
-            expect_value = "package_selection"
-        elif arg.startswith(_PACKAGE_SELECTION_PREFIXES):
-            parsed.has_package_selection = True
-        elif arg == "--fix":
-            parsed.has_fix = True
-        elif arg == "--workspace":
-            parsed.has_package_selection = True
-        elif arg == "--no-deps":
-            parsed.has_no_deps = True
-        elif arg in {"--lib", "--lib-path"}:
-            expect_value = "library_selection"
-        elif arg.startswith("--lib=") or arg.startswith("--lib-path="):
-            parsed.has_library_selection = True
+            result.append(arg)
+            if arg in {"-p", "--package"} or arg.startswith(_PACKAGE_SELECTION_PREFIXES):
+                parsed.has_package_selection = True
+            if forwarded:
+                parsed.has_cargo_target_selection |= (
+                    arg in _TARGET_SELECTION_ARGS
+                    or arg in _TARGET_SELECTION_WITH_VALUE
+                    or arg.startswith(_TARGET_SELECTION_PREFIXES)
+                )
+            else:
+                parsed.has_fix |= arg == "--fix"
+                parsed.has_no_deps |= arg == "--no-deps"
+                parsed.has_library_selection |= (
+                    arg in {"--lib", "--lib-path", "--all"}
+                    or arg.startswith(("--lib=", "--lib-path="))
+                )
 
+            # These options don't consume a separate option-looking token.
+            # Cargo in particular allows a forwarded -p without a spec.
+            if (
+                arg in value_options
+                and offset < len(args)
+                and not args[offset].startswith("-")
+            ):
+                result.append(args[offset])
+                offset += 1
+        return result
+
+    parsed.lint_args = normalize_selection(lint_args, forwarded=False)
+    if separator:
+        parsed.cargo_args = normalize_selection(cargo_args, forwarded=True)
+    if manifests:
+        if any(path != manifests[0] for path in manifests[1:]):
+            die("Conflicting --manifest-path values")
+        parsed.lint_args.extend(["--manifest-path", manifests[0]])
+        parsed.has_manifest_path = True
+    if workspace:
+        parsed.lint_args.append("--workspace")
     return parsed
 
 
@@ -126,45 +151,36 @@ def build_final_args(parsed: ParsedWrapperArgs, manifest_path: Path) -> list[str
     return final_args
 
 
-def append_env_flag(env: MutableMapping[str, str], key: str, flag: str) -> None:
-    value = env.get(key)
-    if value is None or value == "":
-        env[key] = flag
-        return
-    if flag not in value:
-        env[key] = f"{value} {flag}"
-
-
 def set_default_lint_env(env: MutableMapping[str, str]) -> None:
-    # Only lint-level options override defaults; a cfg value or a different
-    # lint whose name contains ours is not an explicit level for this lint.
+    # Dylint's driver splits this variable on whitespace without shell quoting.
     raw_flags = env.get("DYLINT_RUSTFLAGS", "")
-    try:
-        flags = iter(shlex.split(raw_flags))
-    except ValueError:
-        # Preserve verbatim forwarding of flags; diagnosing malformed quoting
-        # belongs to the invoked tool, not default-environment setup.
-        flags = iter(raw_flags.split())
+    flags = iter(raw_flags.split())
     explicit_lints: set[str] = set()
+    allows_noise_lint = False
     short_levels = {"-A", "-W", "-D", "-F"}
     long_levels = {"--allow", "--warn", "--deny", "--forbid", "--force-warn"}
     for flag in flags:
-        value = None
+        if flag == "--":
+            break
+        level, value = flag, None
         if flag in short_levels or flag in long_levels:
             value = next(flags, "")
         elif flag[:2] in short_levels:
-            value = flag[2:]
+            level, value = flag[:2], flag[2:]
         elif flag.partition("=")[0] in long_levels:
-            value = flag.partition("=")[2]
+            level, _, value = flag.partition("=")
         if value is not None:
-            explicit_lints.update(name.replace("_", "-") for name in value.split(","))
-    for strict_lint in STRICT_LINTS:
-        # rustc applies the last level given for a lint, so appending `-D` would
-        # override an explicit ad hoc level such as `-A <lint>`.
-        if strict_lint not in explicit_lints:
-            current = env.get("DYLINT_RUSTFLAGS", "")
-            env["DYLINT_RUSTFLAGS"] = f"{current} -D {strict_lint}".lstrip()
-    append_env_flag(env, "DYLINT_RUSTFLAGS", f"-A {NOISE_LINT}")
+            lint = value.replace("_", "-")
+            explicit_lints.add(lint)
+            allows_noise_lint |= (
+                level in {"-A", "--allow"} and lint == NOISE_LINT.replace("_", "-")
+            )
+
+    defaults = [f"-D {lint}" for lint in STRICT_LINTS if lint not in explicit_lints]
+    if not allows_noise_lint:
+        defaults.append(f"-A {NOISE_LINT}")
+    if defaults:
+        env["DYLINT_RUSTFLAGS"] = " ".join([raw_flags, *defaults]).lstrip()
     if not env.get("CARGO_INCREMENTAL"):
         env["CARGO_INCREMENTAL"] = "0"
 

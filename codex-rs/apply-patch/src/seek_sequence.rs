@@ -14,7 +14,7 @@
 ///  • `pattern.len() > lines.len()` → returns `None` (cannot match, avoids
 ///    out‑of‑bounds panic that occurred pre‑2025‑04‑12)
 pub(crate) fn seek_sequence(
-    lines: &[String],
+    lines: &[impl AsRef<str>],
     pattern: &[String],
     start: usize,
     eof: bool,
@@ -57,7 +57,7 @@ pub(crate) fn seek_sequence(
 /// Zero-based starts of up to `limit` matches, in file order, at the tier that
 /// `seek_sequence` reported as ambiguous for the same arguments.
 pub(crate) fn ambiguous_candidates(
-    lines: &[String],
+    lines: &[impl AsRef<str>],
     pattern: &[String],
     start: usize,
     eof: bool,
@@ -85,7 +85,7 @@ pub(crate) fn ambiguous_candidates(
 /// permissive tier. Every stricter tier matches a subset of these starts, so a
 /// single start leaves no tier or search start able to select another site.
 pub(crate) fn candidate_starts_at_any_tier(
-    lines: &[String],
+    lines: &[impl AsRef<str>],
     pattern: &[String],
     limit: usize,
 ) -> Vec<usize> {
@@ -133,7 +133,7 @@ fn normalise(s: &str) -> impl Iterator<Item = char> + '_ {
 /// Zero-based starts in `search_start..=last_start` where `pattern` matches at
 /// one tier, stopping after `limit` matches.
 fn tier_matches(
-    lines: &[String],
+    lines: &[impl AsRef<str>],
     pattern: &[String],
     search_start: usize,
     last_start: usize,
@@ -169,7 +169,7 @@ fn tier_matches(
 }
 
 fn bounded_matches<P: Eq>(
-    lines: &[String],
+    lines: &[impl AsRef<str>],
     pattern: &[P],
     search_start: usize,
     last_start: usize,
@@ -188,7 +188,7 @@ fn bounded_matches<P: Eq>(
             if lines[index..index + pattern.len()]
                 .iter()
                 .zip(pattern)
-                .all(|(line, expected)| equal(line, expected))
+                .all(|(line, expected)| equal(line.as_ref(), expected))
                 && record(index)
             {
                 break;
@@ -221,7 +221,7 @@ fn bounded_matches<P: Eq>(
         .enumerate()
     {
         loop {
-            if equal(line, &pattern[matched]) {
+            if equal(line.as_ref(), &pattern[matched]) {
                 matched += 1;
                 break;
             }

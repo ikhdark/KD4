@@ -33,7 +33,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandleEx,
 };
 
-const LEASE_TTL: Duration = Duration::from_secs(2);
+pub(super) const LEASE_TTL: Duration = Duration::from_secs(2);
 const MAX_ENTRIES: usize = 4;
 // A conservative admission charge, not an assertion of allocator-exact RAM.
 const MAX_CHARGE: usize = 32 * 1024 * 1024;
@@ -155,6 +155,28 @@ pub(super) fn shared() -> &'static Arc<SnapshotCache> {
 }
 
 impl SnapshotCache {
+    fn read_entry(path: &Path, entry: &Entry) -> Option<Arc<ToolOutputSnapshot>> {
+        // A lease preserves bytes, not current read authority: reopen every
+        // content-bearing member under the current access checks.
+        (protected_file(path).is_some()
+            && protected_file(&logical_metadata_path(path)).is_some()
+            && entry.snapshot.metadata.segments.iter().filter(|segment| segment.index != 0)
+                .all(|segment| protected_file(&logical_segment_path(path, segment.index)).is_some()))
+            .then(|| Arc::clone(&entry.snapshot))
+    }
+
+    pub(super) fn read_cached(&self, path: &Path, id: ToolOutputArtifactId) -> Option<Arc<ToolOutputSnapshot>> {
+        if !matches!(std::fs::symlink_metadata(logical_transaction_path(path)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        let entry = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries.iter().find(|entry| entry.path == path && entry.expires > Instant::now()
+                && entry.snapshot.metadata.artifact_id == id.to_string()).cloned()?;
+        Self::read_entry(path, &entry)
+    }
+
 
     pub(super) fn load_with_metadata(
         self: &Arc<Self>,
@@ -182,19 +204,7 @@ impl SnapshotCache {
             (cached, may_cache, !state.mutations.is_empty())
         };
         if let Some(entry) = cached {
-            // No payload read/hash is needed: the actual objects and namespace
-            // cannot be changed or expired while this enforced lease is held.
-            // A lease preserves bytes, not current read authority: Windows can
-            // revoke an ACL while previously granted handles remain usable.
-            // Reopen every content-bearing member under current access checks.
-            if protected_file(path).is_some()
-                && protected_file(&logical_metadata_path(path)).is_some()
-                && entry.snapshot.metadata.segments.iter().filter(|segment| segment.index != 0)
-                    .all(|segment| protected_file(&logical_segment_path(path, segment.index)).is_some())
-            {
-                return Ok(Arc::clone(&entry.snapshot));
-            }
-            return loader(None);
+            return Self::read_entry(path, &entry).map_or_else(|| loader(None), Ok);
         }
         // Acquire exclusion BEFORE authentication. Acquiring it afterward could
         // bless a same-size replacement using bytes read before the lease.
@@ -230,7 +240,9 @@ impl SnapshotCache {
         let metadata = lease.as_mut().and_then(|(_, _, _, metadata, _)| metadata.take());
         let snapshot = loader(metadata)?;
         if let Some((files, identity, metadata_bytes, _, permit)) = lease {
-            let charge = snapshot.bytes.len().saturating_add(metadata_bytes.saturating_mul(4));
+            let charge = snapshot.bytes.len()
+                .saturating_add(metadata_bytes.saturating_mul(4))
+                .saturating_add(super::structured::snapshot_json_retention_reservation(snapshot.bytes.len()));
             if charge <= MAX_CHARGE {
                 self.insert(path, Arc::clone(&snapshot), files, identity, permit, charge, &runtime);
             }

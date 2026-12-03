@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 from io import BytesIO
+import os
 from pathlib import Path
 import re
 from statistics import median
 import sys
+import tempfile
 from typing import Tuple
 
 
@@ -108,86 +110,57 @@ def _soft_alpha(
     return _clamp_channel(255.0 * _smoothstep(ratio))
 
 
-def _dominance_alpha(rgb: Color, key: Color) -> int:
-    spill_channels = _spill_channels(key)
-    if not spill_channels:
-        return 255
-
-    channels = [float(value) for value in rgb]
-    non_spill = [idx for idx in range(3) if idx not in spill_channels]
-    key_strength = (
-        min(channels[idx] for idx in spill_channels)
-        if len(spill_channels) > 1
-        else channels[spill_channels[0]]
+def _minimum_foreground_coverage(rgb: Color, key: Color) -> float:
+    # For C = a*F + (1-a)*K, bound a by requiring every F channel
+    # to remain in its representable range. One pixel does not determine a.
+    return max(
+        (observed - backdrop) / (255 - backdrop)
+        if observed > backdrop
+        else (backdrop - observed) / backdrop
+        if observed < backdrop
+        else 0.0
+        for observed, backdrop in zip(rgb, key)
     )
-    non_key_strength = max((channels[idx] for idx in non_spill), default=0.0)
-    dominance = key_strength - non_key_strength
-    if dominance <= 0:
-        return 255
-
-    denominator = max(1.0, float(max(key)) - non_key_strength)
-    alpha = 1.0 - min(1.0, dominance / denominator)
-    return _clamp_channel(alpha * 255.0)
 
 
-def _spill_channels(key: Color) -> list[int]:
+def _spill_channels(key: Color) -> tuple[tuple[int, ...], tuple[int, ...]]:
     key_max = max(key)
-    if key_max < 128:
-        return []
-    return [
-        idx for idx, value in enumerate(key) if value >= key_max - 16 and value >= 128
-    ]
-
-
-def _key_channel_dominance(rgb: Color, key: Color) -> float:
-    spill_channels = _spill_channels(key)
-    if not spill_channels:
-        return 0.0
-
-    channels = [float(value) for value in rgb]
-    non_spill = [idx for idx in range(3) if idx not in spill_channels]
-    key_strength = (
-        min(channels[idx] for idx in spill_channels)
-        if len(spill_channels) > 1
-        else channels[spill_channels[0]]
+    keyed = tuple(
+        idx for idx, value in enumerate(key) if value >= max(128, key_max - 16)
     )
-    non_key_strength = max((channels[idx] for idx in non_spill), default=0.0)
-    return key_strength - non_key_strength
+    others = tuple(idx for idx in range(3) if idx not in keyed)
+    return (keyed, others) if others and keyed else ((), ())
 
 
-def _looks_key_colored(rgb: Color, key: Color, distance: int) -> bool:
-    if distance <= 32:
+def _looks_key_colored(
+    rgb: Color, keyed: tuple[int, ...], others: tuple[int, ...], distance: int
+) -> bool:
+    if distance <= 32 or not keyed:
         return True
-
-    spill_channels = _spill_channels(key)
-    if not spill_channels:
-        return True
-
-    return _key_channel_dominance(rgb, key) >= KEY_DOMINANCE_THRESHOLD
-
-
-def _cleanup_spill(rgb: Color, key: Color, alpha: int = 255) -> Color:
-    if alpha >= 252:
-        return rgb
-
-    spill_channels = _spill_channels(key)
-    if not spill_channels:
-        return rgb
-
-    channels = [float(value) for value in rgb]
-    non_spill = [idx for idx in range(3) if idx not in spill_channels]
-    if non_spill:
-        anchor = max(channels[idx] for idx in non_spill)
-        cap = max(0.0, anchor - 1.0)
-        for idx in spill_channels:
-            if channels[idx] > cap:
-                channels[idx] = cap
-
     return (
-        _clamp_channel(channels[0]),
-        _clamp_channel(channels[1]),
-        _clamp_channel(channels[2]),
+        min(rgb[idx] for idx in keyed) - max(rgb[idx] for idx in others)
+        >= KEY_DOMINANCE_THRESHOLD
     )
+
+
+def _unmix_edge(rgb: Color, key: Color, coverage: int) -> Color:
+    # The caller drops very low coverage instead of amplifying quantization
+    # noise. Unmix straight RGB using matte coverage, not composed input alpha.
+    return (
+        _clamp_channel((rgb[0] * 255 - key[0] * (255 - coverage)) / coverage),
+        _clamp_channel((rgb[1] * 255 - key[1] * (255 - coverage)) / coverage),
+        _clamp_channel((rgb[2] * 255 - key[2] * (255 - coverage)) / coverage),
+    )
+
+
+def _cap_opaque_spill(rgb: Color, keyed: tuple[int, ...], others: tuple[int, ...]) -> Color:
+    if not keyed:
+        return rgb
+    cap = max(rgb[idx] for idx in others)
+    channels = list(rgb)
+    for idx in keyed:
+        channels[idx] = min(channels[idx], cap)
+    return channels[0], channels[1], channels[2]
 
 
 def _apply_alpha_to_image(
@@ -202,37 +175,49 @@ def _apply_alpha_to_image(
 ) -> int:
     pixels = image.load()
     width, height = image.size
-    transparent = 0
-    needs_key_like = soft_matte or spill_cleanup
+    matched = 0
+    keyed, others = _spill_channels(key)
 
     for y in range(height):
         for x in range(width):
             red, green, blue, alpha = pixels[x, y]
+            if alpha == 0:
+                continue
             rgb = (red, green, blue)
             distance = _channel_distance(rgb, key)
-            key_like = needs_key_like and _looks_key_colored(rgb, key, distance)
-            output_alpha = (
-                min(
-                    _soft_alpha(distance, transparent_threshold, opaque_threshold),
-                    _dominance_alpha(rgb, key),
-                )
-                if soft_matte and key_like
-                else (0 if distance <= tolerance else 255)
+            key_like = (soft_matte or spill_cleanup) and _looks_key_colored(
+                rgb, keyed, others, distance
             )
-            output_alpha = int(round(output_alpha * (alpha / 255.0)))
-            if 0 < output_alpha <= ALPHA_NOISE_FLOOR:
-                output_alpha = 0
+            if soft_matte and distance >= opaque_threshold:
+                coverage = 255
+            elif soft_matte and key_like:
+                coverage = _soft_alpha(distance, transparent_threshold, opaque_threshold)
+                if coverage:
+                    coverage = max(
+                        coverage, _clamp_channel(255 * _minimum_foreground_coverage(rgb, key))
+                    )
+            else:
+                coverage = 0 if distance <= tolerance else 255
 
-            if output_alpha == 0:
-                pixels[x, y] = (0, 0, 0, 0)
-                transparent += 1
-                continue
+            output_alpha = round(coverage * alpha / 255)
+            if coverage < 255:
+                matched += 1
+                if output_alpha <= ALPHA_NOISE_FLOOR:
+                    pixels[x, y] = (0, 0, 0, 0)
+                    continue
 
             if spill_cleanup and key_like:
-                red, green, blue = _cleanup_spill(rgb, key, output_alpha)
-            pixels[x, y] = (red, green, blue, output_alpha)
+                if soft_matte and alpha == 255 and coverage < 255:
+                    rgb = _unmix_edge(rgb, key, coverage)
+                elif not soft_matte and distance <= max(32, tolerance + 16):
+                    # Only touch retained pixels close to the key in hard mode;
+                    # unrelated foreground colors do not acquire a new matte.
+                    cleaned = _cap_opaque_spill(rgb, keyed, others)
+                    matched += cleaned != rgb
+                    rgb = cleaned
+            pixels[x, y] = (*rgb, output_alpha)
 
-    return transparent
+    return matched
 
 
 def _contract_alpha(image, pixels: int):
@@ -251,11 +236,14 @@ def _apply_edge_feather(image, radius: float):
     if radius == 0:
         return image
 
-    _, ImageFilter = _load_pillow()
-    alpha = image.getchannel("A")
-    alpha = alpha.filter(ImageFilter.GaussianBlur(radius=radius))
-    image.putalpha(alpha)
-    return image
+    Image, ImageFilter = _load_pillow()
+    # Blur premultiplied color and alpha together. At the edge this extends
+    # visible foreground color, not transparent pixels' hidden RGB.
+    blurred = tuple(
+        channel.filter(ImageFilter.GaussianBlur(radius=radius))
+        for channel in image.convert("RGBa").split()
+    )
+    return Image.merge("RGBa", blurred).convert("RGBA")
 
 
 def _encode_image(image, output_format: str) -> bytes:
@@ -265,66 +253,49 @@ def _encode_image(image, output_format: str) -> bytes:
 
 
 def _alpha_counts(image) -> tuple[int, int, int]:
-    pixels = image.load()
-    width, height = image.size
-    total = 0
-    transparent = 0
-    partial = 0
-
-    for y in range(height):
-        for x in range(width):
-            alpha = pixels[x, y][3]
-            total += 1
-            if alpha == 0:
-                transparent += 1
-            elif alpha < 255:
-                partial += 1
-
-    return total, transparent, partial
+    bins = image.getchannel("A").histogram()
+    return image.width * image.height, bins[0], sum(bins[1:255])
 
 
 def _sample_border_key(image, mode: str) -> Color:
     width, height = image.size
     pixels = image.load()
     samples: list[Color] = []
+    short_edge = min(width, height)
+
+    def add(x: int, y: int) -> None:
+        red, green, blue, alpha = pixels[x, y]
+        if alpha == 255:
+            samples.append((red, green, blue))
 
     if mode == "corners":
-        patch = max(1, min(width, height, 12))
-        boxes = [
-            (0, 0, patch, patch),
-            (width - patch, 0, width, patch),
-            (0, height - patch, patch, height),
-            (width - patch, height - patch, width, height),
-        ]
-        for left, top, right, bottom in boxes:
-            for y in range(top, bottom):
-                for x in range(left, right):
-                    red, green, blue = pixels[x, y][:3]
-                    samples.append((red, green, blue))
+        patch = max(1, min(12, short_edge // 16))
+        for top in sorted({0, height - patch}):
+            for left in sorted({0, width - patch}):
+                for y in range(top, top + patch):
+                    for x in range(left, left + patch):
+                        add(x, y)
     else:
-        band = max(1, min(width, height, 6))
-        step = max(1, min(width, height) // 256)
-        for x in range(0, width, step):
-            for y in range(band):
-                red, green, blue = pixels[x, y][:3]
-                samples.append((red, green, blue))
-                red, green, blue = pixels[x, height - 1 - y][:3]
-                samples.append((red, green, blue))
-        for y in range(0, height, step):
-            for x in range(band):
-                red, green, blue = pixels[x, y][:3]
-                samples.append((red, green, blue))
-                red, green, blue = pixels[width - 1 - x, y][:3]
-                samples.append((red, green, blue))
+        band = max(1, min(6, short_edge // 16))
+        rows = sorted(set(range(band)) | set(range(height - band, height)))
+        columns = sorted(set(range(band)) | set(range(width - band, width)))
+        for y in rows:
+            for x in range(0, width, max(1, width // 256)):
+                add(x, y)
+        for x in columns:
+            for y in range(band, height - band, max(1, height // 256)):
+                add(x, y)
 
     if not samples:
-        _die("Could not sample background key color from image border.")
-
-    return (
+        _die("No opaque border samples; provide an explicit --key-color.")
+    key = (
         int(round(median(sample[0] for sample in samples))),
         int(round(median(sample[1] for sample in samples))),
         int(round(median(sample[2] for sample in samples))),
     )
+    if sum(_channel_distance(sample, key) <= 24 for sample in samples) * 2 <= len(samples):
+        _die("Border key is ambiguous; provide an explicit --key-color.")
+    return key
 
 
 def _remove_chroma_key(args: argparse.Namespace) -> None:
@@ -332,15 +303,17 @@ def _remove_chroma_key(args: argparse.Namespace) -> None:
     src = Path(args.input)
     out = Path(args.out)
 
+    from PIL import ImageOps
+
     with Image.open(src) as image:
-        rgba = image.convert("RGBA")
+        rgba = ImageOps.exif_transpose(image).convert("RGBA")
     key = (
         _sample_border_key(rgba, args.auto_key)
         if args.auto_key != "none"
         else _parse_key_color(args.key_color)
     )
 
-    transparent = _apply_alpha_to_image(
+    matched = _apply_alpha_to_image(
         rgba,
         key=key,
         tolerance=args.tolerance,
@@ -354,20 +327,33 @@ def _remove_chroma_key(args: argparse.Namespace) -> None:
 
     total, transparent_after, partial_after = _alpha_counts(rgba)
 
-    out.parent.mkdir(parents=True, exist_ok=True)
+    target = out.resolve() if args.force else out
+    target.parent.mkdir(parents=True, exist_ok=True)
     output_format = "PNG" if out.suffix.lower() == ".png" else "WEBP"
     encoded = _encode_image(rgba, output_format)
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=".chroma-", suffix=".tmp")
+    staged = Path(name)
     try:
-        with out.open("wb" if args.force else "xb") as output:
+        with os.fdopen(fd, "wb") as output:
             output.write(encoded)
+            output.flush()
+            os.fsync(output.fileno())
+        if args.force:
+            os.replace(staged, target)
+        elif os.name == "nt":
+            os.rename(staged, target)
+        else:
+            os.link(staged, target)
     except FileExistsError:
         _die(f"Output already exists: {out} (use --force to overwrite)")
+    finally:
+        staged.unlink(missing_ok=True)
 
     print(f"Wrote {out}")
     print(f"Key color: #{key[0]:02x}{key[1]:02x}{key[2]:02x}")
     print(f"Transparent pixels: {transparent_after}/{total}")
     print(f"Partially transparent pixels: {partial_after}/{total}")
-    if transparent == 0:
+    if matched == 0:
         print(
             "Warning: no pixels matched the key color before feathering.",
             file=sys.stderr,

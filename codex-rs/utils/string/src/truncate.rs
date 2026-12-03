@@ -28,8 +28,17 @@ pub fn truncate_middle_chars_from_parts(parts: &[&str], max_bytes: usize) -> Str
     let mut suffix_parts = Vec::new();
     let mut remaining = right_budget;
     for part in parts.iter().rev() {
+        if remaining == 0 {
+            break;
+        }
+        if part.is_empty() {
+            continue;
+        }
         if part.len() > remaining {
-            suffix_parts.push(&part[part.ceil_char_boundary(part.len() - remaining)..]);
+            let tail = &part[part.ceil_char_boundary(part.len() - remaining)..];
+            if !tail.is_empty() {
+                suffix_parts.push(tail);
+            }
             break;
         }
         suffix_parts.push(*part);

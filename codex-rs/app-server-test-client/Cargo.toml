@@ -16,6 +16,7 @@ codex-core = { workspace = true }
 codex-otel = { workspace = true }
 codex-protocol = { workspace = true }
 codex-utils-cli = { workspace = true }
+crossterm = { workspace = true }
 futures = { workspace = true }
 httpdate = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

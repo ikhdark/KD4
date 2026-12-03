@@ -11,6 +11,8 @@ use crate::RequirementsLayerEntry;
 use crate::cloud_config_layers::CloudConfigLayerError;
 use crate::cloud_config_layers::CloudConfigTier;
 use crate::cloud_config_layers::cloud_config_layers_from_fragments_for_tier;
+use crate::cloud_config_layers::cloud_config_layers_from_inputs_for_tier;
+use crate::cloud_config_layers::cloud_config_layers_from_shared_fragments_for_tier;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use futures::future::BoxFuture;
 use futures::future::FutureExt;
@@ -19,6 +21,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::fmt;
 use std::future::Future;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -105,6 +108,57 @@ impl CloudConfigBundleLayers {
         Self::from_bundle_impl(bundle, base_dir, /*strict_config*/ true)
     }
 
+    /// Build candidate layers with the same non-strict semantics as `from_bundle`,
+    /// without taking or cloning the raw configuration bundle.
+    pub fn from_borrowed_bundle(
+        bundle: &CloudConfigBundle,
+        base_dir: &AbsolutePathBuf,
+    ) -> Result<Self, CloudConfigLayerError> {
+        Self::from_shared_bundle(bundle, base_dir, /*strict_config*/ false)
+    }
+
+    pub(crate) fn from_shared_bundle(
+        bundle: &CloudConfigBundle,
+        base_dir: &AbsolutePathBuf,
+        strict_config: bool,
+    ) -> Result<Self, CloudConfigLayerError> {
+        let CloudConfigBundle {
+            config_toml:
+                CloudConfigTomlBundle {
+                    baseline,
+                    enterprise_managed,
+                    system_overlay,
+                },
+            requirements_toml: CloudRequirementsTomlBundle {
+                baseline: requirements_baseline,
+                enterprise_managed: requirements_enterprise_managed,
+                system_overlay: requirements_system_overlay,
+            },
+        } = bundle;
+
+        Self::from_buckets(
+            [
+                baseline.as_slice(),
+                enterprise_managed.as_slice(),
+                system_overlay.as_slice(),
+            ],
+            [
+                requirements_baseline.iter().map(borrow_requirements_fragment),
+                requirements_enterprise_managed.iter().map(borrow_requirements_fragment),
+                requirements_system_overlay.iter().map(borrow_requirements_fragment),
+            ],
+            base_dir,
+            |fragments, tier| {
+                cloud_config_layers_from_shared_fragments_for_tier(
+                    fragments,
+                    base_dir,
+                    tier,
+                    strict_config,
+                )
+            },
+        )
+    }
+
     fn from_bundle_impl(
         bundle: CloudConfigBundle,
         base_dir: &AbsolutePathBuf,
@@ -126,10 +180,31 @@ impl CloudConfigBundleLayers {
                 },
         } = bundle;
 
-        let config_layers = |fragments, tier| {
-            cloud_config_layers_from_fragments_for_tier(fragments, base_dir, tier, strict_config)
-        };
+        Self::from_buckets(
+            [
+                config_baseline,
+                config_enterprise_managed,
+                config_system_overlay,
+            ],
+            [
+                requirements_baseline.into_iter().map(own_requirements_fragment),
+                requirements_enterprise_managed.into_iter().map(own_requirements_fragment),
+                requirements_system_overlay.into_iter().map(own_requirements_fragment),
+            ],
+            base_dir,
+            |fragments, tier| {
+                cloud_config_layers_from_fragments_for_tier(fragments, base_dir, tier, strict_config)
+            },
+        )
+    }
 
+    fn from_buckets<C, R: Into<Arc<str>>>(
+        [config_baseline, config_enterprise_managed, config_system_overlay]: [C; 3],
+        [requirements_baseline, requirements_enterprise_managed, requirements_system_overlay]:
+            [impl DoubleEndedIterator<Item = (String, String, R)>; 3],
+        base_dir: &AbsolutePathBuf,
+        config_layers: impl Fn(C, CloudConfigTier) -> Result<Vec<ConfigLayerEntry>, CloudConfigLayerError>,
+    ) -> Result<Self, CloudConfigLayerError> {
         Ok(Self {
             baseline_config: config_layers(config_baseline, CloudConfigTier::Baseline)?,
             enterprise_managed_config: config_layers(
@@ -159,16 +234,23 @@ impl CloudConfigBundleLayers {
     }
 }
 
-fn requirements_layers_from_fragments(
-    fragments: Vec<CloudRequirementsFragment>,
+fn borrow_requirements_fragment(fragment: &CloudRequirementsFragment) -> (String, String, &str) {
+    (fragment.id.clone(), fragment.name.clone(), fragment.contents.as_str())
+}
+
+fn own_requirements_fragment(fragment: CloudRequirementsFragment) -> (String, String, String) {
+    (fragment.id, fragment.name, fragment.contents)
+}
+
+fn requirements_layers_from_fragments<R: Into<Arc<str>>>(
+    fragments: impl DoubleEndedIterator<Item = (String, String, R)>,
     base_dir: &AbsolutePathBuf,
     tier: CloudConfigTier,
 ) -> Vec<RequirementsLayerEntry> {
     // Bundle fragments arrive highest-priority first; composition folds low to high.
     fragments
-        .into_iter()
         .rev()
-        .map(|CloudRequirementsFragment { id, name, contents }| {
+        .map(|(id, name, contents)| {
             let source = match tier {
                 CloudConfigTier::Baseline => RequirementSource::CloudBaseline { id, name },
                 CloudConfigTier::EnterpriseManaged => {
@@ -176,7 +258,8 @@ fn requirements_layers_from_fragments(
                 }
                 CloudConfigTier::SystemOverlay => RequirementSource::CloudSystemOverlay { id, name },
             };
-            RequirementsLayerEntry::from_toml(source, contents).with_base_dir(base_dir.clone())
+            RequirementsLayerEntry::from_shared_toml(source, contents.into())
+                .with_base_dir(base_dir.clone())
         })
         .collect()
 }
@@ -232,7 +315,73 @@ type BundlePublicationGuard =
     dyn Fn(&mut dyn FnMut()) -> Result<(), CloudConfigBundleLoadError> + Send + Sync;
 
 type BundleLoadFuture =
-    Shared<BoxFuture<'static, Result<Option<CloudConfigBundle>, CloudConfigBundleLoadError>>>;
+    Shared<BoxFuture<'static, Result<Option<Arc<CloudBundleSnapshot>>, CloudConfigBundleLoadError>>>;
+
+type SharedFragment = (String, String, Arc<str>);
+
+#[derive(Default)]
+struct SharedBundleFragments {
+    config: [Vec<SharedFragment>; 3],
+    requirements: [Vec<SharedFragment>; 3],
+}
+
+struct CloudBundleSnapshot {
+    bundle: Arc<CloudConfigBundle>,
+    fragments: OnceLock<SharedBundleFragments>,
+}
+
+impl CloudBundleSnapshot {
+    fn new(bundle: CloudConfigBundle) -> Self {
+        Self {
+            bundle: Arc::new(bundle),
+            fragments: OnceLock::new(),
+        }
+    }
+
+    fn layers(
+        &self,
+        base_dir: &AbsolutePathBuf,
+        strict_config: bool,
+    ) -> Result<CloudConfigBundleLayers, CloudConfigLayerError> {
+        let fragments = self.fragments.get_or_init(|| {
+            let config = &self.bundle.config_toml;
+            let requirements = &self.bundle.requirements_toml;
+            SharedBundleFragments {
+                config: [&config.baseline, &config.enterprise_managed, &config.system_overlay]
+                    .map(|bucket| bucket.iter().map(|fragment| {
+                        (fragment.id.clone(), fragment.name.clone(), Arc::from(fragment.contents.as_str()))
+                    }).collect()),
+                requirements: [
+                    &requirements.baseline,
+                    &requirements.enterprise_managed,
+                    &requirements.system_overlay,
+                ].map(|bucket| bucket.iter().map(|fragment| {
+                    (fragment.id.clone(), fragment.name.clone(), Arc::from(fragment.contents.as_str()))
+                }).collect()),
+            }
+        });
+        CloudConfigBundleLayers::from_buckets(
+            fragments.config.each_ref().map(|bucket| bucket.as_slice()),
+            fragments.requirements.each_ref().map(|bucket| bucket.iter().cloned()),
+            base_dir,
+            |bucket, tier| cloud_config_layers_from_inputs_for_tier(
+                bucket.iter().cloned(), base_dir, tier, strict_config,
+            ),
+        )
+    }
+}
+
+fn shared_bundle_future<F>(future: F) -> BundleLoadFuture
+where
+    F: Future<Output = Result<Option<CloudConfigBundle>, CloudConfigBundleLoadError>>
+        + Send
+        + 'static,
+{
+    future
+        .map(|result| result.map(|bundle| bundle.map(|bundle| Arc::new(CloudBundleSnapshot::new(bundle)))))
+        .boxed()
+        .shared()
+}
 
 struct BundleLoadState {
     generation: u64,
@@ -249,7 +398,7 @@ impl CloudConfigBundleLoader {
         Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(BundleLoadState {
                 generation: 0,
-                future: Some(fut.boxed().shared()),
+                future: Some(shared_bundle_future(fut)),
             })),
             retry_factory: None,
             publication_guard: None,
@@ -268,7 +417,7 @@ impl CloudConfigBundleLoader {
             + 'static,
     {
         let factory: std::sync::Arc<dyn Fn() -> BundleLoadFuture + Send + Sync> =
-            std::sync::Arc::new(move || factory().boxed().shared());
+            std::sync::Arc::new(move || shared_bundle_future(factory()));
         Self {
             state: std::sync::Arc::new(std::sync::Mutex::new(BundleLoadState {
                 generation: 0,
@@ -364,7 +513,40 @@ impl CloudConfigBundleLoader {
         }
     }
 
+    /// Fetch an owned copy for callers that need to mutate the bundle.
     pub async fn get(&self) -> Result<Option<CloudConfigBundle>, CloudConfigBundleLoadError> {
+        self.get_shared()
+            .await
+            .map(|bundle| bundle.as_deref().cloned())
+    }
+
+    /// Read the immutable cached candidate without copying its payload.
+    pub async fn get_shared(
+        &self,
+    ) -> Result<Option<Arc<CloudConfigBundle>>, CloudConfigBundleLoadError> {
+        self.get_snapshot()
+            .await
+            .map(|snapshot| snapshot.map(|snapshot| Arc::clone(&snapshot.bundle)))
+    }
+
+    pub(crate) async fn load_layers(
+        &self,
+        base_dir: &std::path::Path,
+        strict_config: bool,
+    ) -> std::io::Result<Option<CloudConfigBundleLayers>> {
+        self.get_snapshot()
+            .await
+            .map_err(std::io::Error::other)?
+            .map(|snapshot| {
+                let base_dir = AbsolutePathBuf::from_absolute_path(base_dir)?;
+                snapshot.layers(&base_dir, strict_config).map_err(std::io::Error::from)
+            })
+            .transpose()
+    }
+
+    async fn get_snapshot(
+        &self,
+    ) -> Result<Option<Arc<CloudBundleSnapshot>>, CloudConfigBundleLoadError> {
         self.validate_current()?;
         let (generation, future) = {
             let mut state = self

@@ -2,7 +2,6 @@
 //! This contract is deliberately separate from enterprise estimated lifetime credits.
 
 use super::Client;
-use super::PathStyle;
 use super::RequestError;
 use http::Method;
 use serde::Deserialize;
@@ -92,20 +91,17 @@ impl Client {
                 "Expected at most 100 disjoint tasks and 1,000 thread IDs."
             )));
         }
-        let prefix = match self.path_style {
-            PathStyle::CodexApi => "api/codex",
-            PathStyle::ChatGptApi => "wham",
-        };
-        let url = format!("{}/{prefix}/usage/thread_usage/query_v2", self.base_url);
+        let url = self.route_url("usage/thread_usage/query_v2")?;
+        let url = url.as_str();
         #[derive(Serialize)]
         struct Query<'a> {
             threads: &'a [TaskUsageThread],
         }
         let request = self
-            .request(Method::POST, &url)
+            .request(Method::POST, url)
             .headers(self.headers()?)
             .json(&Query { threads });
-        let (body, _) = self.exec_request_detailed(request, "POST", &url).await?;
+        let (body, _) = self.exec_request_detailed(request, "POST", url).await?;
         let response: TaskUsageResponse = serde_json::from_str(&body)
             .map_err(|_| RequestError::Other(anyhow::anyhow!("Invalid task usage response.")))?;
         let roots: HashSet<_> = threads
@@ -145,18 +141,21 @@ impl TaskCredits {
         &self.0
     }
 
-    fn parts(&self) -> (bool, i64, String) {
+    fn parts(&self) -> (i64, &str) {
         let (mantissa, exponent) = self.0.split_once(['e', 'E']).unwrap_or((&self.0, "0"));
-        let negative = mantissa.starts_with('-');
         let unsigned = mantissa.trim_start_matches(['-', '+']);
+        let Some(first_nonzero) = unsigned.bytes().position(|byte| matches!(byte, b'1'..=b'9'))
+        else {
+            return (0, "");
+        };
         let fraction = unsigned
             .split_once('.')
             .map_or(/*default*/ 0, |(_, fraction)| fraction.len());
-        let digits = unsigned.replace('.', "");
-        let digits = digits.trim_start_matches('0');
+        let digits = &unsigned[first_nonzero..];
+        let significant_len = digits.len() - usize::from(digits.contains('.'));
         let power =
-            exponent.parse::<i64>().unwrap_or_default() - fraction as i64 + digits.len() as i64;
-        (negative && !digits.is_empty(), power, digits.to_string())
+            exponent.parse::<i64>().unwrap_or_default() - fraction as i64 + significant_len as i64;
+        (power, digits)
     }
 }
 
@@ -191,12 +190,13 @@ impl Ord for TaskCredits {
         let negative = |value: &str| value.starts_with('-')
             && value.split(['e', 'E']).next().unwrap_or_default()
                 .bytes().any(|byte| matches!(byte, b'1'..=b'9'));
-        let sign = negative(&other.0).cmp(&negative(&self.0));
+        let is_negative = negative(&self.0);
+        let sign = negative(&other.0).cmp(&is_negative);
         if !sign.is_eq() {
             return sign;
         }
-        let (negative, power, digits) = self.parts();
-        let (other_negative, other_power, other_digits) = other.parts();
+        let (power, digits) = self.parts();
+        let (other_power, other_digits) = other.parts();
         let magnitude = match (digits.is_empty(), other_digits.is_empty()) {
             (true, true) => std::cmp::Ordering::Equal,
             (true, false) => std::cmp::Ordering::Less,
@@ -205,21 +205,23 @@ impl Ord for TaskCredits {
                 let width = digits.len().max(other_digits.len());
                 digits
                     .bytes()
+                    .filter(|&byte| byte != b'.')
                     .chain(std::iter::repeat(b'0'))
                     .take(width)
                     .cmp(
                         other_digits
                             .bytes()
+                            .filter(|&byte| byte != b'.')
                             .chain(std::iter::repeat(b'0'))
                             .take(width),
                     )
             }),
         };
-        other_negative.cmp(&negative).then(if negative {
+        if is_negative {
             magnitude.reverse()
         } else {
             magnitude
-        })
+        }
     }
 }
 impl PartialOrd for TaskCredits {

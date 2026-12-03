@@ -1392,6 +1392,7 @@ fn render_instruction_template(instruction: &str, row_json: &Value) -> String {
     let row = row_json.as_object();
     let mut rendered = String::with_capacity(instruction.len());
     let mut cursor = 0;
+    let mut next_close = instruction.match_indices('}').map(|(index, _)| index).peekable();
 
     while cursor < instruction.len() {
         let remaining = &instruction[cursor..];
@@ -1405,10 +1406,13 @@ fn render_instruction_template(instruction: &str, row_json: &Value) -> String {
             cursor += 2;
             continue;
         }
+        while next_close.peek().is_some_and(|index| *index <= cursor) {
+            next_close.next();
+        }
         if remaining.starts_with('{')
-            && let Some(close_offset) = remaining[1..].find('}')
+            && let Some(&close) = next_close.peek()
         {
-            let key = &remaining[1..close_offset + 1];
+            let key = &instruction[cursor + 1..close];
             if !key.contains('{')
                 && let Some(value) = row.and_then(|row| row.get(key))
             {
@@ -1417,7 +1421,7 @@ fn render_instruction_template(instruction: &str, row_json: &Value) -> String {
                 } else {
                     rendered.push_str(&value.to_string());
                 }
-                cursor += close_offset + 2;
+                cursor = close + 1;
                 continue;
             }
         }

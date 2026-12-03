@@ -33,7 +33,7 @@ source being edited. For initial plugin or marketplace creation, use the scaffol
    python3 scripts/update_plugin_cachebuster.py <plugin-path>
    ```
 
-   By default the helper uses a UTC timestamp down to seconds. Use
+   By default the helper uses a UTC timestamp with a random suffix. Use
    `--cachebuster local-20260519-184516` only when explicitly requested or when an external
    workflow requires a specific token. Preserve the version prefix before `+` and replace
    its suffix with `+codex.<cachebuster>`; do not append cachebusters or increment numeric
@@ -44,7 +44,7 @@ source being edited. For initial plugin or marketplace creation, use the scaffol
    - `0.1.0` → `0.1.0+codex.local-20260519-184516`
    - `0.1.0+codex.old-token` → `0.1.0+codex.local-20260519-184516`
    - `1.2.3-beta.1+codex.prev` → `1.2.3-beta.1+codex.local-20260519-184516`
-   - `dev-build+other-tag` → `dev-build+codex.local-20260519-184516`
+   - `0.1.0-dev-build+other-tag` → `0.1.0-dev-build+codex.local-20260519-184516`
 
 4. Reinstall once, using the name returned for the confirmed marketplace:
 

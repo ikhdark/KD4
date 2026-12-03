@@ -21,6 +21,9 @@ use codex_protocol::protocol::TurnTimingToolLifecycleEvent;
 
 static NEXT_TOOL_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
 
+// Keep the first 63 invocations and one rolling invocation (at most 128 edges).
+const MAX_RETAINED_HANDLER_INVOCATIONS: u32 = 64;
+
 /// Adjacent re-arms of the same wait are folded into one retained record.
 /// `sequence` is the ordinal of the latest wake that record covers. Once a
 /// distinct wake is omitted, keep the exact retained prefix and count every
@@ -95,19 +98,50 @@ struct ToolPhaseTimings {
     history_persistence: PhaseTiming,
 }
 
+// The rolling handler pair sits outside the stable event prefix. Indices
+// into that prefix preserve observation order even for equal millisecond stamps.
+#[derive(Debug)]
+struct HandlerLifecycleTail {
+    entry: (usize, TurnTimingToolLifecycleEvent),
+    exit: Option<(usize, TurnTimingToolLifecycleEvent)>,
+}
+
 #[derive(Debug, Default)]
 struct ToolLifecycleTrace {
     events: Vec<TurnTimingToolLifecycleEvent>,
+    handler_tail: Option<HandlerLifecycleTail>,
+    handler_lifecycle_events_omitted_count: u32,
     open_gate_boundaries: [bool; 4],
     // A recorded start can be a bypass or an uncontended acquisition.
     owned_live_gates: [bool; 4],
     relay_queued: bool,
     relay_delivered_at: Option<Instant>,
+    relay_delivered_at_ns: Option<u64>,
     outcome: Option<&'static str>,
     handler: HandlerTiming,
     phases: ToolPhaseTimings,
     exec_process_spawned_at: Option<Instant>,
     exec_process_exited_at: Option<Instant>,
+}
+
+impl ToolLifecycleTrace {
+    fn snapshot_events(&self) -> Vec<TurnTimingToolLifecycleEvent> {
+        let Some(tail) = &self.handler_tail else {
+            return self.events.clone();
+        };
+        let mut events = Vec::with_capacity(self.events.len() + 2);
+        let (entry_index, entry) = &tail.entry;
+        events.extend_from_slice(&self.events[..*entry_index]);
+        events.push(entry.clone());
+        let mut from = *entry_index;
+        if let Some((exit_index, exit)) = &tail.exit {
+            events.extend_from_slice(&self.events[from..*exit_index]);
+            events.push(exit.clone());
+            from = *exit_index;
+        }
+        events.extend_from_slice(&self.events[from..]);
+        events
+    }
 }
 
 tokio::task_local! {
@@ -120,6 +154,10 @@ pub struct ToolDispatchTimingSnapshot {
     pub execution_id: ToolExecutionId,
     pub sampling_generation_id: SamplingGenerationId,
     pub lifecycle_events: Vec<TurnTimingToolLifecycleEvent>,
+    /// Handler edges omitted between the retained prefix and latest invocation.
+    pub handler_lifecycle_events_omitted_count: u32,
+    /// Actual relay-delivery offset in the turn's monotonic nanosecond domain.
+    pub relay_delivered_at_ns: Option<u64>,
     pub timer_waits: Vec<ToolLifecycleTimerWait>,
     pub timer_waits_omitted_count: u32,
     pub duration_ns: TurnTimingToolDurationsNs,
@@ -270,9 +308,17 @@ impl ToolDispatchTiming {
     }
 
     fn lifecycle_event(&self, boundary: ToolLifecycleBoundary) -> TurnTimingToolLifecycleEvent {
+        self.lifecycle_event_at_ms(boundary, self.turn_timing.monotonic_offset_ms())
+    }
+
+    fn lifecycle_event_at_ms(
+        &self,
+        boundary: ToolLifecycleBoundary,
+        at_ms: u64,
+    ) -> TurnTimingToolLifecycleEvent {
         TurnTimingToolLifecycleEvent {
             boundary,
-            at_ms: self.turn_timing.monotonic_offset_ms(),
+            at_ms,
             context: self.turn_timing.lifecycle_context(),
             retry_count: self.retry_count.load(Ordering::Acquire),
             reentry_count: self.reentry_count.load(Ordering::Acquire),
@@ -368,9 +414,20 @@ impl ToolDispatchTiming {
         lifecycle.handler.entries = lifecycle.handler.entries.saturating_add(1);
         lifecycle.handler.first_entry.get_or_insert(at);
         lifecycle.handler.active_entry = Some(at);
-        lifecycle
-            .events
-            .push(self.lifecycle_event(ToolLifecycleBoundary::HandlerStart));
+        let event = self.lifecycle_event(ToolLifecycleBoundary::HandlerStart);
+        if lifecycle.handler.entries < MAX_RETAINED_HANDLER_INVOCATIONS {
+            lifecycle.events.push(event);
+        } else {
+            let index = lifecycle.events.len();
+            if let Some(previous) = lifecycle.handler_tail.replace(HandlerLifecycleTail {
+                entry: (index, event),
+                exit: None,
+            }) {
+                lifecycle.handler_lifecycle_events_omitted_count = lifecycle
+                    .handler_lifecycle_events_omitted_count
+                    .saturating_add(1 + u32::from(previous.exit.is_some()));
+            }
+        }
     }
 
     pub fn mark_handler_exit(&self) {
@@ -384,9 +441,13 @@ impl ToolDispatchTiming {
             .completed_duration
             .saturating_add(at.saturating_duration_since(entry));
         lifecycle.handler.final_exit = Some(at);
-        lifecycle
-            .events
-            .push(self.lifecycle_event(ToolLifecycleBoundary::HandlerReturn));
+        let event = self.lifecycle_event(ToolLifecycleBoundary::HandlerReturn);
+        let index = lifecycle.events.len();
+        if let Some(tail) = &mut lifecycle.handler_tail {
+            tail.exit = Some((index, event));
+        } else {
+            lifecycle.events.push(event);
+        }
     }
 
     pub fn mark_handler_exit_if_entered(&self) {
@@ -494,9 +555,15 @@ impl ToolDispatchTiming {
         // Delivery and abandonment both release the trace's own enqueue at most once.
         self.turn_timing.adjust_relay_queue_depth(-1);
         lifecycle.relay_delivered_at = Some(Instant::now());
+        let at_ns = self.turn_timing.monotonic_offset_ns();
+        lifecycle.relay_delivered_at_ns = at_ns;
+        let at_ms = at_ns.map_or_else(
+            || self.turn_timing.monotonic_offset_ms(),
+            |ns| ns / 1_000_000,
+        );
         lifecycle
             .events
-            .push(self.lifecycle_event(ToolLifecycleBoundary::RelayDelivery));
+            .push(self.lifecycle_event_at_ms(ToolLifecycleBoundary::RelayDelivery, at_ms));
         true
     }
 
@@ -560,6 +627,8 @@ impl ToolDispatchTiming {
         // observation even when a background watcher races the relay snapshot.
         let (
             lifecycle_events,
+            handler_lifecycle_events_omitted_count,
+            relay_delivered_at_ns,
             outcome,
             handler,
             phases,
@@ -569,7 +638,9 @@ impl ToolDispatchTiming {
         ) = {
             let lifecycle = self.lifecycle();
             (
-                lifecycle.events.clone(),
+                lifecycle.snapshot_events(),
+                lifecycle.handler_lifecycle_events_omitted_count,
+                lifecycle.relay_delivered_at_ns,
                 lifecycle.outcome,
                 lifecycle.handler,
                 lifecycle.phases,
@@ -628,6 +699,8 @@ impl ToolDispatchTiming {
             execution_id: self.execution_id.clone(),
             sampling_generation_id: self.sampling_generation_id.clone(),
             lifecycle_events,
+            handler_lifecycle_events_omitted_count,
+            relay_delivered_at_ns,
             timer_waits,
             timer_waits_omitted_count,
             duration_ns: TurnTimingToolDurationsNs {

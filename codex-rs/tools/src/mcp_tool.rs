@@ -49,13 +49,15 @@ fn append_original_schema_guidance(
     const PATCH_GUIDANCE: &str = "\nThe native parameter schema is a permissive projection. Apply the following JSON Patch (paths are JSON Pointers) to the native parameters schema to reconstruct the authoritative JSON Schema validated before dispatch:\n";
     const FULL_GUIDANCE: &str = "\nThe parameter schema is a permissive projection. The following original JSON Schema is authoritative and is validated before dispatch:\n";
     let original = crate::json_schema::canonical_schema(original);
-    let full = original.to_string();
     if let Ok(projected) = serde_json::to_value(projected) {
         let mut edits = Vec::new();
         collect_mcp_schema_edits(&projected, &original, "", &mut edits);
         if !edits.is_empty()
             && let Ok(patch) = serde_json::to_string(&edits)
-            && PATCH_GUIDANCE.len() + patch.len() < FULL_GUIDANCE.len() + full.len()
+            && serialized_schema_exceeds(
+                &original,
+                (PATCH_GUIDANCE.len() + patch.len()).saturating_sub(FULL_GUIDANCE.len()),
+            )
         {
             description.push_str(PATCH_GUIDANCE);
             description.push_str(&patch);
@@ -63,7 +65,33 @@ fn append_original_schema_guidance(
         }
     }
     description.push_str(FULL_GUIDANCE);
-    description.push_str(&full);
+    description.push_str(&original.to_string());
+}
+
+// Compare with the compact representation without allocating the original's
+// full text or walking its remaining bytes after the decision is known.
+fn serialized_schema_exceeds(value: &JsonValue, limit: usize) -> bool {
+    struct Counter {
+        remaining: usize,
+        exceeded: bool,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let Some(remaining) = self.remaining.checked_sub(bytes.len()) else {
+                self.exceeded = true;
+                return Err(std::io::ErrorKind::WriteZero.into());
+            };
+            self.remaining = remaining;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter { remaining: limit, exceeded: false };
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.exceeded
 }
 
 #[derive(serde::Serialize)]
@@ -123,20 +151,27 @@ pub fn mcp_call_tool_result_output_schema(mut structured_content_schema: JsonVal
         let dialect = SchemaResourceDialect::Current.for_schema(payload);
         let id_key = dialect.id_key();
         let ignores_id = dialect.ignores_id(payload);
+        let payload_id = payload.get(id_key);
+        // Legacy fragment-only IDs name anchors, not independent resources.
+        // Preserve their declared anchor while separating payload root pointers
+        // from the envelope.
+        let has_legacy_root_anchor = !matches!(dialect, SchemaResourceDialect::Current)
+            && payload_id
+                .and_then(JsonValue::as_str)
+                .is_some_and(|id| id.starts_with('#') && id.len() > 1);
         if (ignores_id
-            || payload
-                .get(id_key)
-                .is_none_or(|id| matches!(id.as_str(), Some("" | "#"))))
+            || has_legacy_root_anchor
+            || payload_id.is_none_or(|id| matches!(id.as_str(), Some("" | "#"))))
             && has_payload_local_reference(payload, dialect)
         {
             // A query-only identifier keeps the inherited base path, unlike
             // a path or an absolute synthetic URI, so ordinary relative URI
             // references keep their resolution base.
             let id = json!("?x-codex-mcp-result=structured-content");
-            if ignores_id {
-                // Draft 04/06/07 ignore siblings of a schema's root $ref,
-                // including a resource ID. Put the ID on an outer schema
-                // and give local pointers the new path to their original root.
+            if ignores_id || has_legacy_root_anchor {
+                // Draft 04/06/07 ignore siblings of a schema's root $ref.
+                // Put the resource ID on an outer schema without replacing a
+                // legacy anchor, and keep local pointers rooted in the payload.
                 let mut original = std::mem::take(payload);
                 if let Some(dialect) = original.remove("$schema") {
                     payload.insert("$schema".into(), dialect);
@@ -147,6 +182,7 @@ pub fn mcp_call_tool_result_output_schema(mut structured_content_schema: JsonVal
             payload.insert(id_key.into(), id);
         }
     }
+    let envelope_dialect = structured_content_schema.get("$schema").cloned();
     let mut schema = json!({
         (codex_code_mode_protocol::MCP_RESULT_SCHEMA_MARKER): true,
         "type": "object",
@@ -169,6 +205,10 @@ pub fn mcp_call_tool_result_output_schema(mut structured_content_schema: JsonVal
         "additionalProperties": false
     });
     // The marker also lets Code Mode render the schema from the payload root.
+    // Select the envelope's resource rules as well as those of the payload.
+    if let Some(dialect @ JsonValue::String(_)) = envelope_dialect {
+        schema["$schema"] = dialect;
+    }
     schema["properties"]["structuredContent"] = structured_content_schema;
     schema
 }

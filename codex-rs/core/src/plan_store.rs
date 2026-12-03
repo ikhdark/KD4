@@ -1,5 +1,6 @@
 pub(crate) use codex_conversation::plan_store::{
     PlanExecutionSnapshot,
+    PlanHistoryReplay,
     PlanLineage,
     PlanSamplingRevision,
     PlanScopeInputs,
@@ -11,6 +12,6 @@ pub(crate) use codex_conversation::plan_store::{
     plan_response_from_tool_output,
     plan_revision_with_lineage,
     plan_snapshot_from_item,
-    plan_snapshot_item,
+    legacy_plan_snapshot_from_item,
     quoted_step,
 };

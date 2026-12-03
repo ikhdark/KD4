@@ -406,18 +406,37 @@ impl ReqwestHttpRequestRunner {
     }
 
     fn build_headers(headers: Vec<HttpHeader>) -> Result<HeaderMap, JSONRPCErrorError> {
+        // Leave headroom for propagation headers and bound pre-transport work.
+        const MAX_HEADER_COUNT: usize = 1024;
+        const MAX_HEADER_BYTES: usize = 1024 * 1024;
+        if headers.len() > MAX_HEADER_COUNT {
+            return Err(invalid_params(format!(
+                "http/request accepts at most {MAX_HEADER_COUNT} headers"
+            )));
+        }
         let mut header_map = HeaderMap::new();
+        let mut header_bytes = 0usize;
         for header in headers {
+            header_bytes = header_bytes
+                .saturating_add(header.name.len())
+                .saturating_add(header.value.as_bytes().len());
+            if header_bytes > MAX_HEADER_BYTES {
+                return Err(invalid_params(format!(
+                    "http/request header names and values exceed {MAX_HEADER_BYTES} bytes"
+                )));
+            }
             let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|error| {
                 invalid_params(format!("http/request header name is invalid: {error}"))
             })?;
-            let value = HeaderValue::from_str(&header.value).map_err(|error| {
+            let value = HeaderValue::from_bytes(header.value.as_bytes()).map_err(|error| {
                 invalid_params(format!(
                     "http/request header value is invalid for {}: {error}",
                     header.name
                 ))
             })?;
-            header_map.append(name, value);
+            header_map
+                .try_append(name, value)
+                .map_err(|error| invalid_params(format!("http/request header capacity: {error}")))?;
         }
         Ok(header_map)
     }
@@ -437,17 +456,10 @@ impl ReqwestHttpRequestRunner {
                     .into(),
             ));
         }
-        headers
+        Ok(headers
             .iter()
-            .map(|(name, value)| {
-                Ok(HttpHeader {
-                    name: name.as_str().to_string(),
-                    value: value.to_str().map_err(|_| {
-                        internal_error(format!("http/request response header `{name}` has an unsupported non-text value"))
-                    })?.to_string(),
-                })
-            })
-            .collect()
+            .map(|(name, value)| HttpHeader::from_bytes(name.as_str(), value.as_bytes()))
+            .collect())
     }
 }
 

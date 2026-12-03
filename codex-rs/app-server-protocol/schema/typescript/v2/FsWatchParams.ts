@@ -12,6 +12,6 @@ export type FsWatchParams = {
  */
 watchId: string,
 /**
- * Absolute file or directory path to watch.
+ * Absolute file or directory path to watch. Accepts a native path or a `file:` URI.
  */
 path: AbsolutePathBuf, };

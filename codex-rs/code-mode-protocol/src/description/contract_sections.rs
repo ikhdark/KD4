@@ -8,8 +8,6 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::Value as JsonValue;
-
 use super::metadata::render_code_mode_tool_declaration;
 
 /// Divides the core from its sections inside the one `description` string V1 hosts transport.
@@ -22,8 +20,8 @@ const CORE_RESULT_BYTES: usize = 1_200;
 /// Keeps a few sections together under a cell's default display budget.
 const SECTION_BYTES: usize = 12_000;
 
-pub(super) fn exceeds_whole_contract(rendered: &str) -> bool {
-    rendered.len() > WHOLE_CONTRACT_BYTES
+pub(super) fn exceeds_whole_contract(bytes: usize) -> bool {
+    bytes > WHOLE_CONTRACT_BYTES
 }
 
 /// Authored or provider text must not be able to forge a section boundary.
@@ -62,7 +60,20 @@ pub fn contract_section_names(description: &str) -> impl Iterator<Item = &str> {
 /// Append to the core, leaving the sections that follow it in place.
 pub fn append_to_contract_core(description: &str, note: &str) -> String {
     let core = contract_core(description);
-    format!("{core}\n{note}{}", &description[core.len()..])
+    let note = sanitize_contract_text(note);
+    if core.len().saturating_add(note.len() + 1) <= WHOLE_CONTRACT_BYTES {
+        return format!("{core}\n{note}{}", &description[core.len()..]);
+    }
+    let mut sections = Vec::new();
+    push_section(&mut sections, "contract_notice", note.into_owned());
+    const NOTICE: &str = "\nSee section(\"contract_notice\") for additional runtime guidance.";
+    if core.len() + NOTICE.len() <= WHOLE_CONTRACT_BYTES {
+        return format!("{core}{NOTICE}{}{}", &description[core.len()..], encode_sections(sections));
+    }
+    // Preserve the complete original core rather than truncate any contract.
+    push_section(&mut sections, "full_core", core.to_owned());
+    format!("See section(\"full_core\") for the declaration and overview.{NOTICE}{}{}",
+        &description[core.len()..], encode_sections(sections))
 }
 
 pub(super) struct ContractParts<'a> {
@@ -74,97 +85,110 @@ pub(super) struct ContractParts<'a> {
     pub aliases: &'a [String],
     pub input_type: &'a str,
     pub output_type: &'a str,
-    pub output_schema: Option<&'a JsonValue>,
     /// Authoritative JSON, retained only for projections that lost structure.
-    pub schemas: &'a [(&'static str, String)],
+    pub schemas: Vec<(&'static str, String)>,
 }
 
 pub(super) fn render_sectioned_contract(parts: ContractParts<'_>) -> String {
-    let (core_prose, mut sections) = split_prose(parts.prose);
-
-    let compact_input = keep_first_comment_sentences(parts.input_type);
+    let reserved = ["arguments", "result", "guidance", "details", "contract_notice", "full_core"]
+        .into_iter().chain(parts.schemas.iter().map(|(label, _)| *label))
+        .collect::<BTreeSet<_>>();
+    let (core_prose, mut sections) = split_prose(parts.prose, &reserved);
+    let mut compact_input = keep_first_comment_sentences(parts.input_type);
     let compact_output = keep_first_comment_sentences(parts.output_type);
-    let inline_result = compact_output.len() <= CORE_RESULT_BYTES;
-    let core_result = if inline_result {
-        compact_output.as_str()
-    } else {
-        "ToolResult"
-    };
-
-    let compact_arguments =
-        with_aliases(parts.aliases, keep_first_comment_sentences, &compact_input);
+    let mut inline_result = compact_output.len() <= CORE_RESULT_BYTES;
+    let mut inline_input = compact_input.len() <= 1_500;
+    let compact_arguments = with_aliases(parts.aliases, keep_first_comment_sentences, &compact_input);
+    let compact_result = with_aliases(parts.aliases, keep_first_comment_sentences, &compact_output);
+    inline_input &= compact_arguments.len() <= 1_500;
+    inline_result &= compact_result.len() <= CORE_RESULT_BYTES;
     let full_arguments = with_aliases(parts.aliases, str::to_owned, parts.input_type);
-    if compact_arguments != full_arguments {
+    if !inline_input || compact_arguments != full_arguments {
         push_section(&mut sections, "arguments", full_arguments);
     }
+    if !inline_input {
+        compact_input = "ToolArguments".to_owned();
+    }
     let full_result = with_aliases(parts.aliases, str::to_owned, parts.output_type);
-    if !inline_result
-        || with_aliases(parts.aliases, keep_first_comment_sentences, &compact_output) != full_result
-    {
+    if !inline_result || compact_result != full_result {
         let envelope = parts.result_envelope.unwrap_or("");
         push_section(&mut sections, "result", format!("{envelope}{full_result}"));
     }
     for (label, schema) in parts.schemas {
-        push_section(&mut sections, label, schema.clone());
+        push_section(&mut sections, label, schema);
     }
 
     let mut core = String::new();
     if let Some(guidance) = parts.guidance {
-        core.push_str(guidance);
-        core.push_str("\n\n");
+        if guidance.len() <= 650 {
+            core.push_str(guidance);
+            core.push_str("\n\n");
+        } else {
+            push_section(&mut sections, "guidance", guidance.to_owned());
+        }
     }
     core.push_str(&core_prose);
     core.push_str("\n\nexec tool declaration:\n```ts\n");
-    if inline_result && let Some(envelope) = parts.result_envelope {
+    if !inline_input {
+        core.push_str("type ToolArguments = unknown; // See section(\"arguments\").\n");
+    }
+    if !inline_result {
+        core.push_str("type ToolResult = unknown; // See section(\"result\").\n");
+    } else if let Some(envelope) = parts.result_envelope {
         core.push_str(envelope);
     }
+    let core_result = if inline_result { &compact_output } else { "ToolResult" };
     for alias in aliases_used_by(parts.aliases, &[&compact_input, core_result]) {
         core.push_str(&keep_first_comment_sentences(alias));
         core.push('\n');
     }
+    let result_type = if parts.tool_name == "tool_search" {
+        core.push_str(&format!("type CodeModeToolSearchResult = {core_result};\n"));
+        "CodeModeToolSearchResult"
+    } else {
+        core_result
+    };
     core.push_str(&format!(
-        "declare const tools: {{ {} }};",
+        "declare const tools: {{ {} }};\n```",
         render_code_mode_tool_declaration(
-            parts.tool_name,
-            parts.input_name,
-            compact_input.clone(),
-            core_result.to_owned(),
-            false,
-        )
+            parts.tool_name, parts.input_name, compact_input, result_type.to_owned(), false,
+        ),
     ));
-    if !inline_result {
-        let fields = parts
-            .output_schema
-            .map(result_field_names)
-            .unwrap_or_default();
-        if !fields.is_empty() {
-            core.push_str(&format!("\n// ToolResult fields: {}", fields.join(", ")));
-        }
+    if core.len() > WHOLE_CONTRACT_BYTES - 250 {
+        push_section(&mut sections, "full_core", core);
+        core = "See section(\"full_core\") for the declaration and overview.".to_owned();
     }
-    core.push_str("\n```");
     if !sections.is_empty() {
-        let index = sections
-            .iter()
-            .map(|(name, text)| format!("{name} ({}K chars)", text.len().div_ceil(1000)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        core.push_str(&format!(
-            "\n\nDetail sections, printed with `text(resolve_tool(name).section(\"<section>\"))`: {index}."
-        ));
+        core.push_str("\n\nDetail sections: use `resolve_tool(name).section()` for the full index and `text(resolve_tool(name).section(\"<section>\"))` to print one. Available: ");
+        for (index, (name, _)) in sections.iter().enumerate() {
+            let separator = if index == 0 { "" } else { ", " };
+            if core.len() + separator.len() + name.len() + 5 > WHOLE_CONTRACT_BYTES {
+                core.push_str(", …");
+                break;
+            }
+            core.push_str(separator);
+            core.push_str(name);
+        }
+        core.push('.');
     }
-
-    // Namespace guidance and result-field labels also come from providers.
-    // Sanitize the assembled core before adding our own section boundaries.
-    if let std::borrow::Cow::Owned(sanitized) = sanitize_contract_text(&core) {
-        core = sanitized;
-    }
-    for (name, text) in sections {
-        core.push(SECTION_SEPARATOR);
-        core.push_str(&name);
-        core.push('\n');
-        core.push_str(&text);
-    }
+    let mut core = sanitize_contract_text(&core).into_owned();
+    append_sections(&mut core, sections);
     core
+}
+
+fn encode_sections(sections: Vec<(String, String)>) -> String {
+    let mut encoded = String::new();
+    append_sections(&mut encoded, sections);
+    encoded
+}
+
+fn append_sections(output: &mut String, sections: Vec<(String, String)>) {
+    for (name, text) in sections {
+        output.push(SECTION_SEPARATOR);
+        output.push_str(&name);
+        output.push('\n');
+        output.push_str(&sanitize_contract_text(&text));
+    }
 }
 
 /// A sentence ends at a period before a space, past common abbreviations.
@@ -255,38 +279,6 @@ fn aliases_used_by<'a>(aliases: &'a [String], roots: &[&str]) -> Vec<&'a str> {
 
 /// Top-level names across union branches, so a script knows what it can read without
 /// fetching the whole type.
-fn result_field_names(schema: &JsonValue) -> Vec<String> {
-    fn visit(schema: &JsonValue, root: &JsonValue, depth: usize, names: &mut BTreeSet<String>) {
-        if depth > 4 {
-            return;
-        }
-        if let Some(target) = schema
-            .get("$ref")
-            .and_then(JsonValue::as_str)
-            .and_then(|reference| reference.strip_prefix('#'))
-            .and_then(|pointer| root.pointer(pointer))
-        {
-            visit(target, root, depth + 1, names);
-        }
-        if let Some(properties) = schema.get("properties").and_then(JsonValue::as_object) {
-            names.extend(properties.keys().cloned());
-        }
-        for key in ["anyOf", "oneOf", "allOf"] {
-            for branch in schema
-                .get(key)
-                .and_then(JsonValue::as_array)
-                .map_or(&[][..], Vec::as_slice)
-            {
-                visit(branch, root, depth + 1, names);
-            }
-        }
-    }
-    let structured = super::metadata::mcp_structured_content_schema(Some(schema)).unwrap_or(schema);
-    let mut names = BTreeSet::new();
-    visit(structured, structured, 0, &mut names);
-    names.into_iter().collect()
-}
-
 fn paragraphs(prose: &str) -> Vec<String> {
     let mut paragraphs = Vec::new();
     let mut current = String::new();
@@ -360,7 +352,7 @@ fn split_at_sentence(text: &str, limit: usize) -> (&str, &str) {
     text.split_at(end)
 }
 
-fn split_prose(prose: &str) -> (String, Vec<(String, String)>) {
+fn split_prose(prose: &str, reserved: &BTreeSet<&str>) -> (String, Vec<(String, String)>) {
     let mut core = String::new();
     let mut details = String::new();
     let mut titled = Vec::new();
@@ -391,12 +383,29 @@ fn split_prose(prose: &str) -> (String, Vec<(String, String)>) {
         push_section(&mut sections, "details", details);
     }
     for (title, paragraph) in titled {
+        let collides = |title: &str| reserved.iter().any(|name| {
+            title == *name || title.strip_prefix(name).and_then(|suffix| suffix.strip_prefix('_'))
+                .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        });
+        let title = if collides(&title) { format!("prose_{title}") } else { title };
         push_section(&mut sections, &title, paragraph);
     }
     (core, sections)
 }
 
 fn push_section(sections: &mut Vec<(String, String)>, name: &str, text: String) {
+    if text.len() <= SECTION_BYTES {
+        if !text.is_empty() {
+            let mut label = name.to_owned();
+            let mut part = 1;
+            while sections.iter().any(|(existing, _)| *existing == label) {
+                part += 1;
+                label = format!("{name}_{part}");
+            }
+            sections.push((label, text));
+        }
+        return;
+    }
     let mut rest = text.as_str();
     let mut part = 1;
     while !rest.is_empty() {

@@ -24,10 +24,11 @@ use std::path::Path;
 const EXTERNAL_SESSION_IMPORTED_MARKER: &str = "<EXTERNAL SESSION IMPORTED>";
 
 pub(crate) fn load_session_for_import_with_content_sha256(
+    root: &Path,
     path: &Path,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> io::Result<Option<(ImportedExternalAgentSession, String)>> {
-    let parsed = read_session_import(path, cancellation)?;
+    let parsed = read_session_import(root, path, cancellation)?;
     let Some(cwd) = parsed.cwd else {
         return Ok(None);
     };

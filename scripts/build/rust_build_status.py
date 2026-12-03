@@ -53,6 +53,7 @@ from scripts.build.cargo_resources import (  # noqa: E402
     host_logical_processor_count,
     run_build,
 )
+from scripts.build.cargo_check_inputs import CheckInputTracker  # noqa: E402
 from scripts.common.atomic_json import write_json_atomic  # noqa: E402
 from scripts.common.file_digest import sha256_file as _file_sha256  # noqa: E402
 from scripts.common.generated_output_lock import repository_lock  # noqa: E402
@@ -484,56 +485,9 @@ class BuildStatusSnapshot:
 
 
 def active_rust_processes() -> list[RustProcess]:
-    if os.name == "nt":
-        return active_rust_processes_windows()
-    return active_rust_processes_posix()
-
-
-def active_rust_processes_posix() -> list[RustProcess]:
-    """Observe full command lines; a failed or malformed scan is never idle."""
-
-    try:
-        result = subprocess.run(
-            ["ps", "-A", "-o", "pid=", "-o", "comm=", "-o", "args="],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=WINDOWS_PROCESS_SCAN_TIMEOUT_SECONDS,
-            env={**os.environ, "LC_ALL": "C"},
-        )
-
-        if not result.stdout.strip():
-            raise ValueError("empty process snapshot")
-
-        processes = []
-
-        for line in result.stdout.splitlines():
-            if not line.strip():
-                continue
-
-            fields = line.split(None, 2)
-
-            if len(fields) < 2:
-                raise ValueError("missing process fields")
-
-            pid = int(fields[0])
-
-            if pid == os.getpid():
-                continue
-
-            process = RustProcess(
-                pid=pid,
-                name=Path(fields[1]).name,
-                command_line=fields[2] if len(fields) == 3 else "",
-            )
-
-            if process.classification.is_rust:
-                processes.append(process)
-
-        return processes
-
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise RustProcessScanError(f"POSIX Rust process scan failed: {exc}") from exc
+    if os.name != "nt":
+        raise RustProcessScanError("Rust process discovery requires Windows")
+    return active_rust_processes_windows()
 
 
 def active_rust_processes_windows() -> list[RustProcess]:
@@ -740,16 +694,10 @@ def _cargo_lock_file_is_busy(lock_path: Path) -> bool:
     try:
         handle = lock_path.open("r+")
         try:
-            if os.name == "nt":
-                import msvcrt
+            import msvcrt
 
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
             return False
         except OSError:
             return True
@@ -797,14 +745,9 @@ def lane_active_lock_is_held(lane_dir: Path, *, distinguish_denial: bool = False
             return True
         handle.seek(0)
         try:
-            if os.name == "nt":
-                import msvcrt
+            import msvcrt
 
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
             return True
         _release_binary_file_lock(handle)
@@ -823,16 +766,13 @@ def _is_file_lock_contention(exc: OSError) -> bool:
     }
 
 
-def _lock_open_denial(lock_path: Path, exc: OSError) -> OSError | None:
+def _lock_open_denial(lock_path: Path, _exc: OSError) -> OSError | None:
     """The open failure when it is an access denial rather than a holder.
 
     Windows open() reports a sharing holder and a read-only or ACL-denied file
     alike (EACCES, no winerror); CreateFile with the CRT's read/write access and
-    sharing tells them apart (32/33/36 = held). POSIX open() is never refused by
-    a holder (flock is separate), so EACCES there is a denial.
+    sharing tells them apart (32/33/36 = held).
     """
-    if os.name != "nt":
-        return exc if exc.errno == errno.EACCES else None
     import _winapi
 
     try:
@@ -964,14 +904,9 @@ def cargo_lane_coordination_lock(
         handle.seek(0)
         while True:
             try:
-                if os.name == "nt":
-                    import msvcrt
+                import msvcrt
 
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                 acquired = True
                 break
             except OSError as exc:
@@ -994,14 +929,9 @@ def cargo_lane_coordination_lock(
 
 def _release_binary_file_lock(handle: BinaryIO) -> None:
     handle.seek(0)
-    if os.name == "nt":
-        import msvcrt
+    import msvcrt
 
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def _try_acquire_binary_file_lock(path: Path) -> BinaryIO | None:
@@ -1022,14 +952,9 @@ def _try_acquire_binary_file_lock(path: Path) -> BinaryIO | None:
             handle.flush()
         handle.seek(0)
         try:
-            if os.name == "nt":
-                import msvcrt
+            import msvcrt
 
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as exc:
             if _is_file_lock_contention(exc):
                 return None
@@ -2303,7 +2228,7 @@ def _cargo_watch_execs(
                 "Cargo watch positional commands cannot enforce a reserved target; use --exec/-x"
             )
         index += 1
-    default_shell = "cmd" if os.name == "nt" else "posix"
+    default_shell = "cmd"
     if shell is None or shell.lower() == "none":
         shell_kind = default_shell
     elif shell.lower() == "powershell":
@@ -3398,6 +3323,7 @@ def _cargo_executables(
     *, link_crates: Sequence[str] = (), link_artifacts: list[dict[str, object]] | None = None,
     observe_units: bool = False,
     failure: dict[str, object] | None = None, render_diagnostics: bool = False,
+    check_inputs: CheckInputTracker | None = None,
 ) -> list[Path]:
     executables: dict[str, Path] = {}
     with messages.open(encoding="utf-8", errors="replace") as stream:
@@ -3410,6 +3336,8 @@ def _cargo_executables(
                 continue
             if not isinstance(message, dict):
                 continue
+            if check_inputs is not None:
+                check_inputs.observe(message)
             if message.get("reason") == "build-finished":
                 break
             if message.get("reason") == "compiler-message":
@@ -4727,7 +4655,16 @@ def run_in_cargo_lane(
                     child_command, capture_option, structured_diagnostics=timing_path is not None,
                 )
                 messages_path = target_dir / f".cargo-messages-{uuid.uuid4().hex}.jsonl"
+            check_inputs = None
+            if messages_path is not None and timing_path is not None and subcommand == "check":
+                check_inputs = CheckInputTracker(
+                    Path.cwd() if child_cwd is None else Path(child_cwd),
+                    target_dir, build_context, messages_path.stem, child_command,
+                    repo_root=repo_root, env=child_env, relocated=child_cwd is not None,
+                )
             try:
+                if check_inputs is not None:
+                    check_inputs.start_controls()
                 with (
                     messages_path.open("x", encoding="utf-8")
                     if messages_path is not None
@@ -4769,14 +4706,18 @@ def run_in_cargo_lane(
                         "kind": "cargo_failed_without_compiler_diagnostic",
                         "requestedPackages": build_context.get("packages") or [],
                     }
+                if check_inputs is not None:
+                    check_inputs.finish_controls()
                 executables = (
                     _cargo_executables(messages_path, cache_reuse["cargoFreshness"],
                         link_crates=record_link_crates if code == 0 else (),
                         link_artifacts=link_artifacts, observe_units=timing_path is not None,
-                        failure=failure,
-                        render_diagnostics=timing_path is not None)
+                        failure=failure, render_diagnostics=timing_path is not None,
+                        check_inputs=check_inputs)
                     if messages_path is not None else []
                 )
+                if check_inputs is not None:
+                    record["checkInputs"] = check_inputs.summary(code)
                 if code == 0 and set(record_link_crates) != {row["crate"] for row in link_artifacts}:
                     raise ValueError("requested link crates missing from actual Cargo artifacts")
                 if code == 0:
@@ -4890,6 +4831,8 @@ def run_in_cargo_lane(
                     )
                 raise
             finally:
+                if check_inputs is not None:
+                    check_inputs.close()
                 if messages_path is not None:
                     with _retain_cleanup_failure(sys.exception(), "Cargo message log"):
                         original_error = sys.exception()
@@ -5790,6 +5733,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     find_parser.add_argument("command_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if os.name != "nt":
+        parser.error("KD4 Rust build management requires Windows")
     keep_warm_per_base = getattr(args, "keep_warm_per_base", None)
     max_age_days = getattr(args, "max_age_days", None)
     if getattr(args, "all", False):

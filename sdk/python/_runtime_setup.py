@@ -1,7 +1,11 @@
+from __future__ import annotations
+
+import http.client
 import importlib
 import importlib.metadata
 import importlib.util
 import json
+import locale
 import os
 import re
 import shutil
@@ -9,9 +13,12 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
+from types import ModuleType
 
 PACKAGE_NAME = "openai-codex-cli-bin"
 SDK_PACKAGE_NAME = "openai-codex"
@@ -20,6 +27,18 @@ _RUNTIME_ASSETS = {
     "win_amd64": "codex-package-x86_64-pc-windows-msvc.tar.gz",
     "win_arm64": "codex-package-aarch64-pc-windows-msvc.tar.gz",
 }
+
+
+_PROBE_TIMEOUT = 20
+_HTTP_IDLE_TIMEOUT = 30
+_METADATA_TIMEOUT = 45
+_DOWNLOAD_TIMEOUT = 300
+_INSTALL_TIMEOUT = 300
+_SETUP_TIMEOUT = 1200
+# Python 3.10 has no -P. Keep normal site directories, including user site
+# when enabled, but remove the implicit cwd from -c's import search.
+_SAFE_COMMAND_PATH = "import sys\nif sys.path[:1] == ['']: sys.path.pop(0)\n"
+_HTTP_UNAUTHORIZED = 2
 
 
 class RuntimeSetupError(RuntimeError):
@@ -50,23 +69,25 @@ def ensure_runtime_package_installed(
     sdk_python_dir: Path,
     install_target: Path | None = None,
 ) -> str:
+    deadline = time.monotonic() + _SETUP_TIMEOUT
+    if install_target is not None:
+        _require_unoccupied_target(install_target)
+
     requested_version = pinned_runtime_version()
-    installed_version = None
-    if install_target is None:
-        installed_version = _installed_runtime_version(python_executable)
     normalized_requested = _normalized_package_version(requested_version)
+    same_interpreter = _is_current_interpreter(python_executable)
+    if install_target is None:
+        installed = _installed_runtime(python_executable, deadline, same_interpreter)
+        if installed and _normalized_package_version(installed[0]) == normalized_requested:
+            if same_interpreter:
+                _require_current_runtime_origin(installed[1])
+            return requested_version
 
-    if (
-        installed_version is not None
-        and _normalized_package_version(installed_version) == normalized_requested
-    ):
-        return requested_version
-
-    platform_tag = platform_wheel_tag(python_executable)
+    platform_tag = platform_wheel_tag(python_executable, deadline=deadline)
     with tempfile.TemporaryDirectory(prefix="codex-python-runtime-") as temp_root_str:
         temp_root = Path(temp_root_str)
         archive_path = _download_release_archive(
-            requested_version, temp_root, _RUNTIME_ASSETS[platform_tag]
+            requested_version, temp_root, _RUNTIME_ASSETS[platform_tag], deadline, sdk_python_dir
         )
         staged_runtime_dir = _stage_runtime_package(
             sdk_python_dir,
@@ -75,23 +96,30 @@ def ensure_runtime_package_installed(
             temp_root / "runtime-stage",
             platform_tag=platform_tag,
         )
-        _install_runtime_package(python_executable, staged_runtime_dir, install_target)
+        _install_runtime_package(
+            python_executable,
+            staged_runtime_dir,
+            install_target,
+            deadline,
+            same_interpreter,
+            sdk_python_dir,
+        )
 
     if install_target is not None:
         return requested_version
 
-    if Path(python_executable).resolve() == Path(sys.executable).resolve():
+    if same_interpreter:
         importlib.invalidate_caches()
 
-    installed_version = _installed_runtime_version(python_executable)
-    if (
-        installed_version is None
-        or _normalized_package_version(installed_version) != normalized_requested
-    ):
+    installed = _installed_runtime(python_executable, deadline, same_interpreter)
+    if installed is None or _normalized_package_version(installed[0]) != normalized_requested:
+        installed_version = installed[0] if installed else None
         raise RuntimeSetupError(
             f"Expected {PACKAGE_NAME} {requested_version} in {python_executable}, "
             f"but found {installed_version!r} after installation."
         )
+    if same_interpreter:
+        _require_current_runtime_origin(installed[1])
     return requested_version
 
 
@@ -99,31 +127,28 @@ def platform_asset_name() -> str:
     return _RUNTIME_ASSETS[platform_wheel_tag()]
 
 
-def platform_wheel_tag(python_executable: str | Path | None = None) -> str:
+def platform_wheel_tag(
+    python_executable: str | Path | None = None, *, deadline: float | None = None
+) -> str:
     """Return the Windows wheel platform for the selected Python interpreter."""
     if python_executable is None:
         python_executable = sys.executable
         wheel_platform = sysconfig.get_platform()
     else:
         # Windows wheel tags use the interpreter build platform, not the host CPU.
-        try:
-            result = subprocess.run(
-                [
-                    str(python_executable),
-                    "-I",
-                    "-S",
-                    "-B",
-                    "-c",
-                    "import sysconfig; print(sysconfig.get_platform())",
-                ],
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-        except (OSError, subprocess.CalledProcessError) as exc:
-            raise RuntimeSetupError(
-                f"Unable to determine the wheel platform for {python_executable}."
-            ) from exc
+        result = _run_bounded(
+            [
+                str(python_executable),
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                "import sysconfig; print(sysconfig.get_platform())",
+            ],
+            f"determine the wheel platform for {python_executable}",
+            _PROBE_TIMEOUT,
+            deadline,
+        )
         wheel_platform = result.stdout.strip()
 
     platform_tag = wheel_platform.replace("-", "_")
@@ -135,141 +160,261 @@ def platform_wheel_tag(python_executable: str | Path | None = None) -> str:
     return platform_tag
 
 
-def _installed_runtime_version(python_executable: str | Path) -> str | None:
-    snippet = (
-        "import importlib.metadata, json, sys\n"
+def _is_current_interpreter(python_executable: str | Path) -> bool:
+    executable = shutil.which(str(python_executable)) or python_executable
+    # Do not resolve symlinks: a distinct venv may link to this interpreter.
+    return Path(executable).absolute() == Path(sys.executable).absolute()
+
+
+def _interpreter_args(python_executable: str | Path, same_interpreter: bool) -> list[str]:
+    args = [str(python_executable), "-E", "-B"]
+    if os.environ.get("PYTHONNOUSERSITE") or (same_interpreter and sys.flags.no_user_site):
+        args.append("-s")
+    return args
+
+
+def _installed_runtime(
+    python_executable: str | Path, deadline: float, same_interpreter: bool
+) -> tuple[str, Path] | None:
+    snippet = _SAFE_COMMAND_PATH + (
+        "import importlib.metadata, importlib.util, json\n"
+        "from pathlib import Path\n"
         "try:\n"
+        f"    dist = importlib.metadata.distribution({PACKAGE_NAME!r})\n"
+        "    spec = importlib.util.find_spec('codex_cli_bin')\n"
+        "    origin = Path(dist.locate_file('codex_cli_bin/__init__.py')).resolve()\n"
+        "    if spec is None or spec.origin is None or Path(spec.origin).resolve() != origin:\n"
+        "        sys.exit(1)\n"
         "    from codex_cli_bin import bundled_codex_path\n"
         "    bundled_codex_path()\n"
-        f"    print(json.dumps({{'version': importlib.metadata.version({PACKAGE_NAME!r})}}))\n"
+        "    print(json.dumps({'version': dist.version, 'origin': str(origin)}))\n"
         "except Exception:\n"
         "    sys.exit(1)\n"
     )
-    result = subprocess.run(
-        [str(python_executable), "-c", snippet],
-        text=True,
-        capture_output=True,
+    result = _run_bounded(
+        [*_interpreter_args(python_executable, same_interpreter), "-c", snippet],
+        f"verify {PACKAGE_NAME} in {python_executable}",
+        _PROBE_TIMEOUT,
+        deadline,
         check=False,
     )
     if result.returncode != 0:
         return None
-    return json.loads(result.stdout)["version"]
+    try:
+        installed = json.loads(result.stdout)
+        return installed["version"], Path(installed["origin"])
+    except (ValueError, TypeError, KeyError) as exc:
+        raise RuntimeSetupError(
+            f"Invalid runtime verification output from {python_executable}."
+        ) from exc
 
 
-def _release_metadata(version: str) -> dict[str, object]:
+def _require_current_runtime_origin(expected: Path) -> None:
+    # Examples and notebooks import the runtime from this process, whose
+    # sys.path (and already-loaded modules) may differ from the child probe.
+    try:
+        spec = importlib.util.find_spec("codex_cli_bin")
+    except ValueError:
+        spec = None
+    if spec is None or spec.origin is None or Path(spec.origin).resolve() != expected:
+        raise RuntimeSetupError(
+            f"This process does not resolve {PACKAGE_NAME} from {expected}. "
+            "Remove the conflicting import path or restart in the selected Python environment."
+        )
+
+
+def _release_metadata(version: str, destination: Path, deadline: float) -> dict[str, object]:
     release_tag = _release_tag(version)
     url = f"https://api.github.com/repos/{REPO_SLUG}/releases/tags/{release_tag}"
-    token = _github_token()
-    attempts = [True, False] if token is not None else [False]
-    last_error: urllib.error.HTTPError | None = None
-
-    for include_auth in attempts:
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "codex-python-runtime-setup",
-        }
-        if include_auth and token is not None:
-            headers["Authorization"] = f"Bearer {token}"
-
-        request = urllib.request.Request(url, headers=headers)
-        try:
-            with urllib.request.urlopen(request) as response:
-                return json.load(response)
-        except urllib.error.HTTPError as exc:
-            last_error = exc
-            if include_auth and exc.code == 401:
-                continue
-            break
-
-    assert last_error is not None
-    raise RuntimeSetupError(
-        f"Failed to resolve release metadata for {release_tag} from {REPO_SLUG}: "
-        f"{last_error.code} {last_error.reason}"
-    ) from last_error
+    action = f"resolve release metadata for {release_tag} from {REPO_SLUG}"
+    use_token = _github_token() is not None
+    result = _fetch_release_url(
+        url, destination, "application/vnd.github+json", use_token, action, _METADATA_TIMEOUT, deadline
+    )
+    if use_token and result.returncode == _HTTP_UNAUTHORIZED:
+        result = _fetch_release_url(
+            url, destination, "application/vnd.github+json", False, action, _METADATA_TIMEOUT, deadline
+        )
+    _require_command_success(result, action)
+    try:
+        with destination.open("rb") as response:
+            metadata = json.load(response)
+    except (OSError, ValueError) as exc:
+        raise RuntimeSetupError(f"GitHub returned unreadable metadata for {release_tag}.") from exc
+    if not isinstance(metadata, dict):
+        raise RuntimeSetupError(f"GitHub returned malformed metadata for {release_tag}.")
+    return metadata
 
 
-def _download_release_archive(version: str, temp_root: Path, asset_name: str) -> Path:
+def _download_release_archive(
+    version: str, temp_root: Path, asset_name: str, deadline: float, sdk_python_dir: Path
+) -> Path:
     archive_path = temp_root / asset_name
+    partial_path = temp_root / f"{asset_name}.part"
     release_tag = _release_tag(version)
+    failures = []
 
     browser_download_url = (
         f"https://github.com/{REPO_SLUG}/releases/download/{release_tag}/{asset_name}"
     )
-    request = urllib.request.Request(
-        browser_download_url,
-        headers={"User-Agent": "codex-python-runtime-setup"},
-    )
     try:
-        with urllib.request.urlopen(request) as response, archive_path.open("wb") as fh:
-            shutil.copyfileobj(response, fh)
+        action = f"download {release_tag} asset {asset_name} from GitHub"
+        result = _fetch_release_url(
+            browser_download_url, partial_path, "", False, action, _DOWNLOAD_TIMEOUT, deadline
+        )
+        _require_command_success(result, action)
+    except RuntimeSetupError as exc:
+        failures.append(str(exc))
+    else:
+        partial_path.replace(archive_path)
         return archive_path
-    except urllib.error.HTTPError:
-        pass
-
-    metadata = _release_metadata(version)
-    assets = metadata.get("assets")
-    if not isinstance(assets, list):
-        raise RuntimeSetupError(f"Release {release_tag} returned malformed assets metadata.")
-    asset = next(
-        (item for item in assets if isinstance(item, dict) and item.get("name") == asset_name),
-        None,
-    )
-    if asset is None:
-        raise RuntimeSetupError(
-            f"Release {release_tag} does not contain asset {asset_name} for this platform."
-        )
-
-    api_url = asset.get("url")
-    if not isinstance(api_url, str):
-        api_url = None
-
-    if api_url is not None:
-        token = _github_token()
-        if token is not None:
-            request = urllib.request.Request(
-                api_url,
-                headers=_github_api_headers("application/octet-stream"),
-            )
-            try:
-                with (
-                    urllib.request.urlopen(request) as response,
-                    archive_path.open("wb") as fh,
-                ):
-                    shutil.copyfileobj(response, fh)
-                return archive_path
-            except urllib.error.HTTPError:
-                pass
-
-    if shutil.which("gh") is None:
-        raise RuntimeSetupError(
-            f"Unable to download {asset_name} for rust-v{version}. "
-            "Provide GH_TOKEN/GITHUB_TOKEN or install/authenticate GitHub CLI."
-        )
 
     try:
-        subprocess.run(
-            [
-                "gh",
-                "release",
-                "download",
-                release_tag,
-                "--repo",
-                REPO_SLUG,
-                "--pattern",
-                asset_name,
-                "--dir",
-                str(temp_root),
-            ],
-            check=True,
-            text=True,
-            capture_output=True,
+        metadata = _release_metadata(version, temp_root / "release.json", deadline)
+        assets = metadata.get("assets")
+        if not isinstance(assets, list):
+            raise RuntimeSetupError(f"Release {release_tag} returned malformed assets metadata.")
+        asset = next(
+            (item for item in assets if isinstance(item, dict) and item.get("name") == asset_name),
+            None,
         )
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeSetupError(
-            f"gh release download failed for {release_tag} asset {asset_name}.\n"
-            f"STDOUT:\n{exc.stdout}\nSTDERR:\n{exc.stderr}"
-        ) from exc
-    return archive_path
+        if asset is None:
+            raise RuntimeSetupError(
+                f"Release {release_tag} does not contain asset {asset_name} for this platform."
+            )
+
+        if _github_token() is not None:
+            asset_id = asset.get("id")
+            if type(asset_id) is not int or asset_id <= 0:
+                raise RuntimeSetupError(f"Release {release_tag} returned an invalid asset ID.")
+            # Construct the API URL; never send a token to a URL from metadata.
+            api_url = f"https://api.github.com/repos/{REPO_SLUG}/releases/assets/{asset_id}"
+            action = f"download {release_tag} asset {asset_name} through the GitHub API"
+            result = _fetch_release_url(
+                api_url,
+                partial_path,
+                "application/octet-stream",
+                True,
+                action,
+                _DOWNLOAD_TIMEOUT,
+                deadline,
+            )
+            _require_command_success(result, action)
+            partial_path.replace(archive_path)
+            return archive_path
+    except RuntimeSetupError as exc:
+        failures.append(str(exc))
+
+    gh = shutil.which("gh")
+    if gh is None:
+        failures.append("Provide GH_TOKEN/GITHUB_TOKEN or install/authenticate GitHub CLI.")
+    else:
+        try:
+            _run_bounded(
+                [
+                    gh,
+                    "release",
+                    "download",
+                    release_tag,
+                    "--repo",
+                    f"github.com/{REPO_SLUG}",
+                    "--pattern",
+                    asset_name,
+                    "--dir",
+                    str(temp_root),
+                ],
+                f"download {release_tag} asset {asset_name} with gh",
+                _DOWNLOAD_TIMEOUT,
+                deadline,
+                env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+                owner=_checkout_process_owner(sdk_python_dir),
+            )
+            if not archive_path.is_file():
+                raise RuntimeSetupError(f"gh did not produce the expected {asset_name}.")
+            return archive_path
+        except RuntimeSetupError as exc:
+            failures.append(str(exc))
+
+    details = "\n".join(failures)
+    raise RuntimeSetupError(f"Unable to download {asset_name} for {release_tag}.\n{details}")
+
+
+def _fetch_release_url(
+    url: str,
+    destination: Path,
+    accept: str,
+    use_token: bool,
+    action: str,
+    timeout: float,
+    deadline: float,
+) -> subprocess.CompletedProcess[str]:
+    # urllib's timeout bounds socket inactivity, not DNS, header trickle or
+    # total transfer time. A disposable child lets us stop the whole request.
+    return _run_bounded(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            "import runpy, sys; "
+            "runpy.run_path(sys.argv[1])['_write_release_response'](*sys.argv[2:])",
+            str(Path(__file__).resolve()),
+            url,
+            str(destination),
+            accept,
+            str(int(use_token)),
+        ],
+        action,
+        timeout,
+        deadline,
+        check=False,
+    )
+
+
+class _HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, new_url):
+        if urllib.parse.urlsplit(new_url).scheme != "https":
+            raise urllib.error.URLError("GitHub release download redirected outside HTTPS.")
+        return super().redirect_request(request, fp, code, msg, headers, new_url)
+
+
+def _write_release_response(url: str, destination: str, accept: str, use_token: str) -> None:
+    request = urllib.request.Request(url, headers={"User-Agent": "codex-python-runtime-setup"})
+    if accept:
+        request.add_header("Accept", accept)
+    if use_token == "1":
+        parsed = urllib.parse.urlsplit(url)
+        if (parsed.scheme, parsed.netloc) != ("https", "api.github.com"):
+            raise SystemExit("Refusing to send GitHub credentials outside https://api.github.com.")
+        token = _github_token()
+        if token:
+            # GitHub's asset API may redirect to a signed CDN URL. Do not
+            # copy the bearer token into that (or any other) redirect.
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
+    try:
+        opener = urllib.request.build_opener(_HTTPSRedirectHandler())
+        with (
+            opener.open(request, timeout=_HTTP_IDLE_TIMEOUT) as response,
+            open(destination, "wb") as output,
+        ):
+            # Sized HTTPResponse reads may reach EOF without detecting a
+            # short Content-Length body. Do not publish that asset.
+            expected_size = response.length
+            shutil.copyfileobj(response, output)
+            if expected_size is not None and output.tell() != expected_size:
+                raise OSError("incomplete HTTP response")
+    except urllib.error.HTTPError as exc:
+        print(f"HTTP {exc.code}", file=sys.stderr)
+        raise SystemExit(_HTTP_UNAUTHORIZED if exc.code == 401 else 1) from None
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        # Report the failure class without leaking a signed redirect URL.
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        detail = (
+            "socket inactivity timeout" if isinstance(reason, TimeoutError) else type(exc).__name__
+        )
+        print(f"HTTP transfer failed ({detail}).", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 def _stage_runtime_package(
@@ -289,41 +434,131 @@ def _stage_runtime_package(
     )
 
 
+def _require_unoccupied_target(install_target: Path) -> None:
+    if os.path.lexists(install_target) and not install_target.is_dir():
+        raise RuntimeSetupError(f"Runtime install target is not a directory: {install_target}")
+    distribution = PACKAGE_NAME.replace("-", "_")
+    if os.path.lexists(install_target / "codex_cli_bin") or any(
+        install_target.glob(f"{distribution}-*.dist-info")
+    ):
+        raise RuntimeSetupError(f"{PACKAGE_NAME} already occupies {install_target}")
+
+
 def _install_runtime_package(
     python_executable: str | Path,
     staged_runtime_dir: Path,
     install_target: Path | None,
+    deadline: float,
+    same_interpreter: bool,
+    sdk_python_dir: Path,
 ) -> None:
+    owner = _checkout_process_owner(sdk_python_dir)
     args = [
-        str(python_executable),
-        "-m",
-        "pip",
+        *_interpreter_args(python_executable, same_interpreter),
+        "-c",
+        _SAFE_COMMAND_PATH
+        + "import runpy; runpy.run_module('pip', run_name='__main__', alter_sys=True)",
         "install",
         "--force-reinstall",
         "--no-deps",
     ]
     if install_target is not None:
         install_target.mkdir(parents=True, exist_ok=True)
-        package_dir = install_target / "codex_cli_bin"
-        distribution = PACKAGE_NAME.replace("-", "_")
-        if os.path.lexists(package_dir) or any(
-            install_target.glob(f"{distribution}-*.dist-info")
-        ):
-            raise RuntimeSetupError(f"{PACKAGE_NAME} already occupies {install_target}")
+        # Retain the late guard: the path may have become occupied during staging.
+        _require_unoccupied_target(install_target)
         args.extend(["--target", str(install_target)])
     args.append(str(staged_runtime_dir))
+    env = {
+        key: value for key, value in os.environ.items() if key not in {"PYTHONPATH", "PYTHONHOME"}
+    }
+    _run_bounded(
+        args,
+        f"install {PACKAGE_NAME} into {python_executable} from {staged_runtime_dir}",
+        _INSTALL_TIMEOUT,
+        deadline,
+        env=env,
+        owner=owner,
+    )
+
+
+def _checkout_process_owner(sdk_python_dir: Path) -> ModuleType:
+    # This bootstrap lives beside, not inside, the SDK wheel. The source tree
+    # already supplies the staging code; use its process owner for gh and pip.
+    root = sdk_python_dir.resolve().parents[1]
+    expected = root / "scripts" / "common" / "process_owner.py"
+    name = "scripts.common.process_owner"
+    root_entry = str(root)
+    sys.path.insert(0, root_entry)
     try:
-        subprocess.run(
-            args,
-            check=True,
-            text=True,
-            capture_output=True,
+        spec = importlib.util.find_spec(name)
+        if spec is None or spec.origin is None or Path(spec.origin).resolve() != expected:
+            raise ImportError(f"Expected {name} at {expected}")
+        return importlib.import_module(name)
+    except (ImportError, ValueError) as exc:
+        raise RuntimeSetupError(f"Unable to load the checkout process owner at {expected}.") from exc
+    finally:
+        sys.path.remove(root_entry)
+
+
+def _run_bounded(
+    args: list[str],
+    action: str,
+    limit: float,
+    deadline: float | None,
+    *,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+    owner: ModuleType | None = None,
+) -> subprocess.CompletedProcess[str]:
+    remaining = limit if deadline is None else min(limit, deadline - time.monotonic())
+    if remaining <= 0:
+        raise RuntimeSetupError(f"Runtime setup deadline reached before attempting to {action}.")
+    # Do not depend on pipe EOF to settle or cancel a child. The checkout
+    # owner also contains gh/pip and their descendants before cleanup.
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        try:
+            if owner is None:
+                finished = subprocess.run(
+                    args, stdout=stdout, stderr=stderr, timeout=remaining, env=env
+                )
+            else:
+                try:
+                    finished = owner.run_owned(
+                        args,
+                        stdout=stdout,
+                        stderr=stderr,
+                        timeout=remaining,
+                        env=env,
+                        require_descendant_containment=os.name == "nt",
+                    )
+                except owner.CleanupFailed as exc:
+                    raise RuntimeSetupError(
+                        f"Could not confirm process cleanup after attempting to {action}."
+                    ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeSetupError(f"Timed out after {remaining:.1f}s trying to {action}.") from exc
+        except OSError as exc:
+            raise RuntimeSetupError(f"Unable to {action}: {exc}") from exc
+        encoding = locale.getpreferredencoding(False)
+        stdout.seek(0)
+        stderr.seek(0)
+        result = subprocess.CompletedProcess(
+            finished.args,
+            finished.returncode,
+            stdout.read().decode(encoding, errors="replace"),
+            stderr.read().decode(encoding, errors="replace"),
         )
-    except subprocess.CalledProcessError as exc:
+    if check:
+        _require_command_success(result, action)
+    return result
+
+
+def _require_command_success(result: subprocess.CompletedProcess[str], action: str) -> None:
+    if result.returncode:
         raise RuntimeSetupError(
-            f"Failed to install {PACKAGE_NAME} into {python_executable} from {staged_runtime_dir}.\n"
-            f"STDOUT:\n{exc.stdout}\nSTDERR:\n{exc.stderr}"
-        ) from exc
+            f"Failed to {action} (exit code {result.returncode}).\n"
+            f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+        )
 
 
 def _load_update_script_module(sdk_python_dir: Path):
@@ -335,17 +570,6 @@ def _load_update_script_module(sdk_python_dir: Path):
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
-
-
-def _github_api_headers(accept: str) -> dict[str, str]:
-    headers = {
-        "Accept": accept,
-        "User-Agent": "codex-python-runtime-setup",
-    }
-    token = _github_token()
-    if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
-    return headers
 
 
 def _github_token() -> str | None:
@@ -390,25 +614,74 @@ def _source_tree_runtime_dependency_version() -> str | None:
     if not pyproject_path.exists():
         return None
 
-    match = re.search(_runtime_dependency_pin_pattern(), pyproject_path.read_text())
-    if match is None:
-        return None
-    return match.group(1)
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError as exc:
+            raise _missing_parser_dependency("tomli") from exc
+    try:
+        with pyproject_path.open("rb") as source:
+            metadata = tomllib.load(source)
+    except (OSError, ValueError) as exc:
+        raise RuntimeSetupError(f"Unable to read project metadata in {pyproject_path}.") from exc
+
+    project = metadata.get("project")
+    dependencies = project.get("dependencies") if isinstance(project, dict) else None
+    if not isinstance(dependencies, list) or not all(isinstance(dep, str) for dep in dependencies):
+        raise RuntimeSetupError(f"Invalid project.dependencies in {pyproject_path}.")
+    pin = _runtime_pin_from_requirements(dependencies, str(pyproject_path))
+    if pin is None:
+        raise RuntimeSetupError(f"No active {PACKAGE_NAME} dependency in {pyproject_path}.")
+    return pin
 
 
 def _installed_sdk_runtime_dependency_version() -> str | None:
     """Read the runtime dependency pin from installed package metadata."""
-    requirements = importlib.metadata.requires(SDK_PACKAGE_NAME) or []
-    for requirement in requirements:
-        match = re.search(_runtime_dependency_pin_pattern(), requirement)
-        if match is not None:
-            return match.group(1)
-    return None
+    return _runtime_pin_from_requirements(
+        importlib.metadata.requires(SDK_PACKAGE_NAME) or [], f"{SDK_PACKAGE_NAME} metadata"
+    )
 
 
-def _runtime_dependency_pin_pattern() -> str:
-    """Match the exact runtime dependency pin in TOML and wheel metadata."""
-    return rf'{re.escape(PACKAGE_NAME)}\s*==\s*"?([^",;\s]+)"?'
+def _missing_parser_dependency(name: str) -> RuntimeSetupError:
+    return RuntimeSetupError(
+        f"Missing runtime-setup dependency {name!r} in {sys.executable}. "
+        "Use the SDK project environment with its declared dependencies installed."
+    )
+
+
+def _runtime_pin_from_requirements(requirements: list[str], origin: str) -> str | None:
+    try:
+        from packaging.requirements import InvalidRequirement, Requirement
+        from packaging.utils import canonicalize_name
+        from packaging.version import Version
+    except ModuleNotFoundError as exc:
+        raise _missing_parser_dependency("packaging") from exc
+
+    pins: set[str] = set()
+    for value in requirements:
+        try:
+            requirement = Requirement(value)
+        except InvalidRequirement as exc:
+            raise RuntimeSetupError(f"Invalid dependency {value!r} in {origin}.") from exc
+        if canonicalize_name(requirement.name) != PACKAGE_NAME:
+            continue
+        if requirement.marker is not None and not requirement.marker.evaluate({"extra": ""}):
+            continue
+        specifiers = tuple(requirement.specifier)
+        if (
+            requirement.url is not None
+            or len(specifiers) != 1
+            or specifiers[0].operator != "=="
+            or "*" in specifiers[0].version
+        ):
+            raise RuntimeSetupError(f"{PACKAGE_NAME} in {origin} must have one exact version pin.")
+        pins.add(str(Version(specifiers[0].version)))
+
+    if len(pins) > 1:
+        raise RuntimeSetupError(f"Conflicting {PACKAGE_NAME} pins in {origin}.")
+    return next(iter(pins), None)
 
 
 __all__ = [

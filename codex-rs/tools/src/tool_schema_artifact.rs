@@ -4,6 +4,7 @@ use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 
 /// Immutable, model-visible tool schema data shared by prompt construction,
@@ -12,7 +13,8 @@ use std::sync::OnceLock;
 pub struct ToolSchemaArtifact {
     specs: Arc<[ToolSpec]>,
     serialized: Arc<[u8]>,
-    responses_api_tools: OnceLock<Option<Arc<[Value]>>>,
+    responses_api_tools: OnceLock<Arc<[Value]>>,
+    responses_api_tools_init: Mutex<()>,
     digest: [u8; 32],
     has_request_user_input: bool,
     has_wait: bool,
@@ -54,6 +56,7 @@ impl ToolSchemaArtifact {
             specs,
             serialized,
             responses_api_tools: OnceLock::new(),
+            responses_api_tools_init: Mutex::new(()),
         }
     }
 
@@ -66,19 +69,28 @@ impl ToolSchemaArtifact {
     }
 
     /// Reuse the immutable wire surface across Responses request construction.
-    /// Decode the artifact bytes at most once, and only when a consumer needs
-    /// JSON values instead of the bytes used for accounting and the digest.
+    /// Initialize the shared values on first use, without duplicate conversion
+    /// by concurrent consumers. Conversion errors leave the cache empty.
     pub fn responses_api_tools(&self) -> Result<Arc<[Value]>, serde_json::Error> {
-        if let Some(tools) = self.responses_api_tools.get_or_init(|| {
-            serde_json::from_slice::<Vec<Value>>(&self.serialized)
-                .ok()
-                .map(Arc::from)
-        }) {
+        if let Some(tools) = self.responses_api_tools.get() {
             return Ok(Arc::clone(tools));
         }
-        // Preserve the existing request-time serialization error if initial
-        // artifact serialization could not produce a JSON array.
-        crate::tool_spec::create_tools_json_for_responses_api(&self.specs).map(Arc::from)
+        // OnceLock has no stable fallible initializer. Lock only the cold path
+        // so readers don't repeat a catalog conversion before it is published.
+        let _init = self
+            .responses_api_tools_init
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tools) = self.responses_api_tools.get() {
+            return Ok(Arc::clone(tools));
+        }
+        // Direct conversion preserves valid schemas beyond the byte parser's
+        // depth limit. Publish only successful representations, including fallback.
+        let tools = match serde_json::from_slice::<Vec<Value>>(&self.serialized) {
+            Ok(tools) => tools,
+            Err(_) => crate::tool_spec::create_tools_json_for_responses_api(&self.specs)?,
+        };
+        Ok(Arc::clone(self.responses_api_tools.get_or_init(|| Arc::from(tools))))
     }
 
     pub fn digest(&self) -> [u8; 32] {

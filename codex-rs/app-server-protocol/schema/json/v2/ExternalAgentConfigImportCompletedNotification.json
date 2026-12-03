@@ -10,21 +10,25 @@
           ]
         },
         "errorType": {
+          "description": "Machine-readable error code when the failure has a specific classification.",
           "type": [
             "string",
             "null"
           ]
         },
         "failureStage": {
+          "description": "Machine-readable phase; present even for unclassified errors.",
           "type": "string"
         },
         "itemType": {
           "$ref": "#/definitions/ExternalAgentConfigMigrationItemType"
         },
         "message": {
+          "description": "Human-readable diagnostic; do not parse it to identify the selection.",
           "type": "string"
         },
         "source": {
+          "description": "Source identity within this category (for example a skill name, session path, or plugin key), when the failure applies to one identifiable entry.",
           "type": [
             "string",
             "null"
@@ -50,12 +54,14 @@
           "$ref": "#/definitions/ExternalAgentConfigMigrationItemType"
         },
         "source": {
+          "description": "Source identity within this category, when available.",
           "type": [
             "string",
             "null"
           ]
         },
         "target": {
+          "description": "Destination identity within this category, when available.",
           "type": [
             "string",
             "null"
@@ -76,7 +82,12 @@
           "type": "array"
         },
         "itemType": {
-          "$ref": "#/definitions/ExternalAgentConfigMigrationItemType"
+          "allOf": [
+            {
+              "$ref": "#/definitions/ExternalAgentConfigMigrationItemType"
+            }
+          ],
+          "description": "Category shared by every outcome in this group."
         },
         "successes": {
           "items": {
@@ -107,7 +118,15 @@
       "type": "string"
     }
   },
+  "description": "Full terminal outcomes; replace any advisory progress for this import ID.",
   "properties": {
+    "historyPersisted": {
+      "description": "False when durable history recovery could not be confirmed. Omitted otherwise. This does not change the terminal outcomes of the import.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "importId": {
       "type": "string"
     },

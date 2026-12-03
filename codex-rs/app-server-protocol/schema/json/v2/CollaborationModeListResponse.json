@@ -26,14 +26,7 @@
         "reasoning_effort": {
           "anyOf": [
             {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/ReasoningEffort"
-                },
-                {
-                  "type": "null"
-                }
-              ]
+              "$ref": "#/definitions/ReasoningEffort"
             },
             {
               "type": "null"

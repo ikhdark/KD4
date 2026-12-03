@@ -61,7 +61,7 @@ fn coordination_startup_result(
     }
 }
 
-enum ToolHistoryPersistenceCommand {
+pub(super) enum ToolHistoryPersistenceCommand {
     Mutation(Box<crate::tool_history::ToolHistoryMutation>),
     Checkpoint,
     ReplaceSnapshot {
@@ -71,7 +71,20 @@ enum ToolHistoryPersistenceCommand {
 }
 
 impl ToolHistoryPersistenceCommand {
-    fn retained_bytes(&self) -> usize {
+    pub(super) fn charge_mutation(mutation: crate::tool_history::ToolHistoryMutation) -> (Self, usize) {
+        let command = Self::Mutation(Box::new(mutation));
+        let bytes = command.retained_bytes();
+        (command, bytes)
+    }
+
+    pub(super) fn as_mutation(&self) -> &crate::tool_history::ToolHistoryMutation {
+        match self {
+            Self::Mutation(mutation) => mutation,
+            _ => unreachable!("expected a prepared tool-history mutation"),
+        }
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
         let mut counter = ToolHistoryByteCounter::default();
         let result = match self {
             Self::Mutation(mutation) => serde_json::to_writer(&mut counter, mutation),
@@ -612,32 +625,25 @@ pub(super) struct ToolHistoryPersistenceWriter<'a> {
 }
 
 impl<'queue> ToolHistoryPersistenceWriter<'queue> {
-    pub(super) fn enqueue_mutation(
+    pub(super) fn enqueue_prepared_mutation(
         &mut self,
-        mutation: crate::tool_history::ToolHistoryMutation,
+        command: ToolHistoryPersistenceCommand,
+        retained_bytes: usize,
         description: &'static str,
     ) -> Result<(), ToolHistoryPersistenceEnqueueError> {
-        self.enqueue_command(
-            ToolHistoryPersistenceCommand::Mutation(Box::new(mutation)),
-            description,
-        )
-        .map(|_| ())
+        self.enqueue_command_with_charge(command, retained_bytes, description).map(|_| ())
     }
 
     pub(super) fn reserve_snapshot<'writer>(
         &'writer mut self,
-        snapshot: crate::tool_history::ToolHistoryState,
-        rollout_barrier: Option<LiveThread>,
+        command: ToolHistoryPersistenceCommand,
+        retained_bytes: usize,
     ) -> Result<ToolHistorySnapshotReservation<'writer, 'queue>, ToolHistoryPersistenceEnqueueError>
     {
         let prior_sequence = self.state.next_sequence;
         let prior_pending_len = self.state.pending.len();
-        let sequence = match self.enqueue_command(
-            ToolHistoryPersistenceCommand::ReplaceSnapshot {
-                snapshot: Box::new(snapshot),
-                rollout_barrier,
-            },
-            "compacted completed-tool history checkpoint",
+        let sequence = match self.enqueue_command_with_charge(
+            command, retained_bytes, "compacted completed-tool history checkpoint",
         ) {
             Ok(sequence) => sequence,
             Err(error) => {
@@ -659,6 +665,16 @@ impl<'queue> ToolHistoryPersistenceWriter<'queue> {
         command: ToolHistoryPersistenceCommand,
         description: &'static str,
     ) -> Result<u64, ToolHistoryPersistenceEnqueueError> {
+        let retained_bytes = command.retained_bytes();
+        self.enqueue_command_with_charge(command, retained_bytes, description)
+    }
+
+    fn enqueue_command_with_charge(
+        &mut self,
+        command: ToolHistoryPersistenceCommand,
+        retained_bytes: usize,
+        description: &'static str,
+    ) -> Result<u64, ToolHistoryPersistenceEnqueueError> {
         if self.read_only {
             return Err(ToolHistoryPersistenceEnqueueError::ReadOnly);
         }
@@ -667,7 +683,6 @@ impl<'queue> ToolHistoryPersistenceWriter<'queue> {
         }
         let sequence = next_tool_history_persistence_sequence(self.state.next_sequence)
             .ok_or(ToolHistoryPersistenceEnqueueError::SequenceOverflow)?;
-        let retained_bytes = command.retained_bytes();
         self.state.next_sequence = sequence;
         self.state.resident_commands = self.state.resident_commands.saturating_add(1);
         self.state.resident_bytes = self.state.resident_bytes.saturating_add(retained_bytes);
@@ -732,6 +747,9 @@ pub(super) fn next_tool_history_persistence_sequence(current: u64) -> Option<u64
 ///
 /// A session has at most 1 running task at a time, and can be interrupted by user input.
 pub(crate) struct Session {
+    pub(super) self_weak: std::sync::Weak<Session>,
+    pub(super) turn_mcp_elicitation_lifetimes:
+        std::sync::Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
     pub(crate) thread_id: ThreadId,
     pub(super) _storage_ownership: std::sync::Mutex<Option<Arc<SessionStorageOwnership>>>,
     pub(crate) installation_id: String,
@@ -739,9 +757,11 @@ pub(crate) struct Session {
     pub(super) agent_status: watch::Sender<AgentStatus>,
     /// Serializes ownership checks with watch publication, never across I/O.
     pub(super) agent_status_turn: std::sync::Mutex<Option<String>>,
+    pub(crate) agent_report_snapshot: std::sync::Mutex<Option<Arc<crate::agent::control::AgentReportSnapshot>>>,
+    pub(crate) fallback_activity_at: std::sync::atomic::AtomicI64,
     pub(super) state: Mutex<SessionState>,
     /// Serializes cancellation-shielded rollout/history commits.
-    pub(super) durable_history_commit_gate: Semaphore,
+    pub(super) durable_history_commit_gate: Arc<Semaphore>,
     /// Counts cancellation-shielded ordered commits so terminal flush cannot overtake one.
     pub(super) durable_history_commits_in_flight: std::sync::atomic::AtomicUsize,
     pub(super) durable_history_commits_changed: tokio::sync::Notify,
@@ -750,9 +770,11 @@ pub(crate) struct Session {
     pub(super) tool_history_io_gate: Arc<Semaphore>,
     /// Serializes live ledger mutations with reconciliation without keeping the
     /// broader session-state mutex locked across file I/O.
-    pub(super) tool_history_reconciliation_gate: Semaphore,
+    pub(super) tool_history_reconciliation_gate: Arc<Semaphore>,
     /// Keeps ledger durability ordered without delaying nested result relay.
     pub(super) tool_history_persistence: ToolHistoryPersistenceQueue,
+    pub(super) durable_process_cache:
+        std::sync::Mutex<Option<super::resume_inventory::DurableProcessCache>>,
     /// Serializes accepted configuration changes and runtime refreshes.
     pub(super) configuration_update_lock: Semaphore,
     /// The set of enabled features should be invariant for the lifetime of the
@@ -2011,20 +2033,25 @@ impl Session {
                 Some(Arc::clone(&storage_ownership)),
                 tool_history_read_only,
             );
-            let sess = Arc::new(Session {
+            let sess = Arc::new_cyclic(|self_weak| Session {
+                self_weak: self_weak.clone(),
+                turn_mcp_elicitation_lifetimes: Default::default(),
                 thread_id,
                 _storage_ownership: std::sync::Mutex::new(Some(Arc::clone(&storage_ownership))),
                 installation_id,
                 tx_event: tx_event.clone(),
                 agent_status,
                 agent_status_turn: std::sync::Mutex::new(None),
+                agent_report_snapshot: std::sync::Mutex::new(None),
+                fallback_activity_at: std::sync::atomic::AtomicI64::new(chrono::Utc::now().timestamp()),
                 state: Mutex::new(state),
-                durable_history_commit_gate: Semaphore::new(1),
+                durable_history_commit_gate: Arc::new(Semaphore::new(1)),
                 durable_history_commits_in_flight: std::sync::atomic::AtomicUsize::new(0),
                 durable_history_commits_changed: tokio::sync::Notify::new(),
                 tool_history_io_gate,
-                tool_history_reconciliation_gate: Semaphore::new(/*permits*/ 1),
+                tool_history_reconciliation_gate: Arc::new(Semaphore::new(/*permits*/ 1)),
                 tool_history_persistence,
+                durable_process_cache: Default::default(),
                 configuration_update_lock: Semaphore::new(/*permits*/ 1),
                 features: config.features.clone(),
                 multi_agent_version,

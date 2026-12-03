@@ -34,7 +34,8 @@ pub struct AgentsMdState {
     instructions: Option<UserInstructions>,
     freshness: AgentsMdFreshness,
     source_snapshot: Option<Arc<serde_json::Value>>,
-    legacy_retained: Option<LegacyAgentsMd>,
+    retained_contributions: Vec<LegacyAgentsMd>,
+    recovered_current: Option<LegacyAgentsMd>,
     instructions_are_recovered_aggregate: bool,
 }
 
@@ -55,6 +56,20 @@ pub struct AgentsMdSnapshot {
     source_snapshot: Option<Arc<serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy_retained: Option<LegacyAgentsMd>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retained_contributions: Vec<LegacyAgentsMd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current_contribution: Option<LegacyAgentsMd>,
+}
+
+impl AgentsMdSnapshot {
+    fn has_retained_contributions(&self) -> bool {
+        self.legacy_retained.is_some() || !self.retained_contributions.is_empty()
+    }
+
+    fn observation_scope(&self) -> Option<&serde_json::Value> {
+        self.source_snapshot.as_ref()?.get("observation_scope").filter(|scope| !scope.is_null())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -96,44 +111,51 @@ impl AgentsMdState {
                 previous().and_then(|value| serde_json::from_value::<AgentsMdSnapshot>(value).ok())
             && let Some(body) = instruction_body(&previous)
         {
+            let opaque_body = || LegacyAgentsMd {
+                directory: previous.directory.clone(),
+                text: body.to_string(),
+            };
             if self.instructions.is_none() {
                 self.instructions = Some(UserInstructions {
                     directory: previous.directory.clone(),
                     text: body.to_string(),
                 });
                 self.source_snapshot = previous.source_snapshot.clone();
-                // The body is already rendered. Preserve its original opaque
-                // fallback separately, without wrapping that body a second time.
-                self.legacy_retained = previous.legacy_retained.clone().or_else(|| {
-                    Some(LegacyAgentsMd {
-                        directory: previous.directory.clone(),
-                        text: body.to_string(),
-                    })
-                });
+                self.retained_contributions = if previous.retained_contributions.is_empty() {
+                    // Old rollouts cannot separate the accepted current body
+                    // from its older legacy subset. Keep the whole body once.
+                    vec![opaque_body()]
+                } else {
+                    previous.retained_contributions.clone()
+                };
+                self.recovered_current = previous.current_contribution.clone();
                 self.instructions_are_recovered_aggregate = true;
-            } else if previous.source_snapshot.is_none()
-                || previous.legacy_retained.is_some()
-                || !previous
-                    .source_snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.get("observation_scope"))
-                    .filter(|scope| !scope.is_null())
-                    .is_some_and(|scope| {
-                        self.source_snapshot
-                            .as_ref()
-                            .and_then(|snapshot| snapshot.get("observation_scope"))
-                            == Some(scope)
+            } else {
+                let current_scope = self.source_snapshot.as_ref()
+                    .and_then(|snapshot| snapshot.get("observation_scope"));
+                let same_scope = previous.observation_scope()
+                    .is_some_and(|scope| Some(scope) == current_scope);
+                // The source manager merges unresolved sources within a verified
+                // observation scope. Across scopes, retain the previous accepted
+                // current bundle separately along with older unresolved bodies.
+                self.retained_contributions = previous.retained_contributions.clone();
+                let unresolved = if previous.legacy_retained.is_some()
+                    || (!same_scope && self.retained_contributions.is_empty())
+                {
+                    Some(opaque_body())
+                } else if !same_scope {
+                    previous.current_contribution.clone()
+                } else {
+                    None
+                };
+                if let Some(unresolved) = unresolved
+                    && !self.retained_contributions.contains(&unresolved)
+                    && !self.instructions.as_ref().is_some_and(|current| {
+                        current.directory == unresolved.directory && current.text == unresolved.text
                     })
-            {
-                // Legacy or mismatched scope cannot seed current source state.
-                // Keep it opaque at its original scope, distinct from known
-                // current contributions, even when the cwd string is unchanged.
-                self.legacy_retained = previous.legacy_retained.clone().or_else(|| {
-                    Some(LegacyAgentsMd {
-                        directory: previous.directory.clone(),
-                        text: body.to_string(),
-                    })
-                });
+                {
+                    self.retained_contributions.push(unresolved);
+                }
             }
             self.freshness = AgentsMdFreshness::CachedFallback;
         }
@@ -148,7 +170,8 @@ impl AgentsMdState {
             instructions,
             freshness,
             source_snapshot: None,
-            legacy_retained: None,
+            retained_contributions: Vec::new(),
+            recovered_current: None,
             instructions_are_recovered_aggregate: false,
         }
     }
@@ -158,25 +181,26 @@ impl AgentsMdState {
         if self.instructions_are_recovered_aggregate {
             return Some(Cow::Borrowed(current));
         }
-        let Some(legacy) = &self.legacy_retained else {
+        if self.retained_contributions.is_empty() {
             return Some(Cow::Borrowed(current));
-        };
-        Some(Cow::Owned(UserInstructions {
-            directory: None,
-            text: format!(
-                "Incomplete repository observation: the retained legacy aggregate has unresolved source membership. Its instructions retain only their original scope ({}), not the current cwd. {GLOBAL_SUPERSESSION_NOTICE} Known current contributions below supersede matching earlier sources, not other retained constraints.\n\nRetained legacy instructions:\n{}\n\nKnown current contributions (scope: {}):\n{}",
-                legacy
-                    .directory
-                    .as_deref()
-                    .unwrap_or("source scopes stated in the body"),
-                legacy.text,
-                current
-                    .directory
-                    .as_deref()
-                    .unwrap_or("source scopes stated in the body"),
-                current.text
-            ),
-        }))
+        }
+        use std::fmt::Write as _;
+        let mut text = format!(
+            "Incomplete repository observation: retained contributions have unresolved source membership and retain only their original scopes, not the current cwd. {GLOBAL_SUPERSESSION_NOTICE} Known current contributions below supersede matching earlier sources, not other retained constraints."
+        );
+        for retained in &self.retained_contributions {
+            let _ = write!(
+                text, "\n\nRetained instructions (scope: {}):\n{}",
+                retained.directory.as_deref().unwrap_or("source scopes stated in the body"),
+                retained.text,
+            );
+        }
+        let _ = write!(
+            text, "\n\nKnown current contributions (scope: {}):\n{}",
+            current.directory.as_deref().unwrap_or("source scopes stated in the body"),
+            current.text,
+        );
+        Some(Cow::Owned(UserInstructions { directory: None, text }))
     }
 
     /// A body change within one verified scope as a bounded line diff from the
@@ -192,8 +216,8 @@ impl AgentsMdState {
     ) -> Option<Box<dyn ContextualUserFragment>> {
         if previous.freshness != AgentsMdFreshness::Refreshed
             || current.freshness != AgentsMdFreshness::Refreshed
-            || previous.legacy_retained.is_some()
-            || current.legacy_retained.is_some()
+            || previous.has_retained_contributions()
+            || current.has_retained_contributions()
             || self.instructions_are_recovered_aggregate
             || previous.directory != current.directory
         {
@@ -251,7 +275,18 @@ impl WorldStateSection for AgentsMdState {
                 )),
                 freshness: self.freshness,
                 source_snapshot: self.source_snapshot.clone(),
-                legacy_retained: self.legacy_retained.clone(),
+                legacy_retained: None,
+                retained_contributions: self.retained_contributions.clone(),
+                current_contribution: if self.instructions_are_recovered_aggregate {
+                    self.recovered_current.clone()
+                } else if !self.retained_contributions.is_empty() {
+                    self.instructions.as_ref().map(|current| LegacyAgentsMd {
+                        directory: current.directory.clone(),
+                        text: current.text.clone(),
+                    })
+                } else {
+                    None
+                },
             },
             None => AgentsMdSnapshot {
                 freshness: self.freshness,
@@ -398,7 +433,7 @@ impl AgentsMdState {
                 unreachable!()
             };
             return (previous.freshness != current.freshness
-                || previous.legacy_retained.is_some() != current.legacy_retained.is_some())
+                || previous.has_retained_contributions() != current.has_retained_contributions())
             .then(|| {
                 Box::new(codex_context_fragments::RenderedContextFragment::new(
                     "developer",
@@ -517,7 +552,7 @@ fn observation_text(snapshot: &AgentsMdSnapshot) -> String {
     // A tuple of optional strings always serializes.
     let identity =
         serde_json::to_vec(&(&snapshot.directory, instruction_body(snapshot))).unwrap_or_default();
-    let global_supersession = if snapshot.legacy_retained.is_some() {
+    let global_supersession = if snapshot.has_retained_contributions() {
         format!(" {GLOBAL_SUPERSESSION_NOTICE}")
     } else {
         String::new()
@@ -576,7 +611,12 @@ fn line_diff(old: &str, new: &str, mut allowance: usize) -> Option<String> {
         output.push_str(&header);
         for change in group.iter().flat_map(|op| diff.iter_changes(op)) {
             allowance = allowance.checked_sub(2)?; // newline and operation marker
-            let line = change.value().trim_end_matches(['\r', '\n']);
+            // This compact prompt format cannot represent mixed or missing
+            // terminators. Send the complete body rather than omit byte changes.
+            let line = change.value().strip_suffix('\n')?;
+            if line.ends_with('\r') {
+                return None;
+            }
             allowance = allowance.checked_sub(escaped_update_len(line, allowance)?)?;
             output.push('\n');
             output.push(match change.tag() {
@@ -678,7 +718,8 @@ fn retained_diff_allowance<'a>(
         native_chain &= crate::stable_context::is_trusted_stable_context_item(&items[index]);
         let Some((base, result)) = parse_update(text) else {
             if first_update.is_some_and(|first| {
-                rendered_digest(&without_replacement_notice(text)) == expected
+                (rendered_digest(text) == expected
+                    || rendered_digest(&without_replacement_notice(text)) == expected)
                     && (native_chain || !items[first + 1..].iter().any(is_real_user_message))
             }) {
                 return (text.len() / 2).checked_sub(update_bytes);

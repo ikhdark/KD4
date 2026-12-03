@@ -19,6 +19,7 @@ use tracing::debug;
 use tracing::info;
 use uuid::Uuid;
 
+use crate::ExecServerError;
 use crate::connection::CHANNEL_CAPACITY;
 use crate::connection::JsonRpcConnection;
 use crate::connection::JsonRpcConnectionEvent;
@@ -316,15 +317,11 @@ where
         let mut delivery_deadline = None;
         let mut frames_drained_after_pong_deadline = 0usize;
         let mut reads_paused_at = None;
+        let mut write_failed = false;
         let terminal_event = 'relay: loop {
             if delivery.len() < CHANNEL_CAPACITY {
-                match inbound_decoder.push_with_limit(&[], CHANNEL_CAPACITY - delivery.len()) {
-                    Ok(messages) => delivery.extend(messages.into_iter().map(JsonRpcConnectionEvent::Message)),
-                    Err(error) => {
-                        break 'relay Some(JsonRpcConnectionEvent::MalformedMessage {
-                            reason: error.to_string(),
-                        });
-                    }
+                if let Err(error) = decode_into_delivery(&mut inbound_decoder, &[], &mut delivery) {
+                    break 'relay Some(JsonRpcConnectionEvent::invalid_wire_message(error));
                 }
             }
             if !delivery.is_empty() {
@@ -332,12 +329,6 @@ where
             }
             let can_read = delivery.len() < CHANNEL_CAPACITY && pending_inbound.is_empty();
             let now = tokio::time::Instant::now();
-            let gap_deadline = inbound_ciphertexts.gap_deadline();
-            if gap_deadline.is_some_and(|deadline| deadline <= now) {
-                break 'relay Some(JsonRpcConnectionEvent::Disconnected {
-                    reason: Some(super::ordered_ciphertext::CIPHERTEXT_GAP_TIMEOUT_REASON.into()),
-                });
-            }
             if delivery_deadline.is_some_and(|deadline| deadline <= now) {
                 break 'relay Some(JsonRpcConnectionEvent::Disconnected {
                     reason: Some("application_backpressure".into()),
@@ -349,9 +340,16 @@ where
                 if let Some(paused_at) = reads_paused_at.take() {
                     pong_watchdog.exclude_read_pause(paused_at, now);
                     inbound_decoder.exclude_read_pause(paused_at, now);
+                    inbound_ciphertexts.exclude_read_pause(paused_at, now);
                 }
             } else {
                 reads_paused_at.get_or_insert(now);
+            }
+            let gap_deadline = can_read.then(|| inbound_ciphertexts.gap_deadline()).flatten();
+            if gap_deadline.is_some_and(|deadline| deadline <= now) {
+                break 'relay Some(JsonRpcConnectionEvent::Disconnected {
+                    reason: Some(super::ordered_ciphertext::CIPHERTEXT_GAP_TIMEOUT_REASON.into()),
+                });
             }
             let progress_deadline = can_read.then(|| inbound_decoder.progress_deadline()).flatten();
             if progress_deadline.is_some_and(|deadline| deadline <= now) {
@@ -399,6 +397,7 @@ where
                     writing = None;
                     sink = Some(returned_sink);
                     if let Err(reason) = result {
+                        write_failed = true;
                         break 'relay Some(JsonRpcConnectionEvent::Disconnected {
                             reason: Some(reason),
                         });
@@ -426,6 +425,7 @@ where
                         Ok(frame) => (frame, 0),
                         Err(error) => {
                             break 'relay Some(JsonRpcConnectionEvent::MalformedMessage {
+                                parse_error: false,
                                 reason: error.to_string(),
                             });
                         }
@@ -436,6 +436,7 @@ where
                         Ok(seq) => seq,
                         Err(error) => {
                             break 'relay Some(JsonRpcConnectionEvent::MalformedMessage {
+                                parse_error: false,
                                 reason: error.to_string(),
                             });
                         }
@@ -446,6 +447,7 @@ where
                         Ok(encrypted) => encrypted,
                         Err(error) => {
                             break 'relay Some(JsonRpcConnectionEvent::MalformedMessage {
+                                parse_error: false,
                                 reason: error.to_string(),
                             });
                         }
@@ -462,17 +464,13 @@ where
                         Ok(plaintext) => plaintext,
                         Err(error) => {
                             break 'relay Some(JsonRpcConnectionEvent::MalformedMessage {
+                                parse_error: false,
                                 reason: format!("Noise relay decryption failed: {error}"),
                             });
                         }
                     };
-                    match inbound_decoder.push_with_limit(&plaintext, CHANNEL_CAPACITY - delivery.len()) {
-                        Ok(messages) => delivery.extend(messages.into_iter().map(JsonRpcConnectionEvent::Message)),
-                        Err(error) => {
-                            break 'relay Some(JsonRpcConnectionEvent::MalformedMessage {
-                                reason: error.to_string(),
-                            });
-                        }
+                    if let Err(error) = decode_into_delivery(&mut inbound_decoder, &plaintext, &mut delivery) {
+                        break 'relay Some(JsonRpcConnectionEvent::invalid_wire_message(error));
                     }
                 }
                 incoming = reader.next(), if can_read => {
@@ -487,6 +485,7 @@ where
                                 Ok(frame) => frame,
                                 Err(error) => {
                                     break 'relay Some(JsonRpcConnectionEvent::MalformedMessage {
+                                        parse_error: false,
                                         reason: error.to_string(),
                                     });
                                 }
@@ -498,6 +497,7 @@ where
                                         Ok(ciphertexts) => pending_inbound.extend(ciphertexts),
                                         Err(error) => {
                                             break 'relay Some(JsonRpcConnectionEvent::MalformedMessage {
+                                                parse_error: false,
                                                 reason: error.to_string(),
                                             });
                                         }
@@ -511,6 +511,7 @@ where
                                 Ok(RelayFrameBodyKind::Ack | RelayFrameBodyKind::Resume | RelayFrameBodyKind::Heartbeat) => {}
                                 _ => {
                                     break 'relay Some(JsonRpcConnectionEvent::MalformedMessage {
+                                        parse_error: false,
                                         reason: "Noise relay received invalid post-handshake frame".into(),
                                     });
                                 }
@@ -524,6 +525,7 @@ where
                         Some(Ok(Message::Ping(_) | Message::Frame(_))) => {}
                         Some(Ok(Message::Text(_))) => {
                             break 'relay Some(JsonRpcConnectionEvent::MalformedMessage {
+                                parse_error: false,
                                 reason: "Noise relay transport expects binary protobuf frames".into(),
                             });
                         }
@@ -545,15 +547,43 @@ where
         let deadline = delivery_deadline.unwrap_or_else(|| {
             tokio::time::Instant::now() + WEBSOCKET_PONG_TIMEOUT
         });
-        for event in delivery.into_iter().chain(terminal_event) {
-            match tokio::time::timeout_at(deadline, incoming_tx.send(event)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => break,
-                Err(_) => {
-                    send_disconnected(&incoming_tx, &disconnected_tx, "application_backpressure".into());
-                    return;
+        // A failed outbound write cannot invalidate already received records.
+        // Decrypt only the contiguous accepted prefix, and drain within the same
+        // delivery budget without touching the socket again.
+        loop {
+            for event in delivery.drain(..) {
+                match tokio::time::timeout_at(deadline, incoming_tx.send(event)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return,
+                    Err(_) => {
+                        send_disconnected(&incoming_tx, &disconnected_tx, "application_backpressure".into());
+                        return;
+                    }
                 }
             }
+            if !write_failed {
+                break;
+            }
+            let buffered = decode_into_delivery(&mut inbound_decoder, &[], &mut delivery);
+            if let Err(error) = buffered {
+                debug!(%error, "invalid accepted Noise relay data during write-failure drain");
+                write_failed = false;
+                continue;
+            }
+            if !delivery.is_empty() {
+                continue;
+            }
+            let Some(ciphertext) = pending_inbound.pop_front() else { break; };
+            let result = transport.decrypt(&ciphertext)
+                .map_err(|error| ExecServerError::Protocol(format!("Noise relay decryption failed: {error}")))
+                .and_then(|plaintext| decode_into_delivery(&mut inbound_decoder, &plaintext, &mut delivery));
+            if let Err(error) = result {
+                debug!(%error, "invalid accepted Noise relay data during write-failure drain");
+                write_failed = false;
+            }
+        }
+        if let Some(event) = terminal_event {
+            let _ = tokio::time::timeout_at(deadline, incoming_tx.send(event)).await;
         }
     }
     .instrument(stream_span));
@@ -565,6 +595,17 @@ where
         task_handles: vec![websocket_task],
         transport: JsonRpcTransport::Plain,
     }
+}
+
+fn decode_into_delivery(
+    decoder: &mut JsonRpcMessageDecoder,
+    plaintext: &[u8],
+    delivery: &mut std::collections::VecDeque<JsonRpcConnectionEvent>,
+) -> Result<(), ExecServerError> {
+    decoder.push_with_limit(plaintext, CHANNEL_CAPACITY - delivery.len(), |message| {
+        delivery.push_back(JsonRpcConnectionEvent::Message(message));
+        Ok(())
+    })
 }
 
 async fn write_owned<T, E>(

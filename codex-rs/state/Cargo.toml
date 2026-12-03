@@ -8,6 +8,7 @@ license.workspace = true
 anyhow = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
+codex-file-system = { workspace = true }
 codex-protocol = { workspace = true }
 codex-utils-home-dir = { workspace = true }
 dirs = { workspace = true }

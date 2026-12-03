@@ -208,7 +208,10 @@ impl SessionEntry {
         attachment.detached_expires_at = None;
     }
 
-    fn detach(&self, connection_id: ConnectionId) -> Option<tokio_util::sync::CancellationToken> {
+    fn detach(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Option<(tokio::time::Instant, tokio_util::sync::CancellationToken)> {
         let mut attachment = self
             .attachment
             .lock()
@@ -220,10 +223,11 @@ impl SessionEntry {
         self.process.set_notification_sender(/*notifications*/ None);
         attachment.current_connection_id = None;
         attachment.detached_connection_id = Some(connection_id);
-        attachment.detached_expires_at = Some(tokio::time::Instant::now() + DETACHED_SESSION_TTL);
+        let expires_at = tokio::time::Instant::now() + DETACHED_SESSION_TTL;
+        attachment.detached_expires_at = Some(expires_at);
         let cancelled = tokio_util::sync::CancellationToken::new();
         attachment.expiry_cancelled = Some(cancelled.clone());
-        Some(cancelled)
+        Some((expires_at, cancelled))
     }
 
     fn cancel_expiry(&self) {
@@ -298,7 +302,7 @@ impl SessionHandle {
         {
             return;
         }
-        let Some(expiry_cancelled) = self.entry.detach(self.connection_id) else {
+        let Some((expires_at, expiry_cancelled)) = self.entry.detach(self.connection_id) else {
             return;
         };
 
@@ -309,7 +313,7 @@ impl SessionHandle {
             tokio::select! {
                 biased;
                 _ = expiry_cancelled.cancelled() => return,
-                _ = tokio::time::sleep(DETACHED_SESSION_TTL) => {},
+                _ = tokio::time::sleep_until(expires_at) => {},
             }
             // The token cancels only the obsolete timer wait. Expiry transfers
             // cleanup custody to the registry if this connection still owns it.

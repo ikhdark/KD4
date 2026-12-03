@@ -43,6 +43,8 @@ pub(crate) struct ThreadMetadataSync {
     first_user_message_seen: bool,
     title_seen: bool,
     settings_reducer: PersistedThreadSettingsReducer,
+    explicit_settings: ThreadMetadataPatch,
+    uncertain_live_git: Vec<(usize, serde_json::Value)>,
     pending_update: Option<ThreadMetadataPatch>,
     pending_update_generation: u64,
     last_touch_persisted_at: Option<Instant>,
@@ -102,6 +104,8 @@ impl ThreadMetadataSync {
             first_user_message_seen: false,
             title_seen: false,
             settings_reducer: settings_reducer_from_persistence_metadata(&params.metadata),
+            explicit_settings: ThreadMetadataPatch::default(),
+            uncertain_live_git: Vec::new(),
             pending_update: Some(update),
             pending_update_generation: 1,
             last_touch_persisted_at: None,
@@ -119,6 +123,8 @@ impl ThreadMetadataSync {
             first_user_message_seen: false,
             title_seen: false,
             settings_reducer: settings_reducer_from_persistence_metadata(&params.metadata),
+            explicit_settings: ThreadMetadataPatch::default(),
+            uncertain_live_git: Vec::new(),
             pending_update: None,
             pending_update_generation: 0,
             last_touch_persisted_at: None,
@@ -198,7 +204,49 @@ impl ThreadMetadataSync {
     }
 
     pub(crate) fn observe_recovered_history(&mut self, items: &[RolloutItem]) {
+        // A prefix replay can reconstruct reducer state, but historical
+        // settings must not supersede an acknowledged explicit metadata edit.
+        let explicit = std::mem::take(&mut self.explicit_settings);
+        let previous = self.pending_update.clone().unwrap_or_default();
         self.observe_appended_items(items, ThreadGitInfoOrigin::HistoricalFill);
+        if let Some(pending) = &mut self.pending_update {
+            macro_rules! preserve_explicit_fields {
+                ($($field:ident),* $(,)?) => { $(if explicit.$field.is_some() {
+                    pending.$field = previous.$field;
+                })* };
+            }
+            preserve_explicit_fields!(model, model_provider, reasoning_effort, cwd, approval_mode, permission_profile);
+        }
+        self.explicit_settings = explicit;
+        let candidates = std::mem::take(&mut self.uncertain_live_git);
+        if candidates.is_empty() {
+            return;
+        }
+        // Compare only post-boundary occurrences, in canonical order. Recovery
+        // must not promote older Git facts or replay the original append.
+        let start = candidates.iter().map(|(start, _)| *start).min().unwrap_or(items.len());
+        let mut used = vec![false; candidates.len()];
+        for (index, item) in items.iter().enumerate().skip(start) {
+            let RolloutItem::SessionMeta(line) = item else { continue };
+            if line.meta.id != self.thread_id || line.git.is_none() {
+                continue;
+            }
+            let Ok(encoded) = serde_json::to_value(line) else { continue };
+            if let Some(index) = candidates.iter().enumerate().position(|(candidate, (start, value))| {
+                !used[candidate] && index >= *start && value == &encoded
+            }) {
+                used[index] = true;
+                self.record_accepted_git_observation(std::slice::from_ref(item));
+            }
+        }
+    }
+
+    pub(crate) fn note_live_git_attempt(&mut self, boundary: usize, candidates: Vec<serde_json::Value>) {
+        self.uncertain_live_git.extend(candidates.into_iter().map(|candidate| (boundary, candidate)));
+    }
+
+    pub(crate) fn clear_live_git_attempts(&mut self) {
+        self.uncertain_live_git.clear();
     }
 
     // A known accepted append can supply fresh Git even when an older ambiguous
@@ -282,7 +330,39 @@ impl ThreadMetadataSync {
                 ))
                 || matches!(item, RolloutItem::SessionMeta(meta_line) if meta_line.meta.id == self.thread_id)
             {
-                let previous_settings = self.settings_reducer.settings().clone();
+                let mut previous_settings = self.settings_reducer.settings().clone();
+                let explicit = &mut self.explicit_settings;
+                let (model, provider, effort, cwd, policy) = match item {
+                    RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) => (
+                        true, true, event.thread_settings.reasoning_effort.is_some(),
+                        event.thread_settings.environments.is_some(), true,
+                    ),
+                    RolloutItem::TurnContext(turn) if self.settings_reducer.accepts_turn_context(turn) => (
+                        true, false, turn.effort.is_some(),
+                        self.settings_reducer.accepts_turn_context_environments(), true,
+                    ),
+                    _ => (false, false, false, false, false),
+                };
+                // Force just the fields explicitly changed and then actually
+                // supplied by a new canonical observation to be emitted again.
+                if model && explicit.model.take().is_some() {
+                    previous_settings.model = None;
+                }
+                if provider && explicit.model_provider.take().is_some() {
+                    previous_settings.model_provider_id = None;
+                }
+                if effort && explicit.reasoning_effort.take().is_some() {
+                    previous_settings.reasoning_effort = None;
+                }
+                if cwd && explicit.cwd.take().is_some() {
+                    previous_settings.environments = None;
+                }
+                if policy && explicit.approval_mode.take().is_some() {
+                    previous_settings.approval_policy = None;
+                }
+                if policy && explicit.permission_profile.take().is_some() {
+                    previous_settings.permission_profile = None;
+                }
                 self.settings_reducer.apply_item(item);
                 apply_persisted_settings_delta(
                     &previous_settings,
@@ -389,6 +469,15 @@ impl ThreadMetadataSync {
     }
 
     pub(crate) fn record_explicit_update(&mut self, patch: ThreadMetadataPatch) {
+        self.explicit_settings.merge(ThreadMetadataPatch {
+            model: patch.model.clone(),
+            model_provider: patch.model_provider.clone(),
+            reasoning_effort: patch.reasoning_effort.clone(),
+            cwd: patch.cwd.clone(),
+            approval_mode: patch.approval_mode,
+            permission_profile: patch.permission_profile.clone(),
+            ..Default::default()
+        });
         if patch.name.is_some() || patch.title.is_some() {
             self.title_seen = true;
             if let Some(pending) = self.pending_update.as_mut() {

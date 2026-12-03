@@ -4,10 +4,12 @@ use codex_conversation::context::PromptProvenanceSidecar;
 use codex_conversation::stable_context::StableContextManifest;
 use codex_conversation::tool_history::ToolHistorySubstitution;
 pub use codex_api::ResponseEvent;
+use codex_api::ResponsesInput;
 use codex_api::TextControls;
 use codex_api::response_event_channel::ResponseEventReceiver;
 use codex_protocol::config_types::Verbosity;
 use codex_protocol::error::Result;
+use codex_protocol::items::is_hook_prompt_message_id;
 use codex_protocol::items::project_hook_prompt_messages_for_model;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
@@ -17,6 +19,7 @@ use futures::Stream;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -100,12 +103,14 @@ impl DeferredDynamicHistoryMeasurement {
 
 }
 
+pub(crate) type PromptItemOverrides = BTreeMap<usize, Arc<ResponseItem>>;
+
 #[derive(Debug)]
 pub struct FormattedPromptInput {
     source: Weak<[ResponseItem]>,
     use_lite: bool,
-    // None records an unchanged projection without retaining its weak source.
-    input: Option<Arc<[ResponseItem]>>,
+    overrides: Arc<PromptItemOverrides>,
+    contiguous: Arc<OnceLock<Arc<[ResponseItem]>>>,
 }
 
 /// API request payload for a single model turn
@@ -243,13 +248,15 @@ impl Prompt {
         let schema_tokens = self
             .output_schema_representation()
             .map_or(0, OutputSchemaRepresentation::tokens);
-        self.budget_tokens_without_output_schema(input)
+        self.budget_tokens_without_output_schema(input.iter())
             .saturating_add(schema_tokens)
     }
 
-    fn budget_tokens_without_output_schema(&self, input: &[ResponseItem]) -> i64 {
+    fn budget_tokens_without_output_schema<'a>(
+        &self,
+        input: impl Iterator<Item = &'a ResponseItem>,
+    ) -> i64 {
         let history = input
-            .iter()
             .map(codex_conversation::context_manager::estimate_item_token_count)
             .fold(0i64, i64::saturating_add);
         history
@@ -268,31 +275,51 @@ impl Prompt {
     /// Match request preparation's item-identity policy without changing content.
     pub fn calibration_basis_for_provider(
         &self,
-        mut input: Arc<[ResponseItem]>,
+        input: Arc<[ResponseItem]>,
         input_start: usize,
         is_openai: bool,
     ) -> PromptCalibrationBasis {
-        let strip_id = |item: &ResponseItem| item.id().is_some_and(|id| {
-            !is_openai || !id.is_prefixed() || (id.len() > 64 && id.chars().take(65).count() > 64)
-        });
-        if input.iter().any(|item| strip_id(item)
-            || (!is_openai && item.internal_chat_message_metadata_passthrough().is_some()))
-        {
-            for item in Arc::make_mut(&mut input) {
-                if strip_id(item) {
-                    item.set_id(None);
-                }
-                if !is_openai {
-                    item.clear_internal_chat_message_metadata_passthrough();
-                }
+        self.calibration_basis_for_provider_view(input.into(), input_start, is_openai)
+    }
+
+    pub fn calibration_basis_for_provider_view(
+        &self,
+        mut input: ResponsesInput,
+        input_start: usize,
+        is_openai: bool,
+    ) -> PromptCalibrationBasis {
+        input.rewrite_items(|item| {
+            let strip_id = item.id().is_some_and(|id| {
+                !is_openai || !id.is_prefixed() || (id.len() > 64 && id.chars().take(65).count() > 64)
+            });
+            if !strip_id
+                && (is_openai || item.internal_chat_message_metadata_passthrough().is_none())
+            {
+                return None;
             }
-        }
-        self.calibration_basis_with_prefix(input, input_start)
+            let mut replacement = item.clone();
+            if strip_id {
+                replacement.set_id(None);
+            }
+            if !is_openai {
+                replacement.clear_internal_chat_message_metadata_passthrough();
+            }
+            Some(replacement)
+        });
+        self.calibration_basis_for_view(input, input_start)
     }
 
     pub fn calibration_basis_with_prefix(
         &self,
         input: Arc<[ResponseItem]>,
+        input_start: usize,
+    ) -> PromptCalibrationBasis {
+        self.calibration_basis_for_view(input.into(), input_start)
+    }
+
+    fn calibration_basis_for_view(
+        &self,
+        input: ResponsesInput,
         input_start: usize,
     ) -> PromptCalibrationBasis {
         let input_start = input_start.min(input.len());
@@ -307,7 +334,7 @@ impl Prompt {
                 }),
         };
         let local_tokens = self
-            .budget_tokens_without_output_schema(&input[input_start..])
+            .budget_tokens_without_output_schema(input.iter().skip(input_start))
             .saturating_add(schema.map_or(0, OutputSchemaRepresentation::tokens));
         PromptCalibrationBasis {
             local_tokens,
@@ -345,32 +372,80 @@ impl Prompt {
         &self,
         use_responses_lite: bool,
     ) -> Arc<[ResponseItem]> {
-        self.formatted_input(&self.input, use_responses_lite)
+        self.formatted_contiguous_input(&self.input, use_responses_lite)
     }
 
-    fn formatted_input(&self, source: &Arc<[ResponseItem]>, use_lite: bool) -> Arc<[ResponseItem]> {
+    fn formatted_input(&self, source: &Arc<[ResponseItem]>, use_lite: bool) -> ResponsesInput {
+        ResponsesInput::from(Arc::clone(source))
+            .with_history_overrides(self.formatted_overrides(source, use_lite))
+    }
+
+    fn formatted_contiguous_input(
+        &self,
+        source: &Arc<[ResponseItem]>,
+        use_lite: bool,
+    ) -> Arc<[ResponseItem]> {
+        let input = self.formatted_input(source, use_lite);
         let identity = Arc::downgrade(source);
-        {
-            let cached = self.formatted_inputs.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = cached.iter().find(|entry| {
+        let contiguous = self.formatted_inputs.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter().find(|entry| {
                 entry.use_lite == use_lite && Weak::ptr_eq(&entry.source, &identity)
-            }) {
-                return entry.input.as_ref().map_or_else(|| Arc::clone(source), Arc::clone);
+            }).map(|entry| Arc::clone(&entry.contiguous));
+        contiguous.map_or_else(
+            || Arc::clone(input.history()),
+            |cached| Arc::clone(cached.get_or_init(|| Arc::clone(input.history()))),
+        )
+    }
+
+    fn formatted_overrides(
+        &self,
+        source: &Arc<[ResponseItem]>,
+        use_lite: bool,
+    ) -> Arc<PromptItemOverrides> {
+        let identity = Arc::downgrade(source);
+        let matches = |entry: &&FormattedPromptInput| {
+            entry.use_lite == use_lite && Weak::ptr_eq(&entry.source, &identity)
+        };
+        if let Some(overrides) = self.formatted_inputs.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter().find(matches).map(|entry| Arc::clone(&entry.overrides))
+        {
+            return overrides;
+        }
+        // Work on the selected complete request, never borrowing a reference
+        // owner from a different prompt or fallback that may not reach the model.
+        let overrides = if use_lite {
+            let mut overrides = self.formatted_overrides(source, false);
+            for (index, original) in source.iter().enumerate() {
+                let item = overrides.get(&index).map_or(original, Arc::as_ref);
+                if has_image_details(item) {
+                    let mut replacement = item.clone();
+                    strip_image_details(std::slice::from_mut(&mut replacement));
+                    Arc::make_mut(&mut overrides).insert(index, Arc::new(replacement));
+                }
             }
-        }
-        // Work only on the selected, complete request. Never persist references
-        // based on a previous prompt: retirement/fallback may remove its owner.
-        let mut input = project_hook_prompt_messages_for_model(repeated_bodies::deduplicate(source));
-        if use_lite {
-            strip_lite_image_details(&mut input);
-        }
+            overrides
+        } else {
+            let mut overrides = repeated_bodies::deduplicate(source);
+            for (index, item) in source.iter().enumerate() {
+                if matches!(item, ResponseItem::Message { id: Some(id), role, .. }
+                    if role == "user" && is_hook_prompt_message_id(id))
+                {
+                    let projected = project_hook_prompt_messages_for_model(
+                        Arc::from([item.clone()]),
+                    );
+                    if &projected[0] != item {
+                        overrides.insert(index, Arc::new(projected[0].clone()));
+                    }
+                }
+            }
+            Arc::new(overrides)
+        };
         let mut cached = self.formatted_inputs.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = cached.iter().find(|entry| {
-            entry.use_lite == use_lite && Weak::ptr_eq(&entry.source, &identity)
-        }) {
-            return entry.input.as_ref().map_or_else(|| Arc::clone(source), Arc::clone);
+        if let Some(entry) = cached.iter().find(matches) {
+            return Arc::clone(&entry.overrides);
         }
         cached.retain(|entry| entry.source.strong_count() != 0);
         if cached.len() == 8 {
@@ -379,37 +454,47 @@ impl Prompt {
         cached.push(FormattedPromptInput {
             source: identity,
             use_lite,
-            input: (!Arc::ptr_eq(&input, source)).then(|| Arc::clone(&input)),
+            overrides: Arc::clone(&overrides),
+            contiguous: Arc::default(),
         });
-        input
+        overrides
     }
 
-    /// Deduplicate immutable sources before Lite projection can clone them.
-    pub fn get_formatted_admission_inputs(
-        &self,
-        use_responses_lite: bool,
-    ) -> Vec<Arc<[ResponseItem]>> {
+    /// Sparse views of each distinct admission candidate, including fallbacks.
+    pub fn get_formatted_admission_views(&self, use_responses_lite: bool) -> Vec<ResponsesInput> {
+        self.distinct_admission_sources()
+            .map(|source| self.formatted_input(source, use_responses_lite))
+            .collect()
+    }
+
+    fn distinct_admission_sources(&self) -> impl Iterator<Item = &Arc<[ResponseItem]>> {
         let sources = [
             &self.input,
             &self.stable_context_fallback_input,
             &self.tool_history_fallback_input,
             &self.stable_context_tool_history_fallback_input,
         ];
-        let mut inputs = Vec::new();
-        for (index, source) in sources.iter().enumerate() {
-            if sources[..index].iter().any(|previous| Arc::ptr_eq(previous, source)) {
-                continue;
-            }
-            inputs.push(self.formatted_input(source, use_responses_lite));
-        }
-        inputs
+        sources.into_iter().enumerate().filter_map(move |(index, source)| {
+            (!sources[..index].iter().any(|previous| Arc::ptr_eq(previous, source)))
+                .then_some(source)
+        })
+    }
+
+    /// Contiguous compatibility API; internal admission uses the sparse view.
+    pub fn get_formatted_admission_inputs(
+        &self,
+        use_responses_lite: bool,
+    ) -> Vec<Arc<[ResponseItem]>> {
+        self.distinct_admission_sources()
+            .map(|source| self.formatted_contiguous_input(source, use_responses_lite))
+            .collect()
     }
 
     pub fn get_formatted_fallback_input_for_request(
         &self,
         use_responses_lite: bool,
     ) -> Arc<[ResponseItem]> {
-        self.formatted_input(&self.stable_context_fallback_input, use_responses_lite)
+        self.formatted_contiguous_input(&self.stable_context_fallback_input, use_responses_lite)
     }
 
     pub fn get_formatted_tool_history_fallback_input_for_request(
@@ -422,7 +507,22 @@ impl Prompt {
         } else {
             &self.tool_history_fallback_input
         };
-        self.formatted_input(input, use_responses_lite)
+        self.formatted_contiguous_input(input, use_responses_lite)
+    }
+
+    pub(crate) fn formatted_request_projection(
+        &self,
+        stable_context_fallback: bool,
+        tool_history_fallback: bool,
+    ) -> (Arc<[ResponseItem]>, Arc<PromptItemOverrides>) {
+        let source = match (stable_context_fallback, tool_history_fallback) {
+            (false, false) => &self.input,
+            (true, false) => &self.stable_context_fallback_input,
+            (false, true) => &self.tool_history_fallback_input,
+            (true, true) => &self.stable_context_tool_history_fallback_input,
+        };
+        // Dispatch must resize Original before stripping detail for Lite.
+        (Arc::clone(source), self.formatted_overrides(source, false))
     }
 
     pub fn tool_history_substitutions_for_request(
@@ -541,7 +641,7 @@ impl CalibrationSchemaWire {
 #[derive(Clone, Debug)]
 pub struct PromptCalibrationBasis {
     pub local_tokens: i64,
-    input: Arc<[ResponseItem]>,
+    input: ResponsesInput,
     input_start: usize,
     tools: [u8; 32],
     base_instructions: Arc<str>,
@@ -562,10 +662,15 @@ impl PromptCalibrationBasis {
             && self.output_schema_wire.matches(&previous.output_schema_wire);
         let strict_matches = self.strict == previous.strict;
         let settings_match = tools_match && instructions_match && schema_matches && strict_matches;
+        let previous_len = previous.input.len() - previous.input_start;
         let prefix_matches = (observe || settings_match)
-            && self.input[self.input_start..].starts_with(&previous.input[previous.input_start..]);
+            && self.input.len() - self.input_start >= previous_len
+            && self.input.iter().skip(self.input_start).take(previous_len)
+                .eq(previous.input.iter().skip(previous.input_start));
         if observe {
-            eprintln!("kdr_compaction_budget {}", serde_json::json!({
+            // KDR reads the exact prefixed JSON line from stderr.
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "kdr_compaction_budget {}", serde_json::json!({
                 "phase": "calibration_extension", "tools": tools_match,
                 "instructions": instructions_match,
                 "schema": schema_matches, "strict": strict_matches,
@@ -578,14 +683,8 @@ impl PromptCalibrationBasis {
     }
 }
 
-pub(crate) fn strip_lite_image_details(input: &mut Arc<[ResponseItem]>) {
-    if has_image_details(input) {
-        strip_image_details(Arc::make_mut(input));
-    }
-}
-
-fn has_image_details(items: &[ResponseItem]) -> bool {
-    items.iter().any(|item| match item {
+fn has_image_details(item: &ResponseItem) -> bool {
+    match item {
         ResponseItem::Message { content, .. } => content.iter().any(|content_item| {
             matches!(
                 content_item,
@@ -610,7 +709,7 @@ fn has_image_details(items: &[ResponseItem]) -> bool {
             })
         }
         _ => false,
-    })
+    }
 }
 
 pub(crate) fn strip_image_details(items: &mut [ResponseItem]) {
@@ -667,6 +766,7 @@ pub struct ResponseStream {
     /// capture's own non-retryable error instead of any provider event.
     pub(crate) pending_capture:
         Option<tokio_util::task::AbortOnDropHandle<codex_protocol::error::Result<()>>>,
+    pub(crate) capture_failed: bool,
 }
 
 pub use codex_api::ResponseAttemptIdentity;
@@ -681,6 +781,9 @@ impl Stream for ResponseStream {
     type Item = Result<ResponseEvent>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.capture_failed {
+            return Poll::Ready(None);
+        }
         if let Some(capture) = self.pending_capture.as_mut() {
             let joined = match std::future::Future::poll(Pin::new(capture), cx) {
                 Poll::Ready(joined) => joined,
@@ -695,6 +798,11 @@ impl Stream for ResponseStream {
                 ))),
             };
             if let Some(error) = failure {
+                self.capture_failed = true;
+                self.consumer_dropped.cancel();
+                // Drop queued provider events and wake a mapper blocked on a send.
+                // No text inventory can be certified when this gate never opened.
+                self.rx_event = codex_api::response_event_channel::response_event_channel(1).1;
                 return Poll::Ready(Some(Err(error)));
             }
         }

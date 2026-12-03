@@ -7,15 +7,15 @@
 use crate::ConfigLayerEntry;
 use crate::ConfigLayerSource;
 use crate::TomlValue;
-use crate::config_toml::ConfigToml;
 use crate::loader::resolve_relative_paths_in_config_toml;
-use crate::strict_config::config_error_from_ignored_toml_value_fields_for_source_name;
+use crate::strict_config::config_error_from_ignored_config_layer_toml_value_fields_for_source_name;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
 use serde::Deserialize;
 use serde::Serialize;
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Config fragment delivered by the cloud config bundle.
@@ -27,15 +27,6 @@ pub struct CloudConfigFragment {
     pub id: String,
     pub name: String,
     pub contents: String,
-}
-
-impl CloudConfigFragment {
-    fn source_ref(&self) -> CloudConfigFragmentSource {
-        CloudConfigFragmentSource {
-            id: self.id.clone(),
-            name: self.name.clone(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,31 +80,72 @@ pub(crate) fn cloud_config_layers_from_fragments_for_tier(
     tier: CloudConfigTier,
     strict_config: bool,
 ) -> Result<Vec<ConfigLayerEntry>, CloudConfigLayerError> {
+    cloud_config_layers_from_inputs_for_tier(
+        fragments.into_iter().map(|fragment| (fragment.id, fragment.name, fragment.contents)),
+        base_dir,
+        tier,
+        strict_config,
+    )
+}
+
+pub(crate) fn cloud_config_layers_from_shared_fragments_for_tier(
+    fragments: &[CloudConfigFragment],
+    base_dir: &AbsolutePathBuf,
+    tier: CloudConfigTier,
+    strict_config: bool,
+) -> Result<Vec<ConfigLayerEntry>, CloudConfigLayerError> {
+    cloud_config_layers_from_inputs_for_tier(
+        fragments.iter().map(|fragment| {
+            (fragment.id.clone(), fragment.name.clone(), fragment.contents.as_str())
+        }),
+        base_dir,
+        tier,
+        strict_config,
+    )
+}
+
+pub(crate) fn cloud_config_layers_from_inputs_for_tier<R: AsRef<str> + Into<Arc<str>>>(
+    fragments: impl IntoIterator<Item = (String, String, R)>,
+    base_dir: &AbsolutePathBuf,
+    tier: CloudConfigTier,
+    strict_config: bool,
+) -> Result<Vec<ConfigLayerEntry>, CloudConfigLayerError> {
     let mut layers = Vec::new();
-    for fragment in fragments {
-        let source_ref = fragment.source_ref();
-        let CloudConfigFragment {
-            id,
-            name,
-            contents: raw_toml,
-        } = fragment;
+    for (id, name, raw_toml) in fragments {
+        let source_ref = || CloudConfigFragmentSource {
+            id: id.clone(),
+            name: name.clone(),
+        };
         let value: TomlValue =
-            toml::from_str(&raw_toml).map_err(|err| CloudConfigLayerError::Parse {
-                fragment: source_ref.clone(),
+            toml::from_str(raw_toml.as_ref()).map_err(|err| CloudConfigLayerError::Parse {
+                fragment: source_ref(),
                 message: err.to_string(),
             })?;
-        let value = crate::loader::migrate_config_toml_for_source(value, &source_ref.to_string())
+        let source_name = format!("{name} ({id})");
+        let value = crate::loader::migrate_config_toml_for_source(value, &source_name)
             .map_err(|err| CloudConfigLayerError::Invalid {
-                fragment: source_ref.clone(),
+                fragment: source_ref(),
                 message: err.to_string(),
             })?;
         if strict_config {
-            validate_fragment_strictly(&source_ref, &raw_toml, &value, base_dir)?;
+            let _guard = AbsolutePathBufGuard::new(base_dir.as_path());
+            if let Some(config_error) =
+                config_error_from_ignored_config_layer_toml_value_fields_for_source_name(
+                    &source_name,
+                    raw_toml.as_ref(),
+                    value.clone(),
+                )
+            {
+                return Err(CloudConfigLayerError::Invalid {
+                    fragment: source_ref(),
+                    message: config_error.message,
+                });
+            }
         }
         let resolved =
             resolve_relative_paths_in_config_toml(value, base_dir.as_path()).map_err(|err| {
                 CloudConfigLayerError::Invalid {
-                    fragment: source_ref.clone(),
+                    fragment: source_ref(),
                     message: err.to_string(),
                 }
             })?;
@@ -134,26 +166,6 @@ pub(crate) fn cloud_config_layers_from_fragments_for_tier(
     // folds lowest-priority to highest-priority.
     layers.reverse();
     Ok(layers)
-}
-
-fn validate_fragment_strictly(
-    source_ref: &CloudConfigFragmentSource,
-    raw_toml: &str,
-    value: &TomlValue,
-    base_dir: &AbsolutePathBuf,
-) -> Result<(), CloudConfigLayerError> {
-    let _guard = AbsolutePathBufGuard::new(base_dir.as_path());
-    if let Some(config_error) = config_error_from_ignored_toml_value_fields_for_source_name::<
-        ConfigToml,
-    >(&source_ref.to_string(), raw_toml, value.clone())
-    {
-        return Err(CloudConfigLayerError::Invalid {
-            fragment: source_ref.clone(),
-            message: config_error.message,
-        });
-    }
-
-    Ok(())
 }
 
 impl From<CloudConfigLayerError> for io::Error {

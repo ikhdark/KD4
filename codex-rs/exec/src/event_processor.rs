@@ -1,4 +1,7 @@
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadItem;
@@ -12,11 +15,17 @@ pub enum CodexStatus {
     InitiateShutdown,
 }
 
-pub(crate) trait EventProcessor {
+pub(crate) trait EventProcessor: Send {
+    fn set_output_cancellation(&mut self, cancelled: Arc<AtomicBool>);
+
     /// Host observations only: neither hook acknowledges provider acceptance or client rendering.
     fn record_turn_submission(&mut self) {}
 
-    fn record_server_notification_received(&mut self) {}
+    fn record_server_notification_received(&mut self, _at_ns: Option<u64>) {}
+
+    /// Reports a candidate this renderer selected, not merely an item observed
+    /// by the transport. Recovery uses this after the output acknowledgement.
+    fn has_streamed_final_message(&self) -> bool;
 
     /// Print summary of effective configuration and user prompt.
     fn print_config_summary(
@@ -37,13 +46,15 @@ pub(crate) trait EventProcessor {
 
     /// Invocation failure after core completion; never invent a second terminal
     /// or revoke an already accepted final artifact.
-    fn process_invocation_error(&mut self, message: String) {
-        eprintln!("Session finalization failed: {message}");
-    }
+    fn process_invocation_error(&mut self, message: String);
 
     /// Return a delivery failure so the runtime can shut down before returning it.
     fn take_output_error(&mut self) -> Option<std::io::Error> {
         None
+    }
+
+    fn print_final_stdout(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 
     /// `output` is the last-message destination bound before the agent started.
@@ -58,7 +69,7 @@ pub(crate) fn handle_last_message(
     last_agent_message: Option<&str>,
     output_file: &Path,
     output: BoundOutput,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let message = last_agent_message.unwrap_or_default();
     output.write(message.as_bytes()).map_err(|error| {
         std::io::Error::new(
@@ -69,55 +80,141 @@ pub(crate) fn handle_last_message(
             ),
         )
     })?;
-    if last_agent_message.is_none() {
-        eprintln!(
-            "Warning: no last agent message; wrote empty content to {}",
-            output_file.display()
-        );
-    }
-    Ok(())
+    Ok(last_agent_message.is_none())
 }
 
-/// Bounded selector for streamed and recovered items. Keep only the
-/// best eligible message; commentary remains in the transcript, not this cache.
+/// Preserve the first stderr failure and never retry an unusable sink. In
+/// human mode this does not revoke an independently accepted stdout or file.
+#[derive(Default)]
+pub(crate) struct FallibleStderr {
+    error: Option<std::io::Error>,
+    failed: bool,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl FallibleStderr {
+    pub(crate) fn set_cancellation(&mut self, cancelled: Arc<AtomicBool>) {
+        self.cancelled = Some(cancelled);
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled.as_ref().is_some_and(|stop| stop.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn write(&mut self, args: std::fmt::Arguments<'_>) {
+        use std::io::Write;
+        if !self.failed && !self.cancelled()
+            && let Err(error) = std::io::stderr().write_fmt(args)
+        {
+            self.failed = true;
+            self.error = Some(std::io::Error::new(error.kind(), format!("stderr: {error}")));
+        }
+    }
+
+    pub(crate) fn take_error(&mut self) -> Option<std::io::Error> {
+        self.error.take()
+    }
+}
+
+/// Bounded selector for streamed and recovered items. Only the best eligible
+/// message is retained; narration and interrupted prefixes are not answers.
 #[derive(Default)]
 pub(crate) struct FinalMessageSelection {
-    message: Option<String>,
+    message: Option<(String, String)>,
     rank: u8,
 }
 
 impl FinalMessageSelection {
-    pub(crate) fn observe(&mut self, item: &ThreadItem) {
+    /// Returns whether this is the selected item. Do not recopy an equivalent
+    /// snapshot on replay or when recovering a previously delivered item.
+    pub(crate) fn observe(&mut self, item: &ThreadItem) -> bool {
         let Some((text, rank)) = final_message_candidate(item) else {
-            return;
+            return false;
         };
-        if rank >= self.rank {
-            self.message = Some(text.to_string());
-            self.rank = rank;
+        if rank < self.rank {
+            return false;
         }
+        if !self.matches(item) {
+            self.message = Some((item.id().to_owned(), text.to_owned()));
+        }
+        self.rank = rank;
+        true
     }
 
-    pub(crate) fn message(&self) -> Option<String> {
-        self.message.clone()
+    pub(crate) fn message(&self) -> Option<&str> {
+        self.message.as_ref().map(|(_, text)| text.as_str())
+    }
+
+    pub(crate) fn take_message(&mut self) -> Option<String> {
+        self.rank = 0;
+        self.message.take().map(|(_, text)| text)
+    }
+
+    pub(crate) fn matches(&self, item: &ThreadItem) -> bool {
+        self.message.as_ref().is_some_and(|(id, text)| {
+            final_message_candidate(item)
+                .is_some_and(|(candidate, _)| id == item.id() && text == candidate)
+        })
+    }
+
+    pub(crate) fn accept_receipt(&mut self, message: Option<&str>) -> Option<String> {
+        if self.message() == message {
+            self.take_message()
+        } else {
+            self.take_message();
+            message.map(str::to_owned)
+        }
     }
 }
 
-fn final_message_candidate(item: &ThreadItem) -> Option<(&str, u8)> {
-    if matches!(item, ThreadItem::AgentMessage { interruption: Some(_), .. }) {
-        return None;
-    }
+pub(crate) fn final_message_candidate(item: &ThreadItem) -> Option<(&str, u8)> {
     use codex_protocol::models::MessagePhase;
     match item {
         ThreadItem::AgentMessage {
             text,
             phase: Some(MessagePhase::FinalAnswer),
+            interruption: None,
             ..
         } => Some((text, 3)),
         ThreadItem::AgentMessage {
-            text, phase: None, ..
+            text,
+            phase: None,
+            interruption: None,
+            ..
         } => Some((text, 2)),
-        ThreadItem::Plan { text, .. } => Some((text, 1)),
+        ThreadItem::Plan { text, .. } if !text.is_empty() => Some((text, 1)),
         _ => None,
+    }
+}
+
+/// A compact, collision-resistant identity for exact plan revisions and emitted
+/// records. Stream serialized bytes into the digest instead of retaining bodies.
+#[derive(Default)]
+pub(crate) struct EvidenceDigest(sha2::Sha256);
+
+impl std::io::Write for EvidenceDigest {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl EvidenceDigest {
+    pub(crate) fn of_text(text: &str) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(text.as_bytes()).into()
+    }
+
+    pub(crate) fn of_record(record: &impl serde::Serialize) -> Option<[u8; 32]> {
+        use sha2::Digest;
+        let mut writer = Self::default();
+        serde_json::to_writer(&mut writer, record).ok()?;
+        Some(writer.0.finalize().into())
     }
 }
 
@@ -153,6 +250,10 @@ pub(crate) fn item_is_in_progress(item: &ThreadItem) -> bool {
         }
         ThreadItem::FileChange { status, .. } => *status == PatchApplyStatus::InProgress,
         ThreadItem::McpToolCall { status, .. } => *status == McpToolCallStatus::InProgress,
+        ThreadItem::WebSearch(item) => {
+            item.status.as_deref() == Some("in_progress")
+                || (item.status.is_none() && item.action.is_none() && item.error.is_none())
+        }
         ThreadItem::CollabAgentToolCall { status, .. } => {
             *status == CollabAgentToolCallStatus::InProgress
         }

@@ -310,6 +310,8 @@ impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
             let max_patch_bytes = args.max_patch_bytes.unwrap_or_else(|| {
                 if args.source_ranges.is_some() { 0 } else { default_patch }
             });
+            let max_files = args.max_files.unwrap_or(default_files);
+            let max_commits = args.max_commits.unwrap_or(DEFAULT_MAX_COMMITS);
             let request = DiffRequest {
                 comparison,
                 use_merge_base: args.use_merge_base,
@@ -318,7 +320,7 @@ impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
                 head: args.head,
                 paths: args.paths,
                 max_patch_bytes,
-                max_files: args.max_files.unwrap_or(default_files),
+                max_files,
                 metadata_only: max_patch_bytes == 0 && args.source_ranges.is_none(),
                 source_ranges: args.source_ranges,
             };
@@ -329,7 +331,7 @@ impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
                             .inspect_literal_history(
                                 cwd,
                                 literal,
-                                args.max_commits.unwrap_or(DEFAULT_MAX_COMMITS),
+                                max_commits,
                             )
                             .await?,
                     )
@@ -339,7 +341,7 @@ impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
                             cwd,
                             request,
                             args.traversal.unwrap_or(RangeTraversal::AllParents),
-                            args.max_commits.unwrap_or(DEFAULT_MAX_COMMITS),
+                            max_commits,
                         )
                         .await?,
                     )
@@ -352,7 +354,9 @@ impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
                 _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("Git inspection cancelled; no repository writes were requested".into())),
                 result = operation => result.map_err(FunctionCallError::RespondToModel)?,
             };
-            add_capture_limit_guidance(&mut output, range, literal_history, max_patch_bytes);
+            add_capture_limit_guidance(
+                &mut output, range, literal_history, max_patch_bytes, max_files, max_commits,
+            );
             git_observation_output(output, &environment.environment_id, &invocation).await
         };
         // Native Git reads request no fetches or repository writes; a legacy
@@ -371,31 +375,47 @@ impl CoreToolRuntime for GitInspectionHandler {
     }
 }
 
+/// Suggest a larger capture only when the effective native limit permits one.
+pub(super) fn native_limit_retry(argument: &str, requested: usize, ceiling: usize) -> String {
+    if requested < ceiling {
+        format!(" Increase {argument} above {requested} (up to {ceiling}) on a fresh native observation first.")
+    } else {
+        String::new()
+    }
+}
+
 fn add_capture_limit_guidance(
     value: &mut serde_json::Value,
     range: bool,
     literal_history: bool,
     max_patch_bytes: usize,
+    max_files: usize,
+    max_commits: usize,
 ) {
     let endpoint = if range { &value["endpoint_diff"] } else { &*value };
     let mut guidance = Vec::new();
     if endpoint["files_truncated"] == true {
-        guidance.push("File records cap at 1000. Partition a fresh native observation by nonoverlapping literal paths; for unknown paths beyond a wide prefix, stream the Git raw file inventory in an authorized read-only Git workflow.");
+        let retry = native_limit_retry("max_files", max_files, 1000);
+        guidance.push(format!("File records cap at 1000.{retry} If the native limit is insufficient, partition a fresh observation by nonoverlapping literal paths; for unknown paths beyond a wide prefix, stream the Git raw file inventory in an authorized read-only Git workflow."));
     }
     if max_patch_bytes > 0 && endpoint["patch_truncated"] == true {
-        guidance.push("Patch text caps at 131072 bytes (65536 raw bytes for hex). Use narrower literal paths where possible. For a single oversized file, stream the patch in an authorized read-only Git workflow using the reported git_args/captured revisions and equivalent safety setup; mutable endpoints may change, and a post-rename filtered result also needs path projection.");
+        let retry = native_limit_retry("max_patch_bytes", max_patch_bytes, 131_072);
+        guidance.push(format!("Patch text caps at 131072 bytes (65536 raw bytes for hex).{retry} If the native limit is insufficient, use narrower literal paths where possible. For a single oversized file, stream the patch in an authorized read-only Git workflow using the reported git_args/captured revisions and equivalent safety setup; mutable endpoints may change, and post-rename filtered results also need path projection."));
     }
     if value["commits_truncated"] == true {
+        let ceiling = if literal_history { 100 } else { 1000 };
+        let retry = native_limit_retry("max_commits", max_commits, ceiling);
         guidance.push(if literal_history {
-            "Literal history caps at 100 commits. Use an authorized read-only Git log at the returned head on the same literal paths, counting matching added/deleted lines without merging or following renames; Git's count alone does not limit matching commits."
+            format!("Literal history caps at 100 commits.{retry} If the native limit is insufficient, use an authorized read-only Git log at the returned head on the same literal paths, counting matching added/deleted lines without merging or following renames; Git's count alone does not limit matching commits.")
         } else {
-            "Commit records cap at 1000. Stream a read-only Git log of the captured base..head commit IDs with --topo-order and the same first-parent selection, without filtering by paths."
+            format!("Commit records cap at 1000.{retry} If the native limit is insufficient, stream a read-only Git log of the captured base..head commit IDs with --topo-order and the same first-parent selection, without filtering by paths.")
         });
     }
     if !guidance.is_empty() {
         value["capture_limit_guidance"] = json!(guidance);
     }
 }
+
 
 fn encode_layer_payloads(value: &mut serde_json::Value, encoding: LayerEncoding) {
     for layer in ["committed", "index", "worktree"] {

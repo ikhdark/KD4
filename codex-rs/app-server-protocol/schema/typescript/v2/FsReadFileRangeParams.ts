@@ -8,7 +8,7 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
  */
 export type FsReadFileRangeParams = {
 /**
- * Absolute path to read.
+ * Absolute path to read. Accepts a native path or a `file:` URI.
  */
 path: AbsolutePathBuf,
 /**

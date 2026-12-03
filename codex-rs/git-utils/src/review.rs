@@ -31,9 +31,11 @@ const MAX_UNTRACKED_PATHS: usize = 16_384;
 #[derive(Clone, Debug, PartialEq)]
 enum UntrackedReviewSource {
     Nonregular,
+    Symlink([u8; 32]),
     Regular {
         digest: [u8; 32],
         lines: Option<usize>,
+        executable: bool,
     },
 }
 
@@ -173,6 +175,7 @@ impl ReviewSourceScope {
             MAX_GIT_BYTES,
             &control,
         )?;
+        let track_file_mode = crate::historical::track_worktree_file_mode(root, &control)?;
         let check = || validation.map_or(Ok(()), ReviewValidationControl::check);
         let mut snapshots = HashMap::new();
         let mut remaining = MAX_UNTRACKED_BYTES;
@@ -201,9 +204,11 @@ impl ReviewSourceScope {
                 }
                 // Git's path inventory and the read are separate operations;
                 // never follow a substituted symlink or read a special file.
-                let mut file = codex_file_system::open_regular_file_no_follow(&path)
-                    .map_err(|error| format!("cannot read untracked review source {name}: {error}"))?
-                    .take(limit as u64 + 1);
+                let file = codex_file_system::open_regular_file_no_follow(&path)
+                    .map_err(|error| format!("cannot read untracked review source {name}: {error}"))?;
+                let metadata = file.metadata().map_err(|error| error.to_string())?;
+                let executable = track_file_mode && crate::historical::worktree_is_executable(&metadata);
+                let mut file = file.take(limit as u64 + 1);
                 bytes.clear();
                 let mut chunk = [0; 16 * 1024];
                 loop {
@@ -222,7 +227,19 @@ impl ReviewSourceScope {
                 UntrackedReviewSource::Regular {
                     digest: Sha256::digest(&bytes).into(),
                     lines: std::str::from_utf8(&bytes).ok().map(|text| text.lines().count()),
+                    executable,
                 }
+            } else if metadata.file_type().is_symlink() {
+                let parent = path.parent().ok_or("invalid untracked source path")?;
+                let _parents = codex_file_system::lock_directory_chain(parent)
+                    .map_err(|error| error.to_string())?;
+                let target = std::fs::read_link(&path).map_err(|error| error.to_string())?;
+                let target = target.as_os_str().as_encoded_bytes();
+                if target.len() > remaining {
+                    return Err("untracked review symlink targets exceed the total byte limit".into());
+                }
+                remaining -= target.len();
+                UntrackedReviewSource::Symlink(Sha256::digest(target).into())
             } else {
                 UntrackedReviewSource::Nonregular
             };
@@ -333,6 +350,7 @@ impl ReviewSourceScope {
             "--no-textconv",
             "--no-color",
             "--no-renames",
+            "--full-index",
             "--no-relative",
             "--unified=0",
             "--inter-hunk-context=0",
@@ -418,13 +436,10 @@ impl ReviewSourceScope {
                 String::from_utf8(output.stdout).map_err(|error| error.to_string())?
             } else {
                 // Read only returned locations, never walk the repository.
-                let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
-                if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 {
-                    return Err("review location is not a supported regular source file".into());
-                }
-                let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-                if !file.metadata().map_err(|error| error.to_string())?.is_file() {
-                    return Err("review source was replaced by a nonregular file".into());
+                let file = codex_file_system::open_regular_file_no_follow(path)
+                    .map_err(|error| error.to_string())?;
+                if file.metadata().map_err(|error| error.to_string())?.len() > 8 * 1024 * 1024 {
+                    return Err("review source exceeds 8 MiB".into());
                 }
                 let mut file = file.take(8 * 1024 * 1024 + 1);
                 let mut contents = Vec::new();
@@ -495,6 +510,9 @@ impl ReviewSourceScope {
             #[cfg(windows)]
             let name = name.as_str();
             let range = &finding.code_location.line_range;
+            if range.start == 0 || range.start > range.end {
+                return Err(format!("review location must use ordered, one-based lines: {name}"));
+            }
             let mut side = changes.changed_side(name, range.start, range.end)?;
             let mut staged = false;
             if side.is_none() && let Some(diff) = &staged_changes {

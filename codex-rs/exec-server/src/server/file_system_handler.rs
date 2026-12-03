@@ -43,25 +43,108 @@ use crate::protocol::FsWriteFileParams;
 use crate::protocol::FsWriteFileResponse;
 use crate::rpc::invalid_request;
 
+#[cfg(windows)]
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Mutex;
+#[cfg(windows)]
+use tokio::sync::OwnedSemaphorePermit;
+#[cfg(windows)]
+use tokio::sync::Semaphore;
+#[cfg(windows)]
+use tokio_util::task::TaskTracker;
+#[cfg(windows)]
+use uuid::Uuid;
+
+#[cfg(windows)]
+use crate::PatchParentsLease;
+#[cfg(windows)]
+use crate::protocol::FsCreatePatchParentsParams;
+#[cfg(windows)]
+use crate::protocol::FsCreatePatchParentsResponse;
+#[cfg(windows)]
+use crate::protocol::FsSettlePatchParentsParams;
+#[cfg(windows)]
+use crate::protocol::FsSettlePatchParentsResponse;
+#[cfg(windows)]
+use crate::protocol::PATCH_PARENTS_LEASE_ID_BYTES;
+#[cfg(windows)]
+use crate::rpc::internal_error;
+#[cfg(windows)]
+use crate::rpc::invalid_params;
+#[cfg(windows)]
+use crate::rpc::not_found;
+
 const MAX_FILE_READ_HANDLE_ID_BYTES: usize = 32;
 const MAX_DIRECTORY_ENTRIES: usize = 16_384;
+
+#[cfg(windows)]
+const MAX_PATCH_PARENTS_LEASES: usize = 128;
+
+#[cfg(windows)]
+struct HeldPatchParentsLease {
+    lease: Box<dyn PatchParentsLease>,
+    _permit: OwnedSemaphorePermit,
+}
+
+#[cfg(windows)]
+struct PatchParentsCustody {
+    // Successful creations append here; removing a lease preserves the order
+    // of the remaining leases so disconnect can release descendants first.
+    active: Mutex<Vec<(Uuid, HeldPatchParentsLease)>>,
+    capacity: Arc<Semaphore>,
+    tasks: TaskTracker,
+}
 
 #[derive(Clone)]
 pub(crate) struct FileSystemHandler {
     file_system: LocalFileSystem,
     file_reads: FileReadHandleManager,
+    #[cfg(windows)]
+    patch_parents: Arc<PatchParentsCustody>,
 }
 
 impl FileSystemHandler {
     pub(crate) fn new(runtime_paths: ExecServerRuntimePaths) -> Self {
         Self {
-            file_system: LocalFileSystem::with_runtime_paths(runtime_paths),
+            file_system: LocalFileSystem::for_rpc(runtime_paths),
             file_reads: FileReadHandleManager::default(),
+            #[cfg(windows)]
+            patch_parents: Arc::new(PatchParentsCustody {
+                active: Mutex::default(),
+                capacity: Arc::new(Semaphore::new(MAX_PATCH_PARENTS_LEASES)),
+                tasks: TaskTracker::new(),
+            }),
         }
     }
 
     pub(crate) async fn shutdown(&self) {
+        #[cfg(windows)]
+        self.release_patch_parents().await;
         self.file_reads.close_all().await;
+    }
+
+    #[cfg(windows)]
+    async fn release_patch_parents(&self) {
+        // ConnectionProcessor joins all request handlers before calling shutdown.
+        // Native calls admitted to the tracker can still finish after their waiter
+        // was cancelled; drain them before releasing any undelivered lease.
+        self.patch_parents.tasks.close();
+        self.patch_parents.tasks.wait().await;
+        let active = std::mem::take(
+            &mut *self
+                .patch_parents
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        // The peer may have committed before losing its response or connection.
+        // Release custody without deleting anything absent an explicit rollback.
+        for (_, held) in active.into_iter().rev() {
+            if let Err(error) = held.lease.settle(false).await {
+                tracing::warn!(%error, "failed to release patch parent lease on disconnect");
+            }
+        }
     }
 
     pub(crate) async fn open(
@@ -79,7 +162,10 @@ impl FileSystemHandler {
             .open(params.handle_id, file)
             .await
             .map_err(map_fs_error)?;
-        Ok(FsOpenResponse { handle_id })
+        Ok(FsOpenResponse {
+            handle_id,
+            max_read_block_len: Some(crate::file_read::MAX_FILE_READ_BLOCK_LEN),
+        })
     }
 
     pub(crate) async fn read_block(
@@ -266,6 +352,85 @@ impl FileSystemHandler {
             .await
             .map_err(map_fs_error)?;
         Ok(FsCreateDirectoryResponse {})
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn create_patch_parents(
+        &self,
+        params: FsCreatePatchParentsParams,
+    ) -> Result<FsCreatePatchParentsResponse, JSONRPCErrorError> {
+        // Reserve before any creation; never mutate and then refuse custody.
+        let permit = Arc::clone(&self.patch_parents.capacity)
+            .try_acquire_owned()
+            .map_err(|_| {
+                invalid_request(format!(
+                    "connection has reached its limit of {MAX_PATCH_PARENTS_LEASES} patch parent leases; no directory creation started"
+                ))
+            })?;
+        let custody = Arc::clone(&self.patch_parents);
+        let filesystem = self.file_system.clone();
+        self.patch_parents
+            .tasks
+            .spawn(async move {
+                let Some(lease) = filesystem
+                    .create_patch_parents(&params.path, params.sandbox.as_ref())
+                    .await
+                    .map_err(map_fs_error)?
+                else {
+                    return Ok(FsCreatePatchParentsResponse::NoLease);
+                };
+                let mut active = custody
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let id = loop {
+                    let id = Uuid::new_v4();
+                    if !active.iter().any(|(issued, _)| *issued == id) {
+                        break id;
+                    }
+                };
+                active.push((id, HeldPatchParentsLease { lease, _permit: permit }));
+                Ok(FsCreatePatchParentsResponse::Leased(id.simple().to_string()))
+            })
+            .await
+            .map_err(|error| internal_error(format!("patch parent creation task failed: {error}")))?
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn settle_patch_parents(
+        &self,
+        params: FsSettlePatchParentsParams,
+    ) -> Result<FsSettlePatchParentsResponse, JSONRPCErrorError> {
+        let lease_id = (params.lease_id.len() == PATCH_PARENTS_LEASE_ID_BYTES)
+            .then(|| Uuid::parse_str(&params.lease_id).ok())
+            .flatten()
+            .ok_or_else(|| invalid_params("invalid patch parent lease ID".into()))?;
+        let custody = Arc::clone(&self.patch_parents);
+        self.patch_parents
+            .tasks
+            .spawn(async move {
+                let held = {
+                    let mut active = custody
+                        .active
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let index = active
+                        .iter()
+                        .position(|(issued, _)| *issued == lease_id)
+                        .ok_or_else(|| {
+                            not_found("no active patch parent lease on this connection".into())
+                        })?;
+                    active.remove(index).1
+                };
+                // Only the owning connection can consume the lease. Its native
+                // identity, not a client-provided path, authorizes rollback.
+                Ok(match held.lease.settle(params.rollback).await {
+                    Ok(()) => FsSettlePatchParentsResponse::Settled,
+                    Err(error) => FsSettlePatchParentsResponse::SettlementFailed(map_fs_error(error)),
+                })
+            })
+            .await
+            .map_err(|error| internal_error(format!("patch parent settlement task failed: {error}")))?
     }
 
     pub(crate) async fn get_metadata(

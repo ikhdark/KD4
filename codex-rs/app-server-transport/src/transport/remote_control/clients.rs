@@ -1,8 +1,8 @@
 use super::auth::RemoteControlConnectionAuth;
 use super::auth::load_remote_control_auth;
 use super::auth::recover_remote_control_auth;
+use super::diagnostic_remote_control_url;
 use super::enroll::format_headers;
-use super::enroll::preview_remote_control_response_body;
 use super::protocol::normalize_remote_control_base_url;
 use axum::http::HeaderMap;
 use codex_app_server_protocol_types::RemoteControlClient;
@@ -95,14 +95,15 @@ pub(super) async fn list_remote_control_clients_with_client(
         body,
         retry_at,
     } = response;
-    ensure_success_response(status, &headers, &url, &body, retry_at, "client list")?;
+    ensure_success_response(status, &headers, &url, body.len(), retry_at, "client list")?;
     let response = serde_json::from_slice::<ListRemoteControlClientsResponse>(&body).map_err(
         |err| {
             let err = super::enroll::format_remote_control_decode_error(&err);
             io::Error::other(format!(
-                "failed to parse remote control client list response from `{url}`: HTTP {status}, {}, body: {}, decode error: {err}",
+                "failed to parse remote control client list response from `{}`: HTTP {status}, {}, body bytes: {}, decode error: {err}",
+                diagnostic_remote_control_url(url.as_str()),
                 format_headers(&headers),
-                preview_remote_control_response_body(&body)
+                body.len()
             ))
         },
     )?;
@@ -128,7 +129,7 @@ pub(super) async fn list_remote_control_clients_with_pool(
     let client = http_clients
         .client_for_url(url.as_str())
         .await
-        .map_err(io::Error::other)?;
+        .map_err(|_| io::Error::other("failed to select remote control client route"))?;
     list_remote_control_clients_with_client(
         &client, request_state, remote_control_url, auth_manager, params,
     )
@@ -186,7 +187,7 @@ pub(super) async fn revoke_remote_control_client_with_client(
         body,
         retry_at,
     } = response;
-    ensure_success_response(status, &headers, &url, &body, retry_at, "client revoke")?;
+    ensure_success_response(status, &headers, &url, body.len(), retry_at, "client revoke")?;
     Ok(RemoteControlClientsRevokeResponse {})
 }
 
@@ -210,7 +211,7 @@ pub(super) async fn revoke_remote_control_client_with_pool(
     let client = http_clients
         .client_for_url(url.as_str())
         .await
-        .map_err(io::Error::other)?;
+        .map_err(|_| io::Error::other("failed to select remote control client route"))?;
     revoke_remote_control_client_with_client(
         &client, request_state, remote_control_url, auth_manager, params,
     )
@@ -295,7 +296,7 @@ async fn send_client_management_request_once(
     let response = auth
         .dispatch_request(request.send())
         .await?
-        .map_err(|err| io::Error::other(format!("failed to {action}: {err}")))?;
+        .map_err(|_| io::Error::other(format!("failed to {action} before a response was received")))?;
     let headers = response.headers().clone();
     let status = response.status();
     let retry_at = request_state.record_retry_after(status, &headers);
@@ -305,7 +306,7 @@ async fn send_client_management_request_once(
     } else {
         super::enroll::read_remote_control_response_body_for_status(response)
             .await
-            .map_err(|err| io::Error::other(format!("failed to read {action} response: {err}")))?
+            .map_err(|_| io::Error::other(format!("failed to read {action} response")))?
     };
     Ok(ClientManagementResponse {
         status,
@@ -319,7 +320,7 @@ fn ensure_success_response(
     status: axum::http::StatusCode,
     headers: &HeaderMap,
     url: &Url,
-    body: &[u8],
+    body_len: usize,
     retry_at: Option<OffsetDateTime>,
     response_kind: &str,
 ) -> io::Result<()> {
@@ -327,9 +328,9 @@ fn ensure_success_response(
         return Ok(());
     }
     let diagnostic = format!(
-        "remote control {response_kind} failed at `{url}`: HTTP {status}, {}, body: {}",
-        format_headers(headers),
-        preview_remote_control_response_body(body)
+        "remote control {response_kind} failed at `{}`: HTTP {status}, {}, body bytes: {body_len}",
+        diagnostic_remote_control_url(url.as_str()),
+        format_headers(headers)
     );
     if super::server_api::is_retryable_service_status(status) {
         return Err(super::RemoteControlServiceDeferred::from_response(retry_at, diagnostic));

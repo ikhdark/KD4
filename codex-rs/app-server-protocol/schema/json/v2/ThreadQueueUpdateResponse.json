@@ -4,13 +4,17 @@
     "ByteRange": {
       "properties": {
         "end": {
+          "description": "Exclusive UTF-8 byte offset into the parent text. Queue admission checks ordering, bounds and UTF-8 character boundaries; Draft-07 checks the shape only.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "start": {
+          "description": "Inclusive UTF-8 byte offset into the parent text.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -247,6 +251,16 @@
   "properties": {
     "queuedSubmission": {
       "$ref": "#/definitions/QueuedSubmission"
+    },
+    "revision": {
+      "description": "Revision committed by this call. Absent on older peers, no-ops, and replays.",
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
     }
   },
   "required": [

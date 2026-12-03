@@ -27,6 +27,8 @@ pub enum ProposedPlanSegment {
 ///
 /// Tag-only lines inside backtick or tilde code fences are literal text. Fence
 /// lines allow up to three leading spaces; code-fence containers are not parsed.
+/// LF, CRLF, and CR delimit lines. Tag lines, including padding but excluding
+/// the line ending, may be at most 8 KiB; longer lines are treated as literal text.
 ///
 /// Implements [`StreamTextParser`] so callers can consume:
 /// - `visible_text`: normal assistant text with plan blocks removed

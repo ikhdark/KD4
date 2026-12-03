@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use codex_protocol::models::ResponseItem;
@@ -54,6 +55,8 @@ pub(super) struct MailboxStorage {
     home: PathBuf,
     id: ThreadId,
     owner: Weak<SessionStorageOwnership>,
+    history_index: Option<Arc<codex_state::StateRuntime>>,
+    rollout_path: PathBuf,
     unmaterialized_rollout: Option<LiveThread>,
     parent_sync_pending: bool,
     // IDs whose receiver-history durability barrier passed. Carry removals
@@ -65,10 +68,23 @@ pub(super) struct MailboxStorage {
 #[derive(Default)]
 pub(super) struct MailboxRolloutFacts {
     pub(super) recorded: HashSet<ResponseItemId>,
-    pub(super) consumed: HashSet<ResponseItemId>,
     // Only one matching native response item with a stamped receiver turn
     // can confirm typed coverage. Legacy or ambiguous records cannot.
     pub(super) typed_turns: HashMap<ResponseItemId, Option<String>>,
+}
+
+fn recorded_mail_identity(
+    item: &RolloutItem,
+) -> Option<(&ResponseItemId, &str, &str, Option<&str>)> {
+    match item {
+        RolloutItem::ResponseItem(response @ ResponseItem::AgentMessage {
+            id: Some(id), author, recipient, ..
+        }) => Some((id, author.as_str(), recipient.as_str(), response.turn_id())),
+        RolloutItem::InterAgentCommunication(InterAgentCommunication {
+            id: Some(id), author, recipient, ..
+        }) => Some((id, author.as_str(), recipient.as_str(), None)),
+        _ => None,
+    }
 }
 
 impl MailboxStorage {
@@ -76,7 +92,9 @@ impl MailboxStorage {
         home: PathBuf,
         id: ThreadId,
         owner: &Arc<SessionStorageOwnership>,
+        history_index: Option<Arc<codex_state::StateRuntime>>,
         rollout: &LiveThread,
+        rollout_path: &Path,
         needs_materialization: bool,
     ) -> io::Result<Self> {
         let path = codex_thread_store::thread_mailbox_path(&home, id);
@@ -87,6 +105,8 @@ impl MailboxStorage {
             home,
             id,
             owner: Arc::downgrade(owner),
+            history_index,
+            rollout_path: rollout_path.to_path_buf(),
             unmaterialized_rollout: needs_materialization.then(|| rollout.clone()),
             // The installed name may have survived a process exit after an
             // unconfirmed parent sync. Fence the first duplicate ACK, too.
@@ -125,11 +145,50 @@ impl MailboxStorage {
         next
     }
 
-    /// Read the actual receiver rollout, not client-supplied resume history.
+    pub(super) async fn has_terminal_identity(&self, id: &ResponseItemId) -> io::Result<bool> {
+        if self.snapshot.stale_followups.contains(id) {
+            return Ok(true);
+        }
+        if let Some(index) = &self.history_index {
+            match index.mailbox_history_contains(self.id, id.as_str()).await {
+                Ok(found) => return Ok(found),
+                Err(error) => tracing::warn!(%error, "mailbox history lookup failed; reading receiver rollout"),
+            }
+        }
+        if self.snapshot.generation.is_nil() {
+            // A new mailbox has not materialized its receiver rollout yet.
+            return Ok(false);
+        }
+        let mut found = false;
+        let (thread, errors) = codex_rollout::RolloutRecorder::for_each_rollout_item(
+            &self.rollout_path,
+            |item| found |= recorded_mail_identity(&item).is_some_and(|(key, ..)| key == id),
+        ).await?;
+        if thread != Some(self.id) {
+            return Err(io::Error::other("durable mailbox receiver rollout identity changed"));
+        }
+        if !found && errors != 0 {
+            return Err(io::Error::other("mailbox history lookup could not rule out a duplicate"));
+        }
+        Ok(found)
+    }
+
+    pub(super) async fn remember_consumed_identity(&mut self, id: &ResponseItemId) {
+        if let Some(index) = &self.history_index
+            && let Err(error) = index.index_mailbox_history(self.id, &[id.to_string()]).await
+        {
+            // The caller has already confirmed the receiver item is durable.
+            // An incomplete index must no longer authorize a negative lookup.
+            tracing::warn!(%error, "mailbox history index write failed; using receiver rollout");
+            self.history_index = None;
+        }
+    }
+
+    /// Index the actual receiver rollout, not client-supplied resume history.
     /// Reclamation additionally matches the sender and recipient of each staged envelope.
     pub(super) async fn recorded_ids(
-        &self,
-        rollout_path: &Path,
+        &mut self,
+        rollout: &LiveThread,
     ) -> io::Result<MailboxRolloutFacts> {
         let pending: HashMap<_, _> = self.snapshot.pending.iter()
             .filter_map(|mail| mail.id.as_ref().map(|id| (id, mail)))
@@ -138,31 +197,77 @@ impl MailboxStorage {
         if pending.is_empty() && self.snapshot.generation.is_nil() {
             return Ok(facts);
         }
-        let (thread_id, _) = codex_rollout::RolloutRecorder::for_each_rollout_item(rollout_path, |item| {
-            let (id, author, recipient, turn_id) = match &item {
-                RolloutItem::ResponseItem(response @ ResponseItem::AgentMessage {
-                    id: Some(id), author, recipient, ..
-                }) => (id, author.as_str(), recipient.as_str(), response.turn_id()),
-                RolloutItem::InterAgentCommunication(InterAgentCommunication {
-                    id: Some(id), author, recipient, ..
-                }) => (id, author.as_str(), recipient.as_str(), None),
-                _ => return,
-            };
-            facts.consumed.insert(id.clone());
-            let matches = pending.get(id).is_some_and(|mail| {
-                mail.author.as_str() == author && mail.recipient.as_str() == recipient
-            });
-            if matches {
-                facts.recorded.insert(id.clone());
-            }
-            if self.snapshot.typed_followups.contains_key(id) {
-                facts.typed_turns.entry(id.clone())
-                    .and_modify(|turn| *turn = None)
-                    .or_insert_with(|| turn_id.filter(|_| matches).map(str::to_owned));
-            }
-        }).await?;
-        if thread_id != Some(self.id) {
+        if self.history_index.is_some()
+            && let Err(error) = rollout.flush_durable().await
+        {
+            // Never install an index ahead of the receiver file.
+            tracing::warn!(%error, "mailbox history index durability barrier failed; using receiver rollout");
+            self.history_index = None;
+        }
+        let thread = self.id;
+        let index = self.history_index.as_ref();
+        let index_failed = &AtomicBool::new(false);
+        let mut batch = Vec::with_capacity(128);
+        let mut source_matched = false;
+        let (thread_id, errors) = codex_rollout::RolloutRecorder::try_for_each_rollout_item(
+            &self.rollout_path,
+            |item| {
+                let mut prepare = || -> io::Result<Option<Vec<String>>> {
+                    if let RolloutItem::SessionMeta(meta) = &item {
+                        if meta.meta.id != thread {
+                            return Err(io::Error::other("durable mailbox receiver rollout identity changed"));
+                        }
+                        source_matched = true;
+                    }
+                    let Some((id, author, recipient, turn_id)) = recorded_mail_identity(&item) else {
+                        return Ok(None);
+                    };
+                    let matches = pending.get(id).is_some_and(|mail| {
+                        mail.author.as_str() == author && mail.recipient.as_str() == recipient
+                    });
+                    if matches {
+                        facts.recorded.insert(id.clone());
+                    }
+                    if self.snapshot.typed_followups.contains_key(id) {
+                        facts.typed_turns.entry(id.clone())
+                            .and_modify(|turn| *turn = None)
+                            .or_insert_with(|| turn_id.filter(|_| matches).map(str::to_owned));
+                    }
+                    if index.is_some() && !index_failed.load(Ordering::Relaxed) {
+                        if !source_matched {
+                            // Do not publish a partially authenticated index as complete.
+                            index_failed.store(true, Ordering::Relaxed);
+                            return Ok(None);
+                        }
+                        batch.push(id.to_string());
+                    }
+                    Ok((batch.len() == 128).then(|| {
+                        std::mem::replace(&mut batch, Vec::with_capacity(128))
+                    }))
+                };
+                let ready = prepare();
+                async move {
+                    if let Some(batch) = ready?
+                        && let Some(index) = index
+                        && let Err(error) = index.index_mailbox_history(thread, &batch).await
+                    {
+                        tracing::warn!(%error, "mailbox history backfill failed; using receiver rollout");
+                        index_failed.store(true, Ordering::Relaxed);
+                    }
+                    Ok(())
+                }
+            },
+        ).await?;
+        if thread_id != Some(thread) {
             return Err(io::Error::other("durable mailbox receiver rollout identity changed"));
+        }
+        if errors != 0 || index_failed.load(Ordering::Relaxed) {
+            self.history_index = None;
+        } else if let Some(index) = index
+            && let Err(error) = index.index_mailbox_history(thread, &batch).await
+        {
+            tracing::warn!(%error, "mailbox history backfill failed; using receiver rollout");
+            self.history_index = None;
         }
         Ok(facts)
     }
@@ -234,8 +339,15 @@ impl MailboxStorage {
     }
 }
 
+#[cfg(not(windows))]
+fn sync_mailbox_parent(path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| io::Error::other("mailbox path has no parent"))?;
+    std::fs::File::open(parent)?.sync_all()
+}
+
 // Match the Windows atomic writer's best-effort directory sync policy. A
 // mailbox retry only repeats this barrier; it must not replace the envelope.
+#[cfg(windows)]
 fn sync_mailbox_parent(path: &Path) -> io::Result<()> {
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;

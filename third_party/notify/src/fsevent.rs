@@ -8,7 +8,26 @@
 //!
 //! For more information see the [FSEvents API reference][ref].
 //!
-//! TODO: document event translation
+//! # Event translation
+//!
+//! A single FSEvents notification can contain several flags and produce multiple [`Event`]s.
+//! Creation and removal flags map to [`EventKind::Create`] and [`EventKind::Remove`], using
+//! file or directory kinds when FSEvents supplies that information. Content changes map to
+//! [`DataChange::Content`]; metadata flags map to [`MetadataKind::Any`],
+//! [`MetadataKind::Ownership`], [`MetadataKind::Extended`], or [`MetadataKind::Other`]
+//! (Finder information).
+//!
+//! Renames use [`RenameMode::Any`], since FSEvents does not pair the old and new paths.
+//! A root-change notification carries `info = "root changed"` and is translated as a removal
+//! when the removal flag is set, or as [`RenameMode::From`] when only the rename flag is set.
+//! Without either hint, it is reported as [`RemoveKind::Any`]. Mount and unmount notifications
+//! become [`CreateKind::Other`] and [`RemoveKind::Other`], both with `info = "mount"`.
+//!
+//! `MustScanSubDirs` produces an [`EventKind::Other`] event with [`Flag::Rescan`]. When supplied,
+//! the reason is preserved as `info = "rescan: user dropped"` or `"rescan: kernel dropped"`.
+//! Historical-completion notifications (`HistoryDone`) are ignored.
+//! Clone flags add `info = "is: clone"` unless the event already has an information attribute;
+//! events marked as originating in this process carry its process ID.
 //!
 //! [ref]: https://developer.apple.com/library/mac/documentation/Darwin/Reference/FSEvents_Ref/
 
@@ -16,15 +35,16 @@
 
 use crate::paths::{absolute_path, reported_path};
 use crate::{
-    Config, Error, ErrorKind, EventHandler, EventKindMask, RecursiveMode, Result, Watcher,
-    unbounded,
+    Config, Error, ErrorKind, EventHandler, EventKindMask, RecursiveMode, Result,
+    WatchedPath, Watcher, unbounded,
 };
 use crate::{PathOp, event::*};
 use objc2_core_foundation as cf;
 use objc2_core_services as fs;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, OsStr};
 use std::fmt;
+use std::ops::Bound;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -34,66 +54,79 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 bitflags::bitflags! {
-  #[repr(C)]
-  #[derive(Debug)]
-  struct StreamFlags: u32 {
-    const NONE = fs::kFSEventStreamEventFlagNone;
-    const MUST_SCAN_SUBDIRS = fs::kFSEventStreamEventFlagMustScanSubDirs;
-    const USER_DROPPED = fs::kFSEventStreamEventFlagUserDropped;
-    const KERNEL_DROPPED = fs::kFSEventStreamEventFlagKernelDropped;
-    const IDS_WRAPPED = fs::kFSEventStreamEventFlagEventIdsWrapped;
-    const HISTORY_DONE = fs::kFSEventStreamEventFlagHistoryDone;
-    const ROOT_CHANGED = fs::kFSEventStreamEventFlagRootChanged;
-    const MOUNT = fs::kFSEventStreamEventFlagMount;
-    const UNMOUNT = fs::kFSEventStreamEventFlagUnmount;
-    const ITEM_CREATED = fs::kFSEventStreamEventFlagItemCreated;
-    const ITEM_REMOVED = fs::kFSEventStreamEventFlagItemRemoved;
-    const INODE_META_MOD = fs::kFSEventStreamEventFlagItemInodeMetaMod;
-    const ITEM_RENAMED = fs::kFSEventStreamEventFlagItemRenamed;
-    const ITEM_MODIFIED = fs::kFSEventStreamEventFlagItemModified;
-    const FINDER_INFO_MOD = fs::kFSEventStreamEventFlagItemFinderInfoMod;
-    const ITEM_CHANGE_OWNER = fs::kFSEventStreamEventFlagItemChangeOwner;
-    const ITEM_XATTR_MOD = fs::kFSEventStreamEventFlagItemXattrMod;
-    const IS_FILE = fs::kFSEventStreamEventFlagItemIsFile;
-    const IS_DIR = fs::kFSEventStreamEventFlagItemIsDir;
-    const IS_SYMLINK = fs::kFSEventStreamEventFlagItemIsSymlink;
-    const OWN_EVENT = fs::kFSEventStreamEventFlagOwnEvent;
-    const IS_HARDLINK = fs::kFSEventStreamEventFlagItemIsHardlink;
-    const IS_LAST_HARDLINK = fs::kFSEventStreamEventFlagItemIsLastHardlink;
-    const ITEM_CLONED = fs::kFSEventStreamEventFlagItemCloned;
-  }
+    #[repr(C)]
+    #[derive(Debug)]
+    struct StreamFlags: u32 {
+        const NONE = fs::kFSEventStreamEventFlagNone;
+        const MUST_SCAN_SUBDIRS = fs::kFSEventStreamEventFlagMustScanSubDirs;
+        const USER_DROPPED = fs::kFSEventStreamEventFlagUserDropped;
+        const KERNEL_DROPPED = fs::kFSEventStreamEventFlagKernelDropped;
+        const IDS_WRAPPED = fs::kFSEventStreamEventFlagEventIdsWrapped;
+        const HISTORY_DONE = fs::kFSEventStreamEventFlagHistoryDone;
+        const ROOT_CHANGED = fs::kFSEventStreamEventFlagRootChanged;
+        const MOUNT = fs::kFSEventStreamEventFlagMount;
+        const UNMOUNT = fs::kFSEventStreamEventFlagUnmount;
+        const ITEM_CREATED = fs::kFSEventStreamEventFlagItemCreated;
+        const ITEM_REMOVED = fs::kFSEventStreamEventFlagItemRemoved;
+        const INODE_META_MOD = fs::kFSEventStreamEventFlagItemInodeMetaMod;
+        const ITEM_RENAMED = fs::kFSEventStreamEventFlagItemRenamed;
+        const ITEM_MODIFIED = fs::kFSEventStreamEventFlagItemModified;
+        const FINDER_INFO_MOD = fs::kFSEventStreamEventFlagItemFinderInfoMod;
+        const ITEM_CHANGE_OWNER = fs::kFSEventStreamEventFlagItemChangeOwner;
+        const ITEM_XATTR_MOD = fs::kFSEventStreamEventFlagItemXattrMod;
+        const IS_FILE = fs::kFSEventStreamEventFlagItemIsFile;
+        const IS_DIR = fs::kFSEventStreamEventFlagItemIsDir;
+        const IS_SYMLINK = fs::kFSEventStreamEventFlagItemIsSymlink;
+        const OWN_EVENT = fs::kFSEventStreamEventFlagOwnEvent;
+        const IS_HARDLINK = fs::kFSEventStreamEventFlagItemIsHardlink;
+        const IS_LAST_HARDLINK = fs::kFSEventStreamEventFlagItemIsLastHardlink;
+        const ITEM_CLONED = fs::kFSEventStreamEventFlagItemCloned;
+    }
 }
+
+const RUNLOOP_STOP_RECHECK_SECONDS: cf::CFTimeInterval = 0.5;
 
 /// FSEvents-based `Watcher` implementation
 pub struct FsEventWatcher {
-    since_when: fs::FSEventStreamEventId,
+    since_when: Option<fs::FSEventStreamEventId>,
     latency: cf::CFTimeInterval,
     flags: fs::FSEventStreamCreateFlags,
     event_handler: Arc<Mutex<dyn EventHandler>>,
     runloop: Option<RunLoopHandle>,
     watches: HashMap<PathBuf, WatchEntry>,
+    // Mirrors `watches` for subtree lookups; paths sort by component.
+    watch_paths: BTreeSet<PathBuf>,
     event_kinds: EventKindMask,
+    // Kept across stream replacements and dropped after the final stream is released.
+    path_reservation: FseventsPathReservation,
 }
 
-// `cf_path` is kept out of `WatchInfo` because `WatchInfo` is cloned into the stream
+// `cf_path` is kept out of `WatchInfo` because `WatchInfo` is shared with the stream
 // context, which must stay `Send + Sync`.
 #[derive(Debug)]
 struct WatchEntry {
     info: WatchInfo,
     cf_path: cf::CFRetained<cf::CFString>,
     device: u64,
+    inode: u64,
 }
 
 #[derive(Clone, Debug)]
 struct WatchInfo {
     is_recursive: bool,
     reported_path: PathBuf,
+    user_data: Option<u64>,
+    // Exclusive lower bound for events at this path and its direct children.
+    since: fs::FSEventStreamEventId,
+    // Bound for deeper descendants; reset when enabling recursion.
+    deep_since: fs::FSEventStreamEventId,
 }
 
 // FSEvents applies the path limit across live streams, so all watcher instances
 // in this process must share the same count.
 static ACTIVE_FSEVENTS_PATHS: AtomicUsize = AtomicUsize::new(0);
 
+/// One watcher's share of the paths counted in [`ACTIVE_FSEVENTS_PATHS`].
 #[derive(Debug)]
 struct FseventsPathReservation {
     active_paths: &'static AtomicUsize,
@@ -101,30 +134,46 @@ struct FseventsPathReservation {
 }
 
 impl FseventsPathReservation {
-    fn acquire(
-        active_paths: &'static AtomicUsize,
-        path_count: usize,
-        budget: usize,
-    ) -> std::result::Result<Self, usize> {
-        active_paths
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active_path_count| {
-                active_path_count
-                    .checked_add(path_count)
-                    .filter(|&combined_path_count| combined_path_count <= budget)
-            })
-            .map(|_| Self {
-                active_paths,
-                path_count,
-            })
+    fn new(active_paths: &'static AtomicUsize) -> Self {
+        Self {
+            active_paths,
+            path_count: 0,
+        }
+    }
+
+    /// Keeps the existing reservation and reserves any additional replacement roots.
+    /// Checks the replacement plus other watchers against `budget`; on failure, returns
+    /// the current process-wide count without changing the reservation.
+    fn reserve(&mut self, path_count: usize, budget: usize) -> std::result::Result<(), usize> {
+        let held = self.path_count;
+        #[allow(deprecated, reason = "try_update requires Rust 1.95; our MSRV is 1.91")]
+        self.active_paths.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |active_path_count| {
+                // Counted without the surplus over `path_count`: the budget may have
+                // dropped below what is held since that was reserved.
+                let combined_path_count = (active_path_count - held).checked_add(path_count)?;
+                (combined_path_count <= budget)
+                    .then_some(active_path_count.max(combined_path_count))
+            },
+        )?;
+        self.path_count = held.max(path_count);
+        Ok(())
+    }
+
+    /// Gives back whatever is held beyond `path_count`.
+    fn shrink_to(&mut self, path_count: usize) {
+        let surplus = self.path_count.saturating_sub(path_count);
+        let previous = self.active_paths.fetch_sub(surplus, Ordering::Relaxed);
+        debug_assert!(previous >= surplus);
+        self.path_count -= surplus;
     }
 }
 
 impl Drop for FseventsPathReservation {
     fn drop(&mut self) {
-        let previous = self
-            .active_paths
-            .fetch_sub(self.path_count, Ordering::Relaxed);
-        debug_assert!(previous >= self.path_count);
+        self.shrink_to(0);
     }
 }
 
@@ -132,7 +181,8 @@ impl Drop for FseventsPathReservation {
 struct RunLoopHandle {
     runloop: cf::CFRetained<cf::CFRunLoop>,
     stop_flag: Arc<AtomicBool>,
-    thread_handle: thread::JoinHandle<()>,
+    thread_handle: thread::JoinHandle<fs::FSEventStreamEventId>,
+    recursive_info: Arc<Mutex<HashMap<PathBuf, WatchInfo>>>,
 }
 
 impl fmt::Debug for FsEventWatcher {
@@ -179,15 +229,7 @@ fn translated_event_count(flags: &StreamFlags) -> usize {
 }
 
 fn translate_flags_with(flags: StreamFlags, mut emit: impl FnMut(Event)) {
-    // «Denotes a sentinel event sent to mark the end of the "historical" events
-    // sent as a result of specifying a `sinceWhen` value in the FSEvents.Create
-    // call that created this event stream. After invoking the client's callback
-    // with all the "historical" events that occurred before now, the client's
-    // callback will be invoked with an event where the HistoryDone flag is set.
-    // The client should ignore the path supplied in this callback.»
-    // — https://www.mbsplugins.eu/FSEventsNextEvent.shtml
-    //
-    // Ignore this sentinel without emitting any Events.
+    // HistoryDone marks the end of replay and carries no filesystem change.
     if flags.contains(StreamFlags::HISTORY_DONE) {
         return;
     }
@@ -346,7 +388,7 @@ fn translate_flags_with(flags: StreamFlags, mut emit: impl FnMut(Event)) {
 
 struct StreamContextInfo {
     event_handler: Arc<Mutex<dyn EventHandler>>,
-    recursive_info: HashMap<PathBuf, WatchInfo>,
+    recursive_info: Arc<Mutex<HashMap<PathBuf, WatchInfo>>>,
     event_kinds: EventKindMask,
 }
 
@@ -372,7 +414,7 @@ impl FsEventWatcher {
         latency: cf::CFTimeInterval,
     ) -> Result<Self> {
         Ok(FsEventWatcher {
-            since_when: fs::kFSEventStreamEventIdSinceNow,
+            since_when: None,
             latency,
             flags: fs::kFSEventStreamCreateFlagFileEvents
                 | fs::kFSEventStreamCreateFlagNoDefer
@@ -380,40 +422,135 @@ impl FsEventWatcher {
             event_handler,
             runloop: None,
             watches: HashMap::new(),
+            watch_paths: BTreeSet::new(),
             event_kinds,
+            path_reservation: FseventsPathReservation::new(&ACTIVE_FSEVENTS_PATHS),
         })
     }
 
-    fn watch_inner(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()> {
-        self.stop();
-        let result = self.append_path(path, recursive_mode);
-        self.run()?;
-        result
+    fn watch_inner(&mut self, path: &Path, config: crate::WatchPathConfig) -> Result<()> {
+        let (canonical_path, previous) = self.append_path(path, config)?;
+        let entry = &self.watches[&canonical_path];
+        let unchanged = previous.as_ref().is_some_and(|previous| {
+            previous.device == entry.device
+                && previous.inode == entry.inode
+                && previous.info.is_recursive == entry.info.is_recursive
+        });
+        if (unchanged || self.is_covered(&canonical_path, entry.device))
+            && let Some(runloop) = &self.runloop
+        {
+            // The stream already delivers these events. Update the callback's path
+            // representation and recursive mode without rebuilding the stream.
+            runloop
+                .recursive_info
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(canonical_path, entry.info.clone());
+            return Ok(());
+        }
+
+        if let Err(err) = self.reserve_roots(self.stream_roots().count()) {
+            self.set_watch(canonical_path, previous);
+            return Err(err.add_path(path.into()));
+        }
+        self.restart()
     }
 
     fn unwatch_inner(&mut self, path: &Path) -> Result<()> {
-        self.stop();
-        let result = self.remove_path(path);
-        self.run()?;
-        result
+        let (canonical_path, entry) = self.remove_path(path)?;
+        if self.is_covered(&canonical_path, entry.device)
+            && let Some(runloop) = &self.runloop
+        {
+            runloop
+                .recursive_info
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&canonical_path);
+            return Ok(());
+        }
+
+        // Without a recursive watch, the watches it covered become stream roots.
+        if let Err(err) = self.reserve_roots(self.stream_roots().count()) {
+            self.set_watch(canonical_path, Some(entry));
+            return Err(err.add_path(path.into()));
+        }
+        self.restart()
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "Match Watcher::update_paths without boxing its public batch error"
+    )]
     fn update_paths_inner(
         &mut self,
         ops: Vec<crate::PathOp>,
     ) -> crate::StdResult<(), crate::UpdatePathsError> {
-        self.stop();
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let previous_roots: HashMap<_, _> = self
+            .stream_roots()
+            .map(|(path, entry)| (path.clone(), (entry.device, entry.inode)))
+            .collect();
+        let mut roots = previous_roots.len();
 
-        let result = crate::update_paths(ops, |op| match op {
-            crate::PathOp::Watch(path, config) => self
-                .append_path(&path, config.recursive_mode())
-                .map_err(|e| (PathOp::Watch(path, config), e)),
-            crate::PathOp::Unwatch(path) => self
-                .remove_path(&path)
-                .map_err(|e| (PathOp::Unwatch(path), e)),
+        let result = crate::update_paths(ops, |op| {
+            let change = match &op {
+                PathOp::Watch(path, config) => self
+                    .watch_entry(path, config.clone())
+                    .map(|(canonical_path, entry)| (canonical_path, Some(entry))),
+                PathOp::Unwatch(path) => self
+                    .watched_path(path)
+                    .map(|canonical_path| (canonical_path, None)),
+            };
+            let (canonical_path, entry) = match change {
+                Ok(change) => change,
+                Err(err) => return Err((op, err)),
+            };
+
+            // Only this path's subtree can gain or lose roots. Include descendants
+            // when its recursive coverage changes.
+            let covers = |entry: Option<&WatchEntry>| {
+                entry
+                    .filter(|entry| {
+                        entry.info.is_recursive && !self.is_covered(&canonical_path, entry.device)
+                    })
+                    .map(|entry| entry.device)
+            };
+            let nested = covers(self.watches.get(&canonical_path)) != covers(entry.as_ref());
+            let before = self.roots_at(&canonical_path, nested);
+            let previous = self.set_watch(canonical_path.clone(), entry);
+            let after = self.roots_at(&canonical_path, nested);
+            if let Err(err) = self.reserve_roots(roots + after - before) {
+                self.set_watch(canonical_path, previous);
+                let err = err.add_path(op.as_path().into());
+                return Err((op, err));
+            }
+            roots = roots + after - before;
+            Ok(())
         });
 
-        match self.run() {
+        let root_count = self.stream_roots().count();
+        debug_assert_eq!(roots, root_count);
+        let roots_unchanged = root_count == previous_roots.len()
+            && self.stream_roots().all(|(path, entry)| {
+                previous_roots.get(path) == Some(&(entry.device, entry.inode))
+            });
+        if roots_unchanged && let Some(runloop) = &self.runloop {
+            *runloop
+                .recursive_info
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = self
+                .watches
+                .iter()
+                .map(|(path, entry)| (path.clone(), entry.info.clone()))
+                .collect();
+            // Operations that cancelled out may have reserved more than the stream uses.
+            self.path_reservation.shrink_to(previous_roots.len());
+            return result;
+        }
+
+        match self.restart() {
             Err(run_error) => match result {
                 Ok(()) => Err(crate::UpdatePathsError {
                     source: run_error,
@@ -431,6 +568,38 @@ impl FsEventWatcher {
         }
     }
 
+    /// Reserves replacement roots while retaining the running stream's reservation.
+    fn reserve_roots(&mut self, roots: usize) -> Result<()> {
+        // Over roughly RLIMIT_NOFILE/10 paths across all live streams, FSEvents
+        // closes fd 0, which this process owns. The corruption then surfaces as
+        // EBADF on unrelated files.
+        let budget = fsevents_path_budget().unwrap_or(usize::MAX);
+        self.path_reservation
+            .reserve(roots, budget)
+            .map_err(|active_path_count| {
+                log::error!(
+                    "refusing to watch {roots} FSEvents paths: {active_path_count} are active in \
+                     this process and the safe limit is {budget}. Raise RLIMIT_NOFILE, watch \
+                     fewer paths, or use macos_kqueue."
+                );
+                Error::new(ErrorKind::MaxFilesWatch)
+            })
+    }
+
+    /// Replaces the stream after the caller has reserved its new roots.
+    fn restart(&mut self) -> Result<()> {
+        self.stop();
+        let result = self.run();
+        // The old stream is released: give back what the new one does not use.
+        let roots = if self.is_running() {
+            self.stream_roots().count()
+        } else {
+            0
+        };
+        self.path_reservation.shrink_to(roots);
+        result
+    }
+
     #[inline]
     fn is_running(&self) -> bool {
         self.runloop.is_some()
@@ -445,6 +614,7 @@ impl FsEventWatcher {
             runloop,
             stop_flag,
             thread_handle,
+            ..
         }) = self.runloop.take()
         {
             // Don't wait for the runloop to become "waiting" before stopping; if the
@@ -453,11 +623,20 @@ impl FsEventWatcher {
             runloop.stop();
             runloop.wake_up();
             // Wait for the thread to shut down.
-            thread_handle.join().expect("thread to shut down");
+            self.since_when = Some(thread_handle.join().expect("thread to shut down"));
         }
     }
 
-    fn remove_path(&mut self, path: &Path) -> Result<()> {
+    fn remove_path(&mut self, path: &Path) -> Result<(PathBuf, WatchEntry)> {
+        let path = self.watched_path(path)?;
+        let entry = self.set_watch(path.clone(), None);
+        entry
+            .map(|entry| (path, entry))
+            .ok_or_else(Error::watch_not_found)
+    }
+
+    /// The path that the watch on `path` is registered under.
+    fn watched_path(&self, path: &Path) -> Result<PathBuf> {
         let p = path
             .canonicalize()
             .ok()
@@ -470,57 +649,127 @@ impl FsEventWatcher {
             .or_else(|| absolute_path(path).ok())
             .unwrap_or_else(|| path.to_owned());
 
-        match self.watches.remove(&p) {
-            Some(_) => Ok(()),
-            None => Err(Error::watch_not_found()),
+        if self.watches.contains_key(&p) {
+            Ok(p)
+        } else {
+            Err(Error::watch_not_found())
         }
     }
 
+    fn append_path(
+        &mut self,
+        path: &Path,
+        config: crate::WatchPathConfig,
+    ) -> Result<(PathBuf, Option<WatchEntry>)> {
+        let (canonical_path, entry) = self.watch_entry(path, config)?;
+        let previous = self.set_watch(canonical_path.clone(), Some(entry));
+        Ok((canonical_path, previous))
+    }
+
+    /// Prepares a watch entry without changing registrations.
     // https://github.com/thibaudgg/rb-fsevent/blob/master/ext/fsevent_watch/main.c
-    fn append_path(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()> {
+    fn watch_entry(
+        &self,
+        path: &Path,
+        config: crate::WatchPathConfig,
+    ) -> Result<(PathBuf, WatchEntry)> {
         if !path.exists() {
             return Err(Error::path_not_found().add_path(path.into()));
         }
         let canonical_path = path.to_path_buf().canonicalize()?;
-        let mut err: *mut cf::CFError = ptr::null_mut();
-        let Some(cf_path) = (unsafe { path_to_cfstring_ref(&canonical_path, &mut err) }) else {
-            if let Some(err) = NonNull::new(err) {
-                let _ = unsafe { cf::CFRetained::from_raw(err) };
-            }
+        let Some(cf_path) = path_to_cfstring_ref(&canonical_path) else {
             // Most likely the directory was deleted, or permissions changed,
             // while the above code was running.
             return Err(Error::path_not_found().add_path(path.into()));
         };
 
-        let device = std::fs::metadata(&canonical_path)?.dev();
+        let metadata = std::fs::metadata(&canonical_path)?;
+        let (device, inode) = (metadata.dev(), metadata.ino());
 
-        self.watches.insert(
-            canonical_path,
-            WatchEntry {
-                info: WatchInfo {
-                    is_recursive: recursive_mode.is_recursive(),
-                    reported_path: path.to_path_buf(),
-                },
-                cf_path,
-                device,
+        // Keep queued events when rewatching the same target; only newly added
+        // recursive coverage starts at the current ID.
+        let is_recursive = config.recursive_mode().is_recursive();
+        let now = || unsafe { fs::FSEventsGetCurrentEventId() };
+        let previous = self
+            .watches
+            .get(&canonical_path)
+            .filter(|previous| previous.device == device && previous.inode == inode)
+            .map(|previous| &previous.info);
+        let (since, deep_since) = match previous {
+            Some(previous) if previous.is_recursive || !is_recursive => {
+                (previous.since, previous.deep_since)
+            }
+            Some(previous) => (previous.since, now()),
+            None => {
+                let now = now();
+                (now, now)
+            }
+        };
+
+        let entry = WatchEntry {
+            info: WatchInfo {
+                is_recursive,
+                reported_path: path.to_path_buf(),
+                user_data: config.user_data(),
+                since,
+                deep_since,
             },
-        );
-        Ok(())
+            cf_path,
+            device,
+            inode,
+        };
+        Ok((canonical_path, entry))
+    }
+
+    /// Updates the watch map and path index, returning the previous entry.
+    fn set_watch(&mut self, path: PathBuf, entry: Option<WatchEntry>) -> Option<WatchEntry> {
+        match entry {
+            Some(entry) => {
+                self.watch_paths.insert(path.clone());
+                self.watches.insert(path, entry)
+            }
+            None => {
+                self.watch_paths.remove(&path);
+                self.watches.remove(&path)
+            }
+        }
+    }
+
+    /// Counts roots at `path`, including descendants only when `nested` is set.
+    fn roots_at(&self, path: &Path, nested: bool) -> usize {
+        self.watch_paths
+            .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
+            .take_while(|watched| {
+                if nested {
+                    watched.starts_with(path)
+                } else {
+                    watched.as_path() == path
+                }
+            })
+            .filter(|watched| !self.is_covered(watched, self.watches[*watched].device))
+            .count()
     }
 
     // A recursive watch covers nested watches on the same volume. Non-recursive
     // ancestors may filter out deeper events, and FSEvents may not cross mounts.
+    fn is_covered(&self, path: &Path, device: u64) -> bool {
+        path.ancestors().skip(1).any(|ancestor| {
+            self.watches
+                .get(ancestor)
+                .is_some_and(|covering| covering.info.is_recursive && covering.device == device)
+        })
+    }
+
+    fn stream_roots(&self) -> impl Iterator<Item = (&PathBuf, &WatchEntry)> {
+        self.watches
+            .iter()
+            .filter(|(path, entry)| !self.is_covered(path, entry.device))
+    }
+
     fn stream_paths(&self) -> cf::CFRetained<cf::CFMutableArray<cf::CFString>> {
         let paths: cf::CFRetained<cf::CFMutableArray<cf::CFString>> = cf::CFMutableArray::empty();
-        for (path, entry) in &self.watches {
-            let covered = path.ancestors().skip(1).any(|ancestor| {
-                self.watches.get(ancestor).is_some_and(|covering| {
-                    covering.info.is_recursive && covering.device == entry.device
-                })
-            });
-            if !covered {
-                paths.append(&entry.cf_path);
-            }
+        for (_, entry) in self.stream_roots() {
+            paths.append(&entry.cf_path);
         }
         paths
     }
@@ -528,39 +777,24 @@ impl FsEventWatcher {
     fn run(&mut self) -> Result<()> {
         let stream_paths = self.stream_paths();
         if stream_paths.is_empty() {
+            self.since_when = None;
             return Ok(());
         }
 
-        // Over roughly RLIMIT_NOFILE/10 paths across all live streams, FSEvents
-        // closes fd 0, which this process owns. The corruption then surfaces as
-        // EBADF on unrelated files.
-        let path_count = stream_paths.iter().count();
-        let budget = fsevents_path_budget().unwrap_or(usize::MAX);
-        let path_reservation =
-            match FseventsPathReservation::acquire(&ACTIVE_FSEVENTS_PATHS, path_count, budget) {
-                Ok(reservation) => reservation,
-                Err(active_path_count) => {
-                    let combined_path_count = active_path_count.saturating_add(path_count);
-                    log::error!(
-                        "refusing FSEvents stream: {combined_path_count} active paths exceed the \
-                         safe limit of {budget}. Raise RLIMIT_NOFILE, watch fewer paths, or use \
-                         macos_kqueue."
-                    );
-                    return Err(Error::new(ErrorKind::MaxFilesWatch));
-                }
-            };
+        // Already held unless an earlier stream failed to start and gave it back.
+        self.reserve_roots(stream_paths.iter().count())?;
 
-        // We need to associate the stream context with our callback in order to propagate events
-        // to the rest of the system. This will be owned by the stream, and will be freed when the
-        // stream is closed. This means we will leak the context if we panic before reaching
-        // `FSEventStreamRelease`.
-        let context = Box::into_raw(Box::new(StreamContextInfo {
-            event_handler: self.event_handler.clone(),
-            recursive_info: self
-                .watches
+        // The stream owns the callback context. Creation and spawn failures clean it up;
+        // panics before cleanup can still leak it.
+        let recursive_info = Arc::new(Mutex::new(
+            self.watches
                 .iter()
                 .map(|(path, entry)| (path.clone(), entry.info.clone()))
                 .collect(),
+        ));
+        let context = Box::into_raw(Box::new(StreamContextInfo {
+            event_handler: self.event_handler.clone(),
+            recursive_info: recursive_info.clone(),
             event_kinds: self.event_kinds,
         }));
 
@@ -572,17 +806,31 @@ impl FsEventWatcher {
             copyDescription: None,
         };
 
+        // A concrete initial ID preserves pending events across restarts before the first callback.
+        // All roots resume from the same ID; watch_for filters events predating each watch.
+        let since_when = self
+            .since_when
+            .unwrap_or_else(|| unsafe { fs::FSEventsGetCurrentEventId() });
         let stream = unsafe {
             fs::FSEventStreamCreate(
                 cf::kCFAllocatorDefault,
                 Some(callback),
                 &stream_context as *const _ as *mut _,
                 stream_paths.as_opaque(),
-                self.since_when,
+                since_when,
                 self.latency,
                 self.flags,
             )
         };
+        if stream.is_null() {
+            // SAFETY: Apple documents `release` as called only when the stream is
+            // deallocated. No stream was created, so we still own the context.
+            unsafe {
+                release_context(context.cast());
+            }
+            log::error!("FSEventStreamCreate returned NULL");
+            return Err(Error::new(ErrorKind::WatchStartFailed));
+        }
 
         // Wrapper to help send CFRunLoop types across threads.
         struct CFRunLoopSendWrapper(cf::CFRetained<cf::CFRunLoop>);
@@ -595,12 +843,16 @@ impl FsEventWatcher {
         // Wrapper to help send FSEventStreamRef types across threads.
         struct FSEventStreamSendWrapper(fs::FSEventStreamRef);
 
-        // TODO: Write docs for the safety of this impl.
-        // SAFETY: Unclear?
+        // SAFETY: The stream is moved before it is scheduled or started. If spawning succeeds,
+        // only the receiving thread accesses it: it schedules, starts, stops, invalidates and
+        // releases the stream on its own runloop. The stream owns its boxed StreamContextInfo until
+        // release_context runs; shared handler and watch data are protected by Arc<Mutex<_>>.
+        // See Apple's create-then-schedule lifecycle:
+        // https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/UsingtheFSEventsFramework/UsingtheFSEventsFramework.html
         unsafe impl Send for FSEventStreamSendWrapper {}
 
         // move into thread
-        let stream = FSEventStreamSendWrapper(stream);
+        let stream_to_send = FSEventStreamSendWrapper(stream);
 
         // channel to pass runloop around
         let (rl_tx, rl_rx) = unbounded();
@@ -613,10 +865,8 @@ impl FsEventWatcher {
         let thread_handle = thread::Builder::new()
             .name("notify-rs fsevents loop".to_string())
             .spawn(move || {
-                // Keep the shared path count reserved until this stream is released.
-                let _path_reservation = path_reservation;
-                let _ = &stream;
-                let stream = stream.0;
+                let _ = &stream_to_send;
+                let stream = stream_to_send.0;
 
                 unsafe {
                     // Safety:
@@ -634,10 +884,11 @@ impl FsEventWatcher {
                     if !fs::FSEventStreamStart(stream) {
                         fs::FSEventStreamInvalidate(stream);
                         fs::FSEventStreamRelease(stream);
+                        log::error!("FSEventStreamStart returned false");
                         rl_tx
-                            .send(Err(Error::generic("unable to start FSEvent stream")))
+                            .send(Err(Error::new(ErrorKind::WatchStartFailed)))
                             .expect("Unable to send error for FSEventStreamStart");
-                        return;
+                        return since_when;
                     }
 
                     // `stop()` will call `CFRunLoopStop` + `CFRunLoopWakeUp` and then join this
@@ -646,15 +897,34 @@ impl FsEventWatcher {
                         .send(Ok(CFRunLoopSendWrapper(cur_runloop)))
                         .expect("Unable to send runloop to watcher");
 
-                    // Avoid polling the runloop: block indefinitely until `CFRunLoopStop` is
-                    // called (or until the runloop is otherwise finished).
-                    if !stop_flag_thread.load(Ordering::Acquire) {
-                        cf::CFRunLoop::run();
+                    // `CFRunLoopStop` is discarded if `stop()` calls it before this thread
+                    // enters the runloop, so re-check the stop flag after each bounded run.
+                    while !stop_flag_thread.load(Ordering::Acquire) {
+                        let result = cf::CFRunLoop::run_in_mode(
+                            cf::kCFRunLoopDefaultMode,
+                            RUNLOOP_STOP_RECHECK_SECONDS,
+                            false,
+                        );
+                        if result == cf::CFRunLoopRunResult::Finished {
+                            break;
+                        }
                     }
                     fs::FSEventStreamStop(stream);
+                    // The runloop has finished all callbacks. Preserve the last
+                    // delivered ID before releasing the stream so its replacement
+                    // also receives events queued before or during the restart.
+                    // RootChanged events have ID zero; never rewind past the
+                    // point where this stream started.
+                    let since_when = fs::FSEventStreamGetLatestEventId(stream).max(since_when);
                     fs::FSEventStreamInvalidate(stream);
                     fs::FSEventStreamRelease(stream);
+                    since_when
                 }
+            })
+            .inspect_err(|_| {
+                // SAFETY: Spawning failed, so no thread has used the stream. Releasing it
+                // also frees its context. It was never scheduled, so do not invalidate it.
+                unsafe { fs::FSEventStreamRelease(stream) };
             })?;
         // block until runloop has been sent
         let runloop_wrapper = match rl_rx.recv() {
@@ -678,11 +948,11 @@ impl FsEventWatcher {
             runloop: runloop_wrapper.0,
             stop_flag,
             thread_handle,
+            recursive_info,
         });
 
         Ok(())
     }
-
 }
 
 // A twelfth rather than a tenth: the edge also shifts with how many descriptors
@@ -721,26 +991,63 @@ unsafe extern "C-unwind" fn callback(
     });
 }
 
+/// Finds the most specific watch whose coverage of `path` began before `event_id`.
+/// Newer watches are skipped so queued events can reach a recursive ancestor.
+/// `None` skips the ID check.
+///
+/// Looks up the path and its ancestors by hash, without scanning all watches.
+fn watch_for<'a>(
+    recursive_info: &'a HashMap<PathBuf, WatchInfo>,
+    path: &Path,
+    event_id: Option<fs::FSEventStreamEventId>,
+) -> Option<(&'a PathBuf, &'a WatchInfo)> {
+    let is_after = |since| event_id.is_none_or(|event_id| event_id > since);
+    if let Some(watch) = recursive_info
+        .get_key_value(path)
+        .filter(|(_, watch_info)| is_after(watch_info.since))
+    {
+        return Some(watch);
+    }
+    path.ancestors()
+        .skip(1)
+        .enumerate()
+        .find_map(|(depth, ancestor)| {
+            let (watch_path, watch_info) = recursive_info.get_key_value(ancestor)?;
+            // Any watch matches its direct children.
+            let since = if depth == 0 {
+                watch_info.since
+            } else if watch_info.is_recursive {
+                watch_info.deep_since
+            } else {
+                return None;
+            };
+            is_after(since).then_some((watch_path, watch_info))
+        })
+}
+
 unsafe fn callback_impl(
     _stream_ref: fs::ConstFSEventStreamRef,
     info: *mut libc::c_void,
     num_events: libc::size_t,                          // size_t numEvents
     event_paths: NonNull<libc::c_void>,                // void *eventPaths
     event_flags: NonNull<fs::FSEventStreamEventFlags>, // const FSEventStreamEventFlags eventFlags[]
-    _event_ids: NonNull<fs::FSEventStreamEventId>,     // const FSEventStreamEventId eventIds[]
+    event_ids: NonNull<fs::FSEventStreamEventId>,      // const FSEventStreamEventId eventIds[]
 ) {
     let event_paths = event_paths.as_ptr() as *const *const libc::c_char;
-    let info = info as *const StreamContextInfo;
-    let event_handler_mutex = &(*info).event_handler;
-    let event_kinds = (*info).event_kinds;
+    // SAFETY: The stream owns this boxed context and releases it only after callbacks finish.
+    let info = unsafe { &*(info as *const StreamContextInfo) };
+    let event_handler_mutex = &info.event_handler;
+    let event_kinds = info.event_kinds;
     let mut event_handler_guard = None;
 
     for p in 0..num_events {
         // Paths are not guaranteed to be valid UTF-8 (e.g. NFS); keep them as raw bytes.
-        let path = CStr::from_ptr(*event_paths.add(p));
+        // SAFETY: FSEvents provides `num_events` valid, NUL-terminated paths for this callback.
+        let path = unsafe { CStr::from_ptr(*event_paths.add(p)) };
         let path = Path::new(OsStr::from_bytes(path.to_bytes()));
 
-        let raw_flag = *event_flags.as_ptr().add(p) as u32;
+        // SAFETY: FSEvents provides `num_events` flags, and `p` is within that range.
+        let raw_flag = unsafe { *event_flags.as_ptr().add(p) };
         let flag = StreamFlags::from_bits_truncate(raw_flag);
         let unknown_bits = raw_flag & !StreamFlags::all().bits();
         if unknown_bits != 0 {
@@ -748,31 +1055,47 @@ unsafe fn callback_impl(
             log::trace!("unknown FSEventStreamEventFlags bits: 0x{unknown_bits:08x}");
         }
 
-        let mut watch_match = None;
-        for (watch_path, watch_info) in &(*info).recursive_info {
-            if path.starts_with(watch_path) {
-                let matches_watch = if watch_info.is_recursive || path == watch_path {
-                    true
-                } else if let Some(parent_path) = path.parent() {
-                    parent_path == watch_path
-                } else {
-                    false
-                };
+        // SAFETY: FSEvents provides `num_events` IDs, and `p` is within that range.
+        let event_id = unsafe { *event_ids.as_ptr().add(p) };
+        // Keep ID-zero events (such as RootChanged) and rescan notices regardless of watch age.
+        let event_id =
+            Some(event_id).filter(|&id| id != 0 && !flag.contains(StreamFlags::MUST_SCAN_SUBDIRS));
 
-                if matches_watch
-                    && watch_match.as_ref().is_none_or(
-                        |(matched_path, _): &(&PathBuf, &WatchInfo)| {
-                            watch_path.as_os_str().as_bytes().len()
-                                > matched_path.as_os_str().as_bytes().len()
-                        },
-                    )
-                {
-                    watch_match = Some((watch_path, watch_info));
+        let recursive_info = info
+            .recursive_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some((watch_path, watch_info)) = watch_for(&recursive_info, path, event_id) else {
+            // FSEvents reports MustScanSubDirs at an ancestor of the
+            // registered watches (often `/` or the common parent). Those
+            // paths fail membership, but the recovery notice must still
+            // reach the handler.
+            if flag.contains(StreamFlags::MUST_SCAN_SUBDIRS) {
+                drop(recursive_info);
+                let mut ev = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+                ev = if flag.contains(StreamFlags::USER_DROPPED) {
+                    ev.set_info("rescan: user dropped")
+                } else if flag.contains(StreamFlags::KERNEL_DROPPED) {
+                    ev.set_info("rescan: kernel dropped")
+                } else {
+                    ev
+                };
+                ev.paths.push(path.to_path_buf());
+                if event_kinds.matches(&ev.kind) {
+                    let event_handler = event_handler_guard.get_or_insert_with(|| {
+                        match event_handler_mutex.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        }
+                    });
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        event_handler.handle_event(Ok(ev));
+                    }))
+                    .map_err(|_| {
+                        log::error!("panic in FSEvents event handler; dropping event");
+                    });
                 }
             }
-        }
-
-        let Some((watch_path, watch_info)) = watch_match else {
             continue;
         };
         let translated_count = translated_event_count(&flag);
@@ -781,6 +1104,9 @@ unsafe fn callback_impl(
         }
         // Most FSEvents flags produce one Event; move the reported path in that case.
         let mut event_path = Some(reported_path(watch_path, &watch_info.reported_path, path));
+        let user_data = watch_info.user_data;
+        // Do not hold the watch information lock while invoking user code.
+        drop(recursive_info);
         let single_translated_event = translated_count == 1;
 
         log::trace!("FSEvent: path = `{}`, flag = {:?}", path.display(), flag);
@@ -790,12 +1116,12 @@ unsafe fn callback_impl(
             if !event_kinds.matches(&ev.kind) {
                 return;
             }
+            if let Some(user_data) = user_data {
+                ev = ev.set_user_data(user_data);
+            }
             if single_translated_event {
-                ev.paths.push(
-                    event_path.take().unwrap_or_else(|| {
-                        reported_path(watch_path, &watch_info.reported_path, path)
-                    }),
-                );
+                ev.paths
+                    .push(event_path.take().expect("single translated event path"));
             } else {
                 ev.paths
                     .push(event_path.as_ref().expect("translated event path").clone());
@@ -829,7 +1155,13 @@ impl Watcher for FsEventWatcher {
     }
 
     fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()> {
-        self.watch_inner(path, recursive_mode)
+        self.watch_with(path, crate::WatchPathConfig::new(recursive_mode))
+    }
+
+    fn watch_with(&mut self, path: &Path, config: crate::WatchPathConfig) -> Result<()> {
+        let user_data = config.user_data();
+        self.watch_inner(path, config)
+            .map_err(|err| err.set_user_data_opt(user_data))
     }
 
     fn unwatch(&mut self, path: &Path) -> Result<()> {
@@ -840,15 +1172,15 @@ impl Watcher for FsEventWatcher {
         self.update_paths_inner(ops)
     }
 
-    fn watched_paths(&self) -> Result<Vec<(PathBuf, RecursiveMode)>> {
+    fn watched_paths(&self) -> Result<Vec<WatchedPath>> {
         // Unlike the channel-based backends, FSEvents keeps watch state on the watcher itself.
-        // The runloop callback gets a cloned snapshot in `StreamContextInfo`, so it does not
+        // The runloop callback reads a separate map of watch information, so it does not
         // mutate or read this map concurrently.
         Ok(self
             .watches
             .iter()
             .map(|(_path, WatchEntry { info, .. })| {
-                (
+                WatchedPath::new(
                     info.reported_path.clone(),
                     if info.is_recursive {
                         RecursiveMode::Recursive
@@ -871,20 +1203,20 @@ impl Drop for FsEventWatcher {
     }
 }
 
-/// Grabbed from <https://docs.rs/fsevent-sys/4.1.0/src/fsevent_sys/core_foundation.rs.html#149-230>.
+/// Resolve the nearest reachable ancestor through a Core Foundation file reference,
+/// then append any missing path components.
 ///
-/// TODO: Could we simplify this?
-unsafe fn path_to_cfstring_ref(
-    source: &Path,
-    err: &mut *mut cf::CFError,
-) -> Option<cf::CFRetained<cf::CFString>> {
+/// Adapted from <https://docs.rs/fsevent-sys/4.1.0/src/fsevent_sys/core_foundation.rs.html#149-230>.
+fn path_to_cfstring_ref(source: &Path) -> Option<cf::CFRetained<cf::CFString>> {
     let url = cf::CFURL::from_file_path(source)?;
 
     let mut placeholder = url.absolute_url()?;
 
     let imaginary = cf::CFMutableArray::empty();
 
-    while !unsafe { placeholder.resource_is_reachable(err) } {
+    // These CFURL APIs accept null error outputs. We only need success/failure,
+    // so avoid taking ownership of CFErrors during retries or URL conversion.
+    while !unsafe { placeholder.resource_is_reachable(ptr::null_mut()) } {
         if let Some(child) = placeholder.last_path_component() {
             imaginary.insert(0, &*child);
         }
@@ -892,9 +1224,11 @@ unsafe fn path_to_cfstring_ref(
         placeholder = cf::CFURL::new_copy_deleting_last_path_component(None, Some(&placeholder))?;
     }
 
-    let url = unsafe { cf::CFURL::new_file_reference_url(None, Some(&placeholder), err) }?;
+    let url =
+        unsafe { cf::CFURL::new_file_reference_url(None, Some(&placeholder), ptr::null_mut()) }?;
 
-    let mut placeholder = unsafe { cf::CFURL::new_file_path_url(None, Some(&url), err) }?;
+    let mut placeholder =
+        unsafe { cf::CFURL::new_file_path_url(None, Some(&url), ptr::null_mut()) }?;
 
     for component in imaginary {
         placeholder = cf::CFURL::new_copy_appending_path_component(

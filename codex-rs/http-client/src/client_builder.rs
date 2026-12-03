@@ -18,6 +18,7 @@ use crate::chatgpt_cloudflare_cookies::ChatGptCookieStore;
 use crate::client::RequestLogging;
 use crate::custom_ca::CustomCaPolicy;
 use crate::custom_ca::build_reqwest_client_with_custom_ca_policy;
+use crate::custom_ca::validate_reqwest_client_with_custom_ca_policy;
 use crate::route_aware_client_pool::RouteClientCache;
 use crate::with_chatgpt_cloudflare_cookie_store;
 
@@ -234,6 +235,17 @@ impl HttpClientBuilder {
         let (builder, request_logging, custom_ca_policy) = self.into_reqwest_parts();
         build_reqwest_client_with_custom_ca_policy(builder, custom_ca_policy)
             .map(|inner| HttpClient::from_parts(inner, request_logging))
+    }
+
+    /// Validates the same fallible direct or transport-default configuration
+    /// without creating a request client or connection pool.
+    pub fn validate_default_transport_configuration(
+        self,
+        direct: bool,
+    ) -> Result<(), BuildCustomCaTransportError> {
+        let (builder, _, custom_ca_policy) = self.into_reqwest_parts();
+        let builder = if direct { builder.no_proxy() } else { builder };
+        validate_reqwest_client_with_custom_ca_policy(builder, custom_ca_policy)
     }
 
     /// Builds the same transport-default client without doing native TLS

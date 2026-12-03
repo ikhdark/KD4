@@ -372,7 +372,7 @@ fn promote_deferred_tools(turn_context: &TurnContext, planned_tools: &mut Planne
         }
         if !search_enabled {
             runtime.set_exposure(ToolExposure::Direct);
-        } else if runtime.search_info().is_none() {
+        } else if runtime.search_info_ref().is_none() {
             let warning = format!(
                 "Tool `{}` was promoted to direct exposure because its deferred runtime has no search metadata.",
                 runtime.tool_name()
@@ -560,12 +560,16 @@ fn apply_namespace_description_budget(planned_tools: &mut PlannedTools) {
     // Keep the authoritative guidance intact for lazy discovery and resolution.
     // Only the final model-visible projection applies the shared byte budget.
 
-    for spec in planned_tools
-        .runtimes
-        .iter_mut()
-        .map(RegisteredTool::spec_mut)
-        .chain(planned_tools.hosted_specs.iter_mut())
-    {
+    for runtime in &mut planned_tools.runtimes {
+        if let ToolSpec::Namespace(namespace) = runtime.spec()
+            && let Some(description) = descriptions.get(&namespace.name)
+            && &namespace.description != description
+            && let ToolSpec::Namespace(namespace) = runtime.spec_mut()
+        {
+            namespace.description.clone_from(description);
+        }
+    }
+    for spec in &mut planned_tools.hosted_specs {
         let ToolSpec::Namespace(namespace) = spec else {
             continue;
         };
@@ -1687,10 +1691,12 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
                 .iter()
                 .any(|environment| !environment.environment.is_remote())
         {
-            planned_tools.add_with_authorization_class(
-                crate::tools::handlers::FileSearchHandler,
-                TypedToolClass::ReadSearch,
-            );
+            if codex_install_context::InstallContext::current().trusted_bundled_rg().is_some() {
+                planned_tools.add_with_authorization_class(
+                    crate::tools::handlers::FileSearchHandler,
+                    TypedToolClass::ReadSearch,
+                );
+            }
             for range in [false, true] {
                 planned_tools.add_with_exposure_and_authorization_class(
                     crate::tools::handlers::GitInspectionHandler { range },
@@ -1858,10 +1864,10 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mu
     }
     let agent_surface_stage = context.exposure_identity.agent_surface_stage;
     if agent_surface_stage != AgentSurfaceStage::Prohibited && collab_tools_enabled(turn_context) {
-        let exposure = if search_tool_enabled(turn_context) {
-            ToolExposure::Deferred
-        } else if turn_context.config.multi_agent_v2.non_code_mode_only {
+        let exposure = if turn_context.config.multi_agent_v2.non_code_mode_only {
             ToolExposure::DirectModelOnly
+        } else if search_tool_enabled(turn_context) {
+            ToolExposure::Deferred
         } else {
             ToolExposure::Direct
         };

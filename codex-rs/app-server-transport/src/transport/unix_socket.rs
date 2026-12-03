@@ -54,13 +54,11 @@ pub async fn start_control_socket_acceptor(
         return Err(timed_out());
     }
 
-    // Keep startup admission through the final deadline check. A second
-    // reference crosses the blocking bind boundary so rollback remains
-    // serialized even if this entire startup future is abandoned.
+    // Keep admission through the final deadline check. The UDS blocking bind
+    // job owns the second reference and rolls back its pinned generation even
+    // if the awaiting future is dropped.
     let endpoint_lock = Arc::new(endpoint_lock);
-    let bind_started = std::sync::atomic::AtomicBool::new(false);
     let bind = async {
-        bind_started.store(true, std::sync::atomic::Ordering::Relaxed);
         let (listener, endpoint) =
             UnixListener::bind_with_socket_file(socket_path.as_path(), Arc::clone(&endpoint_lock))
                 .await?;
@@ -75,14 +73,7 @@ pub async fn start_control_socket_acceptor(
     tokio::pin!(bind);
     let candidate = tokio::select! {
         biased;
-        error = &mut cutoff => {
-            if bind_started.load(std::sync::atomic::Ordering::Relaxed) {
-                // Dropping the candidate closes its listener, then removes only
-                // the pinned rendezvous generation. Preserve the cutoff error.
-                drop(bind.await);
-            }
-            return Err(error);
-        }
+        error = &mut cutoff => return Err(error),
         result = &mut bind => result,
     };
 
@@ -96,17 +87,16 @@ pub async fn start_control_socket_acceptor(
     if tokio::time::Instant::now() >= startup_deadline {
         return Err(timed_out());
     }
-    let ControlSocketCandidate { listener, socket_guard } = candidate?;
+    let candidate = candidate?;
     info!(
-        socket_path = %socket_guard.socket_path.display(),
+        socket_path = %candidate.socket_guard.socket_path.display(),
         "app-server control socket listening"
     );
 
     Ok(tokio::spawn(run_control_socket_acceptor(
-        listener,
+        candidate,
         transport_event_tx,
         shutdown_token,
-        socket_guard,
     )))
 }
 
@@ -128,7 +118,7 @@ async fn prepare_control_socket_endpoint(
     let endpoint_lock_path =
         AbsolutePathBuf::from_absolute_path(parent.canonicalize()?.join(lock_name))?;
     let endpoint_lock = acquire_app_server_startup_lock(endpoint_lock_path).await?;
-    prepare_control_socket_path(socket_path.as_path()).await?;
+    recover_stale_control_socket(socket_path.as_path(), &endpoint_lock).await?;
     Ok(endpoint_lock)
 }
 
@@ -139,12 +129,12 @@ struct ControlSocketCandidate {
 }
 
 async fn run_control_socket_acceptor(
-    mut listener: UnixListener,
+    mut candidate: ControlSocketCandidate,
     transport_event_tx: ControlReserveSender<TransportEvent>,
     shutdown_token: CancellationToken,
-    socket_guard: ControlSocketFileGuard,
 ) {
-    let _socket_guard = socket_guard;
+    // Keep the listener and its pinned file in their drop-ordered owner
+    // even after startup, so abort closes the socket before pathname cleanup.
     let connection_tasks = TaskTracker::new();
     let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(128));
     loop {
@@ -152,7 +142,7 @@ async fn run_control_socket_acceptor(
             _ = shutdown_token.cancelled() => {
                 break;
             }
-            result = listener.accept() => {
+            result = candidate.listener.accept() => {
                 match result {
                     Ok(stream) => stream,
                     Err(err) => {
@@ -189,7 +179,7 @@ async fn run_control_socket_acceptor(
     }
     connection_tasks.close();
     connection_tasks.wait().await;
-    drop(listener);
+    drop(candidate);
     info!("control socket acceptor shutting down");
 }
 
@@ -224,11 +214,18 @@ async fn run_control_socket_connection(
     .await;
 }
 
+/// Prepare a control path before initializing other app-server state. Use
+/// the same endpoint admission as bind: another CODEX_HOME may already have
+/// bound this pathname without reaching listen yet.
 pub async fn prepare_control_socket_path(socket_path: &Path) -> IoResult<()> {
-    if let Some(parent) = socket_path.parent() {
-        codex_uds::prepare_private_socket_directory(parent).await?;
-    }
+    let socket_path = AbsolutePathBuf::relative_to_current_dir(socket_path)?;
+    prepare_control_socket_endpoint(&socket_path).await.map(drop)
+}
 
+async fn recover_stale_control_socket(
+    socket_path: &Path,
+    _endpoint_admission: &AppServerStartupLock,
+) -> IoResult<()> {
     match UnixStream::connect(socket_path).await {
         Ok(_stream) => {
             return Err(std::io::Error::new(

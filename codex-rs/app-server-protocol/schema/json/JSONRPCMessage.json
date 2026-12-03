@@ -111,6 +111,22 @@
   "definitions": {
     "JSONRPCError": {
       "description": "A response to a request that indicates an error occurred.",
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "method"
+            ],
+            "title": "MethodJSONRPCError"
+          },
+          {
+            "required": [
+              "result"
+            ],
+            "title": "ResultJSONRPCError"
+          }
+        ]
+      },
       "properties": {
         "error": {
           "$ref": "#/definitions/JSONRPCErrorError"
@@ -129,6 +145,8 @@
       "properties": {
         "code": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "data": true,
@@ -144,6 +162,28 @@
     },
     "JSONRPCNotification": {
       "description": "A notification which does not expect a response.",
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "id"
+            ],
+            "title": "IdJSONRPCNotification"
+          },
+          {
+            "required": [
+              "result"
+            ],
+            "title": "ResultJSONRPCNotification"
+          },
+          {
+            "required": [
+              "error"
+            ],
+            "title": "ErrorJSONRPCNotification"
+          }
+        ]
+      },
       "properties": {
         "method": {
           "type": "string"
@@ -157,6 +197,22 @@
     },
     "JSONRPCRequest": {
       "description": "A request that expects a response.",
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "result"
+            ],
+            "title": "ResultJSONRPCRequest"
+          },
+          {
+            "required": [
+              "error"
+            ],
+            "title": "ErrorJSONRPCRequest"
+          }
+        ]
+      },
       "properties": {
         "id": {
           "$ref": "#/definitions/RequestId"
@@ -174,7 +230,7 @@
               "type": "null"
             }
           ],
-          "description": "Optional W3C Trace Context for distributed tracing."
+          "description": "Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
         }
       },
       "required": [
@@ -185,6 +241,22 @@
     },
     "JSONRPCResponse": {
       "description": "A successful (non-error) response to a request.",
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "method"
+            ],
+            "title": "MethodJSONRPCResponse"
+          },
+          {
+            "required": [
+              "error"
+            ],
+            "title": "ErrorJSONRPCResponse"
+          }
+        ]
+      },
       "properties": {
         "id": {
           "$ref": "#/definitions/RequestId"

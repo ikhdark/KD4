@@ -86,31 +86,64 @@ pub fn capped_backoff(base: Duration, retry_number: u64, maximum: Duration) -> D
     }
     let raw = exponential_backoff(base, retry_number);
     let bounded = raw.min(maximum);
-    let upper = if raw >= maximum { 1.0 } else { 1.1 };
-    let jitter: f64 = rand::rng().random_range(0.9..upper);
-    bounded.mul_f64(jitter).min(maximum)
+    let nanos = bounded.as_nanos();
+    let lower = nanos - nanos / 10;
+    let upper = (nanos + nanos / 10).min(maximum.as_nanos());
+    duration_from_nanos(if lower < upper {
+        rand::rng().random_range(lower..upper)
+    } else {
+        lower
+    })
 }
 
 /// Treat a provider deadline as an uncapped floor on local retry pacing.
-/// Only the added dispersion is optional when there is no room for it.
+/// An unrepresentable local delay saturates to the latest representable
+/// instant. `wait_limit` constrains only the extra provider jitter.
 pub fn paced_retry_deadline(
     now: Instant,
     local_delay: Duration,
     provider_floor: Option<Instant>,
     wait_limit: Option<Instant>,
 ) -> Instant {
-    let local_deadline = now + local_delay;
+    let local_deadline = saturating_deadline(now, local_delay);
     let Some(server_floor) = provider_floor.filter(|floor| *floor > local_deadline) else {
         return local_deadline;
     };
-    let spread = local_delay
-        .mul_f64(0.1)
-        .clamp(Duration::from_millis(10), Duration::from_secs(3));
-    let jitter = spread.mul_f64(rand::rng().random_range(0.0..1.0));
+    let spread = (local_delay / 10).clamp(Duration::from_millis(10), Duration::from_secs(3));
+    let latest = saturating_deadline(server_floor, spread);
+    let latest = wait_limit.map_or(latest, |limit| latest.min(limit));
+    let headroom = latest.saturating_duration_since(server_floor).as_nanos();
+    if headroom == 0 {
+        return server_floor;
+    }
     server_floor
-        .checked_add(jitter)
-        .filter(|deadline| wait_limit.is_none_or(|limit| *deadline < limit))
+        .checked_add(duration_from_nanos(rand::rng().random_range(0..headroom)))
         .unwrap_or(server_floor)
+}
+
+fn saturating_deadline(now: Instant, delay: Duration) -> Instant {
+    if let Some(deadline) = now.checked_add(delay) {
+        return deadline;
+    }
+
+    // Slow path for inputs near the platform's Instant representation limit.
+    let mut valid = 0;
+    let mut invalid = delay.as_nanos();
+    let mut latest = now;
+    while invalid - valid > 1 {
+        let midpoint = valid + (invalid - valid) / 2;
+        if let Some(deadline) = now.checked_add(duration_from_nanos(midpoint)) {
+            latest = deadline;
+            valid = midpoint;
+        } else {
+            invalid = midpoint;
+        }
+    }
+    latest
+}
+
+fn duration_from_nanos(nanos: u128) -> Duration {
+    Duration::new((nanos / 1_000_000_000) as u64, (nanos % 1_000_000_000) as u32)
 }
 
 fn exponential_backoff(base: Duration, retry_number: u64) -> Duration {
@@ -181,7 +214,9 @@ where
                     err.retry_after().map(|advice| advice.deadline()),
                     None,
                 );
-                observe_retry_wait(telemetry, attempt, &err, deadline).await;
+                notify_retry_scheduled(telemetry, attempt, &err, deadline);
+                drop(err);
+                observe_retry_wait(telemetry, attempt, deadline).await;
                 attempt = retry_number;
             }
             Err(err) => return Err(err),
@@ -229,9 +264,13 @@ where
                 ) =>
             {
                 let retry_number = attempt + 1;
-                let deadline = Instant::now()
-                    + capped_backoff(policy.base_delay, retry_number, MAX_RETRY_DELAY);
-                observe_retry_wait(telemetry, attempt, &err, deadline).await;
+                let deadline = saturating_deadline(
+                    Instant::now(),
+                    capped_backoff(policy.base_delay, retry_number, MAX_RETRY_DELAY),
+                );
+                notify_retry_scheduled(telemetry, attempt, &err, deadline);
+                drop(err);
+                observe_retry_wait(telemetry, attempt, deadline).await;
                 attempt = retry_number;
             }
             Err(err) => return Err(err),
@@ -239,10 +278,24 @@ where
     }
 }
 
-async fn observe_retry_wait(
+fn notify_retry_scheduled(
     telemetry: Option<&dyn RequestTelemetry>,
     attempt: u64,
     error: &TransportError,
+    deadline: Instant,
+) {
+    if let Some(telemetry) = telemetry {
+        telemetry.on_retry_scheduled(
+            attempt,
+            error,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+    }
+}
+
+async fn observe_retry_wait(
+    telemetry: Option<&dyn RequestTelemetry>,
+    attempt: u64,
     deadline: Instant,
 ) {
     struct WaitGuard<'a> {
@@ -259,11 +312,6 @@ async fn observe_retry_wait(
                 );
             }
         }
-    }
-    if let Some(telemetry) = telemetry {
-        telemetry.on_retry_scheduled(
-            attempt, error, deadline.saturating_duration_since(Instant::now()),
-        );
     }
     let mut guard = WaitGuard {
         telemetry,

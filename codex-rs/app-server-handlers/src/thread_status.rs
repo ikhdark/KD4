@@ -214,12 +214,8 @@ impl ThreadWatchManager {
         thread_id: &str,
         phases: Vec<codex_protocol::protocol::HarnessPhase>,
     ) {
-        self.update_runtime_for_thread(thread_id, move |runtime| {
-            if runtime.running {
-                runtime.harness_phases = phases;
-            }
-        })
-        .await;
+        self.mutate_and_publish(|state| state.update_harness_phases(thread_id, phases))
+            .await;
     }
 
     pub(crate) async fn note_turn_aborted(&self, thread_id: &str, reason: &TurnAbortReason) {
@@ -468,6 +464,21 @@ impl ThreadWatchState {
         mutate(runtime);
         self.running_turn_count =
             self.running_turn_count - usize::from(was_running) + usize::from(runtime.running);
+        self.update_status_watcher_for_thread(thread_id);
+        self.status_changed_notification(thread_id.to_string(), previous_status)
+    }
+
+    fn update_harness_phases(
+        &mut self,
+        thread_id: &str,
+        phases: Vec<codex_protocol::protocol::HarnessPhase>,
+    ) -> Option<ThreadStatusChangedNotification> {
+        let runtime = self.runtime_by_thread_id.get_mut(thread_id)?;
+        if !runtime.is_loaded || !runtime.running || runtime.harness_phases == phases {
+            return None;
+        }
+        let previous_status = Some(loaded_thread_status(runtime));
+        runtime.harness_phases = phases;
         self.update_status_watcher_for_thread(thread_id);
         self.status_changed_notification(thread_id.to_string(), previous_status)
     }

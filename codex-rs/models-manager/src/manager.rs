@@ -33,6 +33,9 @@ use tracing::info;
 const MODEL_CACHE_FILE: &str = "models_cache.json";
 const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 const MODEL_REFRESH_FAILURE_COOLDOWN: Duration = Duration::from_secs(1);
+// Sequential Offline readers share a short negative observation, never a
+// write basis. Cross-process replacement is read on the first call after it.
+const OFFLINE_CACHE_MISS_TTL: Duration = Duration::from_millis(250);
 
 /// Remote endpoint used by the OpenAI-compatible model manager.
 ///
@@ -448,6 +451,7 @@ pub struct OpenAiModelsManager {
     // `etag_refresh` across an await point.
     etag_refresh: Mutex<EtagRefreshState>,
     etag_refresh_idle: Notify,
+    etag_refresh_changed: Notify,
     model_catalog_activity: Arc<ModelCatalogActivity>,
 }
 
@@ -457,6 +461,7 @@ struct ModelsRefreshState {
     // if another refresh could have written the cache in the meantime.
     request_generation: u64,
     failure: Option<ModelsRefreshFailure>,
+    offline_cache_miss: Option<(CatalogScope, Instant)>,
 }
 
 struct DiskCacheObservation {
@@ -473,7 +478,7 @@ struct ModelsRefreshFailure {
     cache_file_was_missing: bool,
     http_client_factory: HttpClientFactory,
     retry_at: Instant,
-    error: Arc<CodexErr>,
+    error: Option<CodexErr>,
 }
 
 impl ModelsRefreshFailure {
@@ -492,6 +497,99 @@ impl ModelsRefreshFailure {
                 || self.notice_etag.is_none()
                 || self.notice_etag.as_deref() == notice_etag)
     }
+}
+
+// The built-in discovery adapters expose typed validation, auth, and
+// transport failures. Rebuild those variants for cooldown callers; always
+// return the original error to the caller that performed the request. An
+// external endpoint with an unreplayable error does not get a fabricated I/O
+// result: an ordinary caller must ask that endpoint for its actual result.
+fn replay_discovery_error(error: &CodexErr) -> Option<CodexErr> {
+    use codex_protocol::error::ConnectionFailedError;
+    use codex_protocol::error::EnvVarError;
+    use codex_protocol::error::ResponseStreamFailed;
+    use codex_protocol::error::RetryLimitReachedError;
+    use codex_protocol::error::UnexpectedResponseError;
+    use codex_protocol::error::UsageLimitReachedError;
+    let copy_status = |error: &UnexpectedResponseError| UnexpectedResponseError {
+        retry_after: error.retry_after,
+        status: error.status,
+        body: error.body.clone(),
+        user_message: error.user_message.clone(),
+        url: error.url.clone(),
+        cf_ray: error.cf_ray.clone(),
+        request_id: error.request_id.clone(),
+        identity_authorization_error: error.identity_authorization_error.clone(),
+        identity_error_code: error.identity_error_code.clone(),
+    };
+    Some(match error {
+        CodexErr::InvalidRequest(message) => CodexErr::InvalidRequest(message.clone()),
+        CodexErr::RequestBuild(message) => CodexErr::RequestBuild(message.clone()),
+        CodexErr::UnsupportedOperation(message) => CodexErr::UnsupportedOperation(message.clone()),
+        CodexErr::PreDispatchRetryExhausted(message) => {
+            CodexErr::PreDispatchRetryExhausted(message.clone())
+        }
+        CodexErr::ProviderFailure { code, message } => CodexErr::ProviderFailure {
+            code: code.clone(),
+            message: message.clone(),
+        },
+        CodexErr::Timeout => CodexErr::Timeout,
+        CodexErr::RequestTimeout => CodexErr::RequestTimeout,
+        CodexErr::TurnAborted => CodexErr::TurnAborted,
+        CodexErr::Interrupted => CodexErr::Interrupted,
+        CodexErr::InvalidImageRequest() => CodexErr::InvalidImageRequest(),
+        CodexErr::ContextWindowExceeded => CodexErr::ContextWindowExceeded,
+        CodexErr::QuotaExceeded => CodexErr::QuotaExceeded,
+        CodexErr::UsageNotIncluded => CodexErr::UsageNotIncluded,
+        CodexErr::Stream(message, retry_after) => CodexErr::Stream(message.clone(), *retry_after),
+        CodexErr::CyberPolicy { message } => CodexErr::CyberPolicy {
+            message: message.clone(),
+        },
+        CodexErr::ServerOverloaded { retry_after } => CodexErr::ServerOverloaded {
+            retry_after: *retry_after,
+        },
+        CodexErr::InternalServerError { retry_after } => CodexErr::InternalServerError {
+            retry_after: *retry_after,
+        },
+        CodexErr::UnexpectedStatus(error) => CodexErr::UnexpectedStatus(copy_status(error)),
+        CodexErr::RegionRestricted(error) => CodexErr::RegionRestricted(copy_status(error)),
+        CodexErr::ConnectionFailed(error) => CodexErr::ConnectionFailed(ConnectionFailedError {
+            status: error.status,
+            message: error.message.clone(),
+        }),
+        CodexErr::ResponseStreamFailed(error) => {
+            CodexErr::ResponseStreamFailed(ResponseStreamFailed {
+                message: error.message.clone(),
+                status: error.status,
+                request_id: error.request_id.clone(),
+                idle_timeout: error.idle_timeout,
+                reconnectable_close: error.reconnectable_close,
+                close_code: error.close_code,
+            })
+        }
+        CodexErr::RetryLimit(error) => CodexErr::RetryLimit(RetryLimitReachedError {
+            retry_after: error.retry_after,
+            status: error.status,
+            request_id: error.request_id.clone(),
+        }),
+        CodexErr::UsageLimitReached(error) => CodexErr::UsageLimitReached(UsageLimitReachedError {
+            plan_type: error.plan_type.clone(),
+            resets_at: error.resets_at,
+            rate_limits: error.rate_limits.clone(),
+            promo_message: error.promo_message.clone(),
+            rate_limit_reached_type: error.rate_limit_reached_type,
+        }),
+        CodexErr::RefreshTokenFailed(error) => CodexErr::RefreshTokenFailed(error.clone()),
+        CodexErr::EnvVar(error) => CodexErr::EnvVar(EnvVarError {
+            var: error.var.clone(),
+            instructions: error.instructions.clone(),
+        }),
+        CodexErr::Io(error) => CodexErr::Io(error.raw_os_error().map_or_else(
+            || std::io::Error::new(error.kind(), error.to_string()),
+            std::io::Error::from_raw_os_error,
+        )),
+        _ => return None,
+    })
 }
 
 enum CatalogPersistence {
@@ -577,7 +675,17 @@ impl ModelState {
         self.fresh_until = fresh_until;
     }
 
-    fn select_model_info(&self, model: &str) -> Result<Option<ModelInfo>, ()> {
+    fn select_model_info(&self, model: &str, exact_only: bool) -> Result<Option<ModelInfo>, ()> {
+        if exact_only {
+            if self.rejected_slugs.contains(model) {
+                return Err(());
+            }
+            return Ok(self
+                .remote_models
+                .binary_search_by(|candidate| candidate.slug.as_str().cmp(model))
+                .ok()
+                .map(|index| self.remote_models[index].clone()));
+        }
         select_model_info_with_rejections(model, &self.remote_models, &self.rejected_slugs)
             .map(|info| info.cloned())
     }
@@ -619,37 +727,24 @@ impl ModelState {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct EtagRefreshState {
-    generation: u64,
-    active_etag: Option<String>,
+    // Mirrors the installed scope under the state -> etag_refresh lock order.
+    // Synchronous hint submission must not wait for the async model-state lock.
+    installed_scope: CatalogScope,
+    active: Option<EtagRefreshNotice>,
     pending: Option<EtagRefreshNotice>,
     worker_running: bool,
 }
 
-impl EtagRefreshState {
-    /// A superseded request can still have returned the newest hinted catalog.
-    /// Consume that notice under the same lock used to commit the publication.
-    fn accept_response(&mut self, notice: &EtagRefreshNotice, response_etag: Option<&str>) -> bool {
-        if self.generation == notice.generation {
-            return true;
-        }
-        if let Some(pending) = self.pending.as_ref()
-            && response_etag == Some(pending.etag.as_str())
-        {
-            self.active_etag = Some(pending.etag.clone());
-            self.pending = None;
-            return true;
-        }
-        false
-    }
-}
-
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct EtagRefreshNotice {
-    generation: u64,
+    scope: CatalogScope,
     etag: String,
     http_client_factory: HttpClientFactory,
+    // An equal-current hint must not cancel a different hint that was
+    // coalesced before the worker could validate it.
+    revalidate_if_equal: bool,
 }
 
 struct EtagRefreshWorkerExitGuard {
@@ -681,7 +776,7 @@ impl Drop for EtagRefreshWorkerExitGuard {
             .etag_refresh
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.active_etag = None;
+        state.active = None;
         state.pending = None;
         state.worker_running = false;
         drop(state);
@@ -717,14 +812,22 @@ impl OpenAiModelsManager {
         } else {
             load_bundled_models_or_panic()
         };
+        let state = ModelState::new(remote_models, None, active_cache_identity);
+        let etag_refresh = EtagRefreshState {
+            installed_scope: state.scope(),
+            active: None,
+            pending: None,
+            worker_running: false,
+        };
         Self {
-            state: RwLock::new(ModelState::new(remote_models, None, active_cache_identity)),
+            state: RwLock::new(state),
             refresh_gate: tokio::sync::Mutex::new(ModelsRefreshState::default()),
             cache_manager,
             endpoint_client,
             auth_manager,
-            etag_refresh: Mutex::new(EtagRefreshState::default()),
+            etag_refresh: Mutex::new(etag_refresh),
             etag_refresh_idle: Notify::new(),
+            etag_refresh_changed: Notify::new(),
             model_catalog_activity: Arc::new(ModelCatalogActivity::new()),
         }
     }
@@ -838,7 +941,10 @@ impl ModelsManager for OpenAiModelsManager {
                         .current_snapshot(|state| {
                             (
                                 state.scope(),
-                                state.select_model_info(model),
+                                state.select_model_info(
+                                    model,
+                                    self.endpoint_client.has_authoritative_catalog(),
+                                ),
                                 state.available_models.for_auth(self.uses_codex_catalog()),
                             )
                         })
@@ -913,7 +1019,15 @@ impl ModelsManager for OpenAiModelsManager {
                 self.note_catalog_activity(RefreshStrategy::Offline).await;
                 loop {
                     let (scope, selected) = self
-                        .current_snapshot(|state| (state.scope(), state.select_model_info(model)))
+                        .current_snapshot(|state| {
+                            (
+                                state.scope(),
+                                state.select_model_info(
+                                    model,
+                                    self.endpoint_client.has_authoritative_catalog(),
+                                ),
+                            )
+                        })
                         .await;
                     let info = self.construct_model_info(model, selected, config).await;
                     if self.scope_is_current(&scope).await {
@@ -987,23 +1101,39 @@ impl OpenAiModelsManager {
                 .etag_refresh
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Deduplicate against the latest notice, not a superseded in-flight
-            // request. With A in flight and B pending, another A supersedes B.
-            let latest_etag = state
+            let identity = self.cache_manager.current_identity();
+            // Auth can switch before any catalog consumer has reset ModelState.
+            // Bind that hint to the scope that will be installed on the reset.
+            let scope = CatalogScope {
+                generation: state.installed_scope.generation
+                    + u64::from(identity != state.installed_scope.identity),
+                identity,
+            };
+            // Only the latest notice for the same request authority can subsume
+            // this hint. Opaque ETags can be identical across accounts.
+            if state
                 .pending
                 .as_ref()
-                .map(|pending| pending.etag.as_str())
-                .or(state.active_etag.as_deref());
-            if latest_etag == Some(etag.as_str()) {
+                .or(state.active.as_ref())
+                .is_some_and(|latest| {
+                    latest.scope == scope
+                        && latest.etag == etag
+                        && latest.http_client_factory == http_client_factory
+                })
+            {
                 return;
             }
-            state.generation = state.generation.saturating_add(1);
+            let revalidate_if_equal = state.pending.as_ref().is_some_and(|pending| {
+                pending.scope == scope && (pending.revalidate_if_equal || pending.etag != etag)
+            });
             state.pending = Some(EtagRefreshNotice {
-                generation: state.generation,
+                scope,
                 etag,
                 http_client_factory,
+                revalidate_if_equal,
             });
             if state.worker_running {
+                self.etag_refresh_changed.notify_waiters();
                 false
             } else {
                 state.worker_running = true;
@@ -1046,7 +1176,7 @@ impl OpenAiModelsManager {
                     .etag_refresh
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.active_etag = None;
+                state.active = None;
                 if state.pending.is_none() {
                     state.worker_running = false;
                     exit_guard.disarm();
@@ -1067,51 +1197,71 @@ impl OpenAiModelsManager {
                     .pending
                     .take()
                     .expect("only this worker takes pending hints");
-                state.active_etag = Some(notice.etag.clone());
+                state.active = Some(notice.clone());
                 notice
             };
-            self.handle_etag_notice(&notice, &mut transaction).await;
+            let retry_at = self.handle_etag_notice(&notice, &mut transaction).await;
+            drop(transaction);
+            if let Some(retry_at) = retry_at {
+                let changed = self.etag_refresh_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                let deferred = {
+                    let mut state = self
+                        .etag_refresh
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.pending.is_none() && state.installed_scope == notice.scope {
+                        state.pending = Some(notice);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if deferred {
+                    // Do not hold the refresh gate during cooldown: ordinary
+                    // requests and a newer hint still get a chance to run.
+                    tokio::select! {
+                        () = tokio::time::sleep_until(retry_at) => {}
+                        () = changed => {}
+                    }
+                }
+            }
         }
-    }
-
-    fn is_latest_etag_notice(&self, notice: &EtagRefreshNotice) -> bool {
-        self.etag_refresh
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .generation == notice.generation
     }
 
     async fn handle_etag_notice(
         &self,
         notice: &EtagRefreshNotice,
         transaction: &mut ModelsRefreshState,
-    ) {
+    ) -> Option<Instant> {
         let (scope, current_etag) = self
             .current_snapshot(|state| (state.scope(), state.etag.clone()))
             .await;
-        // Inference hints carry no frozen request authority. Equal opaque
-        // validators are not a reason to renew freshness.
-        if !self.is_latest_etag_notice(notice)
-            || current_etag.as_deref() == Some(notice.etag.as_str())
+        // A lone equal validator is not a reason to renew freshness. It
+        // cannot, however, erase a different hint waiting behind the gate.
+        if scope != notice.scope
+            || (!notice.revalidate_if_equal
+                && current_etag.as_deref() == Some(notice.etag.as_str()))
         {
-            return;
+            return None;
         }
 
-        if transaction.failure.as_ref().is_some_and(|failure| {
-            failure.matches(
+        if let Some(failure) = transaction.failure.as_ref()
+            && failure.matches(
                 &scope,
                 current_etag.as_deref(),
                 Some(&notice.etag),
                 &notice.http_client_factory,
             )
-        }) {
-            return;
+        {
+            return Some(failure.retry_at);
         }
 
         let client_version = crate::client_version_to_whole();
         let write_basis = self.capture_write_basis(&client_version, &scope).await;
-        if !self.scope_is_current(&scope).await || !self.is_latest_etag_notice(notice) {
-            return;
+        if !self.scope_is_current(&scope).await {
+            return None;
         }
         transaction.request_generation += 1;
         match self.refresh_for_etag_notice(notice, &scope, current_etag.as_deref()).await {
@@ -1131,11 +1281,14 @@ impl OpenAiModelsManager {
                         cache_file_was_missing: false,
                         http_client_factory: notice.http_client_factory.clone(),
                         retry_at: Instant::now() + MODEL_REFRESH_FAILURE_COOLDOWN,
-                        error: Arc::new(err),
+                        error: Some(err),
                     });
                 }
             }
         }
+        // A dispatched hint is complete even on failure. Only a new hint
+        // deferred by an existing cooldown is retried.
+        None
     }
 
     async fn refresh_for_etag_notice(
@@ -1154,13 +1307,9 @@ impl OpenAiModelsManager {
                 }
                 let catalog = self.prepare_catalog(models.clone()).await?;
                 let mut model = self.state.write().await;
-                let mut refresh = self
-                    .etag_refresh
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if self.scope_matches(&model, scope)
-                    && refresh.accept_response(notice, etag.as_deref())
-                {
+                // Only the endpoint is authoritative; newer hints can request
+                // another validation but cannot veto this scoped response.
+                if self.scope_matches(&model, scope) {
                     model.install_catalog(
                         catalog,
                         etag.clone(),
@@ -1172,14 +1321,7 @@ impl OpenAiModelsManager {
             ModelsFetchResult::NotModified => {
                 let etag = current_etag.ok_or_else(missing_request_validator)?;
                 let mut model = self.state.write().await;
-                let mut refresh = self
-                    .etag_refresh
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if self.scope_matches(&model, scope)
-                    && model.etag.as_deref() == Some(etag)
-                    && refresh.accept_response(notice, Some(etag))
-                {
+                if self.scope_matches(&model, scope) && model.etag.as_deref() == Some(etag) {
                     model.fresh_until = Some(Instant::now() + self.cache_manager.ttl());
                     return Ok(Some(CatalogPersistence::Renew {
                         etag: etag.to_owned(),
@@ -1262,14 +1404,26 @@ impl OpenAiModelsManager {
         if refresh_strategy == RefreshStrategy::Offline || !self.should_refresh_models().await {
             let scope = self.current_snapshot(ModelState::scope).await;
             if refresh_strategy != RefreshStrategy::Online
-                && let Ok(refresh) = self.refresh_gate.try_lock()
+                && let Ok(mut refresh) = self.refresh_gate.try_lock()
                 && !cache_observation.as_ref().is_some_and(|observation| {
                     observation.scope == scope
                         && observation.request_generation == refresh.request_generation
                 })
-                && let Err(err) = self.try_load_fresh_cache(&scope).await
+                && (refresh_strategy != RefreshStrategy::Offline
+                    || !refresh.offline_cache_miss.as_ref().is_some_and(|(observed_scope, retry_at)| {
+                        observed_scope == &scope && Instant::now() < *retry_at
+                    }))
             {
-                error!("models cache unavailable; retaining eligible memory catalog: {err}");
+                match self.try_load_fresh_cache(&scope).await {
+                    Ok(false) if refresh_strategy == RefreshStrategy::Offline => {
+                        refresh.offline_cache_miss =
+                            Some((scope.clone(), Instant::now() + OFFLINE_CACHE_MISS_TTL));
+                    }
+                    Ok(_) => refresh.offline_cache_miss = None,
+                    Err(err) => {
+                        error!("models cache unavailable; retaining eligible memory catalog: {err}");
+                    }
+                }
             }
             return Ok(scope);
         }
@@ -1400,8 +1554,9 @@ impl OpenAiModelsManager {
             && self.cache_manager.cache_file_still_missing(&scope.identity).await
             && self.scope_is_current(&scope).await
             && Instant::now() < failure.retry_at
+            && let Some(error) = failure.error.as_ref().and_then(replay_discovery_error)
         {
-            return Err(std::io::Error::other(Arc::clone(&failure.error)).into());
+            return Err(error);
         }
         // Explicit Online ignores disk freshness, but can still revalidate the
         // matching persisted body. Keep expired entries private until a 304.
@@ -1414,7 +1569,7 @@ impl OpenAiModelsManager {
             match snapshot {
                 Ok(Some(snapshot)) => {
                     cache_file_was_missing = snapshot.file_was_missing();
-                    write_basis = Some(snapshot.write_basis);
+                    write_basis = snapshot.write_basis;
                     let fresh_until = snapshot
                         .remaining_freshness
                         .map(|remaining| Instant::now() + remaining);
@@ -1462,8 +1617,9 @@ impl OpenAiModelsManager {
             && failure.matches(&scope, current_etag.as_deref(), None, http_client_factory)
             && self.scope_is_current(&scope).await
             && Instant::now() < failure.retry_at
+            && let Some(error) = failure.error.as_ref().and_then(replay_discovery_error)
         {
-            return Err(std::io::Error::other(Arc::clone(&failure.error)).into());
+            return Err(error);
         }
         if !inspect_disk {
             write_basis = self.capture_write_basis(&client_version, &scope).await;
@@ -1524,7 +1680,7 @@ impl OpenAiModelsManager {
                 if !self.scope_is_current(&scope).await {
                     return Err(catalog_scope_changed());
                 }
-                let error = Arc::new(error);
+                let replay = replay_discovery_error(&error);
                 refresh.failure = Some(ModelsRefreshFailure {
                     scope,
                     request_etag: current_etag,
@@ -1532,9 +1688,9 @@ impl OpenAiModelsManager {
                     cache_file_was_missing,
                     http_client_factory: http_client_factory.clone(),
                     retry_at: Instant::now() + MODEL_REFRESH_FAILURE_COOLDOWN,
-                    error: Arc::clone(&error),
+                    error: replay,
                 });
-                Err(std::io::Error::other(error).into())
+                Err(error)
             }
         }
     }
@@ -1744,14 +1900,7 @@ impl OpenAiModelsManager {
         }
         let mut state = self.state.write().await;
         let current_identity = self.cache_manager.current_identity();
-        if state.reset_for_cache_identity(current_identity.clone(), || {
-            self.endpoint_client.has_authoritative_catalog()
-        }) {
-            info!(
-                mismatch_category = "provider_cache_identity",
-                "models cache: reset identity-scoped in-memory catalog"
-            );
-        }
+        self.reset_for_cache_identity(&mut state, current_identity.clone());
         current_identity
     }
 
@@ -1766,15 +1915,30 @@ impl OpenAiModelsManager {
         }
 
         let mut state = self.state.try_write()?;
+        self.reset_for_cache_identity(&mut state, self.cache_manager.current_identity());
+        Ok(())
+    }
+
+    fn reset_for_cache_identity(&self, state: &mut ModelState, identity: String) {
+        if state.active_cache_identity == identity {
+            return;
+        }
+        let mut etag_refresh = self
+            .etag_refresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Re-read after taking the notice lock so submission and reset observe
+        // auth in the same order, rather than installing a stale captured value.
         if state.reset_for_cache_identity(self.cache_manager.current_identity(), || {
             self.endpoint_client.has_authoritative_catalog()
         }) {
+            etag_refresh.installed_scope = state.scope();
+            self.etag_refresh_changed.notify_waiters();
             info!(
                 mismatch_category = "provider_cache_identity",
                 "models cache: reset identity-scoped in-memory catalog"
             );
         }
-        Ok(())
     }
 
     async fn prepare_catalog(&self, models: Vec<ModelInfo>) -> CoreResult<NormalizedModelCatalog> {
@@ -1864,8 +2028,11 @@ impl OpenAiModelsManager {
         if self.fresh_scope().await.as_ref() == Some(scope) {
             return Ok(true);
         }
+        let _timer =
+            codex_otel::start_global_timer("codex.remote_models.load_cache.duration_ms", &[]);
         let Some(mut snapshot) = self
-            .load_disk_candidate(scope, /*allow_expired*/ false)
+            .cache_manager
+            .load_fresh_for_identity(&crate::client_version_to_whole(), &scope.identity)
             .await?
         else {
             return Ok(false);
@@ -2243,16 +2410,12 @@ async fn construct_model_info_from_selected(
     // Fallback and default-backed descriptors may read an explicit policy file
     // override. The worker receives only the selected model, not the catalog guard.
     let mut info = match remote {
-        Some(mut remote) if !remote.uses_default_base_instructions => {
-            remote.slug = model.to_string();
-            remote
-        }
+        Some(remote) if !remote.uses_default_base_instructions => remote,
         remote => {
             let model = model.to_string();
             tokio::task::spawn_blocking(move || {
                 if let Some(mut info) = remote {
-                    info.slug = model;
-                    info.base_instructions = codex_protocol::models::default_base_instructions();
+                    model_info::refresh_default_base_instructions(&mut info);
                     info
                 } else {
                     // Fallback builds the base and any mirrored personality
@@ -2270,7 +2433,12 @@ async fn construct_model_info_from_selected(
             })
         }
     };
+    // Resolve local styles before restoring the requested spelling for the
+    // actual request. The canonical ID can carry styles through an alias.
     model_info::apply_local_personality_messages(&mut info, model);
+    if info.slug != model {
+        info.slug = model.to_owned();
+    }
     model_info::with_config_overrides(info, config)
 }
 

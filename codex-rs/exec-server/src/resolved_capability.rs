@@ -44,6 +44,20 @@ impl ResolvedSelectedCapabilityRoot {
 }
 
 impl EnvironmentManager {
+    /// Capture the current owner without starting the environment or waiting
+    /// for readiness. Consumers that previously resolved a legacy selection by
+    /// ID can now bind cache lookup and metadata reads to the same instance.
+    pub fn capture_selected_capability_root(
+        &self,
+        selected_root: &SelectedCapabilityRoot,
+    ) -> Option<ResolvedSelectedCapabilityRoot> {
+        let CapabilityRootLocation::Environment { environment_id, .. } = &selected_root.location;
+        Some(ResolvedSelectedCapabilityRoot {
+            selected_root: selected_root.clone(),
+            environment: self.get_environment(environment_id)?,
+        })
+    }
+
     /// Inspects selected roots without starting or waiting for an environment.
     ///
     /// Starting or recovering environments are omitted. Missing environments and terminal

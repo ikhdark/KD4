@@ -9,6 +9,8 @@
       "properties": {
         "createdAt": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "id": {
@@ -25,11 +27,15 @@
         },
         "position": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "recencyAt": {
           "description": "Newest non-archived member thread's recency, in Unix seconds; null when none exist.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"
@@ -43,6 +49,8 @@
         },
         "updatedAt": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         }
       },
@@ -60,7 +68,28 @@
     "ProjectRoot": {
       "properties": {
         "path": {
-          "$ref": "#/definitions/AbsolutePathBuf"
+          "allOf": [
+            {
+              "$ref": "#/definitions/AbsolutePathBuf"
+            },
+            {
+              "not": {
+                "anyOf": [
+                  {
+                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
+                  },
+                  {
+                    "not": {
+                      "pattern": "^\\\\\\\\\\?\\\\"
+                    },
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
+                  }
+                ],
+                "type": "string"
+              },
+              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+            }
+          ]
         }
       },
       "required": [

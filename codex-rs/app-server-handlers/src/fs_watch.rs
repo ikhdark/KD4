@@ -249,7 +249,7 @@ impl FsWatchManager {
         let setup_guard = cancellation.clone().drop_guard();
         let setup_permit = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return Err(invalid_request("connection is closed")),
+            _ = cancellation.cancelled() => return Err(invalid_request("watch registration was canceled")),
             permit = self.setup_slots.clone().acquire_owned() => permit
                 .map_err(|_| internal_error("filesystem watch setup is unavailable"))?,
         };
@@ -257,7 +257,8 @@ impl FsWatchManager {
         let setup_path = params.path.clone();
         let setup_key = watch_key.clone();
 
-        let setup_result = tokio::task::spawn_blocking(move || {
+        let setup_cancellation = cancellation.clone();
+        let setup = tokio::task::spawn_blocking(move || {
             let _setup_permit = setup_permit;
             if cancellation.is_cancelled() {
                 return Err(invalid_request("watch registration was canceled"));
@@ -352,7 +353,17 @@ impl FsWatchManager {
             };
             drop(task);
             Ok::<_, JSONRPCErrorError>((entry, start_tx))
-        }).await.map_err(|err| internal_error(format!("filesystem watch setup worker failed: {err}")))?;
+        });
+        // The blocking owner retains its permit and drops any late handles.
+        // Dropping its JoinHandle only releases the canceled RPC's wait.
+        let setup_result = tokio::select! {
+            biased;
+            _ = setup_cancellation.cancelled() => {
+                return Err(invalid_request("watch registration was canceled"));
+            }
+            result = setup => result
+                .map_err(|err| internal_error(format!("filesystem watch setup worker failed: {err}")))?,
+        };
         let (entry, start_tx) = match setup_result {
             Ok(setup) => setup,
             Err(err) => {

@@ -6,6 +6,14 @@ use serde_json::{Value, json};
 
 const LIMIT: usize = 1024;
 
+// These are caller assertions, including the referenced duplicate-work inputs
+// understood by KDR. Prompt-context provenance and selector bookkeeping are not.
+const REQUEST_ANNOTATION_FIELDS: &[&str] = &[
+    "workKind", "revision", "unnecessary", "necessityEvidenceRef", "operationId",
+    "duplicateOf", "modelTimeAttribution", "effectiveInputSha256", "workspaceStateSha256",
+    "configurationSha256", "duplicateEvidenceRef",
+];
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Capture {
     pub(super) observation_scope: String,
@@ -22,11 +30,14 @@ pub(super) struct Capture {
     outputs: BTreeMap<String, Value>,
     annotations: BTreeMap<String, Value>,
     next_annotation_ordering_gaps: u64,
+    annotation_admission_conflicts: u64,
     dependency_annotations: BTreeMap<String, Value>,
     nested_dependencies: BTreeMap<String, Value>,
     nested_cell_parents: BTreeMap<String, ToolExecutionId>,
     nested_parent_joins: BTreeMap<String, Value>,
     actual_nested_parent_joins: u64,
+    tool_relay_deliveries: BTreeMap<String, u64>,
+    tool_handler_lifecycle_omissions: BTreeMap<String, u32>,
     causal_agents: Vec<Value>,
     dropped_causal_records: u64,
     recovery_evidence: Option<Value>,
@@ -63,7 +74,61 @@ fn text(value: Option<&Value>) -> bool {
     value.and_then(Value::as_str).is_some_and(|value| !value.trim().is_empty() && value.len() <= 256)
 }
 
+fn referenced_necessity_label(row: &Value) -> bool {
+    row["unnecessary"].is_boolean() && text(row.get("necessity_evidence_ref"))
+}
+
 impl Capture {
+    fn validate_annotation_capacity(&self, packet: &Value) -> Result<(), String> {
+        for (collection, id_field, retained, error) in [
+            ("requests", "samplingRequestId", &self.annotations, "request annotation retention is full"),
+            ("dependencyNodes", "id", &self.dependency_annotations, "dependency annotation retention is full"),
+        ] {
+            let added = packet[collection].as_array().into_iter().flatten()
+                .filter_map(|row| row[id_field].as_str())
+                .filter(|id| !retained.contains_key(*id))
+                .collect::<BTreeSet<_>>()
+                .len();
+            if retained.len() + added > LIMIT {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn output_exposure(&mut self, attempt: &str, count: usize, evidence: impl FnOnce() -> Value) {
+        self.enabled = true;
+        if self.output_exposures.contains_key(attempt) {
+            return;
+        }
+        let edges = self.output_exposure_edges.saturating_add(count);
+        if self.output_exposures.len() >= LIMIT || edges > 16_384 {
+            self.dropped_output_exposures = self.dropped_output_exposures.saturating_add(1);
+            return;
+        }
+        self.output_exposure_edges = edges;
+        self.output_exposures.insert(attempt.to_owned(), evidence());
+    }
+
+    pub(super) fn tool_relay_delivery_ns(&mut self, execution: &ToolExecutionId, at_ns: u64) {
+        if self.tool_relay_deliveries.len() < LIMIT {
+            self.enabled = true;
+            self.tool_relay_deliveries.entry(execution.0.clone()).or_insert(at_ns);
+        }
+    }
+
+    pub(super) fn tool_handler_lifecycle_omissions(&mut self, execution: &ToolExecutionId, count: u32) {
+        if count == 0 {
+            return;
+        }
+        self.enabled = true;
+        // Called only for retained timings. Repeated lifecycle snapshots may
+        // race relay completion; do not replace a later count with an older one.
+        self.tool_handler_lifecycle_omissions.entry(execution.0.clone())
+            .and_modify(|retained| *retained = (*retained).max(count))
+            .or_insert(count);
+    }
+
     pub(super) fn input_prefix(&mut self, attempt: &str, evidence: Value) {
         self.enabled = true;
         if self.input_prefixes.contains_key(attempt) { return; }
@@ -108,6 +173,7 @@ impl Capture {
             {
                 annotation["samplingRequestId"] = json!(request);
                 if let Some(fields) = annotation.as_object_mut() { fields.remove("afterRequestId"); }
+                // Removing the pending storage key frees the slot before transfer.
                 self.annotations.insert(request.to_owned(), annotation);
             } else {
                 // This is the actual target, not a later retry or request.
@@ -213,7 +279,14 @@ impl Capture {
         let mut previous: Option<(&TurnTimingModelRequest, String)> = None;
         for request in requests {
             let Some(id) = &request.sampling_request_id else { continue; };
-            let mut row = self.annotations.get(id).cloned().unwrap_or_else(|| json!({"samplingRequestId":id}));
+            let mut row = json!({"samplingRequestId":id});
+            if let Some(annotation) = self.annotations.get(id) {
+                for &field in REQUEST_ANNOTATION_FIELDS {
+                    if let Some(value) = annotation.get(field) {
+                        row[field] = value.clone();
+                    }
+                }
+            }
             // These are full logical-prompt provenance hashes, never WS delta
             // hashes or token-volume guesses. Ordinary history growth counts.
             let context = if direct_context { request.logical_context_sha256.clone() } else {
@@ -379,15 +452,24 @@ impl Capture {
                     }
                 }
             }
-            for key in ["critical_path", "necessity_complete", "model_time_attribution_complete",
+            for key in ["critical_path", "model_time_attribution_complete",
                         "model_time_components_complete"] {
                 if let Some(value) = evidence.get(key) { recovery[key] = value.clone(); }
             }
         }
-        if recovery["attempts"].as_array().is_some_and(|rows| rows.iter().all(|row| row["unnecessary"].is_boolean()))
-            && recovery["events"].as_array().is_some_and(|rows| rows.iter().all(|row| row["unnecessary"].is_boolean())) {
-            recovery["necessity_complete"] = json!(true);
-        }
+        // A caller's completeness assertion cannot substitute for native
+        // inventory coverage or a reference on each explicit assessment.
+        let necessity_complete = self.recovery_evidence.as_ref()
+            .is_none_or(|evidence| evidence["necessity_complete"] != false)
+            && recovery["scope_complete"] == true
+            && recovery["counter_saturated"] == false
+            && recovery["events_complete"] == true
+            && recovery["attempts"].as_array().is_some_and(|rows| {
+                rows.len() as u64 == self.actual_attempts
+                    && rows.iter().all(referenced_necessity_label)
+            })
+            && recovery["events"].as_array().is_some_and(|rows| rows.iter().all(referenced_necessity_label));
+        recovery["necessity_complete"] = json!(necessity_complete);
         if recovery["attempts"].as_array().is_some_and(|rows| rows.iter()
             .all(|row| row["model_time_attribution"]["complete"] == true)) {
             recovery["model_time_attribution_complete"] = json!(true);
@@ -413,6 +495,9 @@ impl Capture {
                     }
                     row
                 }).collect::<Vec<_>>()},
+            "toolRelayDeliveries":{"basis":"relay_delivery_turn_monotonic_ns",
+                "byExecutionId":self.tool_relay_deliveries},
+            "toolHandlerLifecycleOmissions":{"byExecutionId": self.tool_handler_lifecycle_omissions},
             "causalAgents":{"complete":self.dropped_causal_records == 0,
                 "rows":self.causal_agents},
             "providerQuotaWindows": {"schemaVersion":1,
@@ -421,7 +506,8 @@ impl Capture {
                 "rows":self.quota_updates.iter().map(Arc::as_ref).collect::<Vec<_>>()},
             "requests":{"complete":annotations.len() as u64 == self.actual_logical_requests,
                         "actualCount":self.actual_logical_requests, "rows":annotations,
-                        "nextAnnotationOrderingGaps":self.next_annotation_ordering_gaps},
+                        "nextAnnotationOrderingGaps":self.next_annotation_ordering_gaps,
+                        "annotationAdmissionConflicts":self.annotation_admission_conflicts},
             "outputs":{"complete":self.dropped_outputs == 0, "actualCount":self.actual_outputs,
                        "rows":self.outputs.values().collect::<Vec<_>>()},
             "nestedResults":{"complete":self.dropped_nested_results == 0 && self.actual_nested_results != u64::MAX,
@@ -537,11 +623,12 @@ impl TurnTimingState {
     }
 
     pub fn record_nested_result_release(&self, cell: &str, call: &str) {
-        let at = self.monotonic_offset_ms();
         let mut state = self.state();
         if state.completed_snapshot.is_some() { return; }
+        let at = state.elapsed_since_start(self.clock.sample().time.monotonic_ns);
         if let Some(row) = state.measurements.nested_dependencies.get_mut(&format!("{cell}:{call}")) {
-            row["releasedAtMs"] = json!(at);
+            row["releasedAtMs"] = json!(at.map(u128_to_u64_ms).unwrap_or(0));
+            row["releasedAtNs"] = json!(at.and_then(|at| u64::try_from(at).ok()));
         }
     }
 
@@ -722,20 +809,16 @@ impl TurnTimingState {
     }
 
     pub fn record_model_output_exposures(&self, request: &str, attempt: &str, outputs: Vec<Value>, complete: bool) {
+        let count = outputs.len();
+        let evidence = json!({
+            "request_id": request, "attempt_id": attempt, "outputs": outputs, "complete": complete,
+            "basis": "effective_logical_input_for_dispatched_attempt_v1",
+        });
         let mut state = self.state();
-        let capture = &mut state.measurements;
-        capture.enabled = true;
-        if capture.output_exposures.contains_key(attempt) { return; }
-        if capture.output_exposures.len() >= LIMIT || capture.output_exposure_edges + outputs.len() > 16_384 {
-            capture.dropped_output_exposures = capture.dropped_output_exposures.saturating_add(1);
-            return;
+        if let Some(snapshot) = state.completed_snapshot.as_mut() {
+            snapshot.profile.measurements.output_exposure(attempt, count, || evidence.clone());
         }
-        capture.output_exposure_edges += outputs.len();
-        capture.output_exposures.insert(attempt.to_owned(), json!({
-            "request_id":request, "attempt_id":attempt, "outputs":outputs, "complete":complete,
-            "basis":"effective_logical_input_for_dispatched_attempt_v1",
-        }));
-        state.refresh_completed_request_diagnostics(request);
+        state.measurements.output_exposure(attempt, count, || evidence);
     }
 
     pub fn record_context_retirement(&self, event: &str, started: std::time::Instant, facts: Value) {
@@ -837,6 +920,43 @@ impl TurnTimingState {
         }
     }
 
+    pub fn record_model_context_sha256_for_request(
+        &self,
+        sampling_request_id: &str,
+        physical_attempt_id: &str,
+        hash: String,
+    ) {
+        let mut state = self.state();
+        if state.completed_snapshot.is_some() {
+            return;
+        }
+        let Some(request) = state.model_requests.iter_mut().rev().find(|request| {
+            request.sampling_request_id.as_deref() == Some(sampling_request_id)
+                && request
+                    .physical_attempt_ids
+                    .iter()
+                    .any(|id| id == physical_attempt_id)
+        }) else {
+            return;
+        };
+        if request.logical_context_sha256.as_ref() == Some(&hash) {
+            return;
+        }
+        request.logical_context_sha256 = Some(hash.clone());
+        drop(state);
+        if self.runtime_async_observations_enabled() {
+            self.observe_runtime_queued(
+                "model_logical_identity",
+                sampling_request_id,
+                json!({
+                    "physical_attempt_id": physical_attempt_id,
+                    "logical_context_sha256": hash,
+                    "basis": "full_logical_prompt_v2_with_text_controls_before_transport_delta"
+                }),
+            );
+        }
+    }
+
     pub fn record_model_context_sha256(&self, hash: String) {
         let mut state = self.state();
         let generation = state.current_generation_index;
@@ -904,16 +1024,18 @@ impl TurnTimingState {
                     }
                 }
             }
-            let added = seen.iter().filter(|id| !state.measurements.dependency_annotations.contains_key(**id)).count();
-            if state.measurements.dependency_annotations.len() + added > LIMIT {
-                return Err("dependency annotation retention is full".into());
-            }
         }
         if let Some(rows) = resolved.get_mut("requests") {
             let rows = rows.as_array_mut().filter(|rows| rows.len() <= 128)
                 .ok_or("measurements.requests must contain at most 128 annotations")?;
             let mut seen = BTreeSet::new();
             for row in rows {
+                let fields = row.as_object().ok_or("request annotation must be an object")?;
+                if fields.keys().any(|key| key != "samplingRequestId"
+                    && !REQUEST_ANNOTATION_FIELDS.contains(&key.as_str()))
+                {
+                    return Err("unsupported request annotation field".into());
+                }
                 let id = row.get("samplingRequestId").and_then(Value::as_str).ok_or("samplingRequestId is required")?;
                 let next = id == "next";
                 let id = if id == "current" || next {
@@ -923,10 +1045,6 @@ impl TurnTimingState {
                     .ok_or("measurement request is not retained in this turn")?;
                 if !seen.insert(if next { "next".to_owned() } else { id.clone() }) {
                     return Err("duplicate measurement request identity".into());
-                }
-                if !state.measurements.annotations.contains_key(&id)
-                    && state.measurements.annotations.len() + seen.len() > LIMIT {
-                    return Err("request annotation retention is full".into());
                 }
                 if let Some(kind) = row.get("workKind")
                     && !matches!(kind.as_str(), Some("implementation" | "rework" | "other")) {
@@ -971,6 +1089,9 @@ impl TurnTimingState {
         }
         if let Some(recovery) = resolved.get("recovery") {
             if !recovery.is_object() { return Err("measurements.recovery must be an object".into()); }
+            if recovery.get("necessity_complete").is_some_and(|value| !value.is_boolean()) {
+                return Err("recovery.necessity_complete must be a boolean".into());
+            }
             if let Some(events) = recovery.get("events") {
                 let events = events.as_array().filter(|events| events.len() <= 128)
                     .ok_or("recovery.events must contain at most 128 labels")?;
@@ -996,34 +1117,39 @@ impl TurnTimingState {
                     if !known.contains(id) || !unique.insert(id) {
                         return Err("recovery labels require unique retained native event IDs".into());
                     }
+                    if event.get("unnecessary").is_some_and(|label| !label.is_boolean())
+                        || ((event.get("unnecessary").is_some()
+                            || event.get("necessity").is_some_and(|label| !label.is_null() && label != "unknown"))
+                            && !text(event.get("necessity_evidence_ref")))
+                    {
+                        return Err("recovery necessity labels require a boolean unnecessary assessment when supplied and necessity_evidence_ref".into());
+                    }
                     if event["outcome"] == "progress_restored" && !text(event.get("progress_evidence_ref")) {
                         return Err("restored progress requires progress_evidence_ref".into());
                     }
                 }
             }
         }
+        state.measurements.validate_annotation_capacity(&resolved)?;
         Ok(resolved)
     }
 
     /// Recheck stateful admission under PlanStore's publication gate. Values
     /// such as "current" were already resolved on initial tool entry.
-    pub fn validate_dependency_annotation_capacity(&self, packet: &Value) -> Result<(), String> {
-        let Some(rows) = packet.get("dependencyNodes").and_then(Value::as_array) else {
-            return Ok(());
-        };
-        let state = self.state();
-        let annotations = &state.measurements.dependency_annotations;
-        let new_ids = rows.iter().filter_map(|row| row["id"].as_str())
-            .filter(|id| !annotations.contains_key(*id)).count();
-        if annotations.len() + new_ids > LIMIT {
-            return Err("dependency annotation retention is full".into());
-        }
-        Ok(())
+    pub fn validate_measurement_annotation_capacity(&self, packet: &Value) -> Result<(), String> {
+        self.state().measurements.validate_annotation_capacity(packet)
     }
 
     pub fn record_measurement_annotations(&self, packet: Value) {
         let mut state = self.state();
         state.measurements.enabled = true;
+        if state.measurements.validate_annotation_capacity(&packet).is_err() {
+            // Publication can await I/O after validation. If a deferred slot
+            // moved in the meantime, keep the old annotations and expose loss.
+            state.measurements.annotation_admission_conflicts =
+                state.measurements.annotation_admission_conflicts.saturating_add(1);
+            return;
+        }
         if let Some(rows) = packet.get("dependencyNodes").and_then(Value::as_array) {
             for row in rows {
                 if let Some(id) = row["id"].as_str() {

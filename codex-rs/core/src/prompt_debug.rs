@@ -78,8 +78,17 @@ pub async fn build_prompt_input(
     let shutdown = thread.thread.shutdown_and_wait().await;
     let _removed = thread_manager.remove_thread(&thread.thread_id).await;
 
-    shutdown?;
-    output
+    match (output, shutdown) {
+        (Err(primary), Err(cleanup)) => {
+            tracing::warn!(%cleanup, "prompt debug shutdown also failed");
+            Err(primary)
+        }
+        (Err(primary), Ok(())) => Err(primary),
+        (Ok(output), shutdown) => {
+            shutdown?;
+            Ok(output)
+        }
+    }
 }
 
 pub(crate) async fn build_prompt_input_from_session(

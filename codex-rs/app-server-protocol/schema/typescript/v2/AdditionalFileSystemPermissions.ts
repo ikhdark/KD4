@@ -14,6 +14,7 @@ read: Array<LegacyAppPathString> | null,
  */
 write: Array<LegacyAppPathString> | null, globScanMaxDepth?: number,
 /**
- * When present, replaces legacy `read` and `write`, including when empty.
+ * A non-null array replaces legacy `read` and `write`, even when empty.
+ * Omission and explicit null both fall back to the legacy fields.
  */
-entries?: Array<FileSystemSandboxEntry>, };
+entries?: Array<FileSystemSandboxEntry> | null, };

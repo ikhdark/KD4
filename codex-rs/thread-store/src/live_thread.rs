@@ -301,6 +301,16 @@ impl LiveThread {
         thread_store: Arc<dyn ThreadStore>,
         params: CreateThreadParams,
     ) -> ThreadStoreResult<Self> {
+        Self::await_open(tokio::spawn(async move {
+            let thread = Self::create_owned(thread_store, params).await?;
+            Ok((LiveThreadInitGuard::new(Some(thread.clone())), thread))
+        })).await
+    }
+
+    async fn create_owned(
+        thread_store: Arc<dyn ThreadStore>,
+        params: CreateThreadParams,
+    ) -> ThreadStoreResult<Self> {
         let thread_id = params.thread_id;
         let history_mode = params.history_mode;
         let repository_context =
@@ -331,6 +341,28 @@ impl LiveThread {
         history_mode: ThreadHistoryMode,
         params: ResumeThreadParams,
     ) -> ThreadStoreResult<Self> {
+        Self::await_open(tokio::spawn(async move {
+            Self::resume_owned(thread_store, history_mode, params).await
+        })).await
+    }
+
+    async fn await_open(
+        open: tokio::task::JoinHandle<ThreadStoreResult<(LiveThreadInitGuard, Self)>>,
+    ) -> ThreadStoreResult<Self> {
+        // A dropped join handle detaches an accepted open. Its result carries
+        // cleanup ownership until the caller synchronously receives the handle.
+        let (mut guard, thread) = open.await.map_err(|error| ThreadStoreError::Internal {
+            message: format!("live thread open owner failed: {error}"),
+        })??;
+        guard.commit();
+        Ok(thread)
+    }
+
+    async fn resume_owned(
+        thread_store: Arc<dyn ThreadStore>,
+        history_mode: ThreadHistoryMode,
+        params: ResumeThreadParams,
+    ) -> ThreadStoreResult<(LiveThreadInitGuard, Self)> {
         let thread_id = params.thread_id;
         let should_load_history = params.history.is_none();
         let include_archived = params.include_archived;
@@ -383,8 +415,7 @@ impl LiveThread {
                 }
             }
         }
-        init_guard.commit();
-        Ok(live_thread)
+        Ok((init_guard, live_thread))
     }
 
     #[tracing::instrument(
@@ -503,6 +534,30 @@ impl LiveThread {
             self.thread_store.persist_thread(self.thread_id).await?;
             metadata_sync.append_ordering_uncertain = false;
         }
+        if git_origin == ThreadGitInfoOrigin::LiveObservation {
+            let candidates = items.iter().filter_map(|item| {
+                match item {
+                    RolloutItem::SessionMeta(line) if line.meta.id == self.thread_id && line.git.is_some() => {
+                        Some(serde_json::to_value(line))
+                    }
+                    _ => None,
+                }
+            }).collect::<Result<Vec<_>, _>>().map_err(|error| ThreadStoreError::Internal {
+                message: format!("could not capture Git observation: {error}"),
+            })?;
+            if !candidates.is_empty() {
+                // Only Git-bearing appends need this checkpoint; ordinary
+                // item/turn appends still take the existing fast path.
+                self.thread_store.flush_thread(self.thread_id).await?;
+                let boundary = match self.load_history(true).await {
+                    Ok(history) => history.items.len(),
+                    Err(ThreadStoreError::RolloutNotMaterialized { path, .. })
+                        if matches!(tokio::fs::try_exists(&path).await, Ok(false)) => 0,
+                    Err(error) => return Err(error),
+                };
+                metadata_sync.note_live_git_attempt(boundary, candidates);
+            }
+        }
         let terminal_append =
             TerminalAppendGuard::new(Arc::clone(&self.terminal_events), items.as_slice());
         // A failed projection recovery must not prevent a distinct canonical
@@ -521,11 +576,8 @@ impl LiveThread {
                 .record_batch(raw_items, measurement);
         }
         terminal_append.commit(items.as_slice());
-        if observation_was_uncertain {
-            if git_origin == ThreadGitInfoOrigin::LiveObservation {
-                metadata_sync.record_accepted_git_observation(items.as_slice());
-            }
-        } else {
+        if !observation_was_uncertain {
+            metadata_sync.clear_live_git_attempts();
             metadata_sync.observe_appended_items(items.as_slice(), git_origin);
             metadata_sync.history_observation_uncertain = false;
         }
@@ -636,8 +688,13 @@ impl LiveThread {
         }
         retirement?;
         let update = metadata_sync.take_pending_update_for_existing_history();
-        self.apply_pending_metadata_update(&mut metadata_sync, update)
-            .await
+        self.apply_pending_metadata_update(&mut metadata_sync, update).await?;
+        if metadata_sync.take_pending_update_for_existing_history().is_some() {
+            return Err(ThreadStoreError::Conflict {
+                message: format!("thread {} history is retired but final metadata is still pending; retry shutdown", self.thread_id),
+            });
+        }
+        Ok(())
     }
 
     #[expect(
@@ -676,12 +733,15 @@ impl LiveThread {
             .await?;
         let update = metadata_sync.take_due_pending_update_for_existing_history();
         self.apply_pending_metadata_update(&mut metadata_sync, update).await?;
-        let index = self
-            .terminal_events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(data) = index.trusted_data() else {
-            return Ok(None);
+        let authoritative;
+        let index;
+        let data = if self.is_local_store() {
+            index = self.terminal_events.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(data) = index.trusted_data() else { return Ok(None) };
+            data
+        } else {
+            authoritative = TerminalEventData::from_items(&self.load_history(true).await?.items);
+            &authoritative
         };
         let recorded = data.input_turn_ids.contains(turn_id);
         // An exact new turn witnessed after the last rollback has no
@@ -704,6 +764,15 @@ impl LiveThread {
         turn_id: &str,
         include_archived: bool,
     ) -> ThreadStoreResult<Option<EventMsg>> {
+        if !self.is_local_store() {
+            let _admission = self.metadata_sync.lock().await;
+            if !self.writer_retired.load(std::sync::atomic::Ordering::Acquire) {
+                self.thread_store.persist_thread(self.thread_id).await?;
+            }
+            let history = self.load_history(include_archived).await?;
+            let data = TerminalEventData::from_items(&history.items);
+            return Ok(data.by_turn_id.get(turn_id).map(|event| (**event).clone()));
+        }
         if let Some(event) = self.trusted_terminal_event(turn_id) {
             return Ok(event.as_deref().cloned());
         }
@@ -806,6 +875,11 @@ impl LiveThread {
     }
 
     fn cached_fork_history(&self) -> Option<Arc<StoredThreadHistory>> {
+        if !self.is_local_store() {
+            // Independent handles may mutate this store. Only the local
+            // backend's writer lease currently proves exclusivity.
+            return None;
+        }
         self.fork_history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -956,6 +1030,7 @@ impl LiveThread {
             Err(ThreadStoreError::RolloutNotMaterialized { path, .. })
                 if !require_history && matches!(tokio::fs::try_exists(&path).await, Ok(false)) =>
             {
+                sync.clear_live_git_attempts();
                 sync.history_observation_uncertain = false;
                 return Ok(None);
             }
@@ -1004,6 +1079,11 @@ impl LiveThread {
         let Some(PendingThreadMetadataPatch { patch, receipt }) = update else {
             return Ok(());
         };
+        // Invalidate at submission, not acknowledgement: a backend can modify
+        // its canonical history before an error or a cancelled observation.
+        if !self.is_local_store() {
+            self.invalidate_fork_history();
+        }
         let applied = self
             .thread_store
             .update_thread_metadata_applied(UpdateThreadMetadataParams {

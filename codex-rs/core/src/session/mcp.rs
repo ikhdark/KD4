@@ -111,13 +111,6 @@ impl Session {
             .config
     }
 
-    pub(crate) async fn runtime_mcp_servers(
-        &self,
-        config: &Config,
-    ) -> HashMap<String, McpServerConfig> {
-        codex_mcp::configured_mcp_servers(&self.runtime_mcp_config(config).await)
-    }
-
     pub(crate) async fn mcp_runtime_for_step(
         self: &Arc<Self>,
         turn_context: &TurnContext,
@@ -355,6 +348,26 @@ impl Session {
         codex_mcp::ElicitationLifecycle::new(move || elicitations.register())
     }
 
+    pub(crate) fn turn_mcp_elicitation_lifetime(
+        &self,
+        request_id: &codex_protocol::mcp::RequestId,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        let codex_protocol::mcp::RequestId::String(token) = request_id else {
+            return None;
+        };
+        if !token.starts_with("codex-turn-elicitation-") {
+            return None;
+        }
+        let lifetimes = self.turn_mcp_elicitation_lifetimes.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(lifetimes.get(token).cloned().unwrap_or_else(|| {
+            // A retired turn-owned event may still be in the delivery queue.
+            let retired = tokio_util::sync::CancellationToken::new();
+            retired.cancel();
+            retired
+        }))
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
@@ -363,7 +376,7 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         server_name: String,
-        request_id: RequestId,
+        _provider_request_id: RequestId,
         request: ElicitationRequest,
     ) -> McpServerElicitationOutcome {
         if self
@@ -382,10 +395,12 @@ impl Session {
             };
         }
 
-        let cleanup = tokio_util::sync::CancellationToken::new();
-        let _cleanup_on_drop = cleanup.clone().drop_guard();
+        // Provider and delegated request IDs can be reused in later turns.
+        // The response route names this exact registration instead.
+        let token = format!("codex-turn-elicitation-{}", uuid::Uuid::new_v4());
+        let request_id = RequestId::String(token.clone().into());
         let (tx_response, rx_response) = oneshot::channel();
-        let (originating_turn_state, prev_entry, _elicitation) = {
+        let (owner, cleanup, originating_turn_state, prev_entry, _elicitation) = {
             let mut active = self.active_turn.lock().await;
             match active.as_mut().filter(|at| {
                 // Terminal claim removes the task under this same lock. A
@@ -399,13 +414,20 @@ impl Session {
                     .is_some_and(|terminal| terminal.turn_id() == turn_context.sub_id)
             }) {
                 Some(at) => {
+                    let owner = at.task.as_ref().expect("matched task").cancellation_token.clone();
                     let mut ts = at.turn_state.lock().await;
+                    let cleanup = owner.child_token();
+                    self.turn_mcp_elicitation_lifetimes.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(token.clone(), cleanup.clone());
                     let previous = ts.insert_pending_elicitation(
                         server_name.clone(),
                         request_id.clone(),
                         tx_response,
                     );
                     (
+                        owner,
+                        cleanup,
                         Arc::clone(&at.turn_state),
                         previous,
                         self.services.elicitations.register(),
@@ -419,16 +441,22 @@ impl Session {
                 }
             }
         };
+        let _cleanup_on_drop = cleanup.clone().drop_guard();
         {
             let turn_state = originating_turn_state;
             let server_name = server_name.clone();
             let request_id = request_id.clone();
+            let token = token.clone();
+            let session = self.self_weak.clone();
             self.terminal_tasks.spawn(async move {
                 cleanup.cancelled().await;
-                turn_state
-                    .lock()
-                    .await
-                    .remove_closed_pending_elicitation(&server_name, &request_id);
+                if let Some(session) = session.upgrade() {
+                    session.turn_mcp_elicitation_lifetimes.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&token);
+                }
+                let sender = turn_state.lock().await.remove_pending_elicitation(&server_name, &request_id);
+                drop(sender);
             });
         }
         if prev_entry.is_some() {
@@ -437,14 +465,7 @@ impl Session {
             );
         }
         drop(prev_entry);
-        let id = match request_id {
-            rmcp::model::NumberOrString::String(value) => {
-                codex_protocol::mcp::RequestId::String(value.to_string())
-            }
-            rmcp::model::NumberOrString::Number(value) => {
-                codex_protocol::mcp::RequestId::Integer(value)
-            }
-        };
+        let id = codex_protocol::mcp::RequestId::String(token);
         let event = EventMsg::ElicitationRequest(ElicitationRequestEvent {
             turn_id: Some(turn_context.sub_id.clone()),
             server_name,
@@ -455,7 +476,13 @@ impl Session {
         turn_context
             .turn_metadata_state
             .mark_user_input_requested_during_turn();
-        self.send_event(turn_context, event).await;
+        tokio::select! {
+            biased;
+            () = owner.cancelled() => {
+                return McpServerElicitationOutcome { response: None, sent: false };
+            }
+            () = self.send_event(turn_context, event) => {}
+        }
         if let Some(plugin_install_telemetry) = plugin_install_telemetry {
             turn_context
                 .session_telemetry
@@ -469,7 +496,11 @@ impl Session {
             .turn_timing_state
             .begin_interactive_wait(InteractiveWaitKind::McpElicitation);
         McpServerElicitationOutcome {
-            response: rx_response.await.ok(),
+            response: tokio::select! {
+                biased;
+                () = owner.cancelled() => None,
+                response = rx_response => response.ok(),
+            },
             sent: true,
         }
     }
@@ -484,14 +515,19 @@ impl Session {
         id: RequestId,
         response: ElicitationResponse,
     ) -> anyhow::Result<()> {
+        let turn_owned = matches!(&id,
+            rmcp::model::NumberOrString::String(value)
+                if value.starts_with("codex-turn-elicitation-"));
         let entry = {
             let mut active = self.active_turn.lock().await;
             match active.as_mut() {
-                Some(at) => {
+                Some(at) if turn_owned && at.task.as_ref()
+                    .is_some_and(|task| !task.cancellation_token.is_cancelled()) =>
+                {
                     let mut ts = at.turn_state.lock().await;
                     ts.remove_pending_elicitation(&server_name, &id)
                 }
-                None => None,
+                _ => None,
             }
         };
         if let Some(tx_response) = entry {
@@ -501,6 +537,9 @@ impl Session {
             return Ok(());
         }
 
+        if turn_owned {
+            anyhow::bail!("elicitation request is no longer active");
+        }
         self.services
             .latest_mcp_runtime()
             .manager_arc()
@@ -524,6 +563,15 @@ impl Session {
         bound_context: Option<McpRuntimeContext>,
         refresh_id: Option<String>,
     ) -> Arc<McpRuntimeSnapshot> {
+        let published_startup_token = self
+            .services
+            .mcp_startup_cancellation_token
+            .lock()
+            .await
+            .clone();
+        if self.startup_cancellation.is_cancelled() || published_startup_token.is_cancelled() {
+            return expected_runtime;
+        }
         let auth = self.services.auth_manager.auth().await;
         // auth() deliberately returns None for the observation that crosses an
         // identity transition. Do not turn that fence into anonymous startup;
@@ -571,22 +619,20 @@ impl Session {
         }
         let mut startup_cancellation = McpStartupCancellationGuard::new();
         let mcp_startup_cancellation_token = startup_cancellation.token();
-        let published_startup_token = self
-            .services
-            .mcp_startup_cancellation_token
-            .lock()
-            .await
-            .clone();
+
         let cancellation_forwarding_stop = CancellationToken::new();
         let _cancellation_forwarder = tokio::spawn({
             let candidate_token = mcp_startup_cancellation_token.clone();
             let forwarding_stop = cancellation_forwarding_stop.clone();
+            let published_startup_token = published_startup_token.clone();
+            let shutdown = self.startup_cancellation.clone();
             async move {
                 tokio::select! {
                     biased;
                     _ = forwarding_stop.cancelled() => {}
                     _ = candidate_token.cancelled() => {}
                     _ = published_startup_token.cancelled() => candidate_token.cancel(),
+                    _ = shutdown.cancelled() => candidate_token.cancel(),
                 }
             }
         });
@@ -639,7 +685,11 @@ impl Session {
         // a refresh while it waits for state must leave the old runtime's token intact.
         let mut state_owner = self.state.lock().await;
         let mut published_token = self.services.mcp_startup_cancellation_token.lock().await;
-        if published_token.is_cancelled() || mcp_startup_cancellation_token.is_cancelled() {
+        if self.startup_cancellation.is_cancelled()
+            || published_startup_token.is_cancelled()
+            || published_token.is_cancelled()
+            || mcp_startup_cancellation_token.is_cancelled()
+        {
             drop(published_token);
             drop(state_owner);
             drop(projection_guard);
@@ -802,59 +852,31 @@ impl Session {
         &self,
         supported: bool,
     ) -> anyhow::Result<()> {
-        if self
-            .services
-            .supports_openai_form_elicitation
-            .load(std::sync::atomic::Ordering::Relaxed)
+        let _projection = self.services.mcp_projection_lock.acquire().await?;
+        let mut pending = self.pending_mcp_server_refresh_config.lock().await;
+        if self.services.supports_openai_form_elicitation.load(std::sync::atomic::Ordering::Relaxed)
             == supported
         {
             return Ok(());
         }
-
-        {
-            let mut pending = self.pending_mcp_server_refresh_config.lock().await;
-            if let Some(current) = pending.as_ref() {
-                // Preserve the admitted catalog but give this capability
-                // change a new receipt; a worker may already hold the old one.
-                let refreshed = Arc::new((**current).clone());
-                self.services.supports_openai_form_elicitation.store(
-                    supported, std::sync::atomic::Ordering::Relaxed,
-                );
-                *pending = Some(refreshed);
-                return Ok(());
+        let refresh_config = if let Some(current) = pending.as_deref() {
+            current.clone()
+        } else {
+            // Use the latest published catalog, not the original session config.
+            let runtime = self.services.latest_mcp_runtime();
+            let config = runtime.config();
+            McpServerRefreshConfig {
+                refresh_id: None,
+                mcp_servers: serde_json::to_value(codex_mcp::configured_mcp_servers(config))?,
+                mcp_oauth_credentials_store_mode: serde_json::to_value(config.mcp_oauth_credentials_store_mode)?,
+                auth_keyring_backend_kind: serde_json::to_value(config.auth_keyring_backend_kind)?,
             }
-        }
-        let runtime = self.services.latest_mcp_runtime();
-        let config = self.get_config().await;
-        let refresh_config = McpServerRefreshConfig {
-            refresh_id: None,
-            // The refresh replaces the whole catalog, so it needs the built-in, plugin and
-            // extension servers too, not only the ones declared in config.
-            mcp_servers: serde_json::to_value(self.runtime_mcp_servers(&config).await)?,
-            mcp_oauth_credentials_store_mode: serde_json::to_value(
-                config.mcp_oauth_credentials_store_mode,
-            )?,
-            auth_keyring_backend_kind: serde_json::to_value(config.auth_keyring_backend_kind())?,
         };
-        let mut pending = self.pending_mcp_server_refresh_config.lock().await;
-        let mut refresh_config = pending.as_deref().cloned().unwrap_or(refresh_config);
-        let current = self.services.latest_mcp_runtime();
-        if pending.is_none() && !Arc::ptr_eq(&current, &runtime) {
-            // A refresh was published while we were materializing the old
-            // view. Rebind to its server map and credential settings.
-            let config = current.config();
-            refresh_config.mcp_servers =
-                serde_json::to_value(codex_mcp::configured_mcp_servers(config))?;
-            refresh_config.mcp_oauth_credentials_store_mode =
-                serde_json::to_value(config.mcp_oauth_credentials_store_mode)?;
-            refresh_config.auth_keyring_backend_kind =
-                serde_json::to_value(config.auth_keyring_backend_kind)?;
-        }
-        self.services
-            .supports_openai_form_elicitation
-            .store(supported, std::sync::atomic::Ordering::Relaxed);
-        // Use a fresh identity even for the same pending payload. An older
-        // worker may already have captured the previous capability.
+        self.services.supports_openai_form_elicitation.store(
+            supported, std::sync::atomic::Ordering::Relaxed,
+        );
+        // A fresh identity prevents an in-flight refresh from acknowledging
+        // the capability change it did not own.
         *pending = Some(Arc::new(refresh_config));
         Ok(())
     }
@@ -922,11 +944,13 @@ impl Session {
 
 
     pub(crate) async fn cancel_mcp_startup(&self) {
-        self.services
-            .mcp_startup_cancellation_token
-            .lock()
-            .await
-            .cancel();
+        let mut token = self.services.mcp_startup_cancellation_token.lock().await;
+        // In-flight candidates retain the canceled generation. The next
+        // authorized rebuild belongs to a new generation, unless shutting down.
+        token.cancel();
+        if !self.startup_cancellation.is_cancelled() {
+            *token = CancellationToken::new();
+        }
     }
 
     pub(crate) async fn mcp_dependency_prompted(&self) -> HashSet<String> {

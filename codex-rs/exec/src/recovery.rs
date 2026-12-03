@@ -1,17 +1,24 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::TurnStatus;
-use codex_protocol::models::MessagePhase;
 
-/// Current-turn delivery evidence, not a second history store. Only identities
-/// and the last authoritative final item are retained. Overflow and any lag
-/// conservatively keep the existing history recovery path.
+use crate::event_processor::EvidenceDigest;
+use crate::event_processor::authoritative_final_message;
+use crate::event_processor::final_message_candidate;
+use crate::event_processor::item_is_in_progress;
+
+const MAX_ITEMS: usize = 4096;
+const MAX_ITEM_ID_BYTES: usize = 512;
+
+/// Delivery evidence, not a second history store. Overflow and observed lag
+/// conservatively keep the authoritative history recovery path.
 #[derive(Default)]
 pub(crate) struct ExecRecoveryState {
     pending: HashSet<String>,
-    completed: HashSet<String>,
+    completed: HashMap<String, Option<[u8; 32]>>,
     final_item: Option<ThreadItem>,
     uncertain: bool,
 }
@@ -23,63 +30,73 @@ impl ExecRecoveryState {
 
     /// Caller filters thread/turn identity before recording delivery evidence.
     pub(crate) fn observe(&mut self, notification: &ServerNotification) {
-        const MAX_ITEMS: usize = 4096;
+        if self.uncertain {
+            return;
+        }
         match notification {
             ServerNotification::ItemStarted(event) => {
-                if event.item.id().len() > 512 {
-                    self.mark_gap();
-                    return;
+                let id = event.item.id();
+                if self.completed.contains_key(id) || self.pending.contains(id) {
+                    return; // replay must not reopen a settled identity
                 }
-                if self.completed.contains(event.item.id()) {
-                    return; // replay must not reopen a settled item
-                }
-                if self.pending.len() + self.completed.len() >= MAX_ITEMS {
+                if id.len() > MAX_ITEM_ID_BYTES
+                    || self.pending.len() + self.completed.len() >= MAX_ITEMS
+                {
                     self.mark_gap();
                 } else {
-                    self.pending.insert(event.item.id().to_string());
+                    self.pending.insert(id.to_owned());
                 }
             }
             ServerNotification::ItemCompleted(event) => {
-                if event.item.id().len() > 512 {
+                let item = &event.item;
+                let id = item.id();
+                if id.len() > MAX_ITEM_ID_BYTES {
                     self.mark_gap();
                     return;
                 }
-                if matches!(
-                    &event.item,
-                    ThreadItem::AgentMessage { .. } | ThreadItem::Plan { .. }
-                ) && self.completed.contains(event.item.id())
+                if item_is_in_progress(item) {
+                    // Code-mode yield is emitted as ItemCompleted, but remains
+                    // pending. Only an observed start validates the transition.
+                    if !self.pending.contains(id)
+                        || !matches!(item, ThreadItem::DynamicToolCall { namespace, tool, arguments, .. }
+                            if namespace.as_deref() == Some("codex.internal")
+                                && tool == "code_mode_cell"
+                                && arguments.get("state").and_then(serde_json::Value::as_str) == Some("yielded"))
+                    {
+                        self.mark_gap();
+                    }
+                    return;
+                }
+                let revision = match item {
+                    ThreadItem::Plan { text, .. } if text.is_empty() => return,
+                    ThreadItem::Plan { text, .. } => Some(EvidenceDigest::of_text(text)),
+                    _ => None,
+                };
+                if self.completed.get(id) == Some(&revision) {
+                    return; // immutable replay, or an unchanged plan
+                }
+                self.pending.remove(id);
+                if !self.completed.contains_key(id)
+                    && self.pending.len() + self.completed.len() >= MAX_ITEMS
                 {
-                    return; // immutable text replay cannot replace a newer final
-                }
-                if crate::event_processor::item_is_in_progress(&event.item) {
                     self.mark_gap();
-                    return; // only terminal evidence closes a started identity
+                    return;
                 }
-                self.pending.remove(event.item.id());
-                if self.completed.len() >= MAX_ITEMS {
-                    self.mark_gap();
-                } else {
-                    self.completed.insert(event.item.id().to_string());
-                }
-                if matches!(
-                    &event.item,
-                    ThreadItem::AgentMessage {
-                        phase: Some(MessagePhase::FinalAnswer),
-                        interruption: None,
-                        ..
-                    } | ThreadItem::Plan { .. }
-                ) {
-                    self.final_item = Some(event.item.clone());
+                self.completed.insert(id.to_owned(), revision);
+                if let Some((_, rank)) = final_message_candidate(item)
+                    && self.final_item.as_ref().and_then(final_message_candidate)
+                        .is_none_or(|(_, selected_rank)| rank >= selected_rank)
+                {
+                    self.final_item = Some(item.clone());
                 }
             }
             _ => {}
         }
     }
 
-    /// Supply the already-delivered final item only when all started items
-    /// closed without a delivery gap. This removes a full-history read, not
-    /// semantic synthesis or missing-item reconciliation.
-    pub(crate) fn backfill_complete_stream(&self, notification: &mut ServerNotification) {
+    /// A complete stream needs no history read. Move only its eligible final
+    /// item; leave items_view unchanged because this is not the full history.
+    pub(crate) fn backfill_complete_stream(&mut self, notification: &mut ServerNotification) {
         let ServerNotification::TurnCompleted(event) = notification else {
             return;
         };
@@ -93,26 +110,21 @@ impl ExecRecoveryState {
         let Some(item) = self.final_item.as_ref() else {
             return;
         };
-        if let Some(answer) = event
+        let message = event
             .timing
             .as_ref()
             .or(event.turn.timing.as_ref())
             .and_then(|timing| timing.final_answer.as_ref())
+            .and_then(|answer| answer.message.as_ref());
+        let Some((text, _)) = final_message_candidate(item) else {
+            return;
+        };
+        if authoritative_final_message(event).is_some_and(|canonical| canonical != Some(text))
+            || message.is_some_and(|receipt| receipt.item_id != item.id() || receipt.text != text)
         {
-            let Some(message) = answer.message.as_ref() else {
-                return;
-            };
-            let text = match item {
-                ThreadItem::AgentMessage { text, .. } | ThreadItem::Plan { text, .. } => text,
-                _ => return,
-            };
-            if message.item_id != item.id() || message.text != *text {
-                return;
-            }
+            return;
         }
-        event.turn.items.push(item.clone());
-        // The subset is sufficient for this consumer, not full server history.
-        // Leave items_view unchanged rather than advertising a complete view.
+        event.turn.items.extend(self.final_item.take());
     }
 }
 

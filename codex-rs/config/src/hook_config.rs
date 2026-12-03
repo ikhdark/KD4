@@ -186,6 +186,23 @@ impl HookEventsToml {
         .sum()
     }
 
+    pub fn matcher_groups(&self) -> [(HookEventName, &[MatcherGroup]); 11] {
+        [
+            (HookEventName::PreToolUse, self.pre_tool_use.as_slice()),
+            (HookEventName::PermissionRequest, self.permission_request.as_slice()),
+            (HookEventName::PostToolUse, self.post_tool_use.as_slice()),
+            (HookEventName::PreCompact, self.pre_compact.as_slice()),
+            (HookEventName::PostCompact, self.post_compact.as_slice()),
+            (HookEventName::SessionStart, self.session_start.as_slice()),
+            (HookEventName::UserPromptSubmit, self.user_prompt_submit.as_slice()),
+            (HookEventName::SubagentStart, self.subagent_start.as_slice()),
+            (HookEventName::SubagentStop, self.subagent_stop.as_slice()),
+            (HookEventName::Stop, self.stop.as_slice()),
+            (HookEventName::Interrupt, self.interrupt.as_slice()),
+        ]
+    }
+
+
     pub fn into_matcher_groups(self) -> [(HookEventName, Vec<MatcherGroup>); 11] {
         [
             (HookEventName::PreToolUse, self.pre_tool_use),
@@ -219,7 +236,7 @@ pub enum HookHandlerConfig {
     Command {
         command: String,
         #[serde(default, rename = "commandWindows", alias = "command_windows")]
-        #[schemars(flatten, with = "WindowsCommandAliasesSchema")]
+        #[schemars(flatten, schema_with = "windows_command_aliases_schema")]
         command_windows: Option<String>,
         #[serde(default, rename = "timeout")]
         timeout_sec: Option<u64>,
@@ -254,6 +271,22 @@ struct WindowsCommandAliasesSchema {
     _command_windows: Option<String>,
     #[schemars(default, rename = "command_windows")]
     _command_windows_alias: Option<String>,
+}
+
+fn windows_command_aliases_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    use schemars::schema::{ObjectValidation, Schema, SchemaObject};
+
+    let mut schema = WindowsCommandAliasesSchema::json_schema(generator).into_object();
+    schema.subschemas().not = Some(Box::new(Schema::Object(SchemaObject {
+        object: Some(Box::new(ObjectValidation {
+            required: ["commandWindows".to_string(), "command_windows".to_string()].into(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    })));
+    Schema::Object(schema)
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

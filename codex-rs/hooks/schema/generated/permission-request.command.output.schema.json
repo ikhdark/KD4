@@ -16,21 +16,13 @@
           "$ref": "#/definitions/PermissionRequestBehaviorWire"
         },
         "interrupt": {
+          "const": false,
           "default": false,
           "description": "Reserved for future short-circuiting semantics.\n\nPermissionRequest hooks currently fail closed if this field is `true`.",
           "type": "boolean"
         },
         "message": {
-          "default": null,
           "type": "string"
-        },
-        "updatedInput": {
-          "default": null,
-          "description": "Reserved for a future input-rewrite capability.\n\nPermissionRequest hooks currently fail closed if this field is present."
-        },
-        "updatedPermissions": {
-          "default": null,
-          "description": "Reserved for a future permission-rewrite capability.\n\nPermissionRequest hooks currently fail closed if this field is present."
         }
       },
       "required": [
@@ -46,8 +38,7 @@
             {
               "$ref": "#/definitions/PermissionRequestDecisionWire"
             }
-          ],
-          "default": null
+          ]
         },
         "hookEventName": {
           "const": "PermissionRequest",
@@ -70,11 +61,9 @@
         {
           "$ref": "#/definitions/PermissionRequestHookSpecificOutputWire"
         }
-      ],
-      "default": null
+      ]
     },
     "stopReason": {
-      "default": null,
       "type": "string"
     },
     "suppressOutput": {
@@ -82,7 +71,6 @@
       "type": "boolean"
     },
     "systemMessage": {
-      "default": null,
       "type": "string"
     }
   },

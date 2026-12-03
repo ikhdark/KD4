@@ -98,9 +98,12 @@ impl ToolSpec {
                 (tool.name == name.name).then_some((member, tool))
             });
             let (member, tool) = matches.next()?;
-            let mut first = Self::serialized_contract(member);
+            let mut first = input_schema.map_or_else(
+                || Self::serialized_contract(member),
+                |schema| Self::function_contract_with_parameters(tool, schema),
+            );
             Self::add_output_schema(&mut first, tool);
-            let first = Self::normalize_effective_callable(first, input_schema);
+            let first = Self::normalize_effective_callable(first);
             // If an unmerged namespace declares the same name twice, the
             // previous contract retained both and applied the override only to
             // the first. Do not serialize children with any other name.
@@ -124,14 +127,29 @@ impl ToolSpec {
         if name.namespace.is_some() || name.name != self.name() {
             return None;
         }
-        let mut value = Self::serialized_contract(self);
+        let mut value = match (self, input_schema) {
+            (Self::Function(tool), Some(schema)) => Self::function_contract_with_parameters(tool, schema),
+            (Self::ToolSearch { execution, description, .. }, Some(schema)) => serde_json::json!({
+                "type": "tool_search", "execution": execution, "description": description,
+                "parameters": schema,
+            }),
+            _ => Self::serialized_contract(self),
+        };
         if let Self::Function(tool) = self {
             Self::add_output_schema(&mut value, tool);
         }
-        Some(Self::normalize_effective_callable(value, input_schema))
+        Some(Self::normalize_effective_callable(value))
     }
 
-    fn normalize_effective_callable(mut value: Value, input_schema: Option<&Value>) -> Value {
+    fn function_contract_with_parameters(tool: &ResponsesApiTool, parameters: &Value) -> Value {
+        // The effective contract excludes the provider-only defer_loading field.
+        serde_json::json!({
+            "type": "function", "name": tool.name, "description": tool.description,
+            "strict": tool.strict, "parameters": parameters,
+        })
+    }
+
+    fn normalize_effective_callable(mut value: Value) -> Value {
         let Value::Object(fields) = &mut value else {
             return crate::json_schema::canonical_json(value);
         };
@@ -139,7 +157,7 @@ impl ToolSpec {
         for (key, field) in fields.iter_mut() {
             match key.as_str() {
                 "parameters" => {
-                    let schema = input_schema.cloned().unwrap_or_else(|| std::mem::take(field));
+                    let schema = std::mem::take(field);
                     *field = crate::json_schema::canonical_schema(schema);
                 }
                 // ToolOutputSchema::to_value already returns a canonical schema.

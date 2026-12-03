@@ -209,10 +209,10 @@ async fn load_plugins_from_layer_stack_with_scope(
     remote_global_catalog_active: bool,
     scope: PluginLoadScope,
 ) -> Result<LoadedPlugins, String> {
-    let marketplace_config = config_layer_stack.effective_config();
     let stack_for_config = config_layer_stack.clone();
     let store_for_config = store.clone();
-    let configured_plugins = tokio::task::spawn_blocking(move || {
+    let (configured_plugins, marketplace_sources) = tokio::task::spawn_blocking(move || {
+        let marketplace_config = stack_for_config.effective_config();
         let configured_plugins = merge_configured_plugins_with_remote_installed(
             configured_plugins_from_stack(
                 &stack_for_config,
@@ -230,7 +230,19 @@ async fn load_plugins_from_layer_stack_with_scope(
             .filter_map(|(configured_name, _)| PluginId::parse(configured_name).ok())
             .collect::<Vec<_>>();
         store_for_config.migrate_legacy_plugin_data_roots(&configured_plugin_ids);
-        configured_plugins
+        let mut marketplace_sources = HashMap::new();
+        for id in &configured_plugin_ids {
+            let marketplace_name = id.marketplace_name();
+            if is_openai_curated_marketplace_name(marketplace_name) {
+                continue;
+            }
+            if let Some(marketplace) = marketplace_config.get("marketplaces").and_then(|value| value.get(marketplace_name)) {
+                marketplace_sources.entry(marketplace_name.to_owned()).or_insert_with(|| {
+                    crate::installed_marketplaces::configured_marketplace_source_identity(marketplace_name, marketplace)
+                });
+            }
+        }
+        (configured_plugins, marketplace_sources)
     })
     .await
     .map_err(|err| format!("failed to resolve configured plugins: {err}"))?;
@@ -249,16 +261,7 @@ async fn load_plugins_from_layer_stack_with_scope(
             };
             let expected_source = PluginId::parse(&configured_name)
                 .ok()
-                .filter(|id| !is_openai_curated_marketplace_name(id.marketplace_name()))
-                .and_then(|id| {
-                    let marketplace = marketplace_config
-                        .get("marketplaces")?
-                        .get(id.marketplace_name())?;
-                    Some(crate::installed_marketplaces::configured_marketplace_source_identity(
-                        id.marketplace_name(),
-                        marketplace,
-                    ))
-                });
+                .and_then(|id| marketplace_sources.get(id.marketplace_name()).cloned());
             let store = store.clone();
             let scope = Arc::clone(&scope);
             in_flight.spawn(async move {
@@ -448,10 +451,11 @@ fn remote_installed_entries_to_config<'a>(
                     return None;
                 }
             };
-            // TODO(remote plugins): download or update missing local bundles during remote
-            // installed reconciliation. Until then, only publish remote installed state for
-            // bundles already present in the local plugin cache.
-            store.active_plugin_root(&plugin_id)?;
+            // The same local name/marketplace can refer to different remote
+            // bundles. Only project a committed exact identity, including seeds.
+            if store.committed_remote_plugin_id(&plugin_id).ok().flatten().as_deref() != Some(remote_id) {
+                return None;
+            }
             Some((
                 plugin_id.as_key(),
                 PluginConfig {
@@ -740,6 +744,10 @@ fn refresh_non_curated_plugin_cache_with_discovery(
             ),
         })
         .collect::<Vec<_>>();
+    // One successful observation of a network Git selector is enough for the
+    // warm candidates in this refresh. The per-plugin checks below still bind
+    // the exact subpath, fallback manifest, and installed publication.
+    let mut git_observations = HashMap::new();
     for plugin_id in configured_non_curated_plugin_ids {
         let plugin_key = plugin_id.as_key();
         let Some((source, manifest_fallback_contents, source_identity, marketplace_path)) = plugin_sources.get(&plugin_key).cloned()
@@ -782,9 +790,11 @@ fn refresh_non_curated_plugin_cache_with_discovery(
             if !lease_for_materialization {
                 drop(lease.take());
             }
+            let git_observation_key = refresh_git_observation_key(&source, &source_identity);
             if let Some(recorded_revision) = recorded_revision
-                && let Some(revision) =
-                    observe_marketplace_plugin_source_revision(codex_home, &source)
+                && let Some(revision) = observe_refresh_plugin_source_revision(
+                    codex_home, &source, git_observation_key.as_ref(), &mut git_observations,
+                )
                 && let Some(identity) =
                     revision.identity(&source, manifest_fallback_contents.as_deref())
                 && identity == recorded_revision
@@ -804,6 +814,11 @@ fn refresh_non_curated_plugin_cache_with_discovery(
                 if !lease_for_materialization {
                     drop(lease.take());
                 }
+            }
+            // Materialization can observe a newer tip. Do not let a later
+            // candidate skip installation based on the pre-checkout observation.
+            if let Some(key) = &git_observation_key {
+                git_observations.remove(key);
             }
             let materialized = materialize_marketplace_plugin_source(codex_home, &source)
                 .map_err(|err| format!("failed to materialize plugin source for {plugin_key}: {err}"))?;
@@ -1208,6 +1223,7 @@ async fn load_plugin(
     expected_source: Option<Result<String, String>>,
 ) -> (LoadedPlugin<McpServerConfig>, bool) {
     let plugin_id = PluginId::parse(&config_name);
+    let installation_retryable = plugin_id.is_ok();
     let installation = if let Ok(plugin_id) = &plugin_id {
         let plugin_id = plugin_id.clone();
         let store = store.clone();
@@ -1255,7 +1271,7 @@ async fn load_plugin(
         Ok(installation) => installation,
         Err(err) => {
             loaded_plugin.error = Some(err);
-            return (loaded_plugin, false);
+            return (loaded_plugin, installation_retryable);
         }
     };
     if let Some(expected_source) = expected_source {
@@ -1385,6 +1401,7 @@ async fn load_plugin(
                 discover_plugin_apps_from_manifest(plugin_root.as_path(), manifest_paths),
                 hooks,
             );
+            retryable_failure |= inventory.retryable_failure;
             let resolved_skills = inventory.resolve(skill_config_rules);
             loaded_plugin.has_enabled_skills = resolved_skills.has_enabled_skills();
             loaded_plugin.disabled_skill_paths = resolved_skills.disabled_skill_paths;
@@ -1406,6 +1423,7 @@ async fn load_plugin(
         }
         Err(err) => {
             loaded_plugin.error = Some(format!("failed to read plugin hooks: {err}"));
+            retryable_failure = true;
         }
     }
     (loaded_plugin, retryable_failure)
@@ -1433,6 +1451,7 @@ fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginM
 pub(crate) struct PluginSkillInventory {
     skills: Vec<SkillMetadata>,
     had_errors: bool,
+    retryable_failure: bool,
 }
 
 impl PluginSkillInventory {
@@ -1517,6 +1536,7 @@ pub(crate) async fn load_plugin_skill_inventory(
             return PluginSkillInventory {
                 skills: Vec::new(),
                 had_errors: true,
+                retryable_failure: true,
             };
         }
     };
@@ -1552,13 +1572,14 @@ async fn load_plugin_skill_inventory_from_roots(
         .collect::<Vec<_>>();
     let outcome = load_skills_from_roots(roots, plugin_skill_snapshots).await;
     let had_errors = !outcome.errors.is_empty();
+    let retryable_failure = outcome.has_retryable_read_failures();
     let skills = outcome
         .skills
         .into_iter()
         .filter(|skill| skill.matches_product_restriction_for_product(restriction_product))
         .collect::<Vec<_>>();
 
-    PluginSkillInventory { skills, had_errors }
+    PluginSkillInventory { skills, had_errors, retryable_failure }
 }
 
 fn plugin_skill_roots(
@@ -2175,6 +2196,54 @@ fn revision_identity_url_safe(url: &str) -> bool {
     })
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct RefreshGitObservationKey {
+    url: String,
+    ref_name: Option<String>,
+    marketplace_source: String,
+}
+
+fn refresh_git_observation_key(
+    source: &MarketplacePluginSource,
+    marketplace_source: &str,
+) -> Option<RefreshGitObservationKey> {
+    let MarketplacePluginSource::Git { url, ref_name, sha: None, .. } = source else {
+        return None;
+    };
+    // Exact URL and selector only. Do not memoize local checkout observations
+    // or sources whose upstream identity is ineligible for persisted proof.
+    if !is_network_git_source(url) || !revision_identity_url_safe(url) {
+        return None;
+    }
+    Some(RefreshGitObservationKey {
+        url: url.clone(),
+        ref_name: ref_name.clone(),
+        marketplace_source: marketplace_source.to_owned(),
+    })
+}
+
+fn is_network_git_source(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https" | "ssh" | "git") && url.has_host()
+    })
+}
+
+fn observe_refresh_plugin_source_revision(
+    codex_home: &Path,
+    source: &MarketplacePluginSource,
+    key: Option<&RefreshGitObservationKey>,
+    observations: &mut HashMap<RefreshGitObservationKey, String>,
+) -> Option<MarketplacePluginSourceRevision> {
+    if let Some(revision) = key.and_then(|key| observations.get(key)) {
+        return Some(MarketplacePluginSourceRevision::Git(revision.clone()));
+    }
+    let revision = observe_marketplace_plugin_source_revision(codex_home, source)?;
+    if let (Some(key), MarketplacePluginSourceRevision::Git(revision)) = (key, &revision) {
+        observations.insert(key.clone(), revision.clone());
+    }
+    Some(revision)
+}
+
 fn observe_marketplace_plugin_source_revision(
     codex_home: &Path,
     source: &MarketplacePluginSource,
@@ -2336,13 +2405,17 @@ fn clone_git_plugin_source(
     if target.is_some_and(|target| target.starts_with('-')) {
         return Err("Git plugin selector must not start with '-'".to_string());
     }
-    let pattern = sparse_checkout_path.map(|path| {
-        // Normalize platform separators before escaping literal path components.
+    let pattern = sparse_checkout_path.and_then(|path| {
+        // Normalize separators and redundant current-directory components.
         let path = Path::new(path)
             .components()
+            .filter(|component| !matches!(component, std::path::Component::CurDir))
             .map(|component| component.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
+        if path.is_empty() {
+            return None; // "." selects the complete checkout.
+        }
         // Non-cone sparse checkout consumes gitignore patterns, not literal paths.
         let mut pattern = String::from("/");
         for ch in path.chars() {
@@ -2352,7 +2425,7 @@ fn clone_git_plugin_source(
             pattern.push(ch);
         }
         pattern.push('/');
-        pattern
+        Some(pattern)
     });
     // Preserve Git checkout's existing interpretation of arbitrary selectors.
     // In particular, clone --branch could choose a branch where checkout of a
@@ -2360,6 +2433,7 @@ fn clone_git_plugin_source(
     if target.is_none()
         || target == Some("HEAD")
         || sha.is_some_and(is_full_git_plugin_revision)
+        || target.is_some_and(|target| target.starts_with("refs/heads/"))
     {
         let shallow_checkout = staging_root.join("shallow");
         // Older Git/server versions may not support targeted or shallow
@@ -2399,6 +2473,8 @@ fn checkout_git_plugin_source(
         if let Some(target) = target.filter(|target| is_full_git_plugin_revision(target)) {
             revision = format!("--revision={target}");
             args.push(&revision);
+        } else if let Some(branch) = target.and_then(|target| target.strip_prefix("refs/heads/")) {
+            args.extend(["--branch", branch, "--single-branch"]);
         }
     }
     let destination_arg = destination.to_string_lossy();
@@ -2408,7 +2484,14 @@ fn checkout_git_plugin_source(
         run_git(&["sparse-checkout", "set", "--no-cone", "--", pattern], Some(destination))?;
     }
     if let Some(target) = target {
-        run_git(&["checkout", target, "--"], Some(destination))?;
+        if let Some(branch) = target.strip_prefix("refs/heads/") {
+            // Resolve the remote tracking ref explicitly even in a full clone,
+            // where only the default branch has a local refs/heads entry.
+            let remote = format!("refs/remotes/origin/{branch}");
+            run_git(&["checkout", "--detach", &remote, "--"], Some(destination))?;
+        } else {
+            run_git(&["checkout", target, "--"], Some(destination))?;
+        }
     } else if sparse_pattern.is_some() {
         run_git(&["checkout"], Some(destination))?;
     }

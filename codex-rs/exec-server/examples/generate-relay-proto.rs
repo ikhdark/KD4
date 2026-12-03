@@ -29,7 +29,7 @@ fn parse_args() -> Result<bool> {
 
 fn generate_binding(proto_dir: &Path) -> Result<Vec<u8>> {
     let output_dir = tempfile::tempdir().context("create protobuf generation directory")?;
-    let protoc = protoc_bin_vendored::protoc_bin_path().context("locate vendored protoc")?;
+    let protoc = protoc_bin_vendored_win32::protoc_bin_path();
     let mut config = prost_build::Config::new();
     config.out_dir(output_dir.path()).protoc_executable(protoc);
     config

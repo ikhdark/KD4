@@ -286,6 +286,7 @@ where
                             Ok(frame) => frame,
                             Err(error) => {
                                 pending.push_back(JsonRpcConnectionEvent::MalformedMessage {
+                                    parse_error: false,
                                     reason: error.to_string(),
                                 });
                                 continue;
@@ -300,15 +301,14 @@ where
                                     pending.push_back(JsonRpcConnectionEvent::Message(message))
                                 }
                                 Err(error) => {
-                                    pending.push_back(JsonRpcConnectionEvent::MalformedMessage {
-                                        reason: error.to_string(),
-                                    })
+                                    pending.push_back(JsonRpcConnectionEvent::invalid_wire_message(error))
                                 }
                             },
                             Ok(RelayFrameBodyKind::Reset) => return frame.into_reset_reason(),
                             Ok(_) => {}
                             Err(error) => {
                                 pending.push_back(JsonRpcConnectionEvent::MalformedMessage {
+                                    parse_error: false,
                                     reason: error.to_string(),
                                 })
                             }
@@ -318,6 +318,7 @@ where
                     Some(Ok(Message::Ping(_) | Message::Frame(_))) => {}
                     Some(Ok(Message::Text(_))) => {
                         pending.push_back(JsonRpcConnectionEvent::MalformedMessage {
+                            parse_error: false,
                             reason: "relay exec-server transport expects binary protobuf frames"
                                 .into(),
                         })
@@ -374,15 +375,20 @@ where
             _ = liveness.expired() => Some("relay websocket Pong deadline expired".into()),
         };
         let _ = disconnected_tx.send(true);
-        // Deliver received frames in order ahead of the terminal event.
-        for event in pending.drain(..) {
-            if incoming_tx.send(event).await.is_err() {
-                break;
+        // Release the socket independently of application delivery. Keep a
+        // bounded final drain so replies read before EOF can still win.
+        drop(reader);
+        drop(writer);
+        let _ = timeout(crate::rpc::TERMINAL_DRAIN_TIMEOUT, async {
+            for event in pending.drain(..) {
+                if incoming_tx.send(event).await.is_err() {
+                    return;
+                }
             }
-        }
-        let _ = incoming_tx
-            .send(JsonRpcConnectionEvent::Disconnected { reason })
-            .await;
+            let _ = incoming_tx
+                .send(JsonRpcConnectionEvent::Disconnected { reason })
+                .await;
+        }).await;
     });
     JsonRpcConnection {
         outgoing_tx,
@@ -542,23 +548,23 @@ where
     loop {
         // Expire against the current map entry, so no stale timer can close a reused ID.
         let now = tokio::time::Instant::now();
-        let expired = streams
-            .iter()
-            .filter_map(|(id, stream)| {
-                let (deadline, reason) = stream.inbound_deadline()?;
-                (deadline <= now).then(|| (id.clone(), reason))
-            })
-            .collect::<Vec<_>>();
+        let mut expired = Vec::new();
+        let mut inbound_deadline = None;
+        for (id, stream) in &streams {
+            if let Some((deadline, reason)) = stream.inbound_deadline() {
+                if deadline <= now {
+                    expired.push((id.clone(), reason));
+                } else {
+                    inbound_deadline = Some(inbound_deadline.map_or(deadline, |at: tokio::time::Instant| at.min(deadline)));
+                }
+            }
+        }
         for (id, reason) in expired {
             if let Some(stream) = streams.remove(&id) {
                 stream.disconnect(Some(reason.into()));
                 send_reset(&physical_outgoing_tx, id);
             }
         }
-        let inbound_deadline = streams
-            .values()
-            .filter_map(|stream| stream.inbound_deadline().map(|(at, _)| at))
-            .min();
         // Registry calls run separately so a slow check does not block the relay.
         let frame = tokio::select! {
             _ = processor.wait_for_shutdown() => {
@@ -621,7 +627,7 @@ where
                                 stream_id = validation_result.stream_id,
                                 "Noise harness authorization failure details"
                             );
-                            send_reset(&physical_outgoing_tx, validation_result.stream_id);
+                            pending.reply_permit.send(encoded_reset(validation_result.stream_id));
                             if failed_handshake_budget_exhausted(&mut failed_handshakes) {
                                 disconnect_reason = RendezvousDisconnectReason::HandshakeBudgetExhausted;
                                 warn!("closing Noise relay after repeated handshake failures");
@@ -631,7 +637,7 @@ where
                         }
                         if streams.len() >= MAX_ACTIVE_NOISE_RELAY_STREAMS {
                             warn!("Noise relay has too many active streams");
-                            send_reset(&physical_outgoing_tx, validation_result.stream_id);
+                            pending.reply_permit.send(encoded_reset(validation_result.stream_id));
                             continue;
                         }
 
@@ -642,7 +648,7 @@ where
                             Ok(completed) => completed,
                             Err(error) => {
                                 warn!("failed to complete Noise relay handshake: {error}");
-                                send_reset(&physical_outgoing_tx, validation_result.stream_id);
+                                pending.reply_permit.send(encoded_reset(validation_result.stream_id));
                                 if failed_handshake_budget_exhausted(&mut failed_handshakes) {
                                     disconnect_reason = RendezvousDisconnectReason::HandshakeBudgetExhausted;
                                     warn!("closing Noise relay after repeated handshake failures");
@@ -735,12 +741,13 @@ where
                 // handshake. Malformed attempts that reach cryptography are
                 // covered by the connection-wide failure budget below.
                 if streams.contains_key(&stream_id) {
-                    send_reset(&physical_outgoing_tx, stream_id);
+                    // A duplicate cannot change the state of an established stream.
+                    // In particular, a Reset would close only the peer's end.
                     continue;
                 }
                 // Removing pending state makes the in-flight validation result stale.
-                if pending_handshakes.remove(&stream_id).is_some() {
-                    send_reset(&physical_outgoing_tx, stream_id);
+                if let Some(pending) = pending_handshakes.remove(&stream_id) {
+                    pending.reply_permit.send(encoded_reset(stream_id));
                     if failed_handshake_budget_exhausted(&mut failed_handshakes) {
                         disconnect_reason = RendezvousDisconnectReason::HandshakeBudgetExhausted;
                         warn!("closing Noise relay after repeated handshake failures");
@@ -768,7 +775,7 @@ where
                     Ok(request) => request,
                     Err(error) => {
                         warn!("failed to read Noise relay handshake frame: {error}");
-                        send_reset(&physical_outgoing_tx, stream_id);
+                        reply_permit.send(encoded_reset(stream_id));
                         continue;
                     }
                 };
@@ -777,7 +784,7 @@ where
                         Ok(pending) => pending,
                         Err(error) => {
                             warn!("failed to read Noise relay handshake request: {error}");
-                            send_reset(&physical_outgoing_tx, stream_id);
+                            reply_permit.send(encoded_reset(stream_id));
                             if failed_handshake_budget_exhausted(&mut failed_handshakes) {
                                 disconnect_reason =
                                     RendezvousDisconnectReason::HandshakeBudgetExhausted;
@@ -806,7 +813,7 @@ where
                     }
                 };
                 let Some(authorization) = authorization else {
-                    send_reset(&physical_outgoing_tx, stream_id);
+                    reply_permit.send(encoded_reset(stream_id));
                     if failed_handshake_budget_exhausted(&mut failed_handshakes) {
                         disconnect_reason = RendezvousDisconnectReason::HandshakeBudgetExhausted;
                         warn!("closing Noise relay after repeated handshake failures");
@@ -938,8 +945,12 @@ struct HarnessKeyValidationResult {
 /// Queue a best-effort reset without blocking the shared websocket loop.
 /// Reset reasons are relay control data and are not treated as trusted text.
 fn send_reset(physical_outgoing_tx: &mpsc::Sender<Vec<u8>>, stream_id: String) {
+    let _ = physical_outgoing_tx.try_send(encoded_reset(stream_id));
+}
+
+fn encoded_reset(stream_id: String) -> Vec<u8> {
     let reset = RelayMessageFrame::reset(stream_id, NOISE_RELAY_RESET_REASON.to_string());
-    let _ = physical_outgoing_tx.try_send(encode_relay_message_frame(&reset));
+    encode_relay_message_frame(&reset)
 }
 
 

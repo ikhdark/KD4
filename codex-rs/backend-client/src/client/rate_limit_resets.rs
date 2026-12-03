@@ -1,7 +1,7 @@
 //! Backend client operations for reading available rate-limit reset credits and consuming one.
 
 use super::Client;
-use super::PathStyle;
+use crate::types::AdditionalRateLimitModel;
 use crate::types::ConsumeRateLimitResetCreditResponse;
 use crate::types::RateLimitResetCreditsDetails;
 use crate::types::RateLimitStatusWithResetCredits;
@@ -44,15 +44,22 @@ impl Client {
             .map(|limit| limit.allowed);
         let mut rate_limits = Self::rate_limit_snapshots_from_payload(payload.rate_limits);
         let plan_type = rate_limits.first().and_then(|snapshot| snapshot.plan_type);
-        rate_limits.extend(
-            payload
-                .additional_rate_limits
-                .into_iter()
-                .flatten()
-                .map(|limit| Self::make_additional_rate_limit_snapshot(limit.details, plan_type)),
-        );
+        let mut additional_rate_limit_models = Vec::new();
+        for limit in payload.additional_rate_limits.into_iter().flatten() {
+            if let Some(normal_model_slug) = limit.normal_model_slug {
+                additional_rate_limit_models.push(AdditionalRateLimitModel {
+                    rate_limit_index: rate_limits.len(),
+                    normal_model_slug,
+                });
+            }
+            rate_limits.push(Self::make_additional_rate_limit_snapshot(
+                limit.details,
+                plan_type,
+            ));
+        }
         Ok(RateLimitsWithResetCredits {
             rate_limits,
+            additional_rate_limit_models,
             ordinary_usage_allowed,
             rate_limit_reset_credits: payload.rate_limit_reset_credits,
             account_id: payload.account_id,
@@ -65,20 +72,22 @@ impl Client {
         &self,
         supports_luna_reserve: bool,
     ) -> Result<RateLimitStatusWithResetCredits> {
-        let url = self.rate_limit_status_url();
-        let mut req = self.request(Method::GET, &url).headers(self.headers()?);
+        let url = self.route_url("usage")?;
+        let url = url.as_str();
+        let mut req = self.request(Method::GET, url).headers(self.headers()?);
         if supports_luna_reserve {
             req = req.header("x-openai-codex-luna-reserve", HeaderValue::from_static("1"));
         }
-        let (body, ct) = self.exec_request(req, "GET", &url).await?;
-        self.decode_json(&url, &ct, &body)
+        let (body, ct) = self.exec_request(req, "GET", url).await?;
+        self.decode_json(url, &ct, &body)
     }
 
     pub async fn list_rate_limit_reset_credits(&self) -> Result<RateLimitResetCreditsDetails> {
-        let url = self.rate_limit_reset_credits_url();
-        let req = self.request(Method::GET, &url).headers(self.headers()?);
-        let (body, ct) = self.exec_request(req, "GET", &url).await?;
-        self.decode_json(&url, &ct, &body)
+        let url = self.route_url("rate-limit-reset-credits")?;
+        let url = url.as_str();
+        let req = self.request(Method::GET, url).headers(self.headers()?);
+        let (body, ct) = self.exec_request(req, "GET", url).await?;
+        self.decode_json(url, &ct, &body)
     }
 
     pub async fn consume_rate_limit_reset_credit(
@@ -103,49 +112,18 @@ impl Client {
         redeem_request_id: &str,
         credit_id: Option<&str>,
     ) -> Result<ConsumeRateLimitResetCreditResponse> {
-        let url = self.consume_rate_limit_reset_credit_url();
+        let url = self.route_url("rate-limit-reset-credits/consume")?;
+        let url = url.as_str();
         let req = self
-            .request(Method::POST, &url)
+            .request(Method::POST, url)
             .headers(self.headers()?)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .json(&ConsumeRateLimitResetCreditRequest {
                 redeem_request_id,
                 credit_id,
             });
-        let (body, ct) = self.exec_request(req, "POST", &url).await?;
-        self.decode_json(&url, &ct, &body)
-    }
-
-    fn rate_limit_status_url(&self) -> String {
-        match self.path_style {
-            PathStyle::CodexApi => format!("{}/api/codex/usage", self.base_url),
-            PathStyle::ChatGptApi => format!("{}/wham/usage", self.base_url),
-        }
-    }
-
-    fn rate_limit_reset_credits_url(&self) -> String {
-        match self.path_style {
-            PathStyle::CodexApi => {
-                format!("{}/api/codex/rate-limit-reset-credits", self.base_url)
-            }
-            PathStyle::ChatGptApi => {
-                format!("{}/wham/rate-limit-reset-credits", self.base_url)
-            }
-        }
-    }
-
-    fn consume_rate_limit_reset_credit_url(&self) -> String {
-        match self.path_style {
-            PathStyle::CodexApi => {
-                format!(
-                    "{}/api/codex/rate-limit-reset-credits/consume",
-                    self.base_url
-                )
-            }
-            PathStyle::ChatGptApi => {
-                format!("{}/wham/rate-limit-reset-credits/consume", self.base_url)
-            }
-        }
+        let (body, ct) = self.exec_request(req, "POST", url).await?;
+        self.decode_json(url, &ct, &body)
     }
 }
 

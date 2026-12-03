@@ -1,5 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
   "definitions": {
     "AbsolutePathBuf": {
       "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
@@ -9,7 +10,21 @@
   "description": "Write a file on the host filesystem.",
   "properties": {
     "dataBase64": {
-      "description": "File contents encoded as base64. Decoded contents must not exceed 10 MiB.",
+      "anyOf": [
+        {
+          "maxLength": 13981012
+        },
+        {
+          "pattern": "==$"
+        }
+      ],
+      "description": "File contents encoded as standard padded base64. Decoded contents must not exceed 10 MiB.",
+      "maxLength": 13981016,
+      "not": {
+        "pattern": "[^A-Za-z0-9+/=]",
+        "type": "string"
+      },
+      "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
       "type": "string"
     },
     "path": {
@@ -18,7 +33,7 @@
           "$ref": "#/definitions/AbsolutePathBuf"
         }
       ],
-      "description": "Absolute path to write."
+      "description": "Absolute path to write. Accepts a native path or a `file:` URI."
     }
   },
   "required": [

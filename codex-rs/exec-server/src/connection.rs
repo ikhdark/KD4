@@ -86,8 +86,25 @@ pub(crate) fn jsonrpc_websocket_config() -> WebSocketConfig {
 #[derive(Debug)]
 pub(crate) enum JsonRpcConnectionEvent {
     Message(JSONRPCMessage),
-    MalformedMessage { reason: String },
+    MalformedMessage { reason: String, parse_error: bool },
     Disconnected { reason: Option<String> },
+}
+
+impl JsonRpcConnectionEvent {
+    fn malformed_json(reason: String, error: &serde_json::Error) -> Self {
+        Self::MalformedMessage {
+            reason,
+            parse_error: error.is_syntax() || error.is_eof(),
+        }
+    }
+
+    pub(crate) fn invalid_wire_message(error: crate::ExecServerError) -> Self {
+        let reason = error.to_string();
+        if let crate::ExecServerError::Json(error) = &error {
+            return Self::malformed_json(reason, error);
+        }
+        Self::MalformedMessage { reason, parse_error: false }
+    }
 }
 
 #[derive(Clone)]
@@ -413,13 +430,13 @@ impl JsonRpcConnection {
                                 }
                             }
                             Err(err) => {
-                                send_malformed_message(
-                                    &incoming_tx_for_reader,
-                                    Some(format!(
-                                        "failed to parse JSON-RPC message from {reader_label}: {err}"
-                                    )),
-                                )
-                                .await;
+                                let event = JsonRpcConnectionEvent::malformed_json(
+                                    format!("failed to parse JSON-RPC message from {reader_label}: {err}"),
+                                    &err,
+                                );
+                                if incoming_tx_for_reader.send(event).await.is_err() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -517,9 +534,10 @@ impl JsonRpcConnection {
                             Ok(JsonRpcWebSocketFrame::Close) => return None,
                             Ok(JsonRpcWebSocketFrame::Ignore) => {}
                             Err(err) => {
-                                pending.push_back(JsonRpcConnectionEvent::MalformedMessage {
-                                    reason: format!("failed to parse websocket JSON-RPC message from {connection_label}: {err}"),
-                                });
+                                pending.push_back(JsonRpcConnectionEvent::malformed_json(
+                                    format!("failed to parse websocket JSON-RPC message from {connection_label}: {err}"),
+                                    &err,
+                                ));
                             }
                         },
                         Err(err) => {
@@ -676,17 +694,6 @@ async fn send_disconnected(
     let _ = disconnected_tx.send(true);
     let _ = incoming_tx
         .send(JsonRpcConnectionEvent::Disconnected { reason })
-        .await;
-}
-
-async fn send_malformed_message(
-    incoming_tx: &mpsc::Sender<JsonRpcConnectionEvent>,
-    reason: Option<String>,
-) {
-    let _ = incoming_tx
-        .send(JsonRpcConnectionEvent::MalformedMessage {
-            reason: reason.unwrap_or_else(|| "malformed JSON-RPC message".to_string()),
-        })
         .await;
 }
 

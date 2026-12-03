@@ -286,12 +286,12 @@ impl RequestPluginInstallHandler {
                     warn!(
                         error = %error,
                         tool_id = tool.id(),
-                        "could not verify installation against the local plugin catalog"
+                        "could not verify installation against the plugin or connector catalog"
                     );
                     (
                         false,
                         Some(
-                            "Could not verify installation against the local plugin catalog. The user accepted the request, but its outcome is unknown. Do not repeat the installation request based on this result.",
+                            "Could not verify installation against the plugin or connector catalog. The user accepted the request, but its outcome is unknown. Do not repeat the installation request based on this result.",
                         ),
                     )
                 }
@@ -504,9 +504,9 @@ async fn verify_request_plugin_install_completed(
             connector.id.as_str(),
         )
         .await
-        .is_some_and(|accessible_connectors| {
+        .map(|accessible_connectors| {
             verified_connector_install_completed(connector.id.as_str(), &accessible_connectors)
-        })),
+        })?),
         DiscoverableTool::Plugin(plugin) => {
             if is_remote_plugin_install_suggestion(&plugin.id) {
                 let (remote_marketplaces, accessible_connectors) = tokio::join!(
@@ -523,15 +523,14 @@ async fn verify_request_plugin_install_completed(
                         plugin.id.as_str(),
                     )
                 );
-                let connectors_completed =
-                    accessible_connectors.is_some_and(|accessible_connectors| {
-                        all_requested_connectors_picked_up(
-                            &plugin.app_connector_ids,
-                            &accessible_connectors,
-                        )
-                    });
+                let remote_marketplaces = remote_marketplaces?;
+                let accessible_connectors = accessible_connectors?;
+                let connectors_completed = all_requested_connectors_picked_up(
+                    &plugin.app_connector_ids,
+                    &accessible_connectors,
+                );
                 return Ok(verified_remote_plugin_install_completed(
-                    remote_marketplaces.as_deref(),
+                    Some(&remote_marketplaces),
                     plugin.id.as_str(),
                     plugin.remote_plugin_id.as_deref(),
                     connectors_completed,
@@ -570,7 +569,7 @@ async fn verify_request_plugin_install_completed(
                 plugin_installed?,
                 mcp_servers_completed,
                 &plugin.app_connector_ids,
-                accessible_connectors.as_deref(),
+                Some(&accessible_connectors?),
             ))
         }
     }
@@ -581,10 +580,10 @@ async fn refresh_remote_installed_plugins_cache_after_install(
     turn: &crate::session::turn_context::TurnContext,
     auth: Option<&codex_login::CodexAuth>,
     tool_id: &str,
-) -> Option<Vec<RemoteMarketplace>> {
+) -> anyhow::Result<Vec<RemoteMarketplace>> {
     let plugins_manager = &session.services.plugins_manager;
     let plugins_config = turn.config.plugins_config_input();
-    match plugins_manager
+    let outcome = plugins_manager
         .build_and_cache_remote_installed_plugin_marketplaces(
             &plugins_config,
             auth,
@@ -592,15 +591,15 @@ async fn refresh_remote_installed_plugins_cache_after_install(
             /*on_effective_plugins_changed*/ None,
         )
         .await
+        .map_err(|err| anyhow::anyhow!("remote installed-plugin refresh for {tool_id}: {err:#}"))?;
+    if let Some(failure) = outcome
+        .failures
+        .iter()
+        .find(|failure| failure.marketplace_names.contains(&REMOTE_GLOBAL_MARKETPLACE_NAME))
     {
-        Ok(outcome) => Some(outcome.marketplaces),
-        Err(err) => {
-            warn!(
-                "failed to refresh remote installed plugins cache after plugin install request for {tool_id}: {err:#}"
-            );
-            None
-        }
+        anyhow::bail!("remote installed-plugin refresh for {tool_id}: {}", failure.error);
     }
+    Ok(outcome.marketplaces)
 }
 
 fn verified_remote_plugin_install_completed(
@@ -684,9 +683,9 @@ async fn refresh_missing_requested_connectors(
     manager: &codex_mcp::McpConnectionManager,
     expected_connector_ids: &[String],
     tool_id: &str,
-) -> Option<Vec<AppInfo>> {
+) -> anyhow::Result<Vec<AppInfo>> {
     if expected_connector_ids.is_empty() {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     }
 
     let mcp_tools = manager.list_all_tools().await;
@@ -695,24 +694,17 @@ async fn refresh_missing_requested_connectors(
         &turn.config,
     );
     if all_requested_connectors_picked_up(expected_connector_ids, &accessible_connectors) {
-        return Some(accessible_connectors);
+        return Ok(accessible_connectors);
     }
 
-    match manager.hard_refresh_codex_apps_tools_cache().await {
-        Ok(mcp_tools) => {
-            let accessible_connectors = connectors::with_app_enabled_state(
-                connectors::accessible_connectors_from_mcp_tools(&mcp_tools),
-                &turn.config,
-            );
-            Some(accessible_connectors)
-        }
-        Err(err) => {
-            warn!(
-                "failed to refresh codex apps tools cache after plugin install request for {tool_id}: {err:#}"
-            );
-            None
-        }
-    }
+    let mcp_tools = manager
+        .hard_refresh_codex_apps_tools_cache()
+        .await
+        .map_err(|err| err.context(format!("connector catalog refresh for {tool_id}")))?;
+    Ok(connectors::with_app_enabled_state(
+        connectors::accessible_connectors_from_mcp_tools(&mcp_tools),
+        &turn.config,
+    ))
 }
 
 async fn verified_plugin_install_completed(

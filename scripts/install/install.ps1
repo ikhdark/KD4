@@ -771,8 +771,6 @@ function Test-PackageContentsAreComplete {
     $requiredFiles = @(
         "bin\codex.exe",
         "bin\codex-code-mode-host.exe",
-        "codex-path\apply_patch.bat",
-        "codex-path\applypatch.bat",
         "codex-path\rg.exe",
         "LICENSE",
         "NOTICE"
@@ -789,8 +787,16 @@ function Test-PackageContentsAreComplete {
         return $false
     }
     if ($metadata -isnot [pscustomobject]) { return $false }
+    if (($metadata.layoutVersion -isnot [int] -and $metadata.layoutVersion -isnot [long]) -or
+        $metadata.layoutVersion -notin @(2, 3)) { return $false }
+    $aliasSuffix = if ($metadata.layoutVersion -eq 2) { "bat" } else { "exe" }
+    $aliasPaths = @("codex-path/apply_patch.$aliasSuffix", "codex-path/applypatch.$aliasSuffix")
+    foreach ($aliasPath in $aliasPaths) {
+        if (-not (Test-Path -LiteralPath (Join-Path $PackageDir $aliasPath) -PathType Leaf)) {
+            return $false
+        }
+    }
     $expectedMetadata = @{
-        layoutVersion = 2
         version = $ExpectedVersion
         target = $ExpectedTarget
         variant = "codex"
@@ -803,10 +809,7 @@ function Test-PackageContentsAreComplete {
         if ($null -eq $property -or $property.Value -cne $expectedMetadata[$key]) {
             return $false
         }
-        if ($key -eq 'layoutVersion') {
-            if ($property.Value -isnot [int] -and $property.Value -isnot [long]) { return $false }
-        }
-        elseif ($property.Value -isnot [string]) { return $false }
+        if ($property.Value -isnot [string]) { return $false }
     }
 
     foreach ($key in @("bundleId", "files", "buildIdentity")) {
@@ -821,6 +824,8 @@ function Test-PackageContentsAreComplete {
 
     $declared = @{}
     $canonicalInventory = @()
+    $aliasDigest = $null
+    $aliasCount = 0
     $expectedMachine = switch ($ExpectedTarget) {
         "x86_64-pc-windows-msvc" { 0x8664 }
         "aarch64-pc-windows-msvc" { 0xAA64 }
@@ -863,6 +868,12 @@ function Test-PackageContentsAreComplete {
                 return $false
             }
         }
+        if ($metadata.layoutVersion -eq 3 -and $relative -cin $aliasPaths) {
+            if ($file.role -cne "apply-patch-alias" -or $size -le 0 -or $size -gt 4MB -or
+                ($null -ne $aliasDigest -and $aliasDigest -cne $digest)) { return $false }
+            $aliasDigest = $digest
+            $aliasCount += 1
+        }
         $declared[$relative] = $true
         $canonicalInventory += [ordered]@{
             path = $relative
@@ -872,6 +883,10 @@ function Test-PackageContentsAreComplete {
         }
     }
 
+    if ($metadata.layoutVersion -eq 3 -and
+        ($aliasCount -ne $aliasPaths.Count -or
+         $declared.ContainsKey("codex-path/apply_patch.bat") -or
+         $declared.ContainsKey("codex-path/applypatch.bat"))) { return $false }
     $canonicalJson = ConvertTo-Json -InputObject @($canonicalInventory) -Compress -Depth 4
     $sha256 = [Security.Cryptography.SHA256]::Create()
     try {

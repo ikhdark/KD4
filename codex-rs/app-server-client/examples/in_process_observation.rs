@@ -1,11 +1,13 @@
 //! KDR's finite stdio adapter to the real public in-process client.
 //! The diagnostic-only reconnect command is not a production app-server API.
+//! The finite drain covers thread start/fork, turn start, and process spawn;
+//! it is not a barrier for unrelated background work in the app-server.
 use codex_app_server_client::InProcessAppServerClient;
 use codex_app_server_client::InProcessClientStartArgs;
 use codex_app_server_client::InProcessServerEvent;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::InitializeParams;
-use futures::FutureExt;
+use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::RequestId;
 use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
@@ -15,17 +17,21 @@ use codex_core::config::ConfigOverrides;
 use codex_exec_server::EnvironmentManager;
 use codex_exec_server::ExecServerRuntimePaths;
 use codex_feedback::CodexFeedback;
+use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
+use futures::FutureExt;
 use serde_json::Value;
 use serde_json::json;
-use std::error::Error;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::error::Error;
 use std::io::BufRead;
 use std::io::Read;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 type Failure = Box<dyn Error + Send + Sync>;
@@ -40,9 +46,33 @@ fn error_observation(error: &(dyn Error + 'static)) -> Value {
     json!({"display": error.to_string(), "debug": format!("{error:?}"), "sources": sources})
 }
 
-async fn remote_bundle_observation(params: Value, overrides: Vec<(String, toml::Value)>) -> Result<Value, Failure> {
+async fn plugin_observation_deadline(mut deadline: watch::Receiver<Option<tokio::time::Instant>>) {
+    loop {
+        let current = *deadline.borrow_and_update();
+        tokio::select! {
+            () = async {
+                match current {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => return,
+            updated = deadline.changed() => {
+                if updated.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn remote_bundle_observation(
+    params: Value,
+    overrides: Vec<(String, toml::Value)>,
+    deadline: watch::Receiver<Option<tokio::time::Instant>>,
+) -> Result<Value, Failure> {
     use codex_core_plugins::remote::RemotePluginServiceConfig;
-    use codex_core_plugins::remote_bundle::{validate_remote_plugin_bundle, download_and_install_remote_plugin_bundle};
+    use codex_core_plugins::remote_bundle::download_and_install_remote_plugin_bundle_until_cancelled;
+    use codex_core_plugins::remote_bundle::validate_remote_plugin_bundle;
     let home = PathBuf::from(std::env::var_os("CODEX_HOME").ok_or("explicit private CODEX_HOME required")?).canonicalize()?;
     let url = params.get("url").and_then(Value::as_str).ok_or("url required")?;
     let bundle = match validate_remote_plugin_bundle("kdr-remote-id", "kdr", "kdr-plugin", Some("1.0.0"), Some(url), params.get("appManifest").cloned()) {
@@ -50,21 +80,48 @@ async fn remote_bundle_observation(params: Value, overrides: Vec<(String, toml::
         Err(error) => return Ok(json!({"validationError": error_observation(&error)})),
     };
     let debug = format!("{bundle:?}");
-    let config = ConfigBuilder::default().codex_home(home.clone())
-        .loader_overrides(observation_loader(&home)?)
-        .cli_overrides(overrides).build().await?;
-    let service = RemotePluginServiceConfig::new(config.chatgpt_base_url.clone(), config.http_client_factory());
-    let operation = download_and_install_remote_plugin_bundle(home, bundle, service.http_clients());
-    let result = if let Some(ms) = params.get("cancelAfterMs").and_then(Value::as_u64) {
-        match tokio::time::timeout(std::time::Duration::from_millis(ms.min(60_000)), operation).await {
-            Ok(result) => Some(result),
-            Err(_) => None,
+    let stopping = plugin_observation_deadline(deadline);
+    tokio::pin!(stopping);
+    let config = tokio::select! {
+        biased;
+        () = &mut stopping => return Ok(json!({"bundleDebug": debug, "cancelled": true})),
+        config = async {
+            let config = ConfigBuilder::default()
+                .codex_home(home.clone())
+                .loader_overrides(observation_loader(&home)?)
+                .cli_overrides(overrides)
+                .build()
+                .await?;
+            Ok::<_, Failure>(config)
+        } => config?,
+    };
+    let service = RemotePluginServiceConfig::new(
+        config.chatgpt_base_url.clone(),
+        config.http_client_factory(),
+    );
+    // Preserve cancelAfterMs as a download/installation admission budget;
+    // the observation's EOF deadline also applies during config loading.
+    let cancel_after = params.get("cancelAfterMs").and_then(Value::as_u64);
+    let cancellation = async {
+        tokio::select! {
+            () = stopping => {}
+            () = async {
+                match cancel_after {
+                    Some(ms) => tokio::time::sleep(std::time::Duration::from_millis(ms.min(60_000))).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
-    } else { Some(operation.await) };
+    };
+    // Never time out this await: the owner stops the pre-install stage on
+    // cancellation, but any admitted blocking mutation must be joined.
+    let result = download_and_install_remote_plugin_bundle_until_cancelled(
+        home, bundle, service.http_clients(), cancellation,
+    ).await;
     Ok(match result {
-        None => json!({"bundleDebug": debug, "cancelled": true}),
-        Some(Err(error)) => json!({"bundleDebug": debug, "cancelled": false, "installError": error_observation(&error)}),
-        Some(Ok(result)) => json!({"bundleDebug": debug, "cancelled": false, "installedPath": result.installed_path.display().to_string(), "installDebug": format!("{result:?}")}),
+        Ok(None) => json!({"bundleDebug": debug, "cancelled": true}),
+        Err(error) => json!({"bundleDebug": debug, "cancelled": false, "installError": error_observation(&error)}),
+        Ok(Some(result)) => json!({"bundleDebug": debug, "cancelled": false, "installedPath": result.installed_path.display().to_string(), "installDebug": format!("{result:?}")}),
     })
 }
 
@@ -130,6 +187,205 @@ async fn start(
     .await?)
 }
 
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn observes(initialize: Option<&InitializeParams>, method: &str) -> bool {
+    !initialize
+        .and_then(|params| params.capabilities.as_ref())
+        .and_then(|caps| caps.opt_out_notification_methods.as_ref())
+        .is_some_and(|methods| methods.iter().any(|opt_out| opt_out == method))
+}
+
+enum RequestObservation {
+    None,
+    ThreadStarted,
+    TurnCompleted(String),
+    ProcessExited(String),
+}
+
+#[derive(Default)]
+struct ProcessObservation {
+    // The wire response precedes exit publication, but either may be consumed
+    // first here. Count exits because a handle may be reused within a generation.
+    starting: usize,
+    running: usize,
+    early_exits: usize,
+}
+
+#[derive(Default)]
+struct Generation {
+    started_threads: BTreeSet<String>,
+    pending_thread_starts: BTreeSet<String>,
+    completed_turns: BTreeSet<(String, String)>,
+    pending_turns: BTreeSet<(String, String)>,
+    processes: BTreeMap<String, ProcessObservation>,
+}
+
+impl Generation {
+    fn settled(&self) -> bool {
+        self.pending_thread_starts.is_empty()
+            && self.pending_turns.is_empty()
+            && self.processes.is_empty()
+    }
+
+    fn response(&mut self, observation: RequestObservation, response: &Value) -> Result<(), Failure> {
+        match observation {
+            RequestObservation::ThreadStarted => {
+                if let Some(result) = response.get("result") {
+                    let thread = result["thread"]["id"].as_str().ok_or("thread result missing id")?;
+                    if !self.started_threads.remove(thread) {
+                        self.pending_thread_starts.insert(thread.to_owned());
+                    }
+                }
+            }
+            RequestObservation::TurnCompleted(thread) => {
+                // Replayed starts can return a terminal snapshot without sending
+                // another notification. Only a live turn creates an obligation.
+                if let Some(result) = response.get("result") {
+                    let turn = &result["turn"];
+                    let status = turn["status"].as_str().ok_or("turn/start result missing status")?;
+                    if status == "inProgress" {
+                        let turn = turn["id"].as_str().ok_or("turn/start result missing turn id")?;
+                        let key = (ThreadId::from_string(&thread)?.to_string(), turn.to_owned());
+                        if !self.completed_turns.contains(&key) {
+                            self.pending_turns.insert(key);
+                        }
+                    }
+                }
+            }
+            RequestObservation::ProcessExited(handle) => {
+                let process = self.processes.get_mut(&handle).ok_or("missing process observation")?;
+                process.starting -= 1;
+                if response.get("result").is_some() {
+                    if process.early_exits == 0 {
+                        process.running += 1;
+                    } else {
+                        process.early_exits -= 1;
+                    }
+                }
+                if process.starting == 0 && process.running == 0 {
+                    self.processes.remove(&handle);
+                }
+            }
+            RequestObservation::None => {}
+        }
+        Ok(())
+    }
+
+    fn notification(&mut self, value: &Value) -> Result<(), Failure> {
+        let params = &value["params"];
+        match value["method"].as_str() {
+            Some("thread/started") => {
+                if let Some(thread) = params["thread"]["id"].as_str()
+                    && !self.pending_thread_starts.remove(thread)
+                {
+                    self.started_threads.insert(thread.to_owned());
+                }
+            }
+            Some("turn/completed") => {
+                if let (Some(thread), Some(turn)) =
+                    (params["threadId"].as_str(), params["turn"]["id"].as_str())
+                {
+                    let key = (thread.to_owned(), turn.to_owned());
+                    self.pending_turns.remove(&key);
+                    // Another in-flight start can be a replay of this turn.
+                    self.completed_turns.insert(key);
+                }
+            }
+            Some("process/exited") => {
+                if let Some(handle) = params["processHandle"].as_str()
+                    && let Some(process) = self.processes.get_mut(handle)
+                {
+                    if process.running != 0 {
+                        process.running -= 1;
+                    } else if process.early_exits < process.starting {
+                        process.early_exits += 1;
+                    }
+                    if process.starting == 0 && process.running == 0 {
+                        self.processes.remove(handle);
+                    }
+                }
+            }
+            Some("process/exitUnconfirmed") => {
+                return Err(format!(
+                    "finite in-process observation incomplete: exit unconfirmed for process {}; cleanupPending={}",
+                    params["processHandle"], params["cleanupPending"],
+                ).into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn incomplete(&self, boundary: &str, requests: usize) -> Failure {
+        format!(
+            "{boundary}: admitted observation drain exceeded five seconds ({} requests, {} thread starts, {} turns, {} process handles still pending)",
+            requests, self.pending_thread_starts.len(), self.pending_turns.len(), self.processes.len(),
+        )
+        .into()
+    }
+}
+
+async fn emit_event(
+    event: InProcessServerEvent,
+    client: &InProcessAppServerClient,
+    generation: &mut Generation,
+    output: &std::sync::mpsc::SyncSender<Value>,
+    retirement: Option<(&str, tokio::time::Instant)>,
+) -> Result<(), Failure> {
+    match event {
+        InProcessServerEvent::ServerNotification(notification) => {
+            let value = serde_json::to_value(notification)?;
+            let observed = generation.notification(&value);
+            emit(output, value)?;
+            observed
+        }
+        InProcessServerEvent::ServerRequest(request) => {
+            if let Some((boundary, deadline)) = retirement {
+                tokio::time::timeout_at(deadline, client.reject_server_request(
+                    request.id().clone(),
+                    JSONRPCErrorError { code: -32000, message: boundary.into(), data: None },
+                ))
+                .await
+                .map_err(|_| generation.incomplete(boundary, 0))??;
+                Ok(())
+            } else {
+                emit(output, serde_json::to_value(request)?)
+            }
+        }
+        InProcessServerEvent::Lagged { .. } => Err("finite in-process observation lost events".into()),
+    }
+}
+
+async fn drain_generation(
+    client: &mut InProcessAppServerClient,
+    generation: &mut Generation,
+    output: &std::sync::mpsc::SyncSender<Value>,
+    boundary: &str,
+    deadline: tokio::time::Instant,
+) -> Result<(), Failure> {
+    loop {
+        // A momentarily empty queue proves nothing about pending asynchronous
+        // work. Once its terminal events have been consumed, flush what is
+        // already queued in this generation before retiring the receiver.
+        let event = if generation.settled() {
+            let Some(event) = client.next_event().now_or_never() else {
+                return Ok(());
+            };
+            event
+        } else {
+            tokio::time::timeout_at(deadline, client.next_event())
+                .await
+                .map_err(|_| generation.incomplete(boundary, 0))?
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(generation.incomplete(boundary, 0));
+        }
+        let event = event.ok_or("in-process event stream ended before observation drain")?;
+        emit_event(event, client, generation, output, Some((boundary, deadline))).await?;
+    }
+}
+
 async fn run() -> Result<(), Failure> {
     let mut arguments = std::env::args().skip(1);
     let first = arguments.next().ok_or("explicit matched Codex executable required")?;
@@ -189,12 +445,12 @@ async fn run() -> Result<(), Failure> {
         }
     });
     let mut requests = JoinSet::new();
+    let (plugin_deadline, plugin_deadlines) = watch::channel(None);
     let mut failure: Option<Failure> = None;
     let mut cleanup_failures = Vec::new();
     let mut input_closed = false;
     let mut eof_deadline = None;
-    let mut started_threads = BTreeSet::new();
-    let mut pending_thread_starts = BTreeSet::new();
+    let mut generation = Generation::default();
     loop {
         let result: Result<bool, Failure> = async {
             tokio::select! {
@@ -208,11 +464,12 @@ async fn run() -> Result<(), Failure> {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
-                }, if input_closed => return Err("admitted EOF request/event drain exceeded five seconds".into()),
+                }, if input_closed => return Err(generation.incomplete("EOF", requests.len())),
                 incoming = input_rx.recv(), if !input_closed => {
                     let Some(incoming) = incoming else {
                         input_closed = true;
-                        eof_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+                        eof_deadline = Some(tokio::time::Instant::now() + DRAIN_TIMEOUT);
+                        plugin_deadline.send_replace(eof_deadline);
                         return Ok(true)
                     };
                     let value: Value = incoming.map_err(std::io::Error::other)?;
@@ -236,19 +493,28 @@ async fn run() -> Result<(), Failure> {
                             if requests.len() >= 64 { return Err("observation request capacity reached".into()); }
                             let params = value.get("params").cloned().unwrap_or(Value::Null);
                             let overrides = overrides.clone();
+                            let deadline = plugin_deadlines.clone();
                             requests.spawn(async move {
-                                let response = match remote_bundle_observation(params, overrides).await {
+                                let response = match remote_bundle_observation(params, overrides, deadline).await {
                                     Ok(result) => json!({"id": id, "result": result}),
                                     Err(error) => json!({"id": id, "error": {"code": -32000, "message": error.to_string()}}),
                                 };
-                                (response, false)
+                                (response, RequestObservation::None)
                             });
                         },
                         Some("kdr/reconnect") => {
                             if !requests.is_empty() { return Err("reconnect requires settled requests".into()); }
+                            drain_generation(
+                                client.as_mut().ok_or("client retired")?,
+                                &mut generation,
+                                &output_tx,
+                                "reconnect: old generation incomplete",
+                                tokio::time::Instant::now() + DRAIN_TIMEOUT,
+                            ).await?;
                             let retiring = client.take().ok_or("client retired")?;
                             let stale = retiring.request_handle();
                             retiring.shutdown_until_complete().await?;
+                            generation = Generation::default();
                             let request: ClientRequest = serde_json::from_value(json!({"id":999999,"method":"thread/loaded/list","params":{}}))?;
                             let retired = stale.request(request).await.is_err();
                             client = Some(start(&cli, &overrides, initialize_params.as_ref().ok_or("initialize required")?).await?);
@@ -264,7 +530,35 @@ async fn run() -> Result<(), Failure> {
                                 return Ok(true);
                             }
                             let request: ClientRequest = serde_json::from_value(value)?;
-                            let starts_thread = request.method_name() == "thread/start";
+                            let terminal_methods: &[&str] = match &request {
+                                ClientRequest::TurnStart { .. } => &["turn/completed"],
+                                ClientRequest::ProcessSpawn { .. } => &["process/exited", "process/exitUnconfirmed"],
+                                _ => &[],
+                            };
+                            if let Some(method) = terminal_methods.iter()
+                                .find(|method| !observes(initialize_params.as_ref(), method))
+                            {
+                                emit(&output_tx, json!({"id":id,"error":{
+                                    "code":-32602,
+                                    "message":format!("finite observation requires the {method} notification for this request"),
+                                }}))?;
+                                return Ok(true);
+                            }
+                            let observation = match &request {
+                                ClientRequest::ThreadStart { .. } | ClientRequest::ThreadFork { .. }
+                                    if observes(initialize_params.as_ref(), "thread/started") =>
+                                {
+                                    RequestObservation::ThreadStarted
+                                }
+                                ClientRequest::TurnStart { params, .. } =>
+                                    RequestObservation::TurnCompleted(params.thread_id.clone()),
+                                ClientRequest::ProcessSpawn { params, .. } => {
+                                    let handle = params.process_handle.clone();
+                                    generation.processes.entry(handle.clone()).or_default().starting += 1;
+                                    RequestObservation::ProcessExited(handle)
+                                }
+                                _ => RequestObservation::None,
+                            };
                             let handle = client.as_ref().ok_or("client retired")?.request_handle();
                             requests.spawn(async move {
                                 let response = match handle.request(request).await {
@@ -272,7 +566,7 @@ async fn run() -> Result<(), Failure> {
                                     Ok(Err(error)) => json!({"id":id,"error":error}),
                                     Err(error) => json!({"id":id,"error":{"code":-32000,"message":error.to_string()}}),
                                 };
-                                (response, starts_thread)
+                                (response, observation)
                             });
                         },
                         None => {
@@ -288,33 +582,19 @@ async fn run() -> Result<(), Failure> {
                 event = async { match client.as_mut() {
                     Some(client) => client.next_event().await,
                     None => std::future::pending().await,
-                }} => match event {
-                    Some(InProcessServerEvent::ServerNotification(notification)) => {
-                        let value = serde_json::to_value(notification)?;
-                        if value["method"] == "thread/started"
-                            && let Some(thread) = value["params"]["thread"]["id"].as_str()
-                            && !pending_thread_starts.remove(thread)
-                        {
-                            started_threads.insert(thread.to_owned());
-                        }
-                        emit(&output_tx, value)?;
-                    },
-                    Some(InProcessServerEvent::ServerRequest(request)) => {
-                        if input_closed {
-                            client.as_ref().ok_or("client retired")?.reject_server_request(request.id().clone(),
-                                codex_app_server_protocol_types::JSONRPCErrorError { code: -32000, message: "observation input closed".into(), data: None }).await?;
-                        } else { emit(&output_tx, serde_json::to_value(request)?)?; }
-                    },
-                    Some(InProcessServerEvent::Lagged { .. }) => return Err("finite in-process observation lost events".into()),
-                    None => return Err("in-process event stream ended before shutdown".into()),
+                }} => {
+                    let event = event.ok_or("in-process event stream ended before shutdown")?;
+                    emit_event(
+                        event,
+                        client.as_ref().ok_or("client retired")?,
+                        &mut generation,
+                        &output_tx,
+                        eof_deadline.map(|deadline| ("observation input closed", deadline)),
+                    ).await?;
                 },
                 result = requests.join_next(), if !requests.is_empty() => {
-                    let (response, starts_thread) = result.ok_or("missing request owner")??;
-                    if starts_thread && let Some(thread) = response["result"]["thread"]["id"].as_str()
-                        && !started_threads.remove(thread)
-                    {
-                        pending_thread_starts.insert(thread.to_owned());
-                    }
+                    let (response, observation) = result.ok_or("missing request owner")??;
+                    generation.response(observation, &response)?;
                     emit(&output_tx, response)?;
                 },
             }
@@ -328,22 +608,29 @@ async fn run() -> Result<(), Failure> {
                 break;
             }
         }
-        if input_closed && requests.is_empty() && pending_thread_starts.is_empty() {
-            if let Some(client) = client.as_mut() {
-                // Drain already admitted final events before explicit retirement.
-                while let Some(Some(event)) = client.next_event().now_or_never() {
-                    let result = match event {
-                        InProcessServerEvent::ServerNotification(notification) => serde_json::to_value(notification)
-                            .map_err(|error| -> Failure { error.into() }).and_then(|value| emit(&output_tx, value)),
-                        InProcessServerEvent::ServerRequest(request) => client.reject_server_request(request.id().clone(),
-                            codex_app_server_protocol_types::JSONRPCErrorError { code: -32000, message: "observation input closed".into(), data: None }).await.map_err(Into::into),
-                        InProcessServerEvent::Lagged { .. } => Err("finite in-process observation lost events".into()),
-                    };
-                    if let Err(error) = result { failure = Some(error); break; }
-                }
-            }
+        // The plugin owner can notice the same deadline and become ready on
+        // the same select pass. Its cancelled response cannot make EOF success.
+        if eof_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            failure = Some(generation.incomplete("EOF", requests.len()));
             break;
         }
+        if requests.is_empty() {
+            generation.started_threads.clear();
+            generation.completed_turns.clear();
+            if let Some(deadline) = eof_deadline {
+                if let Some(client) = client.as_mut() {
+                    failure = drain_generation(
+                        client, &mut generation, &output_tx, "EOF observation incomplete", deadline,
+                    ).await.err();
+                }
+                break;
+            }
+        }
+    }
+    if failure.is_some() {
+        // Also stop plugin preparation on non-EOF failures. The task joins below
+        // retain ownership of any mutation the plugin store has already admitted.
+        plugin_deadline.send_replace(Some(tokio::time::Instant::now()));
     }
     // Always use the production shutdown barrier, including on a failed observation.
     if let Some(client) = client

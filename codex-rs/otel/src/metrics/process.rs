@@ -18,10 +18,14 @@ pub fn record_process_start_once(metrics: &MetricsClient, originator: &str) -> R
         return Ok(false);
     }
 
-    metrics.counter(
+    // MetricsClient returns errors only before emitting the sample.
+    if let Err(error) = metrics.counter(
         PROCESS_START_METRIC,
         /*inc*/ 1,
         &[(ORIGINATOR_TAG, bounded_originator_tag_value(originator))],
-    )?;
+    ) {
+        PROCESS_START_RECORDED.store(false, Ordering::Relaxed);
+        return Err(error);
+    }
     Ok(true)
 }

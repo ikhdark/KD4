@@ -7,10 +7,14 @@ use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_utils_string::approx_tokens_from_byte_count;
 use serde::Deserialize;
 use serde::Serialize;
+use serde::ser::SerializeMap;
 use serde_json::Value as JsonValue;
 use sha2::Digest;
 use sha2::Sha256;
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -52,6 +56,276 @@ pub struct CanonicalJsonPointer {
     /// ceiling. Filled by the artifact owner because it owns that envelope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_chunk_bytes: Option<u64>,
+}
+
+/// In-memory addresses share their ancestor paths. The wire representation
+/// remains the original flat pointer map for existing readers and receipts.
+#[derive(Clone, Debug, Default)]
+pub struct CanonicalJsonIndex {
+    root: Option<Arc<JsonIndexNode>>,
+    legacy: Option<Arc<BTreeMap<String, CanonicalJsonPointer>>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct JsonIndexNode {
+    range: CanonicalByteRange,
+    children: JsonIndexChildren,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum JsonIndexChildren {
+    #[default]
+    None,
+    Array(Vec<JsonIndexNode>),
+    Object(Vec<(String, JsonIndexNode)>),
+}
+
+impl CanonicalJsonIndex {
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none() && self.legacy.as_deref().is_none_or(BTreeMap::is_empty)
+    }
+
+    pub fn range(&self, pointer: &str) -> Option<CanonicalByteRange> {
+        self.extent(pointer).map(|(range, _)| range)
+    }
+
+    pub fn extent(&self, pointer: &str) -> Option<(CanonicalByteRange, u64)> {
+        if let Some(legacy) = &self.legacy {
+            return legacy.get(pointer).map(|entry| (entry.range, entry.exact_bytes));
+        }
+        let range = self.node(pointer)?.range;
+        Some((range, range.len()))
+    }
+
+    fn node(&self, pointer: &str) -> Option<&JsonIndexNode> {
+        let mut node = self.root.as_deref()?;
+        if !pointer.is_empty() {
+            for part in pointer.strip_prefix('/')?.split('/') {
+                node = match &node.children {
+                    JsonIndexChildren::None => return None,
+                    JsonIndexChildren::Array(nodes) => {
+                        if (part.len() > 1 && part.starts_with('0'))
+                            || !part.bytes().all(|byte| byte.is_ascii_digit())
+                        {
+                            return None;
+                        }
+                        nodes.get(part.parse::<usize>().ok()?)?
+                    }
+                    JsonIndexChildren::Object(nodes) => {
+                        let key = decode_pointer_segment(part)?;
+                        &nodes[nodes.binary_search_by(|(candidate, _)| candidate.as_str().cmp(&key)).ok()?].1
+                    }
+                };
+            }
+        }
+        Some(node)
+    }
+
+    pub fn all_ranges_within(&self, bytes: u64) -> bool {
+        self.root.as_ref().is_none_or(|node| node.ranges_within(bytes))
+            && self.legacy.as_ref().is_none_or(|entries| entries.values().all(|entry| {
+                entry.range.start <= entry.range.end && entry.range.end <= bytes
+            }))
+    }
+
+    pub fn matches_address(&self, pointer: &str, entry: &CanonicalJsonPointer) -> bool {
+        if let Some(legacy) = &self.legacy {
+            return legacy.get(pointer) == Some(entry);
+        }
+        self.node(pointer).is_some_and(|node| {
+            if entry.range != node.range || entry.exact_bytes != node.range.len()
+                || entry.recovery_chunk_bytes.is_some()
+            {
+                return false;
+            }
+            let children = node.children(usize::MAX);
+            children.len() == entry.direct_children.len() &&
+                children.iter().zip(&entry.direct_children).all(|((suffix, _), recorded)| {
+                    recorded.strip_prefix(pointer) == Some(suffix.as_str())
+                })
+        })
+    }
+
+    pub fn matches_wire_map(&self, map: &BTreeMap<String, CanonicalJsonPointer>) -> bool {
+        if let Some(legacy) = &self.legacy {
+            return legacy.as_ref() == map;
+        }
+        self.root.as_ref().map_or(0, |node| node.entry_count()) == map.len()
+            && map.iter().all(|(pointer, entry)| self.matches_address(pointer, entry))
+    }
+
+    pub fn root_children(&self, limit: usize) -> Vec<(String, CanonicalByteRange)> {
+        if let Some(root) = &self.root {
+            return root.children(limit);
+        }
+        let Some(legacy) = &self.legacy else { return Vec::new() };
+        legacy.get("").into_iter().flat_map(|entry| &entry.direct_children).take(limit)
+            .filter_map(|pointer| Some((pointer.clone(), legacy.get(pointer)?.range)))
+            .collect()
+    }
+
+    pub fn from_wire_map(map: BTreeMap<String, CanonicalJsonPointer>) -> Self {
+        Self { root: None, legacy: Some(Arc::new(map)) }
+    }
+
+    pub fn wire_entries(&self) -> Option<&BTreeMap<String, CanonicalJsonPointer>> {
+        self.legacy.as_deref()
+    }
+
+    /// Read a single legacy-compatible address without flattening the index.
+    pub fn address(&self, pointer: &str) -> Option<Cow<'_, CanonicalJsonPointer>> {
+        if let Some(legacy) = &self.legacy {
+            return legacy.get(pointer).map(Cow::Borrowed);
+        }
+        let node = self.node(pointer)?;
+        let direct_children = node.children(usize::MAX).into_iter()
+            .map(|(suffix, _)| format!("{pointer}{suffix}")).collect();
+        Some(Cow::Owned(node.wire_address(direct_children)))
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.legacy.as_ref().map_or_else(
+            || self.root.as_ref().map_or(0, |node| node.entry_count()),
+            |entries| entries.len(),
+        )
+    }
+}
+
+fn decode_pointer_segment(part: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if !part.contains('~') {
+        return Some(std::borrow::Cow::Borrowed(part));
+    }
+    let mut decoded = String::with_capacity(part.len());
+    let mut segments = part.split('~');
+    decoded.push_str(segments.next()?);
+    for escaped in segments {
+        let (byte, rest) = escaped.split_at_checked(1)?;
+        decoded.push(match byte {
+            "0" => '~',
+            "1" => '/',
+            _ => return None,
+        });
+        decoded.push_str(rest);
+    }
+    Some(std::borrow::Cow::Owned(decoded))
+}
+
+impl JsonIndexNode {
+    fn ranges_within(&self, bytes: u64) -> bool {
+        self.range.start <= self.range.end && self.range.end <= bytes && match &self.children {
+            JsonIndexChildren::None => true,
+            JsonIndexChildren::Array(nodes) => nodes.iter().all(|node| node.ranges_within(bytes)),
+            JsonIndexChildren::Object(nodes) => nodes.iter().all(|(_, node)| node.ranges_within(bytes)),
+        }
+    }
+
+    fn entry_count(&self) -> usize {
+        1 + match &self.children {
+            JsonIndexChildren::None => 0,
+            JsonIndexChildren::Array(nodes) => nodes.iter().map(JsonIndexNode::entry_count).sum::<usize>(),
+            JsonIndexChildren::Object(nodes) => nodes.iter().map(|(_, node)| node.entry_count()).sum::<usize>(),
+        }
+    }
+
+    fn children(&self, limit: usize) -> Vec<(String, CanonicalByteRange)> {
+        match &self.children {
+            JsonIndexChildren::None => Vec::new(),
+            JsonIndexChildren::Array(nodes) => nodes.iter().take(limit).enumerate()
+                .map(|(index, node)| (format!("/{index}"), node.range)).collect(),
+            JsonIndexChildren::Object(nodes) => nodes.iter().take(limit)
+                .map(|(key, node)| (format!("/{}", codex_utils_string::json_pointer_segment(key)), node.range))
+                .collect(),
+        }
+    }
+
+    fn wire_address(&self, direct_children: Vec<String>) -> CanonicalJsonPointer {
+        CanonicalJsonPointer {
+            range: self.range,
+            exact_bytes: self.range.len(),
+            direct_children,
+            recovery_chunk_bytes: None,
+        }
+    }
+}
+
+impl PartialEq for CanonicalJsonIndex {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.legacy, &other.legacy) {
+            (None, None) => self.root == other.root,
+            (Some(left), Some(right)) => left == right,
+            (None, Some(right)) => self.matches_wire_map(right),
+            (Some(left), None) => other.matches_wire_map(left),
+        }
+    }
+}
+
+struct WirePointer<'a> {
+    path: String,
+    node: &'a JsonIndexNode,
+}
+
+impl PartialEq for WirePointer<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for WirePointer<'_> {}
+
+impl PartialOrd for WirePointer<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for WirePointer<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.path.cmp(&self.path)
+    }
+}
+
+impl Serialize for CanonicalJsonIndex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(legacy) = &self.legacy {
+            return legacy.as_ref().serialize(serializer);
+        }
+        let mut map = serializer.serialize_map(Some(self.entry_count()))?;
+        let mut frontier = BinaryHeap::new();
+        if let Some(root) = self.root.as_deref() {
+            frontier.push(WirePointer { path: String::new(), node: root });
+        }
+        // Keep the BTreeMap wire order, including when a sibling sorts before
+        // an earlier entry's descendants, without storing every expanded path.
+        while let Some(WirePointer { path, node }) = frontier.pop() {
+            let mut children = Vec::new();
+            let mut queue_child = |suffix: &dyn std::fmt::Display, child| {
+                let child_path = format!("{path}/{suffix}");
+                children.push(child_path.clone());
+                frontier.push(WirePointer { path: child_path, node: child });
+            };
+            match &node.children {
+                JsonIndexChildren::None => {}
+                JsonIndexChildren::Array(nodes) => {
+                    for (position, child) in nodes.iter().enumerate() {
+                        queue_child(&position, child);
+                    }
+                }
+                JsonIndexChildren::Object(nodes) => {
+                    for (key, child) in nodes {
+                        queue_child(&codex_utils_string::json_pointer_segment(key), child);
+                    }
+                }
+            }
+            map.serialize_entry(&path, &node.wire_address(children))?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for CanonicalJsonIndex {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::from_wire_map(BTreeMap::deserialize(deserializer)?))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -102,8 +376,8 @@ pub struct CanonicalToolResult {
     pub complete: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable_ranges: Vec<CanonicalByteRange>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub json_pointers: BTreeMap<String, CanonicalJsonPointer>,
+    #[serde(default, skip_serializing_if = "CanonicalJsonIndex::is_empty")]
+    pub json_pointers: CanonicalJsonIndex,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<ToolProjectionSection>,
 }
@@ -115,26 +389,36 @@ impl CanonicalToolResult {
             CanonicalToolResultKind::Text,
             text.into_bytes(),
             None,
-            BTreeMap::new(),
+            CanonicalJsonIndex::default(),
         )
     }
 
     pub fn bytes(bytes: Vec<u8>) -> Self {
-        Self::from_bytes(CanonicalToolResultKind::Bytes, bytes, None, BTreeMap::new())
+        Self::from_bytes(CanonicalToolResultKind::Bytes, bytes, None, CanonicalJsonIndex::default())
     }
 
     pub fn json(value: JsonValue) -> Self {
+        let mut canonical = Self::json_bytes(&value);
+        canonical.value = Some(value);
+        canonical
+    }
+
+    /// Canonical JSON and selector index for storage, without owning a second
+    /// parsed value. Consumers of the parsed value should use `json`.
+    pub fn json_bytes(value: &JsonValue) -> Self {
         let mut bytes = Vec::new();
-        let mut pointers = BTreeMap::new();
-        serialize_canonical_json(&value, String::new(), &mut bytes, &mut pointers);
-        Self::from_bytes(CanonicalToolResultKind::Json, bytes, Some(value), pointers)
+        let pointers = CanonicalJsonIndex {
+            root: Some(Arc::new(serialize_canonical_json(value, &mut bytes))),
+            legacy: None,
+        };
+        Self::from_bytes(CanonicalToolResultKind::Json, bytes, None, pointers)
     }
 
     fn from_bytes(
         kind: CanonicalToolResultKind,
         bytes: Vec<u8>,
         value: Option<JsonValue>,
-        json_pointers: BTreeMap<String, CanonicalJsonPointer>,
+        json_pointers: CanonicalJsonIndex,
     ) -> Self {
         let exact_bytes = bytes.len() as u64;
         Self {
@@ -174,59 +458,53 @@ pub struct ToolProjectionV1 {
     pub result: JsonValue,
 }
 
-fn serialize_canonical_json(
-    value: &JsonValue,
-    pointer: String,
-    output: &mut Vec<u8>,
-    pointers: &mut BTreeMap<String, CanonicalJsonPointer>,
-) {
+fn serialize_canonical_json(value: &JsonValue, output: &mut Vec<u8>) -> JsonIndexNode {
     let start = output.len() as u64;
-    let mut direct_children = Vec::new();
-    match value {
-        JsonValue::Null => output.extend_from_slice(b"null"),
-        JsonValue::Bool(value) => output.extend_from_slice(if *value { b"true" } else { b"false" }),
-        JsonValue::Number(value) => output.extend_from_slice(value.to_string().as_bytes()),
-        JsonValue::String(value) => append_json_string(value, output),
+    let children = match value {
+        JsonValue::Null => {
+            output.extend_from_slice(b"null");
+            JsonIndexChildren::None
+        }
+        JsonValue::Bool(value) => {
+            output.extend_from_slice(if *value { b"true" } else { b"false" });
+            JsonIndexChildren::None
+        }
+        JsonValue::Number(value) => {
+            output.extend_from_slice(value.to_string().as_bytes());
+            JsonIndexChildren::None
+        }
+        JsonValue::String(value) => {
+            append_json_string(value, output);
+            JsonIndexChildren::None
+        }
         JsonValue::Array(values) => {
             output.push(b'[');
-            for (index, value) in values.iter().enumerate() {
+            let nodes = values.iter().enumerate().map(|(index, value)| {
                 if index != 0 {
                     output.push(b',');
                 }
-                let child = format!("{pointer}/{index}");
-                direct_children.push(child.clone());
-                serialize_canonical_json(value, child, output, pointers);
-            }
+                serialize_canonical_json(value, output)
+            }).collect();
             output.push(b']');
+            JsonIndexChildren::Array(nodes)
         }
         JsonValue::Object(values) => {
             output.push(b'{');
             let mut entries = values.iter().collect::<Vec<_>>();
             entries.sort_unstable_by_key(|(key, _)| *key);
-            for (index, (key, value)) in entries.into_iter().enumerate() {
+            let nodes = entries.into_iter().enumerate().map(|(index, (key, value))| {
                 if index != 0 {
                     output.push(b',');
                 }
                 append_json_string(key, output);
                 output.push(b':');
-                let escaped = codex_utils_string::json_pointer_segment(key);
-                let child = format!("{pointer}/{escaped}");
-                direct_children.push(child.clone());
-                serialize_canonical_json(value, child, output, pointers);
-            }
+                (key.clone(), serialize_canonical_json(value, output))
+            }).collect();
             output.push(b'}');
+            JsonIndexChildren::Object(nodes)
         }
-    }
-    let end = output.len() as u64;
-    pointers.insert(
-        pointer,
-        CanonicalJsonPointer {
-            range: CanonicalByteRange::new(start, end),
-            exact_bytes: end.saturating_sub(start),
-            direct_children,
-            recovery_chunk_bytes: None,
-        },
-    );
+    };
+    JsonIndexNode { range: CanonicalByteRange::new(start, output.len() as u64), children }
 }
 
 fn append_json_string(value: &str, output: &mut Vec<u8>) {
@@ -317,6 +595,7 @@ pub fn code_mode_tool_search_result(
     serde_json::json!({
         "status": status.as_str(),
         "execution": "client",
+        "search_complete": matches!(status, CodeModeToolSearchStatus::Completed),
         "tools": tools,
         "omitted_result_count": omitted_result_count,
     })
@@ -349,14 +628,14 @@ pub struct ToolOutputProjectionFragment {
     /// Stable producer-owned identity for exact selection and recovery accounting.
     pub id: Option<String>,
     pub kind: ToolOutputProjectionFragmentKind,
-    pub text: String,
+    pub text: Arc<str>,
     /// Defer diagnostic selection until envelope/section overhead is known.
     /// `text` remains canonical input, not an already-budgeted summary.
     pub shell_output: Option<ShellOutputProjectionSource>,
 }
 
 impl ToolOutputProjectionFragment {
-    pub fn new(kind: ToolOutputProjectionFragmentKind, text: impl Into<String>) -> Self {
+    pub fn new(kind: ToolOutputProjectionFragmentKind, text: impl Into<Arc<str>>) -> Self {
         Self {
             id: None,
             kind,
@@ -384,7 +663,7 @@ pub struct ToolOutputProjectionMetadata {
     /// Optional structured high-signal content. An empty collection preserves
     /// the generic spillable-text projection used by existing producers.
     pub fragments: Vec<ToolOutputProjectionFragment>,
-    pub spillable_text: Vec<String>,
+    pub spillable_text: Vec<Arc<str>>,
     pub essential_inline: JsonValue,
     pub requested_limit: Option<usize>,
     /// Producer-owned exact line ranges that are safe to drain from the raw
@@ -509,6 +788,7 @@ pub trait ToolOutput: Send {
                     .spillable_text
                     .into_iter()
                     .next()
+                    .map(|text| text.to_string())
                     .unwrap_or_default(),
             ))
         } else {
@@ -706,7 +986,7 @@ pub struct JsonToolOutput {
     success: Option<bool>,
     outcome: Option<ToolOutputOutcome>,
     skip_disposition: Option<ToolOutputSkipDisposition>,
-    serialized: Arc<OnceLock<String>>,
+    serialized: Arc<OnceLock<Arc<str>>>,
     code_mode_failure_as_data: bool,
 }
 
@@ -833,23 +1113,22 @@ impl JsonToolOutput {
         self
     }
 
-    fn serialized(&self) -> &str {
+    fn serialized(&self) -> &Arc<str> {
         self.serialized
-            .get_or_init(|| self.model_value.as_ref().unwrap_or(&self.value).to_string())
-            .as_str()
+            .get_or_init(|| Arc::from(self.model_value.as_ref().unwrap_or(&self.value).to_string()))
     }
 }
 
 impl ToolOutputProjectionMetadata {
     pub fn from_json(value: &JsonValue, success: bool, requested_limit: Option<usize>) -> Self {
-        Self::from_json_with_serialized(value, success, requested_limit, value.to_string())
+        Self::from_json_with_serialized(value, success, requested_limit, Arc::from(value.to_string()))
     }
 
     fn from_json_with_serialized(
         value: &JsonValue,
         success: bool,
         requested_limit: Option<usize>,
-        serialized: String,
+        serialized: Arc<str>,
     ) -> Self {
         Self {
             outcome: if success {
@@ -869,10 +1148,12 @@ impl ToolOutputProjectionMetadata {
 
     /// Merges control-plane fields from a canonical JSON result into the
     /// bounded inline projection without copying its spillable payload.
+    /// Existing and incoming array entries must identify the same source indexes.
     pub fn merge_essential_from_json(&mut self, value: &JsonValue) {
         self.merge_essential_fields(essential_projection_fields(value));
     }
 
+    /// Array entries in both projections must identify the same source indexes.
     pub fn merge_essential_fields(&mut self, fields: JsonValue) {
         merge_projection_values(&mut self.essential_inline, fields);
     }
@@ -1014,29 +1295,33 @@ fn essential_projection_fields_bounded(
             let before = budget.bytes;
             budget.bytes -= 2;
             let mut projected = serde_json::Map::new();
-            // Known control keys beyond a wide object's scan window still get
-            // priority, independently of the position of unrelated payload.
+            // Give native continuation spellings the first claim on the
+            // work and byte budgets, regardless of their position.
+            if object.len() > CONTROL_PROJECTION_MAX_OBJECT_FIELDS {
+                for &key in PRIORITY_CONTINUATION_IDS
+                    .iter()
+                    .chain(CURSOR_CONTROL_KEYS)
+                    .chain(ESSENTIAL_CONTROL_KEYS)
+                {
+                    if !budget.visit() {
+                        break;
+                    }
+                    if let Some(value) = object.get(key) {
+                        insert_projected_control(&mut projected, key, value, true, depth, budget);
+                    }
+                }
+            }
             let mut ordinary = Vec::new();
             for (key, value) in object.iter().take(CONTROL_PROJECTION_MAX_OBJECT_FIELDS) {
                 if !budget.visit() {
                     break;
                 }
                 if is_essential_key(key) {
-                    insert_projected_control(&mut projected, key, value, true, depth, budget);
-                } else if key != "structuredContent" && (value.is_object() || value.is_array()) {
-                    ordinary.push((key, value));
-                }
-            }
-            if object.len() > CONTROL_PROJECTION_MAX_OBJECT_FIELDS {
-                for &key in std::iter::once(&"id").chain(ESSENTIAL_CONTROL_KEYS) {
-                    if !budget.visit() {
-                        break;
-                    }
-                    if !projected.contains_key(key)
-                        && let Some(value) = object.get(key)
-                    {
+                    if !projected.contains_key(key) {
                         insert_projected_control(&mut projected, key, value, true, depth, budget);
                     }
+                } else if key != "structuredContent" && (value.is_object() || value.is_array()) {
+                    ordinary.push((key, value));
                 }
             }
             if let Some(structured) = object.get("structuredContent") {
@@ -1103,6 +1388,14 @@ fn merge_projection_values(target: &mut JsonValue, incoming: JsonValue) {
                 }
             }
         }
+        (JsonValue::Array(target), JsonValue::Array(incoming)) => {
+            let shared = target.len().min(incoming.len());
+            let mut incoming = incoming.into_iter();
+            for (existing, value) in target.iter_mut().take(shared).zip(incoming.by_ref()) {
+                merge_projection_values(existing, value);
+            }
+            target.extend(incoming);
+        }
         (target, incoming) if is_empty_projection(target) => *target = incoming,
         _ => {}
     }
@@ -1113,6 +1406,30 @@ fn is_empty_projection(value: &JsonValue) -> bool {
         || matches!(value, JsonValue::Object(object) if object.is_empty())
         || matches!(value, JsonValue::Array(values) if values.is_empty())
 }
+
+// Arbitrary identifier spellings are best-effort within the general scan.
+const PRIORITY_CONTINUATION_IDS: &[&str] = &[
+    "id",
+    "session_id",
+    "sessionId",
+    "process_id",
+    "processId",
+    "artifact_id",
+    "artifactId",
+];
+
+const CURSOR_CONTROL_KEYS: &[&str] = &[
+    "cursor",
+    "nextCursor",
+    "next_cursor",
+    "nextcursor",
+    "nextCursors",
+    "next_cursors",
+    "nextcursors",
+    "previousCursor",
+    "previous_cursor",
+    "previouscursor",
+];
 
 const ESSENTIAL_CONTROL_KEYS: &[&str] = &[
     "abort_reason",
@@ -1125,7 +1442,6 @@ const ESSENTIAL_CONTROL_KEYS: &[&str] = &[
     "complete",
     "content_identity",
     "coverage_status",
-    "cursor",
     "effective_walk_options",
     "error",
     "failure_signature",
@@ -1136,11 +1452,7 @@ const ESSENTIAL_CONTROL_KEYS: &[&str] = &[
     "limits_clamped",
     "matched_tests",
     "next_action",
-    "next_cursor",
-    "next_cursors",
     "next_required_action",
-    "nextcursor",
-    "nextcursors",
     "nextrequiredaction",
     "not_exercised",
     "omitted_count",
@@ -1152,9 +1464,7 @@ const ESSENTIAL_CONTROL_KEYS: &[&str] = &[
     "omittedresultcount",
     "outcome",
     "pending_gates",
-    "previous_cursor",
     "previous_status",
-    "previouscursor",
     "process_status",
     "raw_output_artifact_retention_limit_hit",
     "raw_output_artifact_retention_limit_reason",
@@ -1184,8 +1494,9 @@ fn is_essential_key(key: &str) -> bool {
     key == "id"
         || key.ends_with("_id")
         || key.ends_with("Id")
-        || ESSENTIAL_CONTROL_KEYS
+        || CURSOR_CONTROL_KEYS
             .iter()
+            .chain(ESSENTIAL_CONTROL_KEYS)
             .any(|candidate| key.eq_ignore_ascii_case(candidate))
 }
 
@@ -1265,7 +1576,7 @@ impl ToolOutput for JsonToolOutput {
             &self.value,
             self.success.unwrap_or(true),
             None,
-            self.serialized().to_owned(),
+            Arc::clone(self.serialized()),
         );
         metadata.outcome = self.outcome_for_logging();
         Some(metadata)
@@ -1277,7 +1588,7 @@ impl ToolOutput for JsonToolOutput {
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
         let output = FunctionCallOutputPayload {
-            body: FunctionCallOutputBody::Text(self.serialized().to_owned()),
+            body: FunctionCallOutputBody::Text(self.serialized().to_string()),
             success: self.success,
         };
 
@@ -1307,7 +1618,7 @@ impl ToolOutput for JsonToolOutput {
 impl ToolOutputProjectionMetadata {
     /// Build metadata from the immutable native MCP result and its raw JSON.
     pub fn from_mcp_json(result: &codex_protocol::mcp::CallToolResult, value: &JsonValue) -> Self {
-        let serialized = value.to_string();
+        let serialized: Arc<str> = Arc::from(value.to_string());
         let mut fragments = Vec::new();
         if result.is_error == Some(true) {
             fragments.push(ToolOutputProjectionFragment::new(
@@ -1317,7 +1628,7 @@ impl ToolOutputProjectionMetadata {
         }
         fragments.push(ToolOutputProjectionFragment::new(
             ToolOutputProjectionFragmentKind::ContextualSpillableText,
-            serialized.clone(),
+            Arc::clone(&serialized),
         ));
         Self {
             outcome: if result.success() {
@@ -1511,7 +1822,34 @@ pub fn telemetry_preview_body(body: &FunctionCallOutputBody) -> Option<String> {
 pub fn telemetry_preview_text_parts<'a>(
     parts: impl IntoIterator<Item = &'a str>,
 ) -> Option<String> {
-    telemetry_preview_joined_parts(parts.into_iter().filter(|part| !part.trim().is_empty()))
+    let limit = TELEMETRY_PREVIEW_MAX_BYTES + 4;
+    let mut prefix = String::with_capacity(limit);
+    let mut remaining = limit;
+    for part in parts {
+        let inspected = part.floor_char_boundary(part.len().min(remaining.saturating_sub(1)));
+        let Some((index, first)) = part[..inspected]
+            .char_indices()
+            .find(|(_, character)| !character.is_whitespace())
+        else {
+            if inspected < part.len() || remaining == 0 {
+                // The rest might be nonblank. Do not claim it was examined.
+                return Some(format_telemetry_preview(&prefix, /*source_incomplete*/ true));
+            }
+            remaining -= inspected + 1;
+            continue;
+        };
+        remaining -= index + first.len_utf8() + 1;
+        if !prefix.is_empty() {
+            prefix.push('\n');
+        }
+        let available = limit - prefix.len();
+        let kept = part.floor_char_boundary(part.len().min(available));
+        prefix.push_str(&part[..kept]);
+        if kept < part.len() || prefix.len() > TELEMETRY_PREVIEW_MAX_BYTES {
+            return Some(format_telemetry_preview(&prefix, /*source_incomplete*/ true));
+        }
+    }
+    (!prefix.is_empty()).then(|| telemetry_preview(&prefix))
 }
 
 fn telemetry_preview_joined_parts<'a>(
@@ -1571,8 +1909,12 @@ pub fn telemetry_preview_json(value: &impl Serialize) -> Result<String, serde_js
 }
 
 pub fn telemetry_preview(content: &str) -> String {
+    format_telemetry_preview(content, /*source_incomplete*/ false)
+}
+
+fn format_telemetry_preview(content: &str, source_incomplete: bool) -> String {
     let truncated_slice = &content[..content.floor_char_boundary(TELEMETRY_PREVIEW_MAX_BYTES)];
-    let truncated_by_bytes = truncated_slice.len() < content.len();
+    let truncated_by_bytes = source_incomplete || truncated_slice.len() < content.len();
     if !truncated_by_bytes
         && content
             .lines()

@@ -64,6 +64,7 @@ fn apply_toml_override(root: &mut TomlValue, path: &str, value: TomlValue) -> st
                             (existing.get("multi_agent_v2"), replacement.get("multi_agent_v2")),
                             (Some(TomlValue::Table(_)), Some(TomlValue::Boolean(_)))
                                 | (Some(TomlValue::Boolean(_)), Some(TomlValue::Table(_)))
+                                | (Some(TomlValue::Table(_)), Some(TomlValue::Table(_)))
                         )
                         && let Some(mut feature) = existing.remove("multi_agent_v2")
                         && let Some(mut overlay) = replacement.remove("multi_agent_v2")

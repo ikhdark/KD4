@@ -13,6 +13,7 @@ use super::RemoteControlPolicyDecision;
 use super::desired_state::RemoteControlDesiredState;
 use super::desired_state::acquire_persistence_lock;
 use super::desired_state::desired_state_from_persisted_enrollment;
+use super::diagnostic_remote_control_url;
 use super::policy_admits_current_identity;
 use super::protocol::ClientEnvelope;
 use super::protocol::ClientEvent;
@@ -28,6 +29,7 @@ use super::segment::ClientSegmentReassembler;
 use super::segment::CompletedClientSegment;
 use super::segment::EncodedServerPayload;
 use super::segment::REMOTE_CONTROL_SEGMENT_MAX_BYTES;
+use super::segment::client_routing_fits;
 use super::segment::encode_server_payloads_for_transport;
 use crate::transport::ControlReserveSender;
 use crate::transport::TransportEvent;
@@ -40,13 +42,14 @@ use crate::transport::remote_control::enroll::RemoteControlEnrollment;
 use crate::transport::remote_control::enroll::format_headers;
 use crate::transport::remote_control::enroll::is_missing_remote_app_server;
 use crate::transport::remote_control::enroll::load_persisted_remote_control_enrollment;
-use crate::transport::remote_control::enroll::preview_remote_control_response_body;
+use crate::transport::remote_control::enroll::describe_remote_control_error_body;
 use crate::transport::remote_control::enroll::response_reports_missing_remote_app_server;
 use crate::transport::remote_control::enroll::update_persisted_remote_control_enrollment;
 use crate::transport::remote_control::server_api::enroll_remote_control_server_with_client;
 use crate::transport::remote_control::server_api::refresh_remote_control_server_with_client;
 use axum::http::HeaderValue;
 use base64::Engine;
+use codex_app_server_protocol_types::JSONRPCMessage;
 use codex_app_server_protocol_types::RemoteControlConnectionStatus;
 use codex_app_server_protocol_types::RemoteControlStatusChangedNotification;
 use codex_client::capped_backoff;
@@ -718,6 +721,8 @@ impl AckObservation {
 struct BoundedOutboundBuffer {
     buffer_by_stream: HashMap<(ClientId, StreamId), VecDeque<BufferedServerEnvelope>>,
     used_tx: watch::Sender<usize>,
+    // Coalesce cancellations independently from normal frame/ACK changes.
+    retired_tx: watch::Sender<()>,
 }
 
 impl BoundedOutboundBuffer {
@@ -726,6 +731,7 @@ impl BoundedOutboundBuffer {
         let buffer = Self {
             buffer_by_stream: HashMap::new(),
             used_tx,
+            retired_tx: watch::channel(()).0,
         };
         (buffer, used_rx)
     }
@@ -735,6 +741,8 @@ impl BoundedOutboundBuffer {
         let mut removed = 0;
         self.buffer_by_stream.retain(|_, frames| {
             frames.retain(|frame| {
+                // Same route IDs can already name a replacement. Filter the
+                // per-frame generation token, not the logical route key.
                 if frame.delivery_failure.as_ref().is_some_and(CancellationToken::is_cancelled) {
                     removed += 1;
                     false
@@ -831,6 +839,7 @@ impl From<&ClientEnvelope> for ClientDeliveryMetadata {
 type ClientIngressWork = (
     ClientEnvelope,
     Option<Arc<str>>,
+    Option<usize>,
     oneshot::Sender<Result<bool, super::client_tracker::Stopped>>,
     oneshot::Receiver<()>,
 );
@@ -956,7 +965,7 @@ async fn run_client_ingress(
         // Hold wire order only where work aliases the same logical stream.
         // Ordinary forwards use the transport's nonwaiting admission; a
         // blocked lifecycle send or cursor commit must not sit in their way.
-        if let Some(index) = queued.iter().enumerate().position(|(index, (key, (envelope, _, _, _)))| {
+        if let Some(index) = queued.iter().enumerate().position(|(index, (key, (envelope, _, _, _, _)))| {
             !opening.iter().any(|other| ingress_keys_conflict(key, other))
                 && !tracker.cleanup_pending(&key.0, key.1.as_ref())
                 && !retiring.iter().any(|(client, stream)| {
@@ -967,7 +976,7 @@ async fn run_client_ingress(
                     || !uncommitted.keys().any(|other| ingress_keys_conflict(key, other)))
                 && !queued.iter().take(index).any(|(other, _)| ingress_keys_conflict(key, other))
         })
-            && let Some((key, (envelope, initialize_cursor, completed, committed))) = queued.remove(index)
+            && let Some((key, (envelope, initialize_cursor, message_bytes, completed, committed))) = queued.remove(index)
         {
             if matches!(&envelope.event, ClientEvent::ClientClosed)
                 && key.1.is_none()
@@ -980,7 +989,7 @@ async fn run_client_ingress(
                 state.invalidate_client_message_stream(&key.0, stream);
             }
             let receipts = (completed, committed);
-            match tracker.handle_message(envelope, initialize_cursor, &reservations).await {
+            match tracker.handle_message(envelope, initialize_cursor, message_bytes, &reservations) {
                 Ok(IngressEffect::Ready) =>
                     complete_ingress(&tracker, key, receipts, &mut uncommitted, &commits),
                 Ok(IngressEffect::Closing(stream)) => { closing.insert(stream, (key, receipts)); }
@@ -1001,9 +1010,9 @@ async fn run_client_ingress(
         tokio::select! {
             _ = shutdown.cancelled() => return,
             next = ingress.recv() => {
-                let Some((envelope, initialize_cursor, completed, committed)) = next else { return };
+                let Some((envelope, initialize_cursor, message_bytes, completed, committed)) = next else { return };
                 let key = (envelope.client_id.clone(), envelope.stream_id.clone());
-                queued.push_back((key, (envelope, initialize_cursor, completed, committed)));
+                queued.push_back((key, (envelope, initialize_cursor, message_bytes, completed, committed)));
             }
             result = tracker.bookkeep_ingress() => match result {
                 Ok(IngressTrackerEvent::Closed(stream)) => {
@@ -1020,7 +1029,7 @@ async fn run_client_ingress(
                 reservations.identities -= open.reservations.identities;
                 reservations.bytes -= open.reservations.bytes;
                 let result = match result {
-                    Ok(()) => tracker.finish_open(*open).await,
+                    Ok(()) => tracker.finish_open(*open),
                     Err(error) => Err(error),
                 };
                 match result {
@@ -1361,13 +1370,14 @@ impl RemoteControlWebsocket {
         let shutdown_token = shutdown_token.child_token();
         let (server_event_tx, server_event_rx) = mpsc::channel(super::CHANNEL_CAPACITY);
         let (server_status_tx, server_status_rx) = mpsc::channel(super::STATUS_REPLAY_SLOTS);
+        let (outbound_buffer, used_rx) = BoundedOutboundBuffer::new();
         let client_tracker = ClientTracker::new(
             server_event_tx,
             server_status_tx,
             channels.transport_event_tx,
+            outbound_buffer.retired_tx.clone(),
             &shutdown_token,
         );
-        let (outbound_buffer, used_rx) = BoundedOutboundBuffer::new();
         let active_clients = client_tracker.active_clients();
         let auth_recovery = auth_manager.unauthorized_recovery();
         let auth_change_rx = auth_manager.auth_change_receiver();
@@ -1425,7 +1435,7 @@ impl RemoteControlWebsocket {
         app_server_client_name_rx: Option<oneshot::Receiver<String>>,
     ) {
         info!(
-            remote_control_url = %self.remote_control_url,
+            remote_control_url = %diagnostic_remote_control_url(&self.remote_control_url),
             installation_id = %self.installation_id,
             server_name = %self.server_name,
             initial_desired_state = ?*self.desired_state_rx.borrow(),
@@ -1438,7 +1448,7 @@ impl RemoteControlWebsocket {
             Ok(app_server_client_name) => app_server_client_name,
             Err(_) => {
                 warn!(
-                    remote_control_url = %self.remote_control_url,
+                    remote_control_url = %diagnostic_remote_control_url(&self.remote_control_url),
                     installation_id = %self.installation_id,
                     server_name = %self.server_name,
                     shutdown_requested = self.shutdown_token.is_cancelled(),
@@ -1453,7 +1463,7 @@ impl RemoteControlWebsocket {
         loop {
             if !self.wait_for_startup_or_enablement().await {
                 info!(
-                    remote_control_url = %self.remote_control_url,
+                    remote_control_url = %diagnostic_remote_control_url(&self.remote_control_url),
                     installation_id = %self.installation_id,
                     server_name = %self.server_name,
                     shutdown_requested = self.shutdown_token.is_cancelled(),
@@ -1477,7 +1487,7 @@ impl RemoteControlWebsocket {
 
             let status = self.status_publisher.status();
             info!(
-                remote_control_url = %self.remote_control_url,
+                remote_control_url = %diagnostic_remote_control_url(&self.remote_control_url),
                 installation_id = %self.installation_id,
                 server_name = %self.server_name,
                 reconnect_attempt = self.reconnect_attempt.saturating_add(1),
@@ -1505,7 +1515,7 @@ impl RemoteControlWebsocket {
                 .await;
             let status = self.status_publisher.status();
             info!(
-                remote_control_url = %self.remote_control_url,
+                remote_control_url = %diagnostic_remote_control_url(&self.remote_control_url),
                 installation_id = %self.installation_id,
                 server_name = %self.server_name,
                 connection_end_reason = ?connection_end_reason,
@@ -1521,7 +1531,7 @@ impl RemoteControlWebsocket {
 
         self.client_tracker.lock().await.shutdown().await;
         info!(
-            remote_control_url = %self.remote_control_url,
+            remote_control_url = %diagnostic_remote_control_url(&self.remote_control_url),
             installation_id = %self.installation_id,
             server_name = %self.server_name,
             shutdown_requested = self.shutdown_token.is_cancelled(),
@@ -1549,7 +1559,7 @@ impl RemoteControlWebsocket {
             }),
         );
         warn!(
-            remote_control_url = %self.remote_control_url,
+            remote_control_url = %diagnostic_remote_control_url(&self.remote_control_url),
             installation_id = %self.installation_id,
             server_name = %self.server_name,
             reconnect_delay = ?reconnect_delay,
@@ -1762,7 +1772,7 @@ impl RemoteControlWebsocket {
             let subscribe_cursor = self.state.lock().await.subscribe_cursor.clone();
             let enrollment = self.current_enrollment.snapshot();
             info!(
-                websocket_url = %remote_control_target.websocket_url,
+                websocket_url = %diagnostic_remote_control_url(&remote_control_target.websocket_url),
                 installation_id = %self.installation_id,
                 server_name = %self.server_name,
                 reconnect_attempt = self.reconnect_attempt.saturating_add(1),
@@ -1849,7 +1859,7 @@ impl RemoteControlWebsocket {
                         .publish_status(RemoteControlConnectionStatus::Connected);
                     let enrollment = self.current_enrollment.snapshot();
                     info!(
-                        websocket_url = %remote_control_target.websocket_url,
+                        websocket_url = %diagnostic_remote_control_url(&remote_control_target.websocket_url),
                         installation_id = %self.installation_id,
                         server_name = %self.server_name,
                         server_id = ?enrollment.as_ref().map(|enrollment| enrollment.server_id.as_str()),
@@ -1888,7 +1898,7 @@ impl RemoteControlWebsocket {
                         let reconnect_delay = next_reconnect_delay(&mut self.reconnect_attempt);
                         let enrollment = self.current_enrollment.snapshot();
                         warn!(
-                            websocket_url = %remote_control_target.websocket_url,
+                            websocket_url = %diagnostic_remote_control_url(&remote_control_target.websocket_url),
                             installation_id = %self.installation_id,
                             server_name = %self.server_name,
                             error = %err,
@@ -2144,21 +2154,27 @@ impl RemoteControlWebsocket {
         socket_generation: Option<uuid::Uuid>,
     ) -> io::Result<()> {
         let mut pending = ServerWriterQueue::default();
-        {
-            let state = state.lock().await;
+        let mut retired_rx = {
+            let mut state = state.lock().await;
+            let retired_rx = state.outbound_buffer.retired_tx.subscribe();
+            state.outbound_buffer.reap_retired();
             for envelopes in state.outbound_buffer.buffer_by_stream.values() {
                 for envelope in envelopes {
                     pending.push(envelope);
                 }
             }
-        }
+            retired_rx
+        };
         // Heartbeats exist before replay, and every bounded batch returns here.
         let mut ping_interval =
             tokio::time::interval_at(tokio::time::Instant::now() + ping_interval, ping_interval);
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut server_event_rx = server_event_rx.lock().await;
         loop {
-            state.lock().await.outbound_buffer.reap_retired();
+            if retired_rx.has_changed().unwrap_or(false) {
+                let _ = retired_rx.borrow_and_update();
+                state.lock().await.outbound_buffer.reap_retired();
+            }
             let mut bulk_advanced = false;
             // Existing replay credits bound staged and active work. Never wait
             // to fill a send batch, and stage a bulk frame at most once before
@@ -2201,6 +2217,11 @@ impl RemoteControlWebsocket {
                 _ = shutdown_token.cancelled() => return Ok(()),
                 _ = ping_interval.tick() => {
                     writer_operation(&shutdown_token, websocket_writer.send(tungstenite::Message::Ping(Vec::new().into()))).await?;
+                    continue;
+                }
+                changed = retired_rx.changed() => {
+                    changed.map_err(|_| io::Error::new(ErrorKind::UnexpectedEof, "replay retirement channel closed"))?;
+                    state.lock().await.outbound_buffer.reap_retired();
                     continue;
                 }
                 _ = std::future::ready(()), if !pending.is_empty() => {}
@@ -2344,7 +2365,11 @@ impl RemoteControlWebsocket {
         let mut ingress_worker = AbortOnDropHandle::new(tokio::spawn(run_client_ingress(
             client_tracker, state.clone(), ingress_rx, shutdown_token.clone(),
         )));
-        let decode_owner = Arc::clone(&state.lock().await.inbound_decode);
+        let decode_owner = {
+            let mut state = state.lock().await;
+            state.client_segment_reassembler.start_socket();
+            Arc::clone(&state.inbound_decode)
+        };
         let mut decode: Option<InboundDecode> = None;
         let mut lookahead = InboundLookahead::default();
         let mut pending = VecDeque::<PendingClientDelivery>::new();
@@ -2461,7 +2486,7 @@ impl RemoteControlWebsocket {
                     }
                 }
             };
-            let InboundEnvelope { envelope, bytes: wire_size_bytes, received, chunk_key, completed } = match incoming {
+            let InboundEnvelope { envelope, bytes: wire_size_bytes, received, chunk_key, completed, message_bytes } = match incoming {
                 InboundFrame::AckCursor(cursor) => {
                     let mut state = state.lock().await;
                     record_ack_cursor(&mut state, &mut pending, cursor);
@@ -2471,7 +2496,10 @@ impl RemoteControlWebsocket {
                     let bytes = text.len();
                     let frame = if bytes <= INBOUND_DECODE_OFFLOAD_BYTES {
                         let parsed = serde_json::from_str::<ClientEnvelope>(&text);
-                        if let Ok(envelope) = &parsed {
+                        if let Ok(envelope) = &parsed
+                            && matches!(&envelope.event, ClientEvent::Ack { .. })
+                            && client_routing_fits(&envelope.client_id, envelope.stream_id.as_ref())
+                        {
                             let delivery = ClientDeliveryMetadata::from(envelope);
                             if let Some((client_id, stream_id, seq_id, segment_id)) = delivery.ack {
                                 // ACK replay credit is independent of delivery order, but
@@ -2485,7 +2513,7 @@ impl RemoteControlWebsocket {
                                 continue;
                             }
                         }
-                        InboundFrame::Envelope(InboundEnvelope { envelope: parsed, bytes, received, chunk_key: None, completed: None })
+                        InboundFrame::Envelope(InboundEnvelope { envelope: parsed, bytes, received, chunk_key: None, completed: None, message_bytes: None })
                     } else {
                         InboundFrame::Text(text, received)
                     };
@@ -2501,6 +2529,7 @@ impl RemoteControlWebsocket {
                 }
                 InboundFrame::Text(text, received) => InboundEnvelope {
                     envelope: serde_json::from_str(&text),
+                    message_bytes: None,
                     bytes: text.len(),
                     received,
                     chunk_key: None,
@@ -2524,6 +2553,15 @@ impl RemoteControlWebsocket {
                     continue;
                 }
             };
+            if chunk_key.is_none()
+                && !client_routing_fits(&client_envelope.client_id, client_envelope.stream_id.as_ref())
+            {
+                warn!("dropping remote-control envelope with oversized routing identifiers");
+                if let Some(cursor) = client_envelope.cursor {
+                    record_ack_cursor(&mut *state.lock().await, &mut pending, cursor);
+                }
+                continue;
+            }
             let (client_envelope, bytes, client_message_key, completed) = if chunk_key.is_some() {
                 (client_envelope, wire_size_bytes, chunk_key, completed)
             } else {
@@ -2646,8 +2684,10 @@ impl RemoteControlWebsocket {
             }
             // Bound both queued operations and their declared/reassembled byte cost.
             // Overflow is explicit failure; no unadmitted message commits its cursor.
+            // The blocking decoder already counted large messages exactly.
+            let message_bytes = message_bytes.or_else(|| count_client_message(&client_envelope));
             let control = bytes <= 64 * 1024 && matches!(&client_envelope.event,
-                ClientEvent::ClientMessage { message } if crate::transport::ingress_message_is_control(message, None));
+                ClientEvent::ClientMessage { message } if crate::transport::ingress_message_is_control(message, message_bytes));
             let exhausted = if control {
                 control_count >= crate::transport::CONTROL_INGRESS_RESERVE
                     || bytes > (crate::transport::CONTROL_INGRESS_RESERVE * 64 * 1024).saturating_sub(control_bytes)
@@ -2660,7 +2700,7 @@ impl RemoteControlWebsocket {
             }
             let (completion_tx, completion) = oneshot::channel();
             let (committed, commit_rx) = oneshot::channel();
-            ingress_tx.try_send((client_envelope, initialize_cursor, completion_tx, commit_rx))
+            ingress_tx.try_send((client_envelope, initialize_cursor, message_bytes, completion_tx, commit_rx))
                 .map_err(|_| io::Error::new(ErrorKind::WouldBlock, "remote control ingress forwarding unavailable"))?;
             pending_bytes += bytes;
             if control {
@@ -2686,6 +2726,14 @@ struct InboundEnvelope {
     received: InboundReceipt,
     chunk_key: Option<InboundChunkKey>,
     completed: Option<CompletedClientSegment>,
+    message_bytes: Option<usize>,
+}
+
+fn count_client_message(envelope: &ClientEnvelope) -> Option<usize> {
+    match &envelope.event {
+        ClientEvent::ClientMessage { message } => Some(crate::transport::count_ingress_message_bytes(message)),
+        _ => None,
+    }
 }
 
 enum InboundFrame {
@@ -2807,14 +2855,19 @@ impl InboundDecodePayload {
 
 enum InboundDecodedPayload {
     Direct(serde_json::Result<ClientEnvelope>),
-    Reassembled(serde_json::Result<codex_app_server_protocol_types::JSONRPCMessage>),
+    Reassembled(serde_json::Result<JSONRPCMessage>),
+}
+
+struct DecodedInbound {
+    payload: InboundDecodedPayload,
+    message_bytes: Option<usize>,
 }
 
 struct InboundDecodeJob {
     payload: InboundDecodePayload,
     attempt_id: uuid::Uuid,
-    result: tokio::task::JoinHandle<InboundDecodedPayload>,
-    finished: Option<Result<InboundDecodedPayload, tokio::task::JoinError>>,
+    result: tokio::task::JoinHandle<DecodedInbound>,
+    finished: Option<Result<DecodedInbound, tokio::task::JoinError>>,
 }
 
 impl InboundDecodeJob {
@@ -2878,7 +2931,17 @@ impl InboundDecode {
                         "final_fragment_ns": received.map(|(_, ns)| ns), "started_ns": started_ns,
                         "finished_ns": codex_protocol::timing::process_monotonic_ns(), "decoded": success,
                     }));
-                    decoded
+                    let message_bytes = match &decoded {
+                        InboundDecodedPayload::Direct(Ok(envelope))
+                            if client_routing_fits(&envelope.client_id, envelope.stream_id.as_ref()) =>
+                        {
+                            count_client_message(envelope)
+                        }
+                        InboundDecodedPayload::Reassembled(Ok(message)) =>
+                            Some(crate::transport::count_ingress_message_bytes(message)),
+                        _ => None,
+                    };
+                    DecodedInbound { payload: decoded, message_bytes }
                 });
                 InboundDecodeJob { payload, attempt_id: decode_attempt, result, finished: None }
             });
@@ -2886,7 +2949,8 @@ impl InboundDecode {
             job.quiesce().await;
             let decoded = job.finished.take().ok_or_else(|| io::Error::other("missing remote control decode result"))?;
             *owned_job = None;
-            let (envelope, chunk_key, completed) = match (decoded.map_err(io::Error::other)?, reassembled) {
+            let DecodedInbound { payload, message_bytes } = decoded.map_err(io::Error::other)?;
+            let (envelope, chunk_key, completed) = match (payload, reassembled) {
                 (InboundDecodedPayload::Direct(envelope), None) => (envelope, None, None),
                 (InboundDecodedPayload::Reassembled(decoded), Some((envelope, chunk_key, completed))) => (
                     decoded.map(|message| ClientEnvelope { event: ClientEvent::ClientMessage { message }, ..*envelope }),
@@ -2895,7 +2959,7 @@ impl InboundDecode {
                 ),
                 _ => return Err(io::Error::other("remote control decode result did not match its input")),
             };
-            Ok(InboundEnvelope { envelope, bytes, received, chunk_key, completed })
+            Ok(InboundEnvelope { envelope, bytes, received, chunk_key, completed, message_bytes })
         });
         Self { attempt_id, result }
     }
@@ -2925,7 +2989,11 @@ fn build_remote_control_websocket_request(
     let mut request = websocket_url.into_client_request().map_err(|err| {
         io::Error::new(
             ErrorKind::InvalidInput,
-            format!("invalid remote control websocket URL `{websocket_url}`: {err}"),
+            format!(
+                "invalid remote control websocket URL `{}`: {}",
+                diagnostic_remote_control_url(websocket_url),
+                websocket_error_class(&err),
+            ),
         )
     })?;
     let headers = request.headers_mut();
@@ -3076,17 +3144,32 @@ pub(super) async fn connect_remote_control_websocket(
     )?;
 
     current_enrollment.admit_request()?;
-    let websocket_connect_result = tokio::time::timeout(
-        REMOTE_CONTROL_WEBSOCKET_CONNECT_TIMEOUT,
-        connector.connect(request, tungstenite::protocol::WebSocketConfig::default()),
+    let deadline = tokio::time::Instant::now() + REMOTE_CONTROL_WEBSOCKET_CONNECT_TIMEOUT;
+    let websocket_connect_result = match tokio::time::timeout_at(
+        deadline,
+        connector.connect_with_deadline(
+            request,
+            tungstenite::protocol::WebSocketConfig::default(),
+            deadline,
+        ),
     )
     .await
-    .map_err(|_| {
+    {
+        Ok(Err(tungstenite::Error::Io(error)))
+            if error.kind() == ErrorKind::TimedOut && tokio::time::Instant::now() >= deadline =>
+        {
+            None
+        }
+        Ok(result) => Some(result),
+        Err(_) => None,
+    }
+    .ok_or_else(|| {
         io::Error::new(
             ErrorKind::TimedOut,
             format!(
                 "timed out connecting to remote control websocket at `{}` after {:?}",
-                remote_control_target.websocket_url, REMOTE_CONTROL_WEBSOCKET_CONNECT_TIMEOUT
+                diagnostic_remote_control_url(&remote_control_target.websocket_url),
+                REMOTE_CONTROL_WEBSOCKET_CONNECT_TIMEOUT,
             ),
         )
     })?;
@@ -3120,7 +3203,7 @@ pub(super) async fn connect_remote_control_websocket(
                 {
                     info!(
                         "remote control websocket returned HTTP 404; replacing stale enrollment: websocket_url={}, account_id={}, server_id={}, environment_id={}",
-                        remote_control_target.websocket_url,
+                        diagnostic_remote_control_url(&remote_control_target.websocket_url),
                         auth.account_id,
                         enrollment.server_id,
                         enrollment.environment_id
@@ -3144,10 +3227,10 @@ pub(super) async fn connect_remote_control_websocket(
                     let response_body = response
                         .body()
                         .as_deref()
-                        .map(preview_remote_control_response_body)
+                        .map(describe_remote_control_error_body)
                         .unwrap_or_else(|| "<missing>".to_string());
                     warn!(
-                        websocket_url = %remote_control_target.websocket_url,
+                        websocket_url = %diagnostic_remote_control_url(&remote_control_target.websocket_url),
                         account_id = %auth.account_id,
                         server_id = %enrollment.server_id,
                         environment_id = %enrollment.environment_id,
@@ -3229,7 +3312,7 @@ async fn prepare_remote_control_enrollment(
         .await?;
         info!(
             "clearing in-memory remote control enrollment because account id changed: websocket_url={}, previous_account_id={:?}, current_account_id={:?}",
-            remote_control_target.websocket_url,
+            diagnostic_remote_control_url(&remote_control_target.websocket_url),
             enrollment
                 .as_ref()
                 .map(|enrollment| enrollment.account_id.as_str()),
@@ -3297,8 +3380,8 @@ async fn prepare_remote_control_enrollment(
 
         info!(
             "refreshing remote control server token: websocket_url={}, refresh_url={}, account_id={}, server_id={}, environment_id={}",
-            remote_control_target.websocket_url,
-            remote_control_target.refresh_url,
+            diagnostic_remote_control_url(&remote_control_target.websocket_url),
+            diagnostic_remote_control_url(&remote_control_target.refresh_url),
             auth.account_id,
             server_id,
             environment_id
@@ -3324,7 +3407,10 @@ async fn prepare_remote_control_enrollment(
             Err(err) if is_missing_remote_app_server(&err) => {
                 info!(
                     "remote control server refresh returned HTTP 404; replacing stale enrollment: websocket_url={}, account_id={}, server_id={}, environment_id={}",
-                    remote_control_target.websocket_url, auth.account_id, server_id, environment_id
+                    diagnostic_remote_control_url(&remote_control_target.websocket_url),
+                    auth.account_id,
+                    server_id,
+                    environment_id,
                 );
                 enroll_and_persist_remote_control_server(
                     remote_control_target,
@@ -3502,8 +3588,8 @@ async fn enroll_and_persist_remote_control_server(
 
     info!(
         "creating new remote control enrollment: websocket_url={}, enroll_url={}, account_id={}",
-        remote_control_target.websocket_url,
-        remote_control_target.enroll_url,
+        diagnostic_remote_control_url(&remote_control_target.websocket_url),
+        diagnostic_remote_control_url(&remote_control_target.enroll_url),
         auth_context.auth.account_id
     );
     let client = connect_options
@@ -3567,7 +3653,7 @@ async fn enroll_and_persist_remote_control_server(
     }
     info!(
         "created new remote control enrollment: websocket_url={}, account_id={}, server_id={}, environment_id={}",
-        remote_control_target.websocket_url,
+        diagnostic_remote_control_url(&remote_control_target.websocket_url),
         new_enrollment.account_id,
         new_enrollment.server_id,
         new_enrollment.environment_id
@@ -3581,17 +3667,34 @@ fn format_remote_control_websocket_connect_error(
     websocket_url: &str,
     err: &tungstenite::Error,
 ) -> String {
+    let websocket_url = diagnostic_remote_control_url(websocket_url);
     let mut message =
-        format!("failed to connect app-server remote control websocket `{websocket_url}`: {err}");
-    let tungstenite::Error::Http(response) = err else {
-        return message;
+        format!("failed to connect app-server remote control websocket `{websocket_url}`");
+    // The raw connector error can carry a full URI; report structured details.
+    let response = match err {
+        tungstenite::Error::Http(response) => response,
+        tungstenite::Error::Io(err) => {
+            let _ = write!(message, ": I/O error {:?}", err.kind());
+            if let Some(code) = err.raw_os_error() {
+                let _ = write!(message, " (OS error {code})");
+            }
+            return message;
+        }
+        _ => {
+            let _ = write!(message, ": {}", websocket_error_class(err));
+            return message;
+        }
     };
-
-    let _ = write!(message, ", {}", format_headers(response.headers()));
+    let _ = write!(
+        message,
+        ": HTTP {}, {}",
+        response.status(),
+        format_headers(response.headers())
+    );
     if let Some(body) = response.body().as_ref()
         && !body.is_empty()
     {
-        let body_preview = preview_remote_control_response_body(body);
+        let body_preview = describe_remote_control_error_body(body);
         let _ = write!(message, ", body: {body_preview}");
     }
 

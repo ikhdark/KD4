@@ -6,12 +6,14 @@ use std::path::PathBuf;
 
 use codex_file_system::acquire_resolved_atomic_write_lock;
 use codex_file_system::write_atomically;
+use serde::Deserialize;
+use serde::de::IntoDeserializer;
 use tokio::task;
-use toml::Value as TomlValue;
 use toml_edit::DocumentMut;
 use toml_edit::InlineTable;
 use toml_edit::Item as TomlItem;
 use toml_edit::Table as TomlTable;
+use toml_edit::TableLike;
 use toml_edit::value;
 
 use crate::AppToolApproval;
@@ -20,27 +22,47 @@ use crate::McpServerAuth;
 use crate::McpServerConfig;
 use crate::McpServerEnvVar;
 use crate::McpServerTransportConfig;
+use crate::RawMcpServerConfig;
 use crate::read_or_create_config_document;
 
+/// Load the standalone servers in the user file. Partial entries are overlays
+/// rather than independently runnable servers; the layered loader resolves them.
 pub async fn load_global_mcp_servers(
     codex_home: &Path,
 ) -> std::io::Result<BTreeMap<String, McpServerConfig>> {
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let raw = match tokio::fs::read_to_string(&config_path).await {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(err) => return Err(err),
-    };
-    let parsed = toml::from_str::<TomlValue>(&raw)
-        .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))?;
-    let Some(servers_value) = parsed.get("mcp_servers") else {
-        return Ok(BTreeMap::new());
-    };
+    let mut configs = BTreeMap::new();
+    for (name, entry) in load_global_mcp_table(codex_home).await? {
+        if let DecodedMcpServer::Complete(config) = decode_mcp_server(&name, entry)? {
+            configs.insert(name, config);
+        }
+    }
+    Ok(configs)
+}
 
-    servers_value
-        .clone()
-        .try_into()
-        .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))
+/// List user-file entries, including overlays that inherit their transport.
+pub async fn load_global_mcp_server_names(codex_home: &Path) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for (name, entry) in load_global_mcp_table(codex_home).await? {
+        decode_mcp_server(&name, entry)?;
+        names.push(name);
+    }
+    Ok(names)
+}
+
+async fn load_global_mcp_table(codex_home: &Path) -> std::io::Result<TomlTable> {
+    let mut doc: DocumentMut =
+        match tokio::fs::read_to_string(codex_home.join(CONFIG_TOML_FILE)).await {
+            Ok(raw) => raw
+                .parse()
+                .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))?,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(TomlTable::new()),
+            Err(err) => return Err(err),
+        };
+    doc.as_table_mut()
+        .remove("mcp_servers")
+        .map(|section| section.into_table().map_err(|_| invalid_mcp_servers_table()))
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
 pub struct ConfigEditsBuilder {
@@ -104,36 +126,10 @@ impl ConfigEditsBuilder {
         let mut doc = read_or_create_config_document(write_paths.read_path.as_deref())?;
         let mut mutated = false;
         if let Some(servers) = self.mcp_servers.as_ref() {
-            validate_mcp_replacement(&doc)?;
-            replace_mcp_servers(&mut doc, servers);
-            mutated = true;
+            mutated |= replace_mcp_servers(&mut doc, servers)?;
         }
         if let Some(servers) = self.mcp_servers_to_merge.as_ref() {
-            // Validate even an empty merge, but preserve existing document entries.
-            let current = mcp_servers_from_document(&doc)?;
-            for (name, config) in servers {
-                if current.contains_key(name) {
-                    continue;
-                }
-                let section = &mut doc["mcp_servers"];
-                if section.is_none() {
-                    let mut table = TomlTable::new();
-                    table.set_implicit(true);
-                    *section = TomlItem::Table(table);
-                }
-                let entry = if section.is_inline_table() {
-                    TomlItem::Value(serialize_mcp_server_inline(config).into())
-                } else {
-                    serialize_mcp_server(config)
-                };
-                section
-                    .as_table_like_mut()
-                    .ok_or_else(|| {
-                        std::io::Error::new(ErrorKind::InvalidData, "mcp_servers must be a table")
-                    })?
-                    .insert(name, entry);
-                mutated = true;
-            }
+            mutated |= merge_mcp_servers(&mut doc, servers, self.mcp_servers.is_none())?;
         }
         if !mutated {
             return Ok(());
@@ -144,53 +140,127 @@ impl ConfigEditsBuilder {
     }
 }
 
-fn mcp_servers_from_document(
-    doc: &DocumentMut,
-) -> std::io::Result<BTreeMap<String, McpServerConfig>> {
-    let parsed = toml::from_str::<TomlValue>(&doc.to_string())
-        .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))?;
-    let Some(servers_value) = parsed.get("mcp_servers") else {
-        return Ok(BTreeMap::new());
-    };
-    servers_value
-        .clone()
-        .try_into()
-        .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))
+fn mcp_servers_table(doc: &DocumentMut) -> std::io::Result<Option<&dyn TableLike>> {
+    doc.get("mcp_servers")
+        .map(|section| section.as_table_like().ok_or_else(invalid_mcp_servers_table))
+        .transpose()
+}
+
+fn invalid_mcp_servers_table() -> std::io::Error {
+    std::io::Error::new(ErrorKind::InvalidData, "mcp_servers must be a table")
+}
+
+fn merge_mcp_servers(
+    doc: &mut DocumentMut,
+    servers: &BTreeMap<String, McpServerConfig>,
+    validate_existing: bool,
+) -> std::io::Result<bool> {
+    let current = mcp_servers_table(doc)?;
+    // Even an empty merge rejects malformed existing entries. Read only this
+    // section, never round-trip the rest of the document while holding the lock.
+    if validate_existing && let Some(table) = current {
+        for (name, entry) in table.iter() {
+            decode_mcp_server(name, entry.clone())?;
+        }
+    }
+
+    let mut additions = Vec::new();
+    for (name, config) in servers {
+        if current.is_some_and(|table| table.contains_key(name)) {
+            continue;
+        }
+        let entry = serialize_mcp_server(config);
+        validate_complete_mcp_server(name, &entry)?;
+        additions.push((name, entry));
+    }
+    if additions.is_empty() {
+        return Ok(false);
+    }
+    let table = mcp_servers_table_for_write(doc);
+    for (name, entry) in additions {
+        table.insert(name, entry);
+    }
+    Ok(true)
 }
 
 /// Whole-table replacement can remove entries as well as update them. Refuse
 /// before either operation if it would discard a configuration we cannot decode.
 pub fn validate_mcp_replacement(doc: &DocumentMut) -> std::io::Result<()> {
-    let Some(section) = doc.get("mcp_servers") else { return Ok(()); };
-    let servers = section.as_table_like().ok_or_else(|| {
-        std::io::Error::new(ErrorKind::InvalidData, "cannot replace malformed mcp_servers: expected a table")
-    })?;
-    for (name, entry) in servers.iter() {
-        if decode_existing_mcp_server(entry).is_none() {
-            // A TOML decoder error can quote credentials. Identify only the entry.
-            return Err(std::io::Error::new(ErrorKind::InvalidData, format!(
-                "cannot replace malformed MCP server {name:?}; repair its configuration before retrying"
-            )));
+    if let Some(table) = mcp_servers_table(doc)? {
+        for (name, entry) in table.iter() {
+            decode_mcp_server(name, entry.clone())?;
         }
     }
     Ok(())
 }
 
-fn replace_mcp_servers(doc: &mut DocumentMut, servers: &BTreeMap<String, McpServerConfig>) {
-    let root = doc.as_table_mut();
+/// Replace the MCP server map, preserving untouched syntax, unknown fields and
+/// explicit defaults. Return whether the document changed. Reject malformed
+/// existing entries and invalid replacements before making any document edits.
+pub fn replace_mcp_servers(
+    doc: &mut DocumentMut,
+    servers: &BTreeMap<String, McpServerConfig>,
+) -> std::io::Result<bool> {
+    let mut changes = Vec::new();
+    let existing = mcp_servers_table(doc)?;
+    if let Some(table) = existing {
+        for (name, entry) in table.iter() {
+            let previous = decode_mcp_server(name, entry.clone())?;
+            match servers.get(name) {
+                Some(config) => {
+                    let edited = edit_mcp_server(config, entry, previous)
+                        .map_err(|()| invalid_edited_mcp_server(name))?;
+                    if let Some(edited) = edited {
+                        validate_complete_mcp_server(name, &edited)?;
+                        changes.push((name.to_owned(), Some(edited)));
+                    }
+                }
+                None => changes.push((name.to_owned(), None)),
+            }
+        }
+    }
     if servers.is_empty() {
-        root.remove("mcp_servers");
-        return;
+        return Ok(doc.as_table_mut().remove("mcp_servers").is_some());
     }
 
-    let mut table = TomlTable::new();
-    table.set_implicit(true);
     for (name, config) in servers {
-        let existing = root.get("mcp_servers").and_then(TomlItem::as_table_like)
-            .and_then(|servers| servers.get(name));
-        table.insert(name, serialize_mcp_server_for_edit(config, existing));
+        if !existing.is_some_and(|table| table.contains_key(name)) {
+            let entry = serialize_mcp_server(config);
+            validate_complete_mcp_server(name, &entry)?;
+            changes.push((name.clone(), Some(entry)));
+        }
     }
-    root.insert("mcp_servers", TomlItem::Table(table));
+    if changes.is_empty() {
+        return Ok(false);
+    }
+
+    let table = mcp_servers_table_for_write(doc);
+    for (name, replacement) in changes {
+        match replacement {
+            Some(entry) => {
+                if let Some(existing) = table.get_mut(&name) {
+                    *existing = entry;
+                } else {
+                    table.insert(&name, entry);
+                }
+            }
+            None => {
+                table.remove(&name);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The callers preflight the section's shape before requesting mutable access.
+fn mcp_servers_table_for_write(doc: &mut DocumentMut) -> &mut dyn TableLike {
+    let item = &mut doc["mcp_servers"];
+    if item.is_none() {
+        let mut table = TomlTable::new();
+        table.set_implicit(true);
+        *item = TomlItem::Table(table);
+    }
+    item.as_table_like_mut().expect("preflighted MCP server table")
 }
 
 fn serialize_mcp_server_table(config: &McpServerConfig) -> TomlTable {
@@ -283,18 +353,15 @@ fn serialize_mcp_server_table(config: &McpServerConfig) -> TomlTable {
     if let Some(scopes) = &config.scopes {
         entry["scopes"] = array_from_strings(scopes);
     }
-    if let Some(oauth) = &config.oauth
-        && let Some(client_id) = &oauth.client_id
-        && !client_id.is_empty()
-    {
+    if let Some(oauth) = &config.oauth {
         let mut oauth_table = TomlTable::new();
         oauth_table.set_implicit(false);
-        oauth_table["client_id"] = value(client_id.clone());
+        if let Some(client_id) = &oauth.client_id {
+            oauth_table["client_id"] = value(client_id.clone());
+        }
         entry["oauth"] = TomlItem::Table(oauth_table);
     }
-    if let Some(resource) = &config.oauth_resource
-        && !resource.is_empty()
-    {
+    if let Some(resource) = &config.oauth_resource {
         entry["oauth_resource"] = value(resource.clone());
     }
     if !config.tools.is_empty() {
@@ -332,7 +399,12 @@ pub fn serialize_mcp_server_inline(config: &McpServerConfig) -> InlineTable {
 // Used only for comparing semantic fields during an edit, never as a new layer.
 fn complete_mcp_server_table(config: &McpServerConfig) -> TomlTable {
     let mut table = serialize_mcp_server_table(config);
-    table["auth"] = value(match config.auth { McpServerAuth::OAuth => "oauth", McpServerAuth::ChatGpt => "chatgpt" });
+    if matches!(&config.transport, McpServerTransportConfig::StreamableHttp { .. }) {
+        table["auth"] = value(match config.auth {
+            McpServerAuth::OAuth => "oauth",
+            McpServerAuth::ChatGpt => "chatgpt",
+        });
+    }
     table["enabled"] = value(config.enabled);
     table["required"] = value(config.required);
     table["environment_id"] = value(config.environment_id.clone());
@@ -341,51 +413,246 @@ fn complete_mcp_server_table(config: &McpServerConfig) -> TomlTable {
         McpServerTransportConfig::Stdio { args, env, env_vars, .. } => {
             table["args"] = array_from_strings(args);
             table["env_vars"] = array_from_env_vars(env_vars);
-            if let Some(env) = env { table["env"] = table_from_pairs(env.iter()); }
+            if let Some(env) = env {
+                table["env"] = table_from_pairs(env.iter());
+            }
         }
         McpServerTransportConfig::StreamableHttp { http_headers, env_http_headers, .. } => {
-            if let Some(headers) = http_headers { table["http_headers"] = table_from_pairs(headers.iter()); }
-            if let Some(headers) = env_http_headers { table["env_http_headers"] = table_from_pairs(headers.iter()); }
+            if let Some(headers) = http_headers {
+                table["http_headers"] = table_from_pairs(headers.iter());
+            }
+            if let Some(headers) = env_http_headers {
+                table["env_http_headers"] = table_from_pairs(headers.iter());
+            }
         }
     }
     table
 }
 
-fn decode_existing_mcp_server(existing: &TomlItem) -> Option<McpServerConfig> {
-    let mut document = DocumentMut::new();
-    document["server"] = existing.clone();
-    toml::from_str::<BTreeMap<String, McpServerConfig>>(&document.to_string())
-        .ok()?.remove("server")
+enum DecodedMcpServer {
+    Complete(McpServerConfig),
+    Partial(RawMcpServerConfig),
+}
+
+fn decode_mcp_server(name: &str, entry: TomlItem) -> std::io::Result<DecodedMcpServer> {
+    decode_mcp_server_entry(entry).ok_or_else(|| {
+        // A TOML decoder error can quote credentials. Identify only the entry.
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("malformed MCP server {name:?}; repair its configuration before retrying"),
+        )
+    })
+}
+
+fn decode_mcp_server_entry(entry: TomlItem) -> Option<DecodedMcpServer> {
+    // Decode the parsed table directly, without printing and reparsing it.
+    let raw: RawMcpServerConfig = match entry {
+        TomlItem::Table(table) => toml_edit::de::from_document(DocumentMut::from(table)),
+        TomlItem::Value(value) if value.is_inline_table() => {
+            RawMcpServerConfig::deserialize(value.into_deserializer())
+        }
+        _ => return None,
+    }
+    .ok()?;
+    if raw.command.is_none() && raw.url.is_none() {
+        raw.validate_partial().ok()?;
+        Some(DecodedMcpServer::Partial(raw))
+    } else {
+        raw.try_into().ok().map(DecodedMcpServer::Complete)
+    }
+}
+
+fn invalid_edited_mcp_server(name: &str) -> std::io::Error {
+    std::io::Error::new(
+        ErrorKind::InvalidData,
+        format!("replacement for MCP server {name:?} is not a valid complete server"),
+    )
+}
+
+fn validate_complete_mcp_server(name: &str, entry: &TomlItem) -> std::io::Result<()> {
+    if matches!(
+        decode_mcp_server_entry(entry.clone()),
+        Some(DecodedMcpServer::Complete(_))
+    ) {
+        Ok(())
+    } else {
+        Err(invalid_edited_mcp_server(name))
+    }
 }
 
 /// Preserve absent versus explicit fields in an existing configuration layer.
 /// Only fields whose typed values changed are rewritten; unknown fields and
 /// explicit defaults on untouched fields remain in the original document.
 pub fn serialize_mcp_server_for_edit(config: &McpServerConfig, existing: Option<&TomlItem>) -> TomlItem {
-    let Some(existing) = existing else { return serialize_mcp_server(config); };
-    // Both replacement owners validate the complete section before mutation.
-    // Never erase undecodable content if another caller omits that preflight.
-    let Some(previous) = decode_existing_mcp_server(existing) else { return existing.clone(); };
+    let Some(existing) = existing else {
+        return serialize_mcp_server(config);
+    };
+    // Preserve undecodable entries for legacy callers of this infallible helper.
+    // The replacement API also checks the desired entry and reports errors.
+    let edited = decode_mcp_server_entry(existing.clone())
+        .and_then(|previous| edit_mcp_server(config, existing, previous).ok().flatten())
+        .filter(|entry| {
+            matches!(
+                decode_mcp_server_entry(entry.clone()),
+                Some(DecodedMcpServer::Complete(_))
+            )
+        });
+    edited.unwrap_or_else(|| existing.clone())
+}
+
+fn edit_mcp_server(
+    config: &McpServerConfig,
+    existing: &TomlItem,
+    previous: DecodedMcpServer,
+) -> Result<Option<TomlItem>, ()> {
+    // Clear the same incompatible keys from the semantic baseline and the
+    // emitted overlay. The old partial entry has already been validated on its
+    // own; it does not have to be valid under the newly requested transport.
+    macro_rules! clear_transport_fields {
+        ($raw:ident, $($field:ident),+ $(,)?) => {{
+            $($raw.$field = None;)+
+            &[$(stringify!($field)),+]
+        }};
+    }
+
+    let mut edited = None;
+    let (previous, inherited_transport_key) = match previous {
+        DecodedMcpServer::Complete(previous) if previous == *config => return Ok(None),
+        DecodedMcpServer::Complete(previous) => (previous, None),
+        DecodedMcpServer::Partial(mut raw) => {
+            let (key, incompatible): (&str, &[&str]) = match &config.transport {
+                McpServerTransportConfig::Stdio { command, .. } => {
+                    raw.command = Some(command.clone());
+                    (
+                        "command",
+                        clear_transport_fields!(
+                            raw,
+                            bearer_token_env_var,
+                            http_headers,
+                            env_http_headers,
+                            oauth,
+                            oauth_resource,
+                            auth,
+                        ),
+                    )
+                }
+                McpServerTransportConfig::StreamableHttp { url, .. } => {
+                    raw.url = Some(url.clone());
+                    ("url", clear_transport_fields!(raw, args, env, env_vars, cwd))
+                }
+            };
+            let mut item = existing.clone();
+            let table = item.as_table_like_mut().ok_or(())?;
+            for key in incompatible {
+                table.remove(key);
+            }
+            edited = Some(item);
+            (McpServerConfig::try_from(raw).map_err(|_| ())?, Some(key))
+        }
+    };
     let before = complete_mcp_server_table(&previous);
-    let after = complete_mcp_server_table(config);
-    let mut edited = existing.clone();
-    let Some(table) = edited.as_table_like_mut() else { return serialize_mcp_server(config); };
-    let keys = before.iter().chain(after.iter()).map(|(key, _)| key.to_owned())
+    let mut after = complete_mcp_server_table(config);
+    if matches!(&previous.transport, McpServerTransportConfig::Stdio { .. })
+        && config.auth == McpServerAuth::OAuth
+    {
+        // Changing transport does not request an explicit default auth field.
+        // HTTP-to-stdio still removes the old HTTP-only key.
+        after.remove("auth");
+    }
+    let keys = before
+        .iter()
+        .chain(after.iter())
+        .map(|(key, _)| key)
         .collect::<std::collections::BTreeSet<_>>();
     for key in keys {
-        if before.get(&key).map(ToString::to_string) == after.get(&key).map(ToString::to_string) {
+        if Some(key) != inherited_transport_key && same_mcp_field(before.get(key), after.get(key)) {
             continue;
         }
+        let item = edited.get_or_insert_with(|| existing.clone());
+        let inline = item.is_inline_table();
+        let table = item.as_table_like_mut().ok_or(())?;
         if key == "startup_timeout_sec" {
             table.remove("startup_timeout_ms");
         }
-        if let Some(replacement) = after.get(&key) {
-            table.insert(&key, replacement.clone());
-        } else {
-            table.remove(&key);
-        }
+        edit_mcp_field(table, inline, key, before.get(key), after.get(key))?;
     }
-    edited
+    Ok(edited)
+}
+
+fn same_mcp_field(before: Option<&TomlItem>, after: Option<&TomlItem>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => match (before.as_table_like(), after.as_table_like()) {
+            (Some(before), Some(after)) => {
+                before.len() == after.len()
+                    && before
+                        .iter()
+                        .all(|(key, value)| same_mcp_field(Some(value), after.get(key)))
+            }
+            (None, None) => before.to_string() == after.to_string(),
+            _ => false,
+        },
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn edit_mcp_field(
+    table: &mut dyn TableLike,
+    inline: bool,
+    key: &str,
+    before: Option<&TomlItem>,
+    after: Option<&TomlItem>,
+) -> Result<(), ()> {
+    let Some(after) = after else {
+        table.remove(key);
+        return Ok(());
+    };
+    let Some(existing) = table.get_mut(key) else {
+        table.insert(key, after.clone());
+        return Ok(());
+    };
+
+    let existing_inline = existing.is_inline_table();
+    if let Some(previous) = before.and_then(TomlItem::as_table_like)
+        && let Some(next) = after.as_table_like()
+        && let Some(children) = existing.as_table_like_mut()
+    {
+        // Edit recognized child settings without replacing unknown children
+        // or decorations on the existing table (notably the OAuth table).
+        let keys = previous
+            .iter()
+            .chain(next.iter())
+            .map(|(key, _)| key)
+            .collect::<std::collections::BTreeSet<_>>();
+        for key in keys {
+            let previous = previous.get(key);
+            let next = next.get(key);
+            if !same_mcp_field(previous, next) {
+                edit_mcp_field(children, existing_inline, key, previous, next)?;
+            }
+        }
+        if children.is_empty() {
+            // An empty dotted/implicit table otherwise vanishes when printed.
+            // Some(empty) is a real value, not an absent setting.
+            if let Some(table) = existing.as_table_mut() {
+                table.set_dotted(false);
+                table.set_implicit(false);
+            } else if let Some(table) = existing.as_inline_table_mut() {
+                table.set_dotted(false);
+            }
+        }
+        return Ok(());
+    }
+
+    let mut replacement = after.clone();
+    if inline {
+        replacement = TomlItem::Value(replacement.into_value().map_err(|_| ())?);
+    }
+    if let (Some(previous), Some(next)) = (existing.as_value(), replacement.as_value_mut()) {
+        next.decor_mut().clone_from(previous.decor());
+    }
+    *existing = replacement;
+    Ok(())
 }
 
 fn array_from_strings(values: &[String]) -> TomlItem {

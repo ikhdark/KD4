@@ -4,6 +4,7 @@ use crate::RequirementSource;
 use crate::RequirementsExecPolicyToml;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
+use std::sync::Arc;
 use toml::Value as TomlValue;
 
 use super::stack::RequirementsCompositionError;
@@ -17,9 +18,13 @@ pub struct RequirementsLayerEntry {
 
 impl RequirementsLayerEntry {
     pub fn from_toml(source: RequirementSource, contents: impl Into<String>) -> Self {
+        Self::from_shared_toml(source, Arc::from(contents.into()))
+    }
+
+    pub(crate) fn from_shared_toml(source: RequirementSource, contents: Arc<str>) -> Self {
         Self {
             source,
-            toml: RequirementsLayerToml::String(contents.into()),
+            toml: RequirementsLayerToml::String(contents),
             base_dir: None,
         }
     }
@@ -40,7 +45,7 @@ impl RequirementsLayerEntry {
 
 #[derive(Clone, Debug)]
 enum RequirementsLayerToml {
-    String(String),
+    String(Arc<str>),
     Value(TomlValue),
 }
 

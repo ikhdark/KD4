@@ -6,6 +6,17 @@
         "error": {
           "type": "string"
         },
+        "failureReason": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/McpServerStartupFailureReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Typed reason from this attempt's failed status, when known."
+        },
         "server": {
           "type": "string"
         }
@@ -15,6 +26,12 @@
         "server"
       ],
       "type": "object"
+    },
+    "McpServerStartupFailureReason": {
+      "enum": [
+        "reauthenticationRequired"
+      ],
+      "type": "string"
     }
   },
   "properties": {
@@ -31,10 +48,25 @@
       "type": "array"
     },
     "ready": {
+      "description": "Initial terminal outcomes. Each server appears in exactly one list. These lists do not reflect later reconnects or runtime publication.",
       "items": {
         "type": "string"
       },
       "type": "array"
+    },
+    "refreshId": {
+      "description": "Explicit queued refresh that initiated this startup, when applicable.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "startupAttemptId": {
+      "description": "Matches the initial statuses for this attempt; absent on older servers.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "threadId": {
       "type": [

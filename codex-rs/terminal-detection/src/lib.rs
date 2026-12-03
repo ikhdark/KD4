@@ -243,9 +243,10 @@ fn cached_terminal_info() -> &'static TerminalInfo {
 ///   `TERM_SESSION_ID` is not terminal-specific and cannot identify Apple Terminal.
 /// - Finally, `TERM` is used as the capability fallback.
 fn detect_terminal_info_from_env(env: &ProcessEnvironment) -> TerminalInfo {
-    let multiplexer = detect_multiplexer(env);
+    let term_program = env.var_non_empty("TERM_PROGRAM");
+    let multiplexer = detect_multiplexer(env, term_program.as_deref());
 
-    if let Some(term_program) = env.var_non_empty("TERM_PROGRAM")
+    if let Some(term_program) = term_program
         && !is_tmux_term_program(&term_program)
     {
         let version = env.var_non_empty("TERM_PROGRAM_VERSION");
@@ -322,10 +323,18 @@ fn detect_terminal_info_from_env(env: &ProcessEnvironment) -> TerminalInfo {
     TerminalInfo::unknown(multiplexer)
 }
 
-fn detect_multiplexer(env: &ProcessEnvironment) -> Option<Multiplexer> {
-    if env.has_non_empty("TMUX") || env.has_non_empty("TMUX_PANE") {
+fn detect_multiplexer(
+    env: &ProcessEnvironment,
+    term_program: Option<&str>,
+) -> Option<Multiplexer> {
+    let explicit_tmux = term_program.is_some_and(is_tmux_term_program);
+    if explicit_tmux || env.has_non_empty("TMUX") || env.has_non_empty("TMUX_PANE") {
         return Some(Multiplexer::Tmux {
-            version: tmux_version_from_env(env),
+            version: if explicit_tmux {
+                env.var_non_empty("TERM_PROGRAM_VERSION")
+            } else {
+                None
+            },
         });
     }
 
@@ -342,16 +351,7 @@ fn detect_multiplexer(env: &ProcessEnvironment) -> Option<Multiplexer> {
 }
 
 fn is_tmux_term_program(value: &str) -> bool {
-    value.eq_ignore_ascii_case("tmux")
-}
-
-fn tmux_version_from_env(env: &ProcessEnvironment) -> Option<String> {
-    let term_program = env.var("TERM_PROGRAM")?;
-    if !is_tmux_term_program(&term_program) {
-        return None;
-    }
-
-    env.var_non_empty("TERM_PROGRAM_VERSION")
+    value.trim().eq_ignore_ascii_case("tmux")
 }
 
 /// Sanitizes a terminal token for use in User-Agent headers.

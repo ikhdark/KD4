@@ -111,16 +111,16 @@ impl NoiseVirtualStream {
                         ExecServerError::Protocol(format!("Noise relay decryption failed: {error}"))
                     })?
             };
-            for message in self.inbound_decoder.push(&plaintext)? {
-                self.incoming_tx
-                    .try_send(JsonRpcConnectionEvent::Message(message))
+            let incoming_tx = &self.incoming_tx;
+            self.inbound_decoder.push_with_limit(&plaintext, usize::MAX, |message| {
+                incoming_tx.try_send(JsonRpcConnectionEvent::Message(message))
                     .map_err(|error| match error {
                         mpsc::error::TrySendError::Full(_) => ExecServerError::Protocol(
                             "Noise virtual stream inbound queue is full".to_string(),
                         ),
                         mpsc::error::TrySendError::Closed(_) => ExecServerError::Closed,
-                    })?;
-            }
+                    })
+            })?;
         }
         Ok(())
     }

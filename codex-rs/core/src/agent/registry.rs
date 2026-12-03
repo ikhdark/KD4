@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 /// is).
 pub(crate) struct AgentRegistry {
     active_agents: Mutex<ActiveAgents>,
+    spawn_graph_revision: Option<Arc<std::sync::atomic::AtomicU64>>,
     pub(crate) resource_locks: super::resource_locks::AgentResourceLocks,
     total_count: AtomicUsize,
     capacity_updates: tokio::sync::watch::Sender<u64>,
@@ -39,6 +40,7 @@ impl Default for AgentRegistry {
     fn default() -> Self {
         Self {
             active_agents: Mutex::default(),
+            spawn_graph_revision: None,
             resource_locks: Default::default(),
             total_count: AtomicUsize::new(0),
             capacity_updates: tokio::sync::watch::channel(0).0,
@@ -111,6 +113,18 @@ pub(crate) fn next_thread_spawn_depth(session_source: &SessionSource) -> i32 {
 }
 
 impl AgentRegistry {
+    pub(crate) fn with_spawn_graph_revision(
+        spawn_graph_revision: Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Self {
+        Self { spawn_graph_revision, ..Self::default() }
+    }
+
+    fn note_spawn_edge_change(&self) {
+        if let Some(revision) = &self.spawn_graph_revision {
+            revision.fetch_add(1, Ordering::Release);
+        }
+    }
+
     pub(crate) fn subscribe_capacity_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.capacity_updates.subscribe()
     }
@@ -188,6 +202,7 @@ impl AgentRegistry {
                 let Some(parent) = active_agents.parents.remove(&retired) else {
                     break;
                 };
+                self.note_spawn_edge_change();
                 active_agents.turn_spawn_owners.remove(&retired);
                 active_agents.followup_started.remove(&retired);
                 retired = parent;
@@ -427,7 +442,9 @@ impl AgentRegistry {
             self.ever_had_live_agents.store(true, Ordering::Release);
         }
         if let Some(parent) = parent_thread_id {
-            active_agents.parents.insert(thread_id, parent);
+            if active_agents.parents.insert(thread_id, parent) != Some(parent) {
+                self.note_spawn_edge_change();
+            }
         }
         active_agents.agent_tree.insert(key, agent_metadata);
         Ok(())
@@ -572,7 +589,9 @@ impl AgentRegistry {
                 "cold agent thread is registered at another path".into(),
             ));
         }
-        active.parents.insert(thread_id, parent);
+        if active.parents.insert(thread_id, parent) != Some(parent) {
+            self.note_spawn_edge_change();
+        }
         active.agent_tree.insert(path, metadata);
         self.total_count.fetch_add(1, Ordering::AcqRel);
         self.ever_had_live_agents.store(true, Ordering::Release);

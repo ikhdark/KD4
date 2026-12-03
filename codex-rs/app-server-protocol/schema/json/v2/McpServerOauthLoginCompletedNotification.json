@@ -2,6 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
     "error": {
+      "description": "Diagnostic for this attempt's failure; omitted on success.",
       "type": [
         "string",
         "null"

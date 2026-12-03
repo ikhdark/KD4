@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -19,17 +20,27 @@ use codex_code_mode_protocol::host::HostHello;
 use codex_code_mode_protocol::host::HostRequest;
 use codex_code_mode_protocol::host::HostResponse;
 use codex_code_mode_protocol::host::HostToClient;
+use codex_code_mode_protocol::ExecuteRequest;
+use codex_code_mode_protocol::ToolDefinition;
+use codex_code_mode_protocol::host::MAX_CONTROL_REQUESTS;
 use codex_code_mode_protocol::host::MAX_IN_FLIGHT_REQUESTS;
+use codex_code_mode_protocol::host::MAX_OPEN_SESSIONS;
 use codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_REQUESTS;
 use codex_code_mode_protocol::host::ProtocolVersion;
 use codex_code_mode_protocol::host::RequestId;
+use codex_code_mode_protocol::host::SESSION_OPEN_CAPACITY;
 use codex_code_mode_protocol::host::SessionId;
 use codex_code_mode_protocol::host::SupportedProtocolVersions;
+use codex_code_mode_protocol::host::WireExecuteRequest;
+use codex_code_mode_protocol::host::WireToolCatalog;
+use codex_code_mode_protocol::host::retained_tool_catalog_bytes;
 use codex_code_mode_runtime::InProcessCodeModeSession;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
+use tokio::sync::Notify;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -44,14 +55,14 @@ const MAX_ACTIVE_CELLS: usize = 128;
 // per admitted cell, independently of the ordinary response/data slots. A full
 // queue fails every session on the connection.
 const OUTGOING_FRAME_CAPACITY: usize =
-    2 * MAX_IN_FLIGHT_REQUESTS + 2 * MAX_PENDING_DELEGATE_REQUESTS + 2 * MAX_ACTIVE_CELLS;
-// Bound retained session storage independently of transient request/cell
-// permits: 256 sessions can retain up to 2 GiB of serialized stored values.
-// Every loaded Code Mode thread of the owning process holds one session, and a
-// rejected open is a hard Code Mode failure for that thread. One Desktop
-// process reached 49 concurrently active threads (23 user, 26 subagents), and
-// finished subagents stay loaded until closed, so 64 left too little headroom.
-const MAX_OPEN_SESSIONS: usize = 256;
+    2 * MAX_IN_FLIGHT_REQUESTS
+    + MAX_CONTROL_REQUESTS
+    + 2 * MAX_PENDING_DELEGATE_REQUESTS
+    + 2 * MAX_ACTIVE_CELLS;
+// Parsed definitions can cost more than a frame; charge them across revisions
+// and sessions independently of temporary codec and request admission.
+const SESSION_CATALOG_BYTES: usize = 128 * 1024 * 1024;
+const CONNECTION_CATALOG_BYTES: usize = 256 * 1024 * 1024;
 const MAX_RECENT_REQUEST_IDS: usize = 4096;
 const MAX_RECENT_SESSION_IDS: usize = 4096;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -81,18 +92,23 @@ where
     let join_capability = codex_code_mode_protocol::host::Capability::new(
         codex_code_mode_protocol::host::NESTED_PARENT_JOIN_CAPABILITY,
     )?;
+    let output_attribution = codex_code_mode_protocol::host::Capability::new(
+        codex_code_mode_protocol::OUTPUT_ATTRIBUTION_CAPABILITY,
+    )?;
     let peer = Arc::new(HostPeer::new(
         outgoing_tx,
         capabilities.contains(&causal_capability),
         capabilities.contains(&join_capability),
+        capabilities.contains(&output_attribution),
     ));
     let state = Arc::new(HostState {
-        catalogs: Mutex::new(HashMap::new()),
+        catalogs: Mutex::new(CatalogState::default()),
         sessions: Mutex::new(HashMap::new()),
         seen_session_ids: Mutex::new(SeenSessionIds::default()),
         requests: Mutex::new(RequestRegistry::default()),
         request_tasks: TaskTracker::new(),
         request_permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+        control_request_permits: Arc::new(Semaphore::new(MAX_CONTROL_REQUESTS)),
         active_cell_permits: Arc::new(Semaphore::new(MAX_ACTIVE_CELLS)),
         closing: AtomicBool::new(false),
         peer: Arc::clone(&peer),
@@ -258,6 +274,9 @@ where
         )?,
         codex_code_mode_protocol::host::Capability::new(HostRequest::INTERRUPT_CAUSE_CAPABILITY)?,
         codex_code_mode_protocol::host::Capability::new(
+            codex_code_mode_protocol::OUTPUT_ATTRIBUTION_CAPABILITY,
+        )?,
+        codex_code_mode_protocol::host::Capability::new(
             codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY,
         )?,
     ])?;
@@ -296,17 +315,111 @@ where
     Ok(Some(host_capabilities))
 }
 
-// None is a closing-session tombstone: registration cannot recreate a catalog
-// while shutdown is awaiting runtime/storage or cell-route cleanup.
-type RegisteredToolCatalog = Option<(u64, Arc<[codex_code_mode_protocol::ToolDefinition]>)>;
+type ToolDefinitions = Arc<[ToolDefinition]>;
+
+#[derive(Default)]
+struct CatalogState {
+    sessions: HashMap<SessionId, SessionCatalog>,
+    // The runtime also caches the definitions by Arc identity. A weak key
+    // notices when the last real owner releases a revision, including work
+    // already admitted before a replacement and the runtime's last snapshot.
+    charged: Vec<(SessionId, Weak<[ToolDefinition]>, usize)>,
+}
+
+impl CatalogState {
+    fn charge(
+        &mut self,
+        session_id: &SessionId,
+        tools: &ToolDefinitions,
+        bytes: usize,
+    ) -> Result<(), String> {
+        self.charged.retain(|(_, tools, _)| tools.strong_count() != 0);
+        let (total, session_total) = self.charged.iter().fold(
+            (bytes, bytes),
+            |(total, session_total), (owner, _, weight)| {
+                let session_total = if owner == session_id {
+                    session_total.saturating_add(*weight)
+                } else {
+                    session_total
+                };
+                (total.saturating_add(*weight), session_total)
+            },
+        );
+        if session_total > SESSION_CATALOG_BYTES || total > CONNECTION_CATALOG_BYTES {
+            return Err("retained code-mode tool catalog byte limit reached; no cell started".to_string());
+        }
+        self.charged.push((session_id.clone(), Arc::downgrade(tools), bytes));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct SessionCatalog {
+    registration: Option<(u64, ToolDefinitions)>,
+    closing: bool,
+    order: Arc<CatalogOrder>,
+}
+
+#[derive(Default)]
+struct CatalogOrder {
+    queue: Mutex<VecDeque<(RequestId, Arc<Notify>)>>,
+}
+
+struct CatalogTurn {
+    order: Arc<CatalogOrder>,
+    request_id: RequestId,
+    ready: Arc<Notify>,
+}
+
+impl CatalogTurn {
+    fn enqueue(order: Arc<CatalogOrder>, request_id: RequestId) -> Self {
+        let ready = Arc::new(Notify::new());
+        {
+            let mut queue = order.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if queue.is_empty() {
+                ready.notify_one();
+            }
+            queue.push_back((request_id, Arc::clone(&ready)));
+        }
+        Self { order, request_id, ready }
+    }
+
+    async fn wait(&self, cancellation: &CancellationToken) -> Result<(), String> {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err("code-mode request cancelled".to_string()),
+            _ = self.ready.notified() => Ok(()),
+        }
+    }
+}
+
+impl Drop for CatalogTurn {
+    fn drop(&mut self) {
+        let mut queue = self.order.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(position) = queue.iter().position(|(id, _)| *id == self.request_id) {
+            queue.remove(position);
+            if position == 0 && let Some((_, next)) = queue.front() {
+                next.notify_one();
+            }
+        }
+    }
+}
+
+struct PreparedExecute {
+    session: Arc<InProcessCodeModeSession>,
+    session_id: SessionId,
+    request: ExecuteRequest,
+    catalog: Option<(WireToolCatalog, CatalogTurn)>,
+}
 
 struct HostState {
-    catalogs: Mutex<HashMap<SessionId, RegisteredToolCatalog>>,
+    catalogs: Mutex<CatalogState>,
     sessions: Mutex<HashMap<SessionId, Arc<InProcessCodeModeSession>>>,
     seen_session_ids: Mutex<SeenSessionIds>,
     requests: Mutex<RequestRegistry>,
     request_tasks: TaskTracker,
     request_permits: Arc<Semaphore>,
+    control_request_permits: Arc<Semaphore>,
     active_cell_permits: Arc<Semaphore>,
     closing: AtomicBool,
     peer: Arc<HostPeer>,
@@ -316,79 +429,20 @@ impl HostState {
     fn spawn_request(
         self: &Arc<Self>,
         request_id: RequestId,
-        mut request: HostRequest,
+        request: HostRequest,
     ) -> Result<(), anyhow::Error> {
+        let kind = RequestKind::from(&request);
         let cancellation = self
             .requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .start(request_id, RequestKind::from(&request))?;
-        let mut resolved_tools = None;
-        if let HostRequest::Execute {
-            session_id,
-            request,
-        } = &mut request
-            && let Some(catalog) = request.catalog.take()
-        {
-            // Resolve before spawning: even concurrent cells see catalog
-            // registrations and revocations in connection order.
-            let resolved = (|| {
-                // Prepare before locking so even rejected definitions drop unlocked.
-                let tools_to_register: Option<Arc<[codex_code_mode_protocol::ToolDefinition]>> =
-                    catalog.register.then(|| {
-                        std::mem::take(&mut request.enabled_tools)
-                            .into_iter()
-                            .map(Into::into)
-                            .collect()
-                    });
-                let mut catalogs = self.catalogs.lock().unwrap_or_else(PoisonError::into_inner);
-                self.session(session_id)?;
-                if matches!(catalogs.get(session_id), Some(None)) {
-                    return Err("code-mode session is closing; no catalog registered".to_string());
-                }
-                if catalog.register
-                    && catalogs
-                        .get(session_id)
-                        .and_then(Option::as_ref)
-                        .is_some_and(|(revision, _)| catalog.revision <= *revision)
-                {
-                    return Err("stale tool catalog registration; no cell started".to_string());
-                }
-                if let Some(tools) = tools_to_register {
-                    let retired = catalogs.insert(
-                        session_id.clone(),
-                        Some((catalog.revision, Arc::clone(&tools))),
-                    );
-                    return Ok((tools, retired));
-                }
-                if !request.enabled_tools.is_empty() {
-                    return Err(
-                        "catalog references cannot carry tool definitions; no cell started"
-                            .to_string(),
-                    );
-                }
-                let (_, tools) = catalogs
-                    .get(session_id)
-                    .and_then(Option::as_ref)
-                    .filter(|(revision, _)| *revision == catalog.revision)
-                    .ok_or_else(|| {
-                        "unknown or revoked tool catalog revision; no cell started".to_string()
-                    })?;
-                Ok((Arc::clone(tools), None))
-            })();
-            match resolved {
-                Ok((tools, retired)) => {
-                    drop(retired);
-                    resolved_tools = Some(tools);
-                }
-                Err(error) => {
-                    self.respond(request_id, Err(error));
-                    self.finish_request(request_id);
-                    return Ok(());
-                }
-            }
-        }
-        let Ok(permit) = Arc::clone(&self.request_permits).try_acquire_owned() else {
+            .start(request_id, kind)?;
+        let permits = if kind.is_control() {
+            &self.control_request_permits
+        } else {
+            &self.request_permits
+        };
+        let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
             // A refused close leaves storage owned, and the client fails every
             // session on the connection for any other close error. Report it as
             // pending so the client observes the same close again.
@@ -402,15 +456,170 @@ impl HostState {
             return Ok(());
         };
         let state = Arc::clone(self);
-        let request_task = self.request_tasks.spawn(async move {
-            let _permit = permit;
-            state
-                .handle_request_with_catalog(request_id, request, cancellation, resolved_tools)
-                .await;
-            state.finish_request(request_id);
-        });
+        let request_task = match request {
+            HostRequest::Execute { session_id, request } => {
+                let execute = match self.prepare_execute(request_id, session_id, request) {
+                    Ok(execute) => execute,
+                    Err(error) => {
+                        self.respond(request_id, Err(error));
+                        self.finish_request(request_id);
+                        return Ok(());
+                    }
+                };
+                self.request_tasks.spawn(async move {
+                    let _permit = permit;
+                    state.execute(request_id, execute, cancellation).await;
+                    state.finish_request(request_id);
+                })
+            }
+            request => self.request_tasks.spawn(async move {
+                let _permit = permit;
+                state.handle_request(request_id, request, cancellation).await;
+                state.finish_request(request_id);
+            }),
+        };
         self.supervise_request_task(request_task);
         Ok(())
+    }
+
+    fn prepare_execute(
+        &self,
+        request_id: RequestId,
+        session_id: SessionId,
+        mut wire: WireExecuteRequest,
+    ) -> Result<PreparedExecute, String> {
+        let catalog = wire.catalog.take();
+        if catalog.as_ref().is_some_and(|catalog| !catalog.register)
+            && !wire.enabled_tools.is_empty()
+        {
+            return Err("catalog references cannot carry tool definitions; no cell started".to_string());
+        }
+        let request = ExecuteRequest::try_from(wire)
+            .map_err(|err| format!("invalid code-mode execute request: {err}"))?;
+        // Conversion and sizing precede the lock, including on refused work.
+        let bytes = retained_tool_catalog_bytes(&request.enabled_tools);
+        let (session, catalog) = {
+            let mut catalogs = self.catalogs.lock().unwrap_or_else(PoisonError::into_inner);
+            let session = self.session(&session_id)?;
+            if catalogs.sessions.get(&session_id).is_some_and(|entry| entry.closing) {
+                return Err("code-mode session is closing; no cell started".to_string());
+            }
+            if bytes != 0 {
+                // Bound even legacy inline definitions and pending revisions.
+                catalogs.charge(&session_id, &request.enabled_tools, bytes)?;
+            }
+            let catalog = catalog.map(|catalog| {
+                let entry = catalogs.sessions.entry(session_id.clone()).or_default();
+                let turn = CatalogTurn::enqueue(Arc::clone(&entry.order), request_id);
+                (catalog, turn)
+            });
+            (session, catalog)
+        };
+        Ok(PreparedExecute {
+            session,
+            session_id,
+            request,
+            catalog,
+        })
+    }
+
+    fn resolve_catalog(
+        &self,
+        session_id: &SessionId,
+        catalog: &WireToolCatalog,
+    ) -> Result<Option<ToolDefinitions>, String> {
+        let catalogs = self.catalogs.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = catalogs.sessions.get(session_id).filter(|entry| !entry.closing)
+            .ok_or_else(|| "code-mode session is closing; no cell started".to_string())?;
+        match entry.registration.as_ref() {
+            Some((revision, _)) if catalog.register && catalog.revision <= *revision =>
+                Err("stale tool catalog registration; no cell started".to_string()),
+            _ if catalog.register => Ok(None),
+            Some((revision, tools)) if catalog.revision == *revision => Ok(Some(Arc::clone(tools))),
+            _ => Err("unknown or revoked tool catalog revision; no cell started".to_string()),
+        }
+    }
+
+    async fn execute(
+        &self,
+        request_id: RequestId,
+        execute: PreparedExecute,
+        cancellation: CancellationToken,
+    ) {
+        let PreparedExecute {
+            session,
+            session_id,
+            mut request,
+            catalog,
+        } = execute;
+        if self.closing.load(Ordering::Acquire) {
+            self.respond(
+                request_id,
+                Err("code-mode host is shutting down".to_string()),
+            );
+            return;
+        }
+        let registration = if let Some((catalog, turn)) = catalog {
+            let resolved = match turn.wait(&cancellation).await {
+                Ok(()) => self.resolve_catalog(&session_id, &catalog),
+                Err(error) => Err(error),
+            };
+            match resolved {
+                Ok(Some(tools)) => {
+                    request.enabled_tools = tools;
+                    // The reference has its immutable snapshot; later requests
+                    // may resolve without waiting for this cell's admission.
+                    drop(turn);
+                    None
+                }
+                Ok(None) => Some((catalog.revision, turn)),
+                Err(error) => {
+                    self.respond(request_id, Err(error));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let Ok(active_cell_permit) = Arc::clone(&self.active_cell_permits).try_acquire_owned() else {
+            self.respond(
+                request_id,
+                Err("code-mode host has too many active cells".to_string()),
+            );
+            return;
+        };
+        let tools = Arc::clone(&request.enabled_tools);
+        // The runtime does not suspend between publishing a cell and returning
+        // Started. Cancellation or a runtime rejection leaves the catalog as-is.
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err("code-mode request cancelled".to_string()),
+            result = session.execute(request) => result,
+        };
+        match result {
+            Ok(started) => {
+                if let Some((revision, _turn)) = registration {
+                    let retired = {
+                        let mut catalogs = self.catalogs.lock().unwrap_or_else(PoisonError::into_inner);
+                        catalogs.sessions.get_mut(&session_id).filter(|entry| !entry.closing)
+                            .and_then(|entry| entry.registration.replace((revision, Arc::clone(&tools))))
+                    };
+                    drop(retired);
+                }
+                let initial_response_sent = self.peer.start_cell(
+                    session_id,
+                    request_id,
+                    started,
+                    active_cell_permit,
+                    tools,
+                );
+                let _ = initial_response_sent.await;
+            }
+            Err(err) => {
+                drop(registration);
+                self.peer.respond_data(request_id, Err(err)).await;
+            }
+        }
     }
 
     fn supervise_request_task(&self, task: tokio::task::JoinHandle<()>) {
@@ -422,12 +631,11 @@ impl HostState {
         });
     }
 
-    async fn handle_request_with_catalog(
+    async fn handle_request(
         &self,
         request_id: RequestId,
         request: HostRequest,
         cancellation: CancellationToken,
-        resolved_tools: Option<Arc<[codex_code_mode_protocol::ToolDefinition]>>,
     ) {
         if self.closing.load(Ordering::Acquire) {
             self.respond(
@@ -447,66 +655,7 @@ impl HostState {
                     "code-mode host lifecycle");
                 self.respond(request_id, result);
             }
-            HostRequest::Execute {
-                session_id,
-                request,
-            } => {
-                if cancellation.is_cancelled() {
-                    self.respond(request_id, Err("code-mode request cancelled".to_string()));
-                    return;
-                }
-                let mut request: codex_code_mode_protocol::ExecuteRequest = match request.try_into()
-                {
-                    Ok(request) => request,
-                    Err(err) => {
-                        self.respond(
-                            request_id,
-                            Err(format!("invalid code-mode execute request: {err}")),
-                        );
-                        return;
-                    }
-                };
-                if let Some(tools) = resolved_tools {
-                    request.enabled_tools = tools;
-                }
-                let session = match self.session(&session_id) {
-                    Ok(session) => session,
-                    Err(err) => {
-                        self.respond(request_id, Err(err));
-                        return;
-                    }
-                };
-                let Ok(active_cell_permit) =
-                    Arc::clone(&self.active_cell_permits).try_acquire_owned()
-                else {
-                    self.respond(
-                        request_id,
-                        Err("code-mode host has too many active cells".to_string()),
-                    );
-                    return;
-                };
-                // Admission can wait for another cell to finish. No cell is
-                // registered until the final, synchronous part of execute.
-                let result = tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => {
-                        Err("code-mode request cancelled".to_string())
-                    }
-                    result = session.execute(request) => result,
-                };
-                match result {
-                    Ok(started) => {
-                        let initial_response_sent = self.peer.start_cell(
-                            session_id,
-                            request_id,
-                            started,
-                            active_cell_permit,
-                        );
-                        let _ = initial_response_sent.await;
-                    }
-                    Err(err) => self.respond(request_id, Err(err)),
-                }
-            }
+            HostRequest::Execute { .. } => unreachable!("execute requests are prepared before dispatch"),
             HostRequest::Wait {
                 session_id,
                 request,
@@ -521,7 +670,7 @@ impl HostState {
                     }
                     Err(err) => Err(err),
                 };
-                self.respond(request_id, result);
+                self.peer.respond_data(request_id, result).await;
             }
             HostRequest::Terminate {
                 session_id,
@@ -537,25 +686,23 @@ impl HostState {
                         }),
                     Err(err) => Err(err),
                 };
-                self.respond(request_id, result);
+                self.peer.respond_data(request_id, result).await;
             }
             HostRequest::ShutdownSession { session_id } => {
-                let session = self
-                    .sessions
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&session_id)
-                    .cloned();
-                if session.is_some() {
-                    let retired = self
-                        .catalogs
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(session_id.clone(), None);
-                    // Publish the tombstone under the lock, but retire the
-                    // old catalog (and potentially its schemas) after release.
-                    drop(retired);
-                }
+                let (session, retired) = {
+                    let mut catalogs = self.catalogs.lock().unwrap_or_else(PoisonError::into_inner);
+                    let session = self.session(&session_id).ok();
+                    let retired = if session.is_some() {
+                        let entry = catalogs.sessions.entry(session_id.clone()).or_default();
+                        entry.closing = true;
+                        entry.registration.take()
+                    } else {
+                        None
+                    };
+                    (session, retired)
+                };
+                // Do not destroy schemas while holding the catalog lock.
+                drop(retired);
                 let result = match session {
                     Some(session) => match session.shutdown().await {
                         Ok(()) => {
@@ -566,7 +713,7 @@ impl HostState {
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .remove(&session_id);
-                            catalogs.remove(&session_id);
+                            catalogs.sessions.remove(&session_id);
                             Ok(HostResponse::SessionClosed { session_id })
                         }
                         Err(err) => {
@@ -593,7 +740,7 @@ impl HostState {
             return Err("code-mode host is shutting down".to_string());
         }
         if sessions.len() >= MAX_OPEN_SESSIONS {
-            return Err("code-mode host has too many open sessions".to_string());
+            return Err(SESSION_OPEN_CAPACITY.to_string());
         }
         if !self
             .seen_session_ids
@@ -659,21 +806,33 @@ impl HostState {
             .unwrap_or_else(PoisonError::into_inner)
             .cancel_all();
         self.request_tasks.close();
-        self.request_tasks.wait().await;
         let sessions = self
             .sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .drain()
             .collect::<Vec<_>>();
+        // At most MAX_OPEN_SESSIONS independent cleanup observations. Start
+        // each before waiting on any request or on another session's storage.
+        let mut cleanup = JoinSet::new();
         for (session_id, session) in sessions {
-            if let Err(err) = session.shutdown().await {
-                tracing::warn!(%err, %session_id, "session shutdown incomplete at host disconnect");
-                // Continue draining other sessions, but don't certify a clean
-                // disconnect while a session still owns storage cleanup.
-                self.peer.fail(format!("code-mode host session shutdown incomplete: {err}"));
-            }
+            cleanup.spawn(async move {
+                let result = session.shutdown().await;
+                (session_id, result)
+            });
         }
+        tokio::join!(self.request_tasks.wait(), async {
+            while let Some(result) = cleanup.join_next().await {
+                match result {
+                    Ok((session_id, Err(err))) => {
+                        tracing::warn!(%err, %session_id, "session shutdown incomplete at host disconnect");
+                        self.peer.fail(format!("code-mode host session shutdown incomplete: {err}"));
+                    }
+                    Err(err) => self.peer.fail(format!("code-mode host session shutdown task failed: {err}")),
+                    Ok((_, Ok(()))) => {}
+                }
+            }
+        });
     }
 }
 
@@ -695,6 +854,10 @@ impl RequestKind {
             HostRequest::Terminate { .. } => Self::Terminate,
             HostRequest::ShutdownSession { .. } => Self::ShutdownSession,
         }
+    }
+
+    fn is_control(self) -> bool {
+        matches!(self, Self::Terminate | Self::ShutdownSession)
     }
 
     fn is_cancellable(self) -> bool {

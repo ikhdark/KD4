@@ -10,7 +10,8 @@
  * [`Self::parent`], and [`Self::join`] operate on URI path segments without
  * interpreting them using the operating system running Codex. Fallback URIs
  * created by [`Self::from_abs_path`] are opaque except for validated ordinary
- * Windows UNC paths, whose hierarchy stops at the share root.
+ * Windows UNC paths (whose hierarchy stops at the share root) and normalized
+ * UTF-8 POSIX paths whose first component could be mistaken for a drive.
  *
  * `file:` paths retain their URI spelling so they can be parsed independently
  * of the current host. A local POSIX `file:` URI can also retain
@@ -26,6 +27,8 @@
  * Serde represents a `PathUri` as its canonical URI string. Deserialization
  * accepts only valid `file:` URI strings. These strings round-trip through
  * their canonical URL form, including encoded non-UTF-8 path bytes.
+ * The generated TypeScript alias describes the wire string, not a validated
+ * URI. A native path is not a file URI; convert or validate before sending.
  *
  * [VS Code resources]: https://github.com/microsoft/vscode/blob/main/src/vs/base/common/resources.ts
  */

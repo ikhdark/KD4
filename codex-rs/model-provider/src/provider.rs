@@ -26,6 +26,7 @@ use crate::amazon_bedrock::AmazonBedrockModelProvider;
 use crate::auth::ProviderAuthScope;
 use crate::auth::ResolvedProviderAuth;
 use crate::auth::auth_manager_for_provider;
+use crate::auth::provider_uses_first_party_auth_path;
 use crate::auth::resolve_provider_auth;
 use crate::auth::resolve_provider_auth_for_scope;
 use crate::auth::resolve_unscoped_provider_auth;
@@ -132,8 +133,15 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
         false
     }
 
-    /// Returns whether requests made through this provider should include attestation.
+    /// Returns a hint from currently cached auth, without resolving credentials.
+    /// Request preparation must use `supports_attestation_for_auth` instead.
     fn supports_attestation(&self) -> bool {
+        false
+    }
+
+    /// Returns whether setup should attempt attestation for the auth snapshot
+    /// already resolved for that request.
+    fn supports_attestation_for_auth(&self, _auth: Option<&CodexAuth>) -> bool {
         false
     }
 
@@ -256,14 +264,6 @@ pub type ModelProviderFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a
 
 /// Shared runtime model provider handle.
 pub type SharedModelProvider = Arc<dyn ModelProvider>;
-
-fn provider_uses_first_party_auth_path(provider: &ModelProviderInfo) -> bool {
-    provider.requires_openai_auth
-        && provider.env_key.is_none()
-        && provider.experimental_bearer_token.is_none()
-        && provider.auth.is_none()
-        && provider.aws.is_none()
-}
 
 /// Converts provider metadata into the API provider used for requests.
 ///
@@ -476,14 +476,21 @@ fn model_cache_secret_component(domain: &[u8], value: &str) -> String {
 }
 
 /// Creates the default runtime model provider for configured provider metadata.
+///
+/// The supplied manager is the Codex login manager, not a credential source
+/// tied to an individual custom or local provider. Provider-owned credentials
+/// are selected from the provider's configuration.
 pub fn create_model_provider(
     provider_info: ModelProviderInfo,
-    auth_manager: Option<Arc<AuthManager>>,
+    codex_auth_manager: Option<Arc<AuthManager>>,
 ) -> SharedModelProvider {
     if provider_info.is_amazon_bedrock() {
-        Arc::new(AmazonBedrockModelProvider::new(provider_info, auth_manager))
+        Arc::new(AmazonBedrockModelProvider::new(
+            provider_info,
+            codex_auth_manager,
+        ))
     } else {
-        Arc::new(ConfiguredModelProvider::new(provider_info, auth_manager))
+        Arc::new(ConfiguredModelProvider::new(provider_info, codex_auth_manager))
     }
 }
 
@@ -495,8 +502,8 @@ struct ConfiguredModelProvider {
 }
 
 impl ConfiguredModelProvider {
-    fn new(provider_info: ModelProviderInfo, auth_manager: Option<Arc<AuthManager>>) -> Self {
-        let auth_manager = auth_manager_for_provider(auth_manager, &provider_info);
+    fn new(provider_info: ModelProviderInfo, codex_auth_manager: Option<Arc<AuthManager>>) -> Self {
+        let auth_manager = auth_manager_for_provider(codex_auth_manager, &provider_info);
         Self {
             info: provider_info,
             auth_manager,
@@ -548,10 +555,16 @@ impl ModelProvider for ConfiguredModelProvider {
     }
 
     fn supports_attestation(&self) -> bool {
-        self.auth_manager
+        let auth = self
+            .auth_manager
             .as_ref()
-            .and_then(|auth_manager| auth_manager.auth_cached())
-            .is_some_and(|auth| auth.is_chatgpt_auth())
+            .and_then(|auth_manager| auth_manager.auth_cached());
+        self.supports_attestation_for_auth(auth.as_ref())
+    }
+
+    fn supports_attestation_for_auth(&self, auth: Option<&CodexAuth>) -> bool {
+        provider_uses_first_party_auth_path(&self.info)
+            && auth.is_some_and(CodexAuth::is_chatgpt_auth)
     }
 
     fn auth(&self) -> ModelProviderFuture<'_, Option<CodexAuth>> {
@@ -612,10 +625,7 @@ impl ModelProvider for ConfiguredModelProvider {
             // A configured source can be temporarily unavailable while its
             // identity remains anchored. Resolve and fence it before the
             // generic optional-auth path can treat it as absence.
-            if self.info.has_command_auth()
-                || (!provider_uses_first_party_auth_path(&self.info)
-                    && self.auth_manager.as_ref().is_some_and(|manager| manager.has_external_auth()))
-            {
+            if self.info.has_command_auth() {
                 let (auth, resolved_auth) = self.unscoped_auth().await?;
                 let api_provider =
                     request_api_provider(&self.info, auth.as_ref().map(CodexAuth::auth_mode))?;
@@ -731,15 +741,11 @@ impl ModelProvider for ConfiguredModelProvider {
                     | codex_model_provider_info::ProviderKind::LmStudio
             )
         {
-            // Do not attach unrelated Codex login credentials to local discovery.
-            let auth_manager = (self.info.has_command_auth() || self.info.requires_openai_auth)
-                .then(|| self.auth_manager.clone())
-                .flatten();
             return Arc::new(crate::local_models::manager(
                 model_provider_id,
                 self.info.clone(),
                 codex_home,
-                auth_manager,
+                self.auth_manager.clone(),
             ));
         }
         match config_model_catalog {

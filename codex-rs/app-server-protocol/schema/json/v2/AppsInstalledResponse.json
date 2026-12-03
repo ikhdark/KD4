@@ -3,6 +3,16 @@
   "definitions": {
     "InstalledApp": {
       "description": "Installed connector runtime state.",
+      "if": {
+        "properties": {
+          "callable": {
+            "const": true
+          }
+        },
+        "required": [
+          "callable"
+        ]
+      },
       "properties": {
         "callable": {
           "description": "Whether the connector is enabled and has a non-synthetic, model-visible tool allowed by effective MCP and app/tool policy in the committed runtime snapshot.",
@@ -28,6 +38,16 @@
         "enabled",
         "id"
       ],
+      "then": {
+        "properties": {
+          "enabled": {
+            "const": true
+          }
+        },
+        "required": [
+          "enabled"
+        ]
+      },
       "type": "object"
     }
   },

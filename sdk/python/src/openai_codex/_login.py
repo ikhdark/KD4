@@ -198,6 +198,12 @@ class ChatgptLoginHandle:
         self._router.unregister_login(self.login_id, expected=self._notifications)
         self._notifications.fail(TransportClosedError("login handle closed"))
 
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
 
 @dataclass(slots=True)
 class DeviceCodeLoginHandle:
@@ -233,6 +239,12 @@ class DeviceCodeLoginHandle:
         """Discard this handle's notifications without changing server login state."""
         self._router.unregister_login(self.login_id, expected=self._notifications)
         self._notifications.fail(TransportClosedError("login handle closed"))
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 @dataclass(slots=True)
@@ -270,6 +282,12 @@ class AsyncChatgptLoginHandle:
         self._router.unregister_login(self.login_id, expected=self._notifications)
         self._notifications.fail(TransportClosedError("login handle closed"))
 
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
 
 @dataclass(slots=True)
 class AsyncDeviceCodeLoginHandle:
@@ -306,3 +324,9 @@ class AsyncDeviceCodeLoginHandle:
         """Discard this handle's notifications without changing server login state."""
         self._router.unregister_login(self.login_id, expected=self._notifications)
         self._notifications.fail(TransportClosedError("login handle closed"))
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

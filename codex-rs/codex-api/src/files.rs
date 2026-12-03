@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::AuthError;
 use crate::AuthProvider;
+use crate::SharedAuthProvider;
 use bytes::Bytes;
 use codex_http_client::BuildRouteAwareHttpClientError;
 use codex_http_client::ClientRouteClass;
@@ -25,6 +26,8 @@ pub const OPENAI_FILE_UPLOAD_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
 const OPENAI_FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const OPENAI_FILE_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+// Bound the number of in-progress allocations and detached rollback tasks.
+static OPENAI_FILE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
 const OPENAI_FILE_CONTROL_BODY_LIMIT: usize = 64 * 1024;
 const OPENAI_FILE_ERROR_BODY_LIMIT: usize = 4 * 1024;
 const OPENAI_FILE_ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -245,7 +248,7 @@ fn file_endpoint_url(
 
 pub async fn upload_openai_file(
     base_url: &str,
-    auth: &dyn AuthProvider,
+    auth: SharedAuthProvider,
     http_client_factory: &HttpClientFactory,
     file_name: String,
     file_size_bytes: u64,
@@ -265,7 +268,7 @@ pub async fn upload_openai_file(
 
 pub async fn upload_openai_file_with_pool(
     base_url: &str,
-    auth: &dyn AuthProvider,
+    auth: SharedAuthProvider,
     http_clients: &RouteAwareClientPool,
     file_name: String,
     file_size_bytes: u64,
@@ -286,7 +289,7 @@ pub async fn upload_openai_file_with_pool(
 /// File allocation and finalization are never replayed by the blob retry loop.
 pub async fn upload_openai_file_bytes_with_pool(
     base_url: &str,
-    auth: &dyn AuthProvider,
+    auth: SharedAuthProvider,
     http_clients: &RouteAwareClientPool,
     file_name: String,
     contents: Bytes,
@@ -304,7 +307,7 @@ pub async fn upload_openai_file_bytes_with_pool(
 
 async fn upload_openai_file_contents_with_pool(
     base_url: &str,
-    auth: &dyn AuthProvider,
+    auth: SharedAuthProvider,
     http_clients: &RouteAwareClientPool,
     file_name: String,
     file_size_bytes: u64,
@@ -318,6 +321,19 @@ async fn upload_openai_file_contents_with_pool(
         });
     }
 
+    let slot = OPENAI_FILE_SLOTS.acquire().await.map_err(|_| {
+        OpenAiFileError::UploadFailed {
+            file_id: String::new(),
+            message: "file upload admission closed".into(),
+        }
+    })?;
+    let pending_file = |file_id| UploadRollback(Some(PendingFileRollback {
+        base_url: base_url.to_owned(),
+        auth: auth.clone(),
+        http_clients: http_clients.clone(),
+        file_id,
+        _slot: slot,
+    }));
     let create_deadline = Instant::now() + OPENAI_FILE_REQUEST_TIMEOUT;
     let create_url = file_endpoint_url(base_url, None, false)?;
     let create_request = codex_client::Request::new(Method::POST, create_url.clone())
@@ -327,12 +343,12 @@ async fn upload_openai_file_contents_with_pool(
             "use_case": OPENAI_FILE_USE_CASE,
         }));
     let create_body =
-        send_file_control_request(http_clients, auth, create_request, create_deadline).await?;
+        send_file_control_request(http_clients, auth.as_ref(), create_request, create_deadline).await?;
     let create_payload: CreateFileResponse = match serde_json::from_str(&create_body) {
         Ok(payload) => payload,
         Err(source) => {
             let error = OpenAiFileError::Decode {
-                url: create_url,
+                url: diagnostic_url(&create_url),
                 source,
             };
             // Only recover an ID from a JSON object with an unambiguous file_id field.
@@ -341,7 +357,7 @@ async fn upload_openai_file_contents_with_pool(
                 && let Ok(CreatedFileId { file_id }) = serde_json::from_str(&create_body)
                 && validate_file_id(&file_id).is_ok()
             {
-                return Err(rollback_openai_file(base_url, auth, http_clients, file_id, error).await);
+                return Err(pending_file(file_id).rollback(error).await);
             }
             return Err(error);
         }
@@ -349,7 +365,7 @@ async fn upload_openai_file_contents_with_pool(
     // A fully decoded allocation still must be usable before sending the blob.
     // An invalid ID cannot name a rollback target either.
     let finalize_url = file_endpoint_url(base_url, Some(&create_payload.file_id), true)?;
-    let file_id = create_payload.file_id.clone();
+    let rollback = pending_file(create_payload.file_id.clone());
     let upload_result: Result<UploadedOpenAiFile, OpenAiFileError> = async {
         let upload_timeout = openai_file_upload_timeout(file_size_bytes);
         let upload_deadline = Instant::now() + upload_timeout;
@@ -433,7 +449,7 @@ async fn upload_openai_file_contents_with_pool(
             let request = codex_client::Request::new(Method::POST, finalize_url.clone())
                 .with_json(&serde_json::json!({}));
             let finalize_result =
-                send_file_control_request(http_clients, auth, request, finalize_deadline).await;
+                send_file_control_request(http_clients, auth.as_ref(), request, finalize_deadline).await;
             if Instant::now() >= finalize_deadline {
                 return Err(finalize_timed_out());
             }
@@ -443,7 +459,7 @@ async fn upload_openai_file_contents_with_pool(
                 return Err(finalize_timed_out());
             }
             let finalize_payload = finalize_payload.map_err(|source| OpenAiFileError::Decode {
-                url: finalize_url.clone(),
+                url: diagnostic_url(&finalize_url),
                 source,
             })?;
             match finalize_payload.status.as_str() {
@@ -486,35 +502,74 @@ async fn upload_openai_file_contents_with_pool(
     .await;
 
     match upload_result {
-        Ok(uploaded) => Ok(uploaded),
-        Err(source) => {
-            Err(rollback_openai_file(base_url, auth, http_clients, file_id, source).await)
+        Ok(uploaded) => {
+            rollback.disarm();
+            Ok(uploaded)
+        }
+        Err(source) => Err(rollback.rollback(source).await),
+    }
+}
+
+struct PendingFileRollback {
+    base_url: String,
+    auth: SharedAuthProvider,
+    http_clients: RouteAwareClientPool,
+    file_id: String,
+    _slot: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl PendingFileRollback {
+    async fn delete(&self) -> Result<(), OpenAiFileError> {
+        delete_openai_file_before(
+            &self.base_url,
+            self.auth.as_ref(),
+            &self.http_clients,
+            &self.file_id,
+            Instant::now() + OPENAI_FILE_ROLLBACK_TIMEOUT,
+        ).await
+    }
+}
+
+struct UploadRollback(Option<PendingFileRollback>);
+
+impl UploadRollback {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+
+    async fn rollback(mut self, source: OpenAiFileError) -> OpenAiFileError {
+        let Some(pending) = self.0.as_ref() else {
+            return source;
+        };
+        let result = pending.delete().await;
+        let pending = self.0.take();
+        match (result, pending) {
+            (Err(rollback), Some(pending)) => OpenAiFileError::RollbackFailed {
+                file_id: pending.file_id,
+                source: Box::new(source),
+                rollback: Box::new(rollback),
+            },
+            _ => source,
         }
     }
 }
 
-async fn rollback_openai_file(
-    base_url: &str,
-    auth: &dyn AuthProvider,
-    http_clients: &RouteAwareClientPool,
-    file_id: String,
-    source: OpenAiFileError,
-) -> OpenAiFileError {
-    match delete_openai_file_before(
-        base_url,
-        auth,
-        http_clients,
-        &file_id,
-        Instant::now() + OPENAI_FILE_ROLLBACK_TIMEOUT,
-    )
-    .await
-    {
-        Ok(()) => source,
-        Err(rollback) => OpenAiFileError::RollbackFailed {
-            file_id,
-            source: Box::new(source),
-            rollback: Box::new(rollback),
-        },
+impl Drop for UploadRollback {
+    fn drop(&mut self) {
+        let Some(pending) = self.0.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            // Keep one owned cleanup attempt when the caller drops the upload.
+            // DELETE remains idempotent if an explicit rollback raced cancellation.
+            runtime.spawn(async move {
+                if pending.delete().await.is_err() {
+                    tracing::warn!(file_id = %pending.file_id, "cancelled OpenAI file rollback failed");
+                }
+            });
+        } else {
+            tracing::warn!(file_id = %pending.file_id, "no runtime available for cancelled OpenAI file rollback");
+        }
     }
 }
 

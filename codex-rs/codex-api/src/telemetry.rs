@@ -89,6 +89,8 @@ pub struct ProviderObservation {
     pub reported_output_tokens: Option<u64>,
     /// Optional provider extension; bounded, content-free receipts, not token estimates.
     pub scoped_token_receipt: Option<serde_json::Value>,
+    /// A receipt was present but did not pass validation; no raw data is retained.
+    pub scoped_token_receipt_invalid: bool,
     pub reported_reasoning_tokens: Option<u64>,
     pub text_token_receipts_complete: bool,
     pub text_delta_bytes: u64,

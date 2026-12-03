@@ -201,7 +201,13 @@ pub async fn checkout_remote_plugin_share(
             })?
     };
     let (checkout, mapping_update) = finalized?;
-    let _ = mapping_update.await;
+    let mapping_error = |reason| RemotePluginCatalogError::UnexpectedResponse(format!(
+        "plugin checkout was published at {}, but its ownership mapping is unconfirmed: {reason}. Preserve that directory and its edits.",
+        checkout.plugin_path.display(),
+    ));
+    mapping_update.await
+        .map_err(|error| mapping_error(error.to_string()))?
+        .map_err(|error| mapping_error(error.to_string()))?;
     Ok(checkout)
 }
 
@@ -459,15 +465,17 @@ fn prepare_personal_marketplace_entry<'a>(
         .position(|entry| entry.get("name").and_then(JsonValue::as_str) == Some(plugin_name));
     if let Some(index) = existing_index {
         let existing_entry = &plugins[index];
-        let existing_path = existing_entry
-            .get("source")
-            .and_then(|source| source.get("path"))
-            .and_then(JsonValue::as_str);
-        if existing_path != Some(relative_plugin_path) {
+        let existing_source = existing_entry.get("source");
+        let is_same_local_source = existing_source.is_some_and(|source| {
+            source.as_str() == Some(relative_plugin_path)
+                || (source.get("source").and_then(JsonValue::as_str) == Some("local")
+                    && source.get("path").and_then(JsonValue::as_str) == Some(relative_plugin_path))
+        });
+        if !is_same_local_source {
             return Err(invalid_marketplace_file(
                 marketplace_path,
                 &format!(
-                    "marketplace already contains plugin `{plugin_name}` with a different source path"
+                    "marketplace already contains plugin `{plugin_name}` with a different source"
                 ),
             ));
         }

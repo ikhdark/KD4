@@ -292,8 +292,16 @@ impl TurnDiffTracker {
             if let Some(previous) = self.endpoint_by_spelling.insert(spelling.clone(), endpoint.clone())
                 && previous != endpoint
             {
-                self.unavailable_paths.insert(previous.clone());
+                let mut previous_partners = HashSet::new();
+                self.collect_diff_partners(&previous, &mut previous_partners);
+                changed.extend(previous_partners.iter().cloned());
+                self.unavailable_paths.extend(previous_partners);
                 self.unavailable_paths.insert(endpoint.clone());
+                self.record_invalidation_cause(serde_json::json!({
+                    "tool": "apply_patch", "mutation_class": "patch_endpoint_retargeted",
+                    "environment_id": environment_id, "call_id": call_id,
+                    "paths": [self.display_path(&previous), self.display_path(&endpoint)],
+                }));
                 self.unattributed_paths.extend([previous, endpoint.clone()]);
             }
             if let Some(mode) = self.patch_modes.remove(&spelling) {
@@ -633,16 +641,15 @@ impl TurnDiffTracker {
 
     /// Errs with the display paths whose changes it cannot diff. An empty list
     /// means command effects invalidated the whole diff.
-    fn ensure_exact_diff(&self) -> Result<(), Vec<String>> {
+    fn ensure_exact_diff(&self, selected: Option<&str>) -> Result<(), Vec<String>> {
         if !self.valid {
             return Err(Vec::new());
         }
-        if !self.unavailable_paths.is_empty() {
-            return Err(self
-                .unavailable_paths
-                .iter()
-                .map(|path| self.display_path(path))
-                .collect());
+        let unavailable: Vec<_> = self.unavailable_paths.iter()
+            .filter(|path| selected.is_none_or(|environment| environment == path.environment_id))
+            .map(|path| self.display_path(path)).collect();
+        if !unavailable.is_empty() {
+            return Err(unavailable);
         }
         // Creation/deletion needs a mode to be an exact patch. Unknown remote
         // metadata is an export limitation, never permission to query a host namesake.
@@ -651,7 +658,8 @@ impl TurnDiffTracker {
             .iter()
             .chain(self.current_by_path.iter())
             .filter(|(path, content)| {
-                content.mode.is_none()
+                selected.is_none_or(|environment| environment == path.environment_id)
+                    && content.mode.is_none()
                     && (self.baseline_by_path.contains_key(*path)
                         != self.current_by_path.contains_key(*path))
             })
@@ -669,7 +677,7 @@ impl TurnDiffTracker {
     pub(crate) fn exact_export_diff(&self, selected: Option<&str>)
         -> Result<Option<(String, String)>, Vec<String>>
     {
-        self.ensure_exact_diff()?;
+        self.ensure_exact_diff(selected)?;
         let environments = self.rendered_diffs.keys().map(|(_, path)| path.environment_id.clone())
             .collect::<BTreeSet<_>>();
         let environment = match selected {
@@ -1197,7 +1205,16 @@ impl TurnDiffTracker {
             let root = root.inferred_native_path_string();
             let separator = if windows { '\\' } else { '/' };
             let root = root.trim_end_matches(separator);
-            let relative = native.strip_prefix(root)?.strip_prefix(separator)?;
+            let relative = if windows && root.as_bytes().get(1) == Some(&b':') {
+                let native_drive = native.get(..2)?;
+                let root_drive = root.get(..2)?;
+                if !native_drive.eq_ignore_ascii_case(root_drive) {
+                    return None;
+                }
+                native.get(2..)?.strip_prefix(root.get(2..)?)?
+            } else {
+                native.strip_prefix(root)?
+            }.strip_prefix(separator)?;
             if windows { relative.replace('\\', "/") } else { relative.to_string() }
         } else {
             if self.remote_environments.contains(&path.environment_id) { return None; }

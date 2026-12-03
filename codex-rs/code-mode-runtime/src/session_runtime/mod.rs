@@ -65,6 +65,14 @@ const TERMINAL_SPILL_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 const TERMINAL_SPILL_JOBS: usize = 2;
 const TERMINAL_SPILL_BYTES: usize = 128 * 1024 * 1024;
 const SNAPSHOT_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+// Bound durable preparation across sessions, not just through each session's
+// one-at-a-time commit gate. Charge estimated additional resident output.
+const SNAPSHOT_PREP_BYTES_LIMIT: usize = 384 * 1024 * 1024;
+static SNAPSHOT_PREP_JOBS: Semaphore = Semaphore::const_new(4);
+static SNAPSHOT_PREP_BYTES: Semaphore = Semaphore::const_new(SNAPSHOT_PREP_BYTES_LIMIT);
+const TERMINAL_COPY_BYTES_LIMIT: usize = 256 * 1024 * 1024;
+static TERMINAL_COPY_BYTES: Semaphore = Semaphore::const_new(TERMINAL_COPY_BYTES_LIMIT);
+static TERMINAL_COPY_JOBS: Semaphore = Semaphore::const_new(4);
 
 fn cell_admission_slots(input_bytes: usize, capacity: usize) -> u32 {
     // Charge known input pressure, not a model's claimed workload or an
@@ -75,6 +83,7 @@ fn cell_admission_slots(input_bytes: usize, capacity: usize) -> u32 {
 #[derive(Default)]
 struct TerminalCellCache {
     events: HashMap<CellId, (Arc<CachedCellEvent>, usize)>,
+    pending_yields: HashMap<CellId, (Vec<OutputItem>, usize)>,
     order: VecDeque<CellId>,
     retained_bytes: usize,
     // Bounded lifecycle evidence only, never inferred from allocated IDs.
@@ -82,7 +91,7 @@ struct TerminalCellCache {
 }
 
 enum CachedCellEvent {
-    Inline(CellEvent),
+    Inline(Arc<CellEvent>, usize),
     Durable(Arc<snapshot::CompletedSnapshotEvent>),
     // Lifecycle survives payload eviction without reopening the spill under a lock.
     Spilled(Option<TerminalSpill>, usize, Option<bool>),
@@ -128,47 +137,56 @@ fn write_buffered_json(writer: impl Write, value: &impl serde::Serialize) -> Res
 }
 
 impl CachedCellEvent {
-    // Called off the async runtime and outside the cell registry/cache locks.
-    fn new(event: CellEvent, storage_tasks: &TaskTracker) -> (Arc<Self>, usize) {
-        let bytes = cell_event_bytes(&event);
-        if bytes > TERMINAL_CELL_CACHE_MAX_BYTES {
-            let spilled = (|| -> Result<tempfile::NamedTempFile, String> {
-                let mut file = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-                write_buffered_json(file.as_file_mut(), &event)?;
-                Ok(file)
-            })();
-            match spilled {
-                Ok(file) => {
-                    let spill = TerminalSpill {
-                        owned: Some(OwnedTerminalSpill {
-                            file,
-                            _storage_owner: storage_tasks.token(),
-                        }),
-                        runtime: tokio::runtime::Handle::current(),
-                    };
-                    return (
-                        Arc::new(Self::Spilled(Some(spill), bytes, terminal_completion(&event))),
-                        0,
-                    );
-                }
-                Err(error) => {
-                    // Preserve the evidence on storage failure rather than
-                    // silently turning a completed cell into an unknown one.
-                    tracing::warn!(%error, bytes, "terminal cache spill failed; retaining inline");
-                }
-            }
-        }
-        (Arc::new(Self::Inline(event)), bytes)
+    // Called only after admission, off the async runtime and outside lifecycle locks.
+    fn spill(
+        &self,
+        storage_tasks: &TaskTracker,
+        byte_budget: &Arc<Semaphore>,
+    ) -> Result<Option<Arc<Self>>, String> {
+        let Self::Inline(event, resident_bytes) = self else {
+            unreachable!("only inline events can spill");
+        };
+        // The caller already covers the resident source. Admit any additional
+        // encoded bytes before writing the file, without making a payload copy.
+        let mut counter = crate::runtime::JsonByteCounter::default();
+        serde_json::to_writer(&mut counter, event.as_ref()).map_err(|error| error.to_string())?;
+        let spill_weight = counter.bytes.saturating_add(cell_event_fixed_bytes(event));
+        let additional = spill_weight.saturating_sub(*resident_bytes);
+        let Ok(additional) = u32::try_from(additional) else { return Ok(None) };
+        let Ok(_encoded_budget) = Arc::clone(byte_budget).try_acquire_many_owned(additional) else {
+            return Ok(None);
+        };
+        let mut file = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+        write_buffered_json(file.as_file_mut(), event.as_ref())?;
+        let spill = TerminalSpill {
+            owned: Some(OwnedTerminalSpill {
+                file,
+                _storage_owner: storage_tasks.token(),
+            }),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        Ok(Some(Arc::new(Self::Spilled(
+            Some(spill),
+            (*resident_bytes).max(spill_weight),
+            terminal_completion(event),
+        ))))
     }
 
     fn read(&self) -> Result<CellEvent, Error> {
         match self {
-            Self::Inline(event) => Ok(event.clone()),
+            Self::Inline(event, _) => Ok(event.as_ref().clone()),
             Self::Durable(event) => Ok(event.read()),
-            Self::Spilled(Some(spill), ..) => spill.file().reopen()
-                .map_err(|error| Error::Runtime(format!(
-                    "terminal cell result is unavailable: {error}; the cell completed; do not replay its effects"
-                )))
+            Self::Spilled(Some(spill), _, completed) => spill.file().reopen()
+                .map_err(|error| {
+                    let state = match completed {
+                        Some(true) => "completed",
+                        Some(false) => "was interrupted",
+                        None => "ended",
+                    };
+                    Error::Runtime(format!(
+                        "terminal cell result is unavailable: {error}; the cell {state}; do not replay its effects"
+                    ))
+                })
                 .and_then(|file| serde_json::from_reader(BufReader::new(file)).map_err(|error| Error::Runtime(
                     format!("terminal cell result cannot be decoded: {error}; do not replay its effects")
                 ))),
@@ -181,10 +199,10 @@ impl TerminalCellCache {
     fn lookup(&self, cell_id: &CellId) -> Result<(Arc<CachedCellEvent>, usize), Error> {
         self.events
             .get(cell_id)
-            .map(|(event, retained_bytes)| {
+            .map(|(event, _)| {
                 let bytes = match event.as_ref() {
-                    CachedCellEvent::Inline(_) | CachedCellEvent::Durable(_) => *retained_bytes,
-                    CachedCellEvent::Spilled(_, bytes, _) => *bytes,
+                    CachedCellEvent::Inline(_, bytes) | CachedCellEvent::Spilled(_, bytes, _) => *bytes,
+                    CachedCellEvent::Durable(event) => event.replay_bytes(),
                 };
                 (Arc::clone(event), bytes)
             })
@@ -195,6 +213,18 @@ impl TerminalCellCache {
                 },
                 None => Error::MissingCell(cell_id.clone()),
             })
+    }
+
+    fn retain_initial_yield(&mut self, cell_id: CellId, items: Vec<OutputItem>) {
+        let bytes = output_items_resident_bytes(&items);
+        self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+        self.pending_yields.insert(cell_id, (items, bytes));
+    }
+
+    fn take_initial_yield(&mut self, cell_id: &CellId) -> Option<Vec<OutputItem>> {
+        let (items, bytes) = self.pending_yields.remove(cell_id)?;
+        self.retained_bytes = self.retained_bytes.saturating_sub(bytes);
+        Some(items)
     }
 
     fn entry(&self, cell_id: &CellId) -> Option<Arc<CachedCellEvent>> {
@@ -229,18 +259,34 @@ impl TerminalCellCache {
             self.order.push_back(cell_id);
         }
         self.retained_bytes = self.retained_bytes.saturating_add(bytes);
-        while self.order.len() > TERMINAL_CELL_CACHE_CAPACITY
-            || (self.order.len() > 1 && self.retained_bytes > TERMINAL_CELL_CACHE_MAX_BYTES)
-        {
-            let Some(expired) = self.order.pop_front() else {
+        loop {
+            let expired = if self.order.len() > TERMINAL_CELL_CACHE_CAPACITY {
+                self.order.pop_front()
+            } else if self.retained_bytes > TERMINAL_CELL_CACHE_MAX_BYTES {
+                // Byte pressure cannot be relieved by evicting a spill. Keep
+                // the newest charged receipt, even if it alone exceeds the cap.
+                let mut charged = self.order.iter().enumerate().filter(|(_, id)| {
+                    self.events.get(*id).is_some_and(|(_, bytes)| *bytes != 0)
+                        || self.pending_yields.contains_key(*id)
+                });
+                let first = charged.next().map(|(idx, _)| idx);
+                if charged.next().is_none() {
+                    break;
+                }
+                first.and_then(|idx| self.order.remove(idx))
+            } else {
                 break;
             };
+            let Some(expired) = expired else {
+                break;
+            };
+            self.take_initial_yield(&expired);
             if let Some((event, expired_bytes)) = self.events.remove(&expired) {
                 self.retained_bytes = self.retained_bytes.saturating_sub(expired_bytes);
                 // Spilled receipts exceed the byte cap but may still represent
                 // interruption. Do not hydrate disk data under this cache lock.
                 let completed = match event.as_ref() {
-                    CachedCellEvent::Inline(event) => terminal_completion(event),
+                    CachedCellEvent::Inline(event, _) => terminal_completion(event),
                     CachedCellEvent::Durable(event) => event.completion(),
                     CachedCellEvent::Spilled(_, _, completed) => *completed,
                 };
@@ -268,6 +314,13 @@ fn drop_cached_on_blocking_thread(event: Arc<CachedCellEvent>) {
     }
 }
 
+async fn observation_release(release: Option<&CancellationToken>) {
+    match release {
+        Some(release) => release.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 fn terminal_completion(event: &CellEvent) -> Option<bool> {
     match event {
         CellEvent::Completed { .. } => Some(true),
@@ -276,35 +329,86 @@ fn terminal_completion(event: &CellEvent) -> Option<bool> {
     }
 }
 
-fn cell_event_bytes(event: &CellEvent) -> usize {
-    let mut counter = crate::runtime::JsonByteCounter::default();
-    if serde_json::to_writer(&mut counter, event).is_err() {
-        return usize::MAX;
-    }
-    cell_event_bytes_with_encoded_len(event, counter.bytes)
-}
-
-fn cell_event_bytes_with_encoded_len(event: &CellEvent, encoded_len: usize) -> usize {
-    let content_items = match event {
+fn cell_event_items(event: &CellEvent) -> &Vec<OutputItem> {
+    match event {
         CellEvent::Yielded { content_items }
         | CellEvent::ExplicitYield { content_items }
         | CellEvent::Terminated { content_items }
         | CellEvent::Completed { content_items, .. } => content_items,
+    }
+}
+
+fn cell_event_fixed_bytes(event: &CellEvent) -> usize {
+    std::mem::size_of::<CellEvent>().saturating_add(
+        cell_event_items(event).capacity().saturating_mul(std::mem::size_of::<OutputItem>()),
+    )
+}
+
+// Account for retained allocations without rescanning string contents. Each
+// receipt's encoding is charged separately when it actually owns one.
+pub(crate) fn output_items_resident_bytes(items: &Vec<OutputItem>) -> usize {
+    items.iter().fold(
+        items.capacity().saturating_mul(std::mem::size_of::<OutputItem>()),
+        |bytes, item| bytes.saturating_add(item.retained_payload_bytes()),
+    )
+}
+
+fn cell_event_resident_bytes(event: &CellEvent) -> usize {
+    let error_bytes = match event {
+        CellEvent::Completed { error_text, .. } => error_text.as_ref().map_or(0, String::capacity),
+        _ => 0,
     };
-    // Reuse output admission's allocation-free JSON counter. Count escaping,
-    // item envelopes, error/loss metadata, and in-memory item storage as well.
-    encoded_len
-        .saturating_add(std::mem::size_of::<CellEvent>())
-        .saturating_add(
-            content_items
-                .capacity()
-                .saturating_mul(std::mem::size_of::<OutputItem>()),
+    std::mem::size_of::<CellEvent>().saturating_add(error_bytes)
+        .saturating_add(output_items_resident_bytes(cell_event_items(event)))
+}
+
+// Copies on the observation/cancellation path can outlive a dropped waiter.
+// Keep their permits in the blocking job, separate from snapshot permits so
+// even an unsettled snapshot cannot block the copy needed to report its status.
+pub(crate) async fn with_terminal_copy_budget<T: Send + 'static>(
+    bytes: usize,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    if bytes <= 64 * 1024 {
+        return work();
+    }
+    let job = TERMINAL_COPY_JOBS.acquire().await.expect("terminal copy jobs");
+    let bytes = TERMINAL_COPY_BYTES
+        .acquire_many(bytes.min(TERMINAL_COPY_BYTES_LIMIT) as u32)
+        .await
+        .expect("terminal copy bytes");
+    tokio::task::spawn_blocking(move || {
+        let _permits = (job, bytes);
+        work()
+    })
+    .await
+    .expect("terminal copy worker")
+}
+
+pub(crate) async fn materialize_terminal_parts(
+    event: Arc<CellEvent>,
+    pending_yield: Option<Arc<Vec<OutputItem>>>,
+) -> (CellEvent, Option<Vec<OutputItem>>) {
+    let event = Arc::try_unwrap(event);
+    let bytes = match &event {
+        Ok(_) => 0,
+        Err(shared) => cell_event_resident_bytes(shared),
+    }
+    .saturating_add(pending_yield.as_deref().map_or(0, output_items_resident_bytes));
+    with_terminal_copy_budget(bytes, move || {
+        (
+            event.unwrap_or_else(Arc::unwrap_or_clone),
+            pending_yield.map(Arc::unwrap_or_clone),
         )
+    })
+    .await
 }
 
 /// Owns all cells and shared state for one transport-neutral code-mode session.
 pub(crate) struct SessionRuntime<D: SessionRuntimeDelegate> {
     inner: Arc<Inner<D>>,
+    /// Set only on the session's owner, never on an observation's handle.
+    closes_on_drop: bool,
 }
 
 struct Inner<D: SessionRuntimeDelegate> {
@@ -389,7 +493,13 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
                 cell_id_namespace: uuid::Uuid::new_v4(),
                 next_cell_id: AtomicU64::new(1),
             }),
+            closes_on_drop: true,
         }
+    }
+
+    /// A handle an observation can keep without closing the session when it ends.
+    fn observer(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner), closes_on_drop: false }
     }
 
     pub(crate) async fn execute(
@@ -441,10 +551,22 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
     ) -> Result<PendingEvent, Error> {
         let handle = self.inner.cells.lock().await.get(cell_id).cloned();
         let Some(handle) = handle else {
-            return self.cached_terminal_observation(cell_id).await;
+            return self.cached_terminal_observation(cell_id, release, true).await;
         };
+        let runtime = self.observer();
+        let cell_id = cell_id.clone();
+        let observation = handle.observe(mode, release.clone());
         Ok(PendingEvent {
-            event: map_actor_event(cell_id.clone(), handle.observe(mode, release)),
+            event: Box::pin(async move {
+                match observation.await {
+                    Err(CellError::Closed) => {
+                        runtime.wait_terminal_transfer(&handle, &cell_id, release.as_ref()).await?;
+                        runtime.cached_terminal_observation(&cell_id, release, true)
+                            .await?.event().await
+                    }
+                    result => result.map_err(|error| actor_error(&cell_id, error)),
+                }
+            }),
         })
     }
 
@@ -457,10 +579,13 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
         let Some(handle) = handle else {
             return self.cached_terminal_event(cell_id).await;
         };
-        handle
-            .terminate(cause)
-            .await
-            .map_err(|error| actor_error(cell_id, error))
+        match handle.terminate(cause).await {
+            Err(CellError::Closed) => {
+                self.wait_terminal_transfer(&handle, cell_id, None).await?;
+                self.cached_terminal_event(cell_id).await
+            }
+            result => result.map_err(|error| actor_error(cell_id, error)),
+        }
     }
 
     pub(crate) async fn shutdown(&self) -> Result<(), Error> {
@@ -492,7 +617,7 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take_spills();
-                drop(self.inner.spawn_spill_cleanup(retired_spills));
+                self.inner.spawn_spill_cleanup(retired_spills);
                 self.inner.storage_tasks.close();
             }
         }
@@ -500,11 +625,31 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
             .await.map_err(|_| Error::Runtime(
                 "session storage cleanup is still owned and pending; snapshot relinquishment is unconfirmed".into()
             ))?;
+        // A restore holds this guard until after publishing the OnceCell.
+        // A storage-tracker drain alone can race that final synchronous step.
+        let _initialization = self.inner.state_admission.write().await;
+        if let Some(state) = self.inner.durable_state.get() {
+            state.relinquish_lease();
+        }
         Ok(())
     }
 
+    async fn wait_terminal_transfer(
+        &self,
+        handle: &CellHandle,
+        cell_id: &CellId,
+        release: Option<&CancellationToken>,
+    ) -> Result<(), Error> {
+        tokio::select! {
+            biased;
+            _ = observation_release(release) => Err(actor_error(cell_id, CellError::ObservationReleased)),
+            _ = self.inner.shutdown_token.cancelled() => Err(Error::ShuttingDown),
+            result = handle.await_terminal_transfer() => result.map_err(|error| actor_error(cell_id, error)),
+        }
+    }
+
     async fn cached_terminal_event(&self, cell_id: &CellId) -> Result<CellEvent, Error> {
-        self.cached_terminal_observation(cell_id)
+        self.cached_terminal_observation(cell_id, None, false)
             .await?
             .event()
             .await
@@ -513,6 +658,7 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
     pub(crate) async fn recovered_terminal_observation(
         &self,
         cell_id: &CellId,
+        release: Option<CancellationToken>,
     ) -> Result<PendingEvent, Error> {
         // Only IDs restored from this snapshot may cross a host generation.
         // An absent snapshot must not alias a freshly executed, non-durable ID.
@@ -522,10 +668,15 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
         {
             return Err(Error::MissingCell(cell_id.clone()));
         }
-        self.cached_terminal_observation(cell_id).await
+        self.cached_terminal_observation(cell_id, release, true).await
     }
 
-    async fn cached_terminal_observation(&self, cell_id: &CellId) -> Result<PendingEvent, Error> {
+    async fn cached_terminal_observation(
+        &self,
+        cell_id: &CellId,
+        release: Option<CancellationToken>,
+        observe_pending_yield: bool,
+    ) -> Result<PendingEvent, Error> {
         let cached = self
             .inner
             .terminal_cells
@@ -537,49 +688,84 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
             Err(error) => {
                 // Volatile eviction is not loss of an exact, still-retained
                 // durable receipt. Recovery never reruns the cell's effects.
-                let Some((event, bytes)) = self.inner.durable_state.get()
-                    .and_then(|state| state.completed_cell_for_replay(cell_id.as_str())) else {
+                let Some(event) = self.inner.durable_state.get()
+                    .and_then(|state| state.completed_cell(cell_id.as_str())) else {
                     return Err(error);
                 };
                 // Hold shared custody while awaiting replay-byte admission;
                 // clone the terminal payload only after that permit is owned.
+                let bytes = event.replay_bytes();
                 (Arc::new(CachedCellEvent::Durable(event)), bytes)
             }
         };
+        let runtime = self.observer();
+        let cell_id = cell_id.clone();
+        Ok(PendingEvent {
+            event: Box::pin(async move {
+                if release.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                    return Err(actor_error(&cell_id, CellError::ObservationReleased));
+                }
+                if runtime.inner.shutdown_token.is_cancelled() {
+                    return Err(Error::ShuttingDown);
+                }
+                let take_yield = || runtime.inner.terminal_cells.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_initial_yield(&cell_id);
+                if observe_pending_yield
+                    && let Some(content_items) = take_yield()
+                {
+                    return Ok(CellEvent::ExplicitYield { content_items });
+                }
+                let (event, _permit) = runtime.hydrate_terminal_event(
+                    &cell_id, event, bytes, release.as_ref(),
+                ).await?;
+                Ok(if observe_pending_yield {
+                    event
+                } else {
+                    crate::cell_actor::prepend_initial_yield(event, take_yield())
+                })
+            }),
+        })
+    }
+
+    async fn hydrate_terminal_event(
+        &self,
+        cell_id: &CellId,
+        event: Arc<CachedCellEvent>,
+        bytes: usize,
+        release: Option<&CancellationToken>,
+    ) -> Result<(CellEvent, OwnedSemaphorePermit), Error> {
         let permit = tokio::select! {
             biased;
             _ = self.inner.shutdown_token.cancelled() => return Err(Error::ShuttingDown),
+            _ = observation_release(release) => return Err(actor_error(cell_id, CellError::ObservationReleased)),
             permit = Arc::clone(&self.inner.replay_bytes).acquire_many_owned(bytes.clamp(1, TERMINAL_REPLAY_MAX_BYTES) as u32) =>
                 permit.map_err(|_| Error::ShuttingDown)?,
         };
         // The blocking owner retains admission if its async waiter is dropped.
         // Successful hydration keeps it through the observation handoff, not
         // merely until the disk read completes.
-        let (event, permit) = if matches!(event.as_ref(), CachedCellEvent::Inline(_) | CachedCellEvent::Durable(_))
+        let (event, permit) = if matches!(event.as_ref(), CachedCellEvent::Inline(..) | CachedCellEvent::Durable(_))
             && bytes <= TERMINAL_CELL_CACHE_MAX_BYTES
         {
             (event.read(), permit)
         } else {
-            self.inner
-                .spawn_observed_storage(move || {
-                    let result = event.read();
-                    drop_cached_on_blocking_thread(event);
-                    (result, permit)
-                })?
-                .await
-                .map_err(|error| {
-                    Error::Runtime(format!(
-                        "terminal cell recovery failed: {error}; do not replay its effects"
-                    ))
-                })?
+            let worker = self.inner.spawn_observed_storage(move || {
+                let result = event.read();
+                drop_cached_on_blocking_thread(event);
+                (result, permit)
+            })?;
+            tokio::select! {
+                biased;
+                _ = observation_release(release) =>
+                    return Err(actor_error(cell_id, CellError::ObservationReleased)),
+                _ = self.inner.shutdown_token.cancelled() => return Err(Error::ShuttingDown),
+                settled = worker => settled.map_err(|error| Error::Runtime(format!(
+                    "terminal cell recovery failed: {error}; do not replay its effects"
+                )))?,
+            }
         };
-        let event = event?;
-        Ok(PendingEvent {
-            event: Box::pin(async move {
-                let _permit = permit;
-                Ok(event)
-            }),
-        })
+        Ok((event?, permit))
     }
 
     fn allocate_cell_id(&self) -> Result<CellId, Error> {
@@ -654,7 +840,8 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
                 // Keep the restore tracked through cache installation and cleanup registration.
                 let storage_owner = storage_tasks.token();
                 let (state, restored) = snapshot::DurableState::open_with_values(selected_path, initial_values, minimum_cell_id)?;
-                let completed = state.completed_cells_for_replay().into_iter().map(|(id, event, bytes)| {
+                let completed = state.completed_cells().into_iter().map(|(id, event)| {
+                    let bytes = event.retained_bytes();
                     (id, (Arc::new(CachedCellEvent::Durable(event)), bytes))
                 }).collect::<Vec<_>>();
                 Ok::<_, String>((state, restored, completed, admission, storage_owner))
@@ -691,7 +878,7 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
             drop(terminal);
             drop(values);
             // Do not await between installing the values and publishing the OnceCell.
-            drop(self.inner.spawn_spill_cleanup(retired_spills));
+            self.inner.spawn_spill_cleanup(retired_spills);
             Ok(Arc::new(state))
         }).await?;
         if &state.path != path {
@@ -858,7 +1045,9 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
 
 impl<D: SessionRuntimeDelegate> Drop for SessionRuntime<D> {
     fn drop(&mut self) {
-        self.begin_shutdown();
+        if self.closes_on_drop {
+            self.begin_shutdown();
+        }
     }
 }
 
@@ -893,6 +1082,50 @@ struct RuntimeCellHost<D: SessionRuntimeDelegate> {
     cell_permit: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
+impl<D: SessionRuntimeDelegate> RuntimeCellHost<D> {
+    fn admit_spill(&self, bytes: usize) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let job = Arc::clone(&self.inner.spill_jobs).try_acquire_owned().ok()?;
+        let weight = u32::try_from(bytes).ok()?;
+        let bytes = Arc::clone(&self.inner.spill_bytes).try_acquire_many_owned(weight).ok()?;
+        Some((job, bytes))
+    }
+}
+
+// Owns the byte-accounting transition even if the close hook unwinds while
+// calling its delegate. It never publishes over a newer receipt.
+struct PendingTerminalSpill<'a, D: SessionRuntimeDelegate> {
+    inner: &'a Inner<D>,
+    cell_id: &'a CellId,
+    inline: Arc<CachedCellEvent>,
+    bytes: usize,
+    settled: bool,
+}
+
+impl<D: SessionRuntimeDelegate> PendingTerminalSpill<'_, D> {
+    fn finish(&mut self, replacement: (Arc<CachedCellEvent>, usize)) {
+        let mut retired_spills = Vec::new();
+        {
+            let mut cache = self.inner.terminal_cells.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.entry(self.cell_id).is_some_and(|entry| Arc::ptr_eq(&entry, &self.inline)) {
+                cache.insert_cached(self.cell_id.clone(), replacement, &mut retired_spills);
+            } else {
+                retire_spill(replacement.0, &mut retired_spills);
+            }
+        }
+        self.settled = true;
+        self.inner.spawn_spill_cleanup(retired_spills);
+    }
+}
+
+impl<D: SessionRuntimeDelegate> Drop for PendingTerminalSpill<'_, D> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.finish((Arc::clone(&self.inline), self.bytes));
+        }
+    }
+}
+
 impl<D: SessionRuntimeDelegate> Drop for Inner<D> {
     fn drop(&mut self) {
         // A disconnect deadline can drop the session without completing the
@@ -902,7 +1135,7 @@ impl<D: SessionRuntimeDelegate> Drop for Inner<D> {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take_spills();
-        drop(self.spawn_spill_cleanup(retired_spills));
+        self.spawn_spill_cleanup(retired_spills);
     }
 }
 
@@ -910,15 +1143,16 @@ impl<D: SessionRuntimeDelegate> Inner<D> {
     fn spawn_spill_cleanup(
         &self,
         retired_spills: Vec<Arc<CachedCellEvent>>,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        let CachedCellEvent::Spilled(Some(spill), ..) = retired_spills.first()?.as_ref() else {
+    ) {
+        let Some(first) = retired_spills.first() else { return };
+        let CachedCellEvent::Spilled(Some(spill), ..) = first.as_ref() else {
             unreachable!("only live spills are retired");
         };
         let runtime = spill.runtime_handle();
-        Some(self.storage_tasks.spawn_blocking_on(
+        self.storage_tasks.spawn_blocking_on(
             move || retired_spills.into_iter().for_each(drop_cached_on_blocking_thread),
             &runtime,
-        ))
+        );
     }
 
     fn spawn_observed_storage<T: Send + 'static>(
@@ -1013,7 +1247,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
         let deadline = tokio::time::Instant::now() + SNAPSHOT_COMMIT_TIMEOUT;
         let gate = tokio::select! {
             biased;
-            _ = cancellation_token.cancelled() => return CompletionCommit::Rejected(event),
+            _ = cancellation_token.cancelled() => return CompletionCommit::Rejected(Arc::new(event)),
             gate = tokio::time::timeout_at(deadline, Arc::clone(&self.inner.commit_gate).lock_owned()) => {
                 match gate {
                     Ok(gate) => gate,
@@ -1025,7 +1259,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
         let mut stored_values = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => {
-                return CompletionCommit::Rejected(event);
+                return CompletionCommit::Rejected(Arc::new(event));
             }
             stored_values = self.inner.stored_values.lock() => stored_values,
         };
@@ -1095,38 +1329,94 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
             storage_rejected_event(event)
         };
         let durable = self.inner.durable_state.get().cloned();
+        let event = Arc::new(event);
+        let pending_initial_yield_items = pending_initial_yield_items.map(Arc::new);
         let staged = if let Some(durable) = durable.clone() {
-            let mut values = stored_values.clone();
-            if writes_fit && !conflicting_write && !conflicting_read {
-                crate::runtime::apply_stored_value_writes(&mut values, stored_value_writes.clone());
-            }
+            let values = stored_values.clone();
+            let writes = if writes_fit && !conflicting_write && !conflicting_read {
+                stored_value_writes.clone()
+            } else {
+                HashMap::new()
+            };
             // A rejected transaction is still a completed cell with a
             // recovery receipt. Retain it without committing its writes.
             let call_id = self.parent_tool_call_id.clone();
             let cell_id = self.cell_id.to_string();
-            // The initial yield may never have reached an observer. Persist it
-            // with the terminal receipt in the same snapshot, without changing
-            // the live actor's separate yield/completion delivery semantics.
-            let completed = crate::cell_actor::prepend_initial_yield(
-                event.clone(),
-                pending_initial_yield_items.clone(),
-            );
             drop(stored_values);
-            // Staging returns an owned temporary file and commit lease. Keep
-            // storage tracked through result handoff or rejected-file disposal,
-            // not merely until the blocking closure returns.
+            let copy_bytes = cell_event_resident_bytes(&event).saturating_mul(2)
+                .saturating_add(
+                    pending_initial_yield_items.as_deref().map_or(0, output_items_resident_bytes)
+                ).clamp(1, SNAPSHOT_PREP_BYTES_LIMIT) as u32;
+            let prepare = async {
+                let jobs = SNAPSHOT_PREP_JOBS.acquire().await.expect("static preparation slots");
+                let bytes = SNAPSHOT_PREP_BYTES.acquire_many(copy_bytes).await
+                    .expect("static preparation bytes");
+                (jobs, bytes)
+            };
+            let permits = tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => {
+                    return CompletionCommit::Rejected(event);
+                }
+                permits = tokio::time::timeout_at(deadline, prepare) => match permits {
+                    Ok(permits) => permits,
+                    Err(_) => {
+                        let (event, pending_yield) =
+                            materialize_terminal_parts(event, pending_initial_yield_items).await;
+                        return cell_state.commit_completion_with_event(
+                            event, pending_yield, snapshot_precommit_timeout,
+                        );
+                    }
+                },
+            };
+            let stage_event = Arc::clone(&event);
+            let stage_yield = pending_initial_yield_items.clone();
             let storage_owner = self.inner.storage_tasks.token();
             let staging = self.inner.storage_tasks.spawn_blocking(move || {
-                let staged = durable.stage(call_id, values, cell_id, completed);
+                // Hold the permits through copying and stage even if the async
+                // waiter times out. With no initial yield the durable event
+                // and the successful live event share the same allocation.
+                let receipt = match stage_yield {
+                    Some(items) => Arc::new(crate::cell_actor::prepend_initial_yield(
+                        stage_event.as_ref().clone(), Some(Arc::unwrap_or_clone(items)),
+                    )),
+                    None => Arc::clone(&stage_event),
+                };
+                let staged = durable.stage(call_id, values, cell_id, receipt, writes)
+                    .map(|staged| {
+                        let pending = storage_failure_event_with_status(
+                            stage_event.as_ref().clone(),
+                            "snapshot publication is owned and pending; durability is unconfirmed".into(),
+                            "unknown",
+                        );
+                        let timeout_error = match stage_event.as_ref() {
+                            CellEvent::Completed { error_text, .. } => {
+                                let timeout = snapshot_precommit_timeout(CellEvent::Completed {
+                                    content_items: Vec::new(),
+                                    error_text: error_text.clone(),
+                                    output_loss: None,
+                                });
+                                match timeout {
+                                    CellEvent::Completed { error_text, .. } => error_text,
+                                    _ => unreachable!("completion annotation preserves event kind"),
+                                }
+                            }
+                            _ => None,
+                        };
+                        (staged, (pending, timeout_error), permits)
+                    });
                 (gate, staged, storage_owner)
             });
             let staged = tokio::select! {
                 biased;
-                _ = cancellation_token.cancelled() => return CompletionCommit::Rejected(event),
+                _ = cancellation_token.cancelled() => {
+                    return CompletionCommit::Rejected(event);
+                }
                 staged = tokio::time::timeout_at(deadline, staging) => staged,
             };
-            let (gate, staged, storage_owner) = match staged {
-                Ok(Ok((gate, Ok(staged), owner))) => (gate, staged, owner),
+            let (gate, staged, pending, permits, storage_owner) = match staged {
+                Ok(Ok((gate, Ok((staged, pending, permits)), owner))) =>
+                    (gate, staged, pending, permits, owner),
                 result => {
                     let reason = match result {
                         Ok(Ok((_, Err(error), _))) => error,
@@ -1136,9 +1426,11 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                         }
                         Ok(Ok((_, Ok(_), _))) => unreachable!(),
                     };
+                    let (event, pending_yield) =
+                        materialize_terminal_parts(event, pending_initial_yield_items).await;
                     return cell_state.commit_completion_with_event(
                         event,
-                        pending_initial_yield_items,
+                        pending_yield,
                         |event| {
                             storage_failure_event(
                                 event,
@@ -1157,27 +1449,36 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
             let Some(values) = values else {
                 self.inner
                     .storage_tasks
-                    .spawn_blocking(move || drop((gate, staged, storage_owner)));
+                    .spawn_blocking(move || drop((gate, staged, pending, permits, storage_owner)));
+                let (event, pending_yield) =
+                    materialize_terminal_parts(event, pending_initial_yield_items).await;
                 return cell_state.commit_completion_with_event(
-                    event,
-                    pending_initial_yield_items,
-                    snapshot_precommit_timeout,
+                    event, pending_yield, snapshot_precommit_timeout,
                 );
             };
             stored_values = values;
-            Some((gate, staged, storage_owner))
+            Some((gate, staged, pending, permits, storage_owner))
         } else {
             drop(gate);
             None
         };
-        let completed = staged.as_ref().map(|_| event.clone());
+        let mut staged = staged.map(|(gate, staged, pending, permits, owner)| {
+            (gate, staged, Some(pending), permits, owner)
+        });
+        let completed = staged.as_ref().map(|_| Arc::clone(&event));
         let mut publication_admitted = false;
-        let commit =
-            cell_state.commit_completion_with_event(event, pending_initial_yield_items, |event| {
+        let commit = cell_state.commit_shared_completion(
+            event, pending_initial_yield_items.map(Arc::unwrap_or_clone), |event| {
                 // Check inside the phase barrier: staging and lock readiness
                 // do not authorize a durable commit after its deadline.
                 if staged.is_some() && tokio::time::Instant::now() >= deadline {
-                    return snapshot_precommit_timeout(event);
+                    let (mut pending, timeout_error) = staged.as_mut()
+                        .and_then(|(_, _, prepared, _, _)| prepared.take())
+                        .expect("durable staging prepared the provisional event");
+                    if let CellEvent::Completed { error_text, .. } = &mut pending {
+                        *error_text = timeout_error;
+                    }
+                    return Arc::new(pending);
                 }
                 publication_admitted = staged.is_some();
                 if writes_fit && !conflicting_write && !conflicting_read {
@@ -1186,19 +1487,16 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                         stored_value_writes,
                     );
                 }
-                if staged.is_some() {
-                    storage_failure_event_with_status(
-                        event,
-                        "snapshot publication is owned and pending; durability is unconfirmed"
-                            .into(),
-                        "unknown",
-                    )
+                if let Some((_, _, pending, _, _)) = staged.as_mut() {
+                    let (pending, _) = pending.take()
+                        .expect("durable staging prepared the provisional event");
+                    Arc::new(pending)
                 } else {
                     event
                 }
             });
         drop(stored_values);
-        if let (Some(durable), Some((gate, staged, storage_owner)), Some(completed)) =
+        if let (Some(durable), Some((gate, staged, pending, permits, storage_owner)), Some(completed)) =
             (durable, staged, completed)
         {
             if !publication_admitted {
@@ -1206,7 +1504,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                 // Temporary-file cleanup is I/O too.
                 self.inner
                     .storage_tasks
-                    .spawn_blocking(move || drop((gate, staged, storage_owner)));
+                    .spawn_blocking(move || drop((gate, staged, pending, permits, storage_owner)));
                 return commit;
             }
             // The atomic decision has been made. Never label a later publication
@@ -1214,28 +1512,33 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
             let inner = Arc::clone(&self.inner);
             let cell_id = self.cell_id.clone();
             let publication = self.inner.storage_tasks.spawn_blocking(move || {
-                let _storage_owner = storage_owner;
+                let (_storage_owner, _permits) = (storage_owner, permits);
                 let result = durable.publish(staged);
                 let event = match &result {
                     Ok(()) => completed,
-                    Err(error) => storage_failure_event_with_status(completed,
-                        format!("snapshot publication failed: {error}; in-memory values remain committed"), "unknown"),
+                    Err(error) => Arc::new(storage_failure_event_with_status(
+                        Arc::unwrap_or_clone(completed),
+                        format!("snapshot publication failed: {error}; in-memory values remain committed"), "unknown",
+                    )),
                 };
                 // Settlement owns refinement, even after the observation deadline.
                 // No timed-out waiter may subsequently overwrite this receipt.
-                cell_state.update_unclaimed_completion(event);
+                let inline_bytes = cell_event_resident_bytes(&event);
+                cell_state.refine_completion(Arc::clone(&event));
                 let mut retired_spills = Vec::new();
-                if result.is_ok()
-                    && let Some((event, bytes)) = durable.completed_cell_for_replay(cell_id.as_str())
                 {
                     let mut cache = inner.terminal_cells.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if cache.entry(&cell_id).is_some() {
-                        cache.insert_cached(
-                            cell_id,
-                            (Arc::new(CachedCellEvent::Durable(event)), bytes),
-                            &mut retired_spills,
-                        );
+                        let refined = if result.is_ok() && !cell_state.snapshot_has_initial_yield()
+                            && let Some(durable) = durable.completed_cell(cell_id.as_str())
+                        {
+                            let bytes = durable.retained_bytes();
+                            (Arc::new(CachedCellEvent::Durable(durable)), bytes)
+                        } else {
+                            (Arc::new(CachedCellEvent::Inline(event, inline_bytes)), inline_bytes)
+                        };
+                        cache.insert_cached(cell_id, refined, &mut retired_spills);
                     }
                 }
                 drop(gate);
@@ -1249,10 +1552,13 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
         commit
     }
 
-    async fn closed(&self, mut event: Option<CellEvent>) -> Option<CellEvent> {
+    async fn closed(&self, state: &CellState) -> Option<Arc<CellEvent>> {
+        let mut event = state.shared_terminal_event();
+        let mut finalized_termination = None;
         // Nested callbacks have settled before this hook. Retain cancellation
         // evidence, but snapshot only committed values, never this cell's writes.
-        if let Some(terminal @ CellEvent::Terminated { .. }) = &event
+        if let Some(terminal) = &event
+            && matches!(terminal.as_ref(), CellEvent::Terminated { .. })
             && let Some(durable) = self.inner.durable_state.get().cloned()
         {
             let deadline = tokio::time::Instant::now() + TERMINAL_SPILL_TIMEOUT;
@@ -1265,14 +1571,14 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                 Ok((gate, values)) if tokio::time::Instant::now() < deadline => {
                     let call_id = self.parent_tool_call_id.clone();
                     let cell_id = self.cell_id.to_string();
-                    let terminal = terminal.clone();
+                    let terminal = Arc::clone(terminal);
                     let publication = self.inner.storage_tasks.spawn_blocking(move || {
                         let _gate = gate;
                         let expired = || "snapshot publication deadline expired before commit".into();
                         if tokio::time::Instant::now() >= deadline {
                             return Err(expired());
                         }
-                        let staged = durable.stage(call_id, values, cell_id, terminal)?;
+                        let staged = durable.stage(call_id, values, cell_id, terminal, HashMap::new())?;
                         // Gate custody permits staging, not publication. Once
                         // this decision passes, the blocking owner must settle.
                         if tokio::time::Instant::now() >= deadline {
@@ -1289,30 +1595,44 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                     "snapshot publication admission expired; no publisher was started".to_string(),
                 ),
             };
-            if let Err(reason) = result
-                && let Some(CellEvent::Terminated { content_items }) = &mut event
-            {
-                content_items.push(OutputItem::Text { text: format!(
-                    "Termination receipt durability is unconfirmed ({reason}); do not replay external effects."
-                ) });
+            if let Err(reason) = result {
+                // Only a changed termination receipt must go back to the actor.
+                // Its active permit still bounds outstanding close preparations.
+                let original = event.take().expect("termination has a receipt");
+                let prep = {
+                    let original = Arc::clone(&original);
+                    self.inner.storage_tasks.spawn_blocking(move || {
+                        let mut annotated = original.as_ref().clone();
+                        if let CellEvent::Terminated { content_items } = &mut annotated {
+                            content_items.push(OutputItem::Text { text: format!(
+                                "Termination receipt durability is unconfirmed ({reason}); do not replay external effects."
+                            ) });
+                        }
+                        Arc::new(annotated)
+                    })
+                };
+                match prep.await {
+                    Ok(receipt) => {
+                        finalized_termination = Some(Arc::clone(&receipt));
+                        event = Some(receipt);
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "termination receipt preparation failed");
+                        event = Some(original);
+                    }
+                }
             }
         }
-        // Transfer receipt custody before releasing execution capacity. Spilling
-        // is only an optimization of an already recoverable terminal receipt.
-        // Payload-proportional preparation must not hold either lifecycle lock.
-        let durable_candidate = event.as_ref().and_then(|_| self.inner.durable_state.get())
-            .and_then(|durable| durable.completed_cell_for_replay(self.cell_id.as_str()));
-        let inline_candidate = event.as_ref().filter(|_| durable_candidate.is_none()).map(|event| {
-            let bytes = cell_event_bytes(event);
-            (Arc::new(CachedCellEvent::Inline(event.clone())), bytes)
-        });
-        let mut cached = None;
+        // Pending spills share the live receipt and are charged against separate
+        // job and byte admission. Do not evict old receipts for temporary bytes.
+        let pending_yield_items = state.take_terminal_yield().await;
+        let mut pending_spill = None;
+        let mut durability_confirmed = false;
         let mut retired_spills = Vec::new();
         {
             let mut cells = self.inner.cells.lock().await;
-            let removed = cells.remove(&self.cell_id);
-            if removed.is_none() {
-                return event;
+            if cells.remove(&self.cell_id).is_none() {
+                return finalized_termination;
             }
             if event.is_some() {
                 let mut terminal = self
@@ -1320,81 +1640,83 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                     .terminal_cells
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Publication can settle between actor delivery and this custody
-                // transfer. Under the cache lock, prefer its confirmed receipt;
-                // otherwise the publication owner will replace this entry later.
-                if let Some(completed) = self
-                    .inner
-                    .durable_state
-                    .get()
-                    .and_then(|durable| durable.completed_cell_for_replay(self.cell_id.as_str()))
-                    .or(durable_candidate)
+                // Prefer confirmation if publication settled during transfer;
+                // otherwise the publisher may replace the inline receipt later.
+                // Snapshot recovery stores an unobserved yield attached to
+                // completion. Live replay keeps the two observation boundaries.
+                let candidate = if !state.snapshot_has_initial_yield()
+                    && let Some(completed) = self.inner.durable_state.get()
+                        .and_then(|durable| durable.completed_cell(self.cell_id.as_str()))
                 {
-                    let (completed, bytes) = completed;
-                    cached = Some((Arc::new(CachedCellEvent::Durable(completed)), bytes));
+                    durability_confirmed = true;
+                    let bytes = completed.retained_bytes();
+                    Some((Arc::new(CachedCellEvent::Durable(completed)), bytes))
                 } else {
-                    cached = inline_candidate;
-                }
-                if let Some(cached) = &cached {
-                    terminal.insert_cached(self.cell_id.clone(), cached.clone(), &mut retired_spills);
+                    let inline = match event {
+                        Some(ref fallback) if matches!(fallback.as_ref(), CellEvent::Completed { .. }) =>
+                            state.shared_terminal_event().or(event),
+                        _ => event,
+                    };
+                    inline.map(|event| {
+                        let bytes = cell_event_resident_bytes(&event);
+                        let inline = Arc::new(CachedCellEvent::Inline(event, bytes));
+                        if let Some(admission) = (bytes > TERMINAL_CELL_CACHE_MAX_BYTES)
+                            .then(|| self.admit_spill(bytes)).flatten()
+                        {
+                            pending_spill = Some((Arc::clone(&inline), bytes, admission));
+                            (inline, 0)
+                        } else {
+                            (inline, bytes)
+                        }
+                    })
+                };
+                if let Some(candidate) = candidate {
+                    if let Some(items) = pending_yield_items {
+                        terminal.retain_initial_yield(self.cell_id.clone(), items);
+                    }
+                    terminal.insert_cached(self.cell_id.clone(), candidate, &mut retired_spills);
                 }
             }
         }
-        if let Some(cleanup) = self.inner.spawn_spill_cleanup(retired_spills) {
-            let _ = cleanup.await;
+        state.mark_terminal_transferred();
+        let pending_spill = pending_spill.map(|(inline, bytes, admission)| (
+            PendingTerminalSpill {
+                inner: &self.inner,
+                cell_id: &self.cell_id,
+                inline,
+                bytes,
+                settled: false,
+            },
+            admission,
+        ));
+        if durability_confirmed {
+            finalized_termination = None;
         }
         self.cell_permit.lock().await.take();
+        self.inner.spawn_spill_cleanup(retired_spills);
         self.inner.delegate.cell_closed(&self.cell_id);
-        if let Some((cached, _)) = &cached
-            && let CachedCellEvent::Durable(completed) = cached.as_ref()
-        {
-            event = Some(completed.read());
-        }
-        if let Some((inline, bytes)) = cached
-            && matches!(inline.as_ref(), CachedCellEvent::Inline(_))
-            && bytes > TERMINAL_CELL_CACHE_MAX_BYTES
-            && let Ok(job) = Arc::clone(&self.inner.spill_jobs).try_acquire_owned()
-            && let Ok(weight) = u32::try_from(bytes)
-            && let Ok(admitted_bytes) =
-                Arc::clone(&self.inner.spill_bytes).try_acquire_many_owned(weight)
-        {
-            let source = Arc::clone(&inline);
+        if let Some((mut pending, admission)) = pending_spill {
+            let source = Arc::clone(&pending.inline);
+            let bytes = pending.bytes;
             let storage_tasks = self.inner.storage_tasks.clone();
+            let byte_budget = Arc::clone(&self.inner.spill_bytes);
             let spill = self.inner.storage_tasks.spawn_blocking(move || {
-                let admission = (job, admitted_bytes);
-                let CachedCellEvent::Inline(event) = source.as_ref() else {
-                    unreachable!()
-                };
-                (CachedCellEvent::new(event.clone(), &storage_tasks), admission)
+                (source.spill(&storage_tasks, &byte_budget), admission)
             });
-            if let Ok(Ok((spilled, _admission))) =
-                tokio::time::timeout(TERMINAL_SPILL_TIMEOUT, spill).await
-            {
-                let mut retired_spills = Vec::new();
-                {
-                    let mut cache = self
-                        .inner
-                        .terminal_cells
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    // Eviction or replacement while spilling must not resurrect an
-                    // old receipt. Timeout leaves inline evidence and owns no write
-                    // to the cache; the blocking task drops its temporary file.
-                    if cache
-                        .entry(&self.cell_id)
-                        .is_some_and(|entry| Arc::ptr_eq(&entry, &inline))
-                    {
-                        cache.insert_cached(self.cell_id.clone(), spilled, &mut retired_spills);
-                    } else {
-                        retire_spill(spilled.0, &mut retired_spills);
-                    }
+            let settled = tokio::time::timeout(TERMINAL_SPILL_TIMEOUT, spill).await;
+            let replacement = match &settled {
+                Ok(Ok((Ok(Some(spilled)), _))) => (Arc::clone(spilled), 0),
+                Ok(Ok((Err(error), _))) => {
+                    tracing::warn!(%error, bytes, "terminal cache spill failed; retaining inline");
+                    (Arc::clone(&pending.inline), bytes)
                 }
-                if let Some(cleanup) = self.inner.spawn_spill_cleanup(retired_spills) {
-                    let _ = cleanup.await;
-                }
-            }
+                _ => (Arc::clone(&pending.inline), bytes),
+            };
+            // A timed-out worker owns cleanup, not cache publication. Keep any
+            // returned admission until the pending entry settles.
+            pending.finish(replacement);
         }
-        event
+        finalized_termination
     }
 }
 

@@ -147,7 +147,13 @@ pub(crate) fn write_installed_marketplace_metadata(
     revision: &str,
 ) -> Result<(), String> {
     let contents = serialize_git_marketplace_metadata(source, ref_name, sparse_paths, revision)?;
-    std::fs::write(installed_marketplace_metadata_path(root), contents)
+    use std::io::Write;
+    let path = installed_marketplace_metadata_path(root);
+    // The checkout is not trusted. Create the metadata entry without ever
+    // opening a preexisting link, hard link, or other foreign object for write.
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+        .map_err(|err| format!("failed to create activated marketplace metadata: {err}"))?;
+    file.write_all(&contents)
         .map_err(|err| format!("failed to write activated marketplace metadata: {err}"))
 }
 

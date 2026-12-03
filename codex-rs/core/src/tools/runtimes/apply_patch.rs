@@ -299,7 +299,7 @@ impl ApplyPatchRuntime {
             })
         };
         let authorize = |path: &str, operation| {
-            codex_agent_task_store::authorize_source_write(assignment, amendment, path, operation)
+            codex_agent_task_store::authorize_source_write(root, assignment, amendment, path, operation)
                 .map_err(|error| AssignmentEndpointError::Refused {
                     endpoint: path.to_owned(),
                     reason: error.to_string(),
@@ -667,7 +667,7 @@ pub(crate) fn patch_failure(error: &codex_apply_patch::ApplyPatchError) -> codex
         ..
     } = error {
         failure.details.get_or_insert_with(|| serde_json::json!({}))["revision_guard_diagnostic"] =
-            serde_json::Value::String(report.clone());
+            serde_json::Value::String(codex_utils_string::truncate_middle_chars(report, 2_048));
     }
     if let ApplyPatchError::ComputeReplacements(diagnostic) = error {
         failure.details = Some(serde_json::json!({"owner_diagnostic": diagnostic}));

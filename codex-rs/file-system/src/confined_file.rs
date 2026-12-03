@@ -110,23 +110,10 @@ fn ensure_regular_file(file: File, path: &Path) -> io::Result<(File, std::fs::Me
 
 /// Opens a regular file for a synchronous read and returns metadata from that handle.
 ///
-/// This follows symlinks to ordinary files. It rejects special files before reading;
-/// a Unix FIFO substituted after the preflight is opened in nonblocking mode.
+/// This follows symlinks to ordinary files but rejects nondisk handles before reading.
 pub fn open_regular_file_for_read(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        if !path.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path is not a regular file",
-            ));
-        }
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;

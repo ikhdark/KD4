@@ -36,7 +36,7 @@ pub(crate) fn lost_turn_recovery(items: &[RolloutItem], start: usize) -> (String
             }
             RolloutItem::SamplingBoundary(value) => {
                 if let Some(observation) = &value.timing_checkpoint {
-                    let mut latest = observation.timing.clone();
+                    let mut latest = observation.timing.as_ref().clone();
                     if observation.incremental {
                         latest.counters.logical_generation_count = latest
                             .counters

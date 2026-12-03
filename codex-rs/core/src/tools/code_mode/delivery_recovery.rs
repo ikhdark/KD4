@@ -14,38 +14,33 @@ pub(super) struct DeliveryArtifactCoverage {
 
 impl DeliveryArtifactCoverage {
     fn missing_ranges(&self, limit: usize) -> (Vec<(u64, u64)>, bool) {
-        let mut required = if self.required_ranges.is_empty() {
-            vec![(0, self.bytes)]
+        let full = [(0, self.bytes)];
+        let required = if self.required_ranges.is_empty() {
+            &full[..]
         } else {
-            self.required_ranges.clone()
+            self.required_ranges.as_slice()
         };
-        required.sort_unstable();
+        let mut covered = self.ranges.iter().copied().peekable();
         let mut missing = Vec::new();
-        let mut required_end = 0;
-        for (start, end) in required {
-            let mut cursor = start.max(required_end);
-            required_end = required_end.max(end);
-            for &(covered_start, covered_end) in &self.ranges {
-                if cursor >= end {
-                    break;
-                }
-                if covered_end <= cursor {
-                    continue;
-                }
-                if covered_start > cursor {
-                    missing.push((cursor, covered_start.min(end)));
-                    if missing.len() > limit {
-                        missing.truncate(limit);
-                        return (missing, true);
+        for &(start, end) in required {
+            let mut cursor = start;
+            while cursor < end {
+                match covered.peek().copied() {
+                    Some((_, covered_end)) if covered_end <= cursor => {
+                        covered.next();
                     }
-                }
-                cursor = cursor.max(covered_end);
-            }
-            if cursor < end {
-                missing.push((cursor, end));
-                if missing.len() > limit {
-                    missing.truncate(limit);
-                    return (missing, true);
+                    Some((covered_start, covered_end)) if covered_start <= cursor => {
+                        // The same covered range can also span a later requirement.
+                        cursor = covered_end;
+                    }
+                    next => {
+                        let gap_end = next.map_or(end, |(start, _)| start.min(end));
+                        if missing.len() == limit {
+                            return (missing, true);
+                        }
+                        missing.push((cursor, gap_end));
+                        cursor = gap_end;
+                    }
                 }
             }
         }
@@ -53,21 +48,37 @@ impl DeliveryArtifactCoverage {
     }
 
     pub(super) fn recovered(&self) -> bool {
-        if self.required_ranges.is_empty() {
-            self.bytes == 0
-                || self
-                    .ranges
-                    .first()
-                    .is_some_and(|range| *range == (0, self.bytes))
-        } else {
-            self.required_ranges.iter().all(|(start, end)| {
-                start == end
-                    || self
-                        .ranges
-                        .iter()
-                        .any(|range| range.0 <= *start && *end <= range.1)
-            })
+        !self.missing_ranges(0).1
+    }
+
+    pub(super) fn contains_byte_recovery(&self, selectors: &[JsonValue]) -> bool {
+        !selectors.is_empty() && selectors.iter().all(|selector| {
+            if selector["kind"] != "bytes" {
+                return false;
+            }
+            let Some(start) = selector["start"].as_u64() else { return false };
+            let Some(end) = selector["end"].as_u64() else { return false };
+            start < end && end <= self.bytes
+                && (self.required_ranges.is_empty() || self.required_ranges.iter().any(
+                    |&(first, last)| first <= start && end <= last,
+                ))
+        })
+    }
+
+    // Equal owner identity means partial observations can be combined across
+    // cells. A whole-artifact requirement dominates any subset.
+    pub(super) fn merge_matching(&mut self, other: Self) {
+        if other.required_ranges.is_empty() {
+            self.required_ranges.clear();
+        } else if !self.required_ranges.is_empty() {
+            self.add_required_ranges(other.required_ranges);
         }
+        self.cover(other.ranges);
+    }
+
+    pub(super) fn add_required_ranges(&mut self, ranges: impl IntoIterator<Item = (u64, u64)>) {
+        self.required_ranges.extend(ranges);
+        normalize_ranges(&mut self.required_ranges);
     }
 
     pub(super) fn observe(&mut self, evidence: &JsonValue) {
@@ -93,19 +104,24 @@ impl DeliveryArtifactCoverage {
                 .into_iter()
                 .filter(|(start, end)| start <= end && *end <= bytes),
         );
-        self.ranges.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (start, end) in self.ranges.drain(..) {
-            if let Some(last) = merged.last_mut()
-                && start <= last.1
-            {
-                last.1 = last.1.max(end);
-            } else {
-                merged.push((start, end));
-            }
-        }
-        self.ranges = merged;
+        normalize_ranges(&mut self.ranges);
     }
+}
+
+fn normalize_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.sort_unstable();
+    let mut merged = 0;
+    for index in 0..ranges.len() {
+        let (start, end) = ranges[index];
+        if merged > 0 && start <= ranges[merged - 1].1 {
+            let last = &mut ranges[merged - 1];
+            last.1 = last.1.max(end);
+        } else {
+            ranges[merged] = (start, end);
+            merged += 1;
+        }
+    }
+    ranges.truncate(merged);
 }
 
 pub(super) fn delivery_recovery_refusal<'a>(
@@ -113,17 +129,20 @@ pub(super) fn delivery_recovery_refusal<'a>(
 ) -> JsonValue {
     const MAX_RECOVERY_ITEMS: usize = 8;
     const MAX_RECOVERY_RANGES: usize = 8;
-    let mut pending = obligations
-        .filter(|(_, coverage)| !coverage.recovered())
-        .collect::<Vec<_>>();
-    pending.sort_by(|(left_id, left), (right_id, right)| {
-        (left_id, &left.sha256, &left.required_ranges).cmp(&(
-            right_id,
-            &right.sha256,
-            &right.required_ranges,
-        ))
-    });
-    let omitted_recovery_count = pending.len().saturating_sub(MAX_RECOVERY_ITEMS);
+    let mut pending: Vec<(&String, &DeliveryArtifactCoverage)> = Vec::new();
+    let mut count: usize = 0;
+    for (id, coverage) in obligations.filter(|(_, coverage)| !coverage.recovered()) {
+        count = count.saturating_add(1);
+        let index = pending.partition_point(|(other_id, other)| {
+            (*other_id, &other.sha256, &other.required_ranges)
+                <= (id, &coverage.sha256, &coverage.required_ranges)
+        });
+        if index < MAX_RECOVERY_ITEMS {
+            pending.insert(index, (id, coverage));
+            pending.truncate(MAX_RECOVERY_ITEMS);
+        }
+    }
+    let omitted_recovery_count = count.saturating_sub(MAX_RECOVERY_ITEMS);
     let recovery = pending
         .into_iter()
         .take(MAX_RECOVERY_ITEMS)

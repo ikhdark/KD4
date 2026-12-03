@@ -391,11 +391,19 @@ impl CodexAppsToolsCache {
         self.context(codex_home, auth_key).await.current_snapshot()
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "A panicked initialization worker cannot provide the shared cache identity required by callers"
-    )]
     pub(crate) async fn context(
+        &self,
+        codex_home: PathBuf,
+        auth_key: CodexAppsToolsCacheKey,
+    ) -> CodexAppsToolsCacheContext {
+        let context = self.start_context(codex_home, auth_key);
+        if context.entry.identity.auth_key.cacheable {
+            let _ = context.entry.seed_complete.subscribe().wait_for(|done| *done).await;
+        }
+        context
+    }
+
+    pub(crate) fn start_context(
         &self,
         codex_home: PathBuf,
         auth_key: CodexAppsToolsCacheKey,
@@ -412,18 +420,17 @@ impl CodexAppsToolsCache {
             };
         }
         let entry = lock_unpoisoned(&self.entries).context_entry(identity);
-        if entry.disk_seed.is_completed() {
-            return CodexAppsToolsCacheContext { entry };
-        }
-
-        // Only cold identities wait for the disk seed. The short registry
-        // lookup above never holds its lock across disk I/O or a worker wait.
-        tokio::task::spawn_blocking(move || {
-            entry.seed_with(|| load_cached_codex_apps_tools_for_identity(&entry.identity));
-            CodexAppsToolsCacheContext { entry }
-        })
-        .await
-        .expect("Codex Apps cache initialization worker failed")
+        entry.seed_launch.call_once(|| {
+            let entry = Arc::clone(&entry);
+            tokio::spawn(async move {
+                let job_entry = Arc::clone(&entry);
+                let _ = tokio::task::spawn_blocking(move || {
+                    job_entry.seed_with(|| load_cached_codex_apps_tools_for_identity(&job_entry.identity));
+                }).await;
+                entry.seed_complete.send_replace(true);
+            });
+        });
+        CodexAppsToolsCacheContext { entry }
     }
 }
 
@@ -450,6 +457,8 @@ pub(crate) struct CodexAppsToolsFetchTicket {
 struct CodexAppsToolsCacheEntry {
     identity: CodexAppsToolsCacheIdentity,
     disk_seed: Once,
+    seed_launch: Once,
+    seed_complete: tokio::sync::watch::Sender<bool>,
     server_info_seed: Once,
     current_snapshot: ArcSwapOption<CodexAppsToolsSnapshot>,
     cached_server_info: ArcSwapOption<McpServerInfo>,
@@ -481,6 +490,8 @@ impl CodexAppsToolsCacheEntry {
         Self {
             identity,
             disk_seed: Once::new(),
+            seed_launch: Once::new(),
+            seed_complete: tokio::sync::watch::channel(false).0,
             server_info_seed: Once::new(),
             current_snapshot: ArcSwapOption::empty(),
             cached_server_info: ArcSwapOption::empty(),
@@ -503,7 +514,7 @@ impl CodexAppsToolsCacheEntry {
                 let snapshot = CodexAppsToolsSnapshot {
                     tools,
                     published_at: None,
-                    content_revision: 0,
+                    content_revision: 1,
                 };
                 publication.persisted.tools_revision = Some(snapshot.content_revision);
                 self.current_snapshot.store(Some(Arc::new(snapshot)));

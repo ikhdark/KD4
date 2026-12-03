@@ -2,8 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use codex_async_utils::CancelErr;
-use codex_async_utils::OrCancelExt;
 use codex_exec_server::ExecOutputStream as ServerExecOutputStream;
 use codex_exec_server::ExecParams;
 use codex_exec_server::ExecProcess;
@@ -61,6 +59,32 @@ use codex_protocol::models::PermissionProfile;
 
 const USER_SHELL_TIMEOUT_MS: u64 = 60 * 60 * 1000; // 1 hour
 
+#[derive(Clone, Copy)]
+enum ShellOutputStage {
+    Persist = 1,
+    Completed = 2,
+}
+
+fn observe_shell_output(operation: Uuid, stage: ShellOutputStage) {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let (high, low) = operation.as_u64_pair();
+        codex_kdr_user_shell_order_v2(stage as u64, high, low);
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let _ = (operation, stage);
+}
+
+// KDR reads these three integer arguments at the Windows x64 ABI entry.
+// Keep the symbol, argument order, and phase values stable. No logging,
+// command data or registration is needed on the production path.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+extern "C" fn codex_kdr_user_shell_order_v2(stage: u64, high: u64, low: u64) {
+    std::hint::black_box((stage, high, low));
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UserShellCommandMode {
     /// Executes as an independent turn lifecycle (emits TurnStarted/TurnComplete
@@ -85,6 +109,10 @@ impl UserShellCommandTask {
 impl SessionTask for UserShellCommandTask {
     fn kind(&self) -> TaskKind {
         TaskKind::Regular
+    }
+
+    fn consumes_initial_turn_input(&self) -> bool {
+        false
     }
 
     fn span_name(&self) -> &'static str {
@@ -186,7 +214,8 @@ pub(crate) async fn execute_user_shell_command(
     };
     let cwd = turn_environment.cwd().clone();
 
-    let call_id = Uuid::new_v4().to_string();
+    let operation_id = Uuid::new_v4();
+    let call_id = operation_id.to_string();
     let raw_command = command;
 
     let parsed_cmd = parse_command(&display_command);
@@ -244,27 +273,25 @@ pub(crate) async fn execute_user_shell_command(
             exec_started_at + Duration::from_millis(USER_SHELL_TIMEOUT_MS),
         )
         .await
-        .map(|output| UserShellOutput {
-            output,
-            remote_projection: None,
-            cancelled: false,
-        })
     };
     drop(standalone_work_guard);
 
     match exec_result {
         Err(UserShellExecError::Cancelled) => {
+            let duration = exec_started_at.elapsed();
             let aborted_message = "command aborted by user".to_string();
             persist_user_shell_output(
                 &session,
                 &turn_context,
                 &raw_command,
                 -1,
-                Duration::ZERO,
+                duration,
                 aborted_message.clone(),
                 mode,
+                operation_id,
             )
             .await;
+            observe_shell_output(operation_id, ShellOutputStage::Completed);
             session
                 .emit_turn_item_completed(
                     turn_context.as_ref(),
@@ -287,7 +314,7 @@ pub(crate) async fn execute_user_shell_command(
                         stderr: Some(aborted_message.clone()),
                         aggregated_output: Some(aborted_message.clone()),
                         exit_code: Some(-1),
-                        duration: Some(Duration::ZERO),
+                        duration: Some(duration),
                         formatted_output: Some(aborted_message),
                     }),
                 )
@@ -317,6 +344,7 @@ pub(crate) async fn execute_user_shell_command(
                     output.duration,
                     formatted_output.clone(),
                     mode,
+                    operation_id,
                 )
             };
             if cancelled {
@@ -326,6 +354,7 @@ pub(crate) async fn execute_user_shell_command(
             }
             let sandbox_denied = output_metadata.as_ref()
                 .is_some_and(|metadata| metadata.sandbox_denied == Some(true));
+            observe_shell_output(operation_id, ShellOutputStage::Completed);
             session
                 .emit_turn_item_completed(
                     turn_context.as_ref(),
@@ -388,6 +417,7 @@ pub(crate) async fn execute_user_shell_command(
                 &exec_output,
                 turn_context.model_info.truncation_policy.into(),
             );
+            observe_shell_output(operation_id, ShellOutputStage::Completed);
             session
                 .emit_turn_item_completed(
                     turn_context.as_ref(),
@@ -423,6 +453,7 @@ pub(crate) async fn execute_user_shell_command(
                 exec_output.duration,
                 formatted_output,
                 mode,
+                operation_id,
             )
             .await;
         }
@@ -466,7 +497,7 @@ async fn execute_local_user_shell_command(
     call_id: &str,
     cancellation_token: &CancellationToken,
     deadline: Instant,
-) -> Result<ExecToolCallOutput, UserShellExecError> {
+) -> Result<UserShellOutput, UserShellExecError> {
     let cwd = turn_environment.cwd().to_abs_path().map_err(|_| {
         UserShellExecError::Failed(
             "shell working directory is not native to the Codex host".to_string(),
@@ -494,6 +525,9 @@ async fn execute_local_user_shell_command(
         &mut exec_env_map,
     );
     let permission_profile = PermissionProfile::Disabled;
+    if cancellation_token.is_cancelled() {
+        return Err(UserShellExecError::Cancelled);
+    }
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(UserShellExecError::TimedOut);
@@ -506,7 +540,7 @@ async fn execute_local_user_shell_command(
         exec_server_env_config: None,
         // `/shell` is the explicit full-access escape hatch, so it must not
         // inherit a managed proxy from the surrounding session or turn.
-        expiration: ExecExpiration::Timeout(remaining),
+        expiration: ExecExpiration::Timeout(remaining).with_cancellation(cancellation_token.clone()),
         capture_policy: ExecCapturePolicy::ShellTool,
         sandbox: SandboxType::None,
         windows_sandbox_policy_cwd: cwd.clone().into(),
@@ -529,14 +563,18 @@ async fn execute_local_user_shell_command(
         delivery_recovery: None,
     });
 
-    match execute_exec_request(exec_env, stdout_stream, /*after_spawn*/ None)
-        .or_cancel(cancellation_token)
-        .await
-    {
-        Err(CancelErr::Cancelled) => Err(UserShellExecError::Cancelled),
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(err)) => Err(UserShellExecError::Failed(format!("{err:?}"))),
-    }
+    // Let the executor own cancellation and drain the captured streams before
+    // returning. Dropping its future loses both the bytes and process outcome.
+    let output = match execute_exec_request(exec_env, stdout_stream, /*after_spawn*/ None).await {
+        Ok(output) => output,
+        Err(codex_protocol::error::CodexErr::Sandbox(codex_protocol::error::SandboxErr::Timeout { output })) => *output,
+        Err(err) => return Err(UserShellExecError::Failed(format!("{err:?}"))),
+    };
+    Ok(UserShellOutput {
+        cancelled: output.exit_code == 130 && cancellation_token.is_cancelled(),
+        output,
+        remote_projection: None,
+    })
 }
 
 async fn execute_remote_user_shell_command(
@@ -1201,7 +1239,9 @@ async fn persist_user_shell_output(
     duration: Duration,
     formatted_output: String,
     mode: UserShellCommandMode,
+    operation_id: Uuid,
 ) {
+    observe_shell_output(operation_id, ShellOutputStage::Persist);
     let output_item = user_shell_command_record_item_from_formatted_output(
         raw_command,
         exit_code,

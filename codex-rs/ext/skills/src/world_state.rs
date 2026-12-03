@@ -8,7 +8,7 @@ use codex_protocol::protocol::SKILLS_INSTRUCTIONS_CLOSE_TAG;
 use codex_protocol::protocol::SKILLS_INSTRUCTIONS_OPEN_TAG;
 use serde_json::json;
 
-use crate::catalog::SkillCatalog;
+use crate::catalog::SharedSkillCatalog;
 use crate::render::available_skills_fragment;
 
 pub(crate) const SKILLS_WORLD_STATE_ID: &str = "skills";
@@ -21,7 +21,7 @@ const HIDDEN_EXECUTOR_SKILLS_BODY: &str = "\n## Skills update\nSelected-environm
 const DEFERRED_EXECUTOR_SKILLS_BODY: &str = "\n## Skills update\nThe previous selected-environment skills catalog is no longer current. Its replacement listing was omitted due to context pressure. Discover SKILL.md files under the current selected capability roots with that environment's filesystem tools and read_file with environment_id if needed.\n";
 
 pub(crate) fn executor_skills_world_state_sections(
-    catalog: &SkillCatalog,
+    catalog: &SharedSkillCatalog,
     include_instructions: bool,
 ) -> Vec<WorldStateSectionContribution> {
     // The last accepted inventory remains historical when discovery could not
@@ -75,7 +75,7 @@ pub(crate) fn executor_skills_world_state_sections(
     sections
 }
 
-fn partial_skills_section(catalog: &SkillCatalog, incomplete: bool) -> WorldStateSectionContribution {
+fn partial_skills_section(catalog: &SharedSkillCatalog, incomplete: bool) -> WorldStateSectionContribution {
     const MARKERS: (&str, &str) = ("<environment_skills_partial>", "</environment_skills_partial>");
     const PARTIAL_HEADER: &str =
         "\nKnown partial selected-environment skill catalog. This is not a complete inventory.\n";
@@ -124,7 +124,7 @@ fn partial_skills_section(catalog: &SkillCatalog, incomplete: bool) -> WorldStat
 }
 
 pub(crate) fn executor_skills_world_state_section(
-    catalog: &SkillCatalog,
+    catalog: &SharedSkillCatalog,
     include_instructions: bool,
 ) -> WorldStateSectionContribution {
     let body = if include_instructions {
@@ -132,9 +132,13 @@ pub(crate) fn executor_skills_world_state_section(
     } else {
         None
     };
+    let hidden_only = include_instructions
+        && body.is_none()
+        && catalog.entries.iter().any(|entry| entry.enabled);
     let snapshot = json!({
         "body": body,
         "includeInstructions": include_instructions,
+        "hiddenOnly": hidden_only,
     });
     let retained_body = body.clone();
     let fallback_snapshot = if body.is_some() {
@@ -144,10 +148,10 @@ pub(crate) fn executor_skills_world_state_section(
     };
     let fallback_body = if body.is_some() {
         DEFERRED_EXECUTOR_SKILLS_BODY
-    } else if include_instructions {
-        NO_EXECUTOR_SKILLS_BODY
-    } else {
+    } else if hidden_only || !include_instructions {
         HIDDEN_EXECUTOR_SKILLS_BODY
+    } else {
+        NO_EXECUTOR_SKILLS_BODY
     };
 
     let contribution =
@@ -160,6 +164,8 @@ pub(crate) fn executor_skills_world_state_section(
                     .and_then(serde_json::Value::as_bool);
                 if previous_body == body.as_deref()
                     && previous_include_instructions == Some(include_instructions)
+                    && previous.get("hiddenOnly").and_then(serde_json::Value::as_bool).unwrap_or(false)
+                        == hidden_only
                     && previous
                         .get("catalogDeferred")
                         .and_then(serde_json::Value::as_bool)
@@ -172,7 +178,7 @@ pub(crate) fn executor_skills_world_state_section(
             let body = match body.as_deref() {
                 Some(body) => body,
                 None if previous_is_absent => return None,
-                None if !include_instructions => HIDDEN_EXECUTOR_SKILLS_BODY,
+                None if hidden_only || !include_instructions => HIDDEN_EXECUTOR_SKILLS_BODY,
                 None => NO_EXECUTOR_SKILLS_BODY,
             };
             Some(RenderedWorldStateFragment::new(

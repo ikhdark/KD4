@@ -4,10 +4,12 @@
 //! delegate gets a bounded cleanup grace, then its future is dropped so a non-cooperative callback
 //! cannot leave an unbounded detached task behind.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
+use std::time::Instant;
 
 use codex_code_mode_protocol::CancellationCause;
 use codex_code_mode_protocol::CodeModeNestedToolCall;
@@ -21,6 +23,7 @@ use codex_code_mode_protocol::host::SessionId;
 use codex_code_mode_protocol::host::WireCellId;
 use codex_code_mode_protocol::host::WireResult;
 use futures::FutureExt;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -53,6 +56,8 @@ struct DelegateCall {
     cell: CellKey,
     cancellation: NestedCancellation,
     completion_stop: CancellationToken,
+    pause_pending_at: Option<Instant>,
+    pause_sent: bool,
 }
 
 impl DelegateCall {
@@ -92,16 +97,12 @@ impl DelegateEffects {
             closed_cells: Vec::new(),
         }
     }
-
-    fn append(&mut self, mut other: Self) {
-        debug_assert!(self.response.is_none());
-        self.response = other.response.take();
-        self.closed_cells.append(&mut other.closed_cells);
-    }
 }
 
 pub(super) struct DelegateRuntime {
     calls: HashMap<DelegateRequestId, DelegateCall>,
+    calls_by_cell: HashMap<CellKey, HashSet<DelegateRequestId>>,
+    pending_pauses: BTreeMap<(Instant, DelegateRequestId), bool>,
     seen_requests: HashSet<DelegateRequestId>,
     request_order: VecDeque<DelegateRequestId>,
     event_tx: mpsc::Sender<DriverEvent>,
@@ -111,6 +112,8 @@ impl DelegateRuntime {
     pub(super) fn new(event_tx: mpsc::Sender<DriverEvent>) -> Self {
         Self {
             calls: HashMap::new(),
+            calls_by_cell: HashMap::new(),
+            pending_pauses: BTreeMap::new(),
             seen_requests: HashSet::new(),
             request_order: VecDeque::new(),
             event_tx,
@@ -147,17 +150,22 @@ impl DelegateRuntime {
         };
         let delegate = target.delegate;
         let task_cancellation = cancellation.clone();
+        let teardown_cancellation = cancellation.clone();
         let mut pause_state = cancellation.subscribe_timeout_pause();
         let completion_stop = CancellationToken::new();
+        let cell = CellKey {
+            session_id: target.session_id,
+            cell_id: target.cell_id,
+        };
+        self.calls_by_cell.entry(cell.clone()).or_default().insert(id);
         self.calls.insert(
             id,
             DelegateCall {
-                cell: CellKey {
-                    session_id: target.session_id,
-                    cell_id: target.cell_id,
-                },
+                cell,
                 cancellation,
                 completion_stop: completion_stop.clone(),
+                pause_pending_at: None,
+                pause_sent: false,
             },
         );
         let event_tx = self.event_tx.clone();
@@ -185,21 +193,39 @@ impl DelegateRuntime {
             };
             let delegate_future = AssertUnwindSafe(delegate_future).catch_unwind();
             tokio::pin!(delegate_future);
-            let result = loop { tokio::select! {
-                biased;
-                _ = completion_stop.cancelled() => {
-                    if !started.load(std::sync::atomic::Ordering::Relaxed) {
-                        return;
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    _ = completion_stop.cancelled() => break None,
+                    changed = pause_state.changed(), if timeout_pause => {
+                        if changed.is_err() {
+                            break None;
+                        }
+                        let paused = pause_state.borrow_and_update().is_paused();
+                        let delivered = tokio::select! {
+                            biased;
+                            _ = completion_stop.cancelled() => false,
+                            sent = event_tx.send(DriverEvent::DelegateTimeoutPause { id, paused }) => sent.is_ok(),
+                        };
+                        if !delivered {
+                            break None;
+                        }
                     }
-                    // Cancellation revokes delivery immediately. Give the
-                    // forwarded cancellation token a bounded cleanup window,
-                    // then drop the future rather than orphaning this task.
-                    if tokio::time::timeout(
-                        DELEGATE_CANCELLATION_GRACE,
-                        &mut delegate_future,
-                    )
-                    .await
-                    .is_err()
+                    result = &mut delegate_future => break Some(match result {
+                        Ok(result) => result,
+                        Err(_) => Err("code-mode delegate task failed: task panicked".to_string()),
+                    }),
+                }
+            };
+            let Some(result) = result else {
+                // Cancellation stops notification delivery immediately, even
+                // when the event channel is full. All exits while the delegate
+                // is still running share the same bounded cleanup phase.
+                if started.load(std::sync::atomic::Ordering::Relaxed) {
+                    teardown_cancellation.cancel_with(CancellationCause::RuntimeShutdown);
+                    if tokio::time::timeout(DELEGATE_CANCELLATION_GRACE, &mut delegate_future)
+                        .await
+                        .is_err()
                     {
                         tracing::warn!(
                             request_id = ?id,
@@ -207,24 +233,9 @@ impl DelegateRuntime {
                             "code-mode delegate cleanup exceeded cancellation grace"
                         );
                     }
-                    return;
-                },
-                changed = pause_state.changed(), if timeout_pause => {
-                    if changed.is_err() { return; }
-                    let paused = pause_state.borrow_and_update().is_paused();
-                    tokio::select! {
-                        biased;
-                        _ = completion_stop.cancelled() => return,
-                        sent = event_tx.send(DriverEvent::DelegateTimeoutPause { id, paused }) => {
-                            if sent.is_err() { return; }
-                        }
-                    }
                 }
-                result = &mut delegate_future => break match result {
-                    Ok(result) => result,
-                    Err(_) => Err("code-mode delegate task failed: task panicked".to_string()),
-                },
-            }};
+                return;
+            };
             tokio::select! {
                 biased;
                 _ = completion_stop.cancelled() => {}
@@ -237,7 +248,7 @@ impl DelegateRuntime {
     /// Cancels a call because the host said so, carrying the host's own reason
     /// when it supplied one.
     pub(super) fn cancel(&mut self, id: DelegateRequestId, cause: Option<CancellationCause>) {
-        if let Some(call) = self.calls.remove(&id) {
+        if let Some(call) = self.remove_call(id) {
             call.revoke_with(cause);
         }
     }
@@ -247,7 +258,7 @@ impl DelegateRuntime {
         id: DelegateRequestId,
         result: Result<DelegateResponse, String>,
     ) -> DelegateEffects {
-        if self.calls.remove(&id).is_none() {
+        if self.remove_call(id).is_none() {
             return DelegateEffects::empty();
         }
         let mut effects = DelegateEffects::empty();
@@ -255,35 +266,84 @@ impl DelegateRuntime {
         effects
     }
 
-    pub(super) fn close_cell(&mut self, owner: CellOwner) -> DelegateEffects {
-        let key = CellKey::for_owner(&owner);
-        self.calls.retain(|_, call| {
-            if call.cell != key {
-                return true;
+    fn revoke_cell(&mut self, owner: &CellOwner) {
+        let key = CellKey::for_owner(owner);
+        if let Some(ids) = self.calls_by_cell.remove(&key) {
+            for id in ids {
+                if let Some(call) = self.remove_call(id) {
+                    call.revoke();
+                }
             }
-            call.revoke();
-            false
-        });
-        let mut effects = DelegateEffects::empty();
-        effects.closed_cells.push(owner);
-        effects
+        }
+    }
+
+    pub(super) fn close_cell(&mut self, owner: CellOwner) -> DelegateEffects {
+        self.revoke_cell(&owner);
+        DelegateEffects {
+            response: None,
+            closed_cells: vec![owner],
+        }
     }
 
     pub(super) fn close_cells(&mut self, owners: Vec<CellOwner>) -> DelegateEffects {
-        let mut effects = DelegateEffects::empty();
-        for owner in owners {
-            effects.append(self.close_cell(owner));
+        for owner in &owners {
+            self.revoke_cell(owner);
         }
-        effects
+        DelegateEffects {
+            response: None,
+            closed_cells: owners,
+        }
     }
 
     pub(super) fn fail_all(&mut self, failed_sessions: Vec<FailedSession>) {
+        self.calls_by_cell.clear();
+        self.pending_pauses.clear();
         for (_, call) in self.calls.drain() {
             call.revoke();
         }
         for session in failed_sessions {
             session.cleanup.fail(session.cells);
         }
+    }
+
+    fn remove_call(&mut self, id: DelegateRequestId) -> Option<DelegateCall> {
+        let call = self.calls.remove(&id)?;
+        if let Some(ids) = self.calls_by_cell.get_mut(&call.cell) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.calls_by_cell.remove(&call.cell);
+            }
+        }
+        if let Some(at) = call.pause_pending_at {
+            self.pending_pauses.remove(&(at, id));
+        }
+        Some(call)
+    }
+
+    fn update_pause(&mut self, id: DelegateRequestId, paused: bool) {
+        let Some(call) = self.calls.get_mut(&id) else {
+            return;
+        };
+        if paused == call.pause_sent {
+            if let Some(at) = call.pause_pending_at.take() {
+                self.pending_pauses.remove(&(at, id));
+            }
+            return;
+        }
+        let at = *call.pause_pending_at.get_or_insert_with(Instant::now);
+        self.pending_pauses.insert((at, id), paused);
+    }
+
+    pub(super) fn has_pending_pause(&self) -> bool {
+        !self.pending_pauses.is_empty()
+    }
+
+    fn take_pause(&mut self) -> Option<(DelegateRequestId, bool)> {
+        let ((_, id), paused) = self.pending_pauses.pop_first()?;
+        let call = self.calls.get_mut(&id).expect("paused call is live");
+        call.pause_pending_at = None;
+        call.pause_sent = paused;
+        Some((id, paused))
     }
 
     fn remember_request(&mut self, id: DelegateRequestId) {
@@ -332,11 +392,31 @@ impl ConnectionDriver {
     }
 
     pub(super) fn pause_delegate_timeout(&mut self, id: DelegateRequestId, paused: bool) -> bool {
-        if !self.delegates.calls.contains_key(&id) {
-            return true;
+        self.delegates.update_pause(id, paused);
+        // Fast path for the usual unblocked writer. If its single pause slot
+        // is already in use, leave only the latest unsent state per live call.
+        if self.delegates.has_pending_pause()
+            && let Ok(credit) = self.pause_credit.clone().try_acquire_owned()
+            && let Ok(slot) = self.outgoing_tx.clone().try_reserve_owned()
+        {
+            return self.flush_delegate_pause(credit, slot);
         }
+        true
+    }
+
+    pub(super) fn flush_delegate_pause(
+        &mut self,
+        credit: OwnedSemaphorePermit,
+        slot: mpsc::OwnedPermit<super::DriverOutgoingFrame>,
+    ) -> bool {
+        let Some((id, paused)) = self.delegates.take_pause() else {
+            return true;
+        };
         match EncodedFrame::encode(&ClientToHost::DelegateTimeoutPause { id, paused }) {
-            Ok(frame) => self.queue_frame(frame),
+            Ok(frame) => {
+                slot.send(super::DriverOutgoingFrame::pause(frame, credit));
+                true
+            }
             Err(error) => {
                 self.fail(format!("failed to encode code-mode timeout pause: {error}"));
                 false

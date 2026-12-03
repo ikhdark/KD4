@@ -47,9 +47,7 @@ pub fn resolve_symlink_write_paths(path: &Path) -> io::Result<SymlinkWritePaths>
         let next = if target.is_absolute() {
             AbsolutePathBuf::from_absolute_path(&target)
         } else if let Some(parent) = current.parent() {
-            Ok(AbsolutePathBuf::resolve_literal_path_against_base(
-                &target, parent,
-            ))
+            AbsolutePathBuf::try_resolve_literal_path_against_base(&target, parent)
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -104,6 +102,12 @@ pub fn acquire_resolved_atomic_write_lock(
             io::Error::new(io::ErrorKind::InvalidInput, "write target has no file name")
         })?;
         paths.write_path = std::fs::canonicalize(parent)?.join(name);
+        #[cfg(windows)]
+        match std::fs::canonicalize(&paths.write_path) {
+            Ok(existing) => paths.write_path = existing,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         paths.read_path = Some(paths.write_path.clone());
         Ok(paths)
     };
@@ -145,6 +149,36 @@ fn open_atomic_write_lock(write_path: &Path) -> io::Result<File> {
         .open(lock_path)
 }
 
+#[derive(Debug)]
+struct PublishedAtomicWriteError {
+    destination: PathBuf,
+    source: io::Error,
+}
+
+impl std::fmt::Display for PublishedAtomicWriteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "replacement of {} may be installed, but its durability could not be confirmed: {}",
+            self.destination.display(),
+            self.source,
+        )
+    }
+}
+
+impl std::error::Error for PublishedAtomicWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Whether an atomic writer returned this error after replacing the destination.
+pub fn atomic_write_error_was_published(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<PublishedAtomicWriteError>())
+}
+
 pub fn write_atomically(write_path: &Path, contents: &str) -> io::Result<()> {
     write_bytes_atomically(write_path, contents.as_bytes())
 }
@@ -153,7 +187,16 @@ pub fn write_atomically(write_path: &Path, contents: &str) -> io::Result<()> {
 /// Parent-directory synchronization is best-effort on Windows. An error after
 /// replacement does not imply that the old contents remain installed.
 pub fn write_bytes_atomically(write_path: &Path, contents: &[u8]) -> io::Result<()> {
-    write_bytes_atomically_impl(write_path, contents, true)
+    write_atomically_with(write_path, |temporary| temporary.write_all(contents))
+}
+
+/// Streams into the same durable staging path as `write_bytes_atomically`.
+/// An error from the callback leaves the destination unchanged.
+pub fn write_atomically_with(
+    write_path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    stage_and_replace(write_path, true, true, false, write)
 }
 
 /// Durable replacement retaining the destination's permissions and Windows DACL.
@@ -181,17 +224,52 @@ pub fn write_bytes_atomically_without_sync(write_path: &Path, contents: &[u8]) -
 /// returned error is before publication. Intended for credential stores whose
 /// error handling must not mistake installed credentials for a failed write.
 pub fn write_bytes_atomically_with_file_sync(write_path: &Path, contents: &[u8]) -> io::Result<()> {
-    stage_and_replace(write_path, true, false, |temporary| temporary.write_all(contents))
+    stage_and_replace(write_path, true, false, false, |temporary| temporary.write_all(contents))
+}
+
+/// Replace credential bytes with write-through publication on Windows and a
+/// directory sync on Unix, retaining the addressed entry's access permissions.
+/// Use `atomic_write_error_was_published` to detect an uncertain publication:
+/// such an error is not permission to switch to a different credential store.
+pub fn write_credential_bytes_durably(write_path: &Path, contents: &[u8]) -> io::Result<()> {
+    stage_and_replace(write_path, true, false, true, |temporary| temporary.write_all(contents))
 }
 
 fn write_bytes_atomically_impl(write_path: &Path, contents: &[u8], sync: bool) -> io::Result<()> {
-    stage_and_replace(write_path, sync, sync, |temporary| temporary.write_all(contents))
+    stage_and_replace(write_path, sync, sync, false, |temporary| temporary.write_all(contents))
+}
+
+/// Atomically replaces an existing file, preserving the security of its
+/// locked preimage. Sync the directory after a confirmed replacement, with
+/// best-effort directory synchronization on Windows. A sync error does not
+/// undo a confirmed publication.
+pub fn replace_bytes_preserving_security(
+    write_path: &Path,
+    original: &File,
+    contents: &[u8],
+) -> io::Result<()> {
+    stage_and_replace_with_metadata(
+        write_path, true, true, false, Some(original),
+        |temporary| temporary.write_all(contents),
+    )
 }
 
 fn stage_and_replace(
     write_path: &Path,
     sync: bool,
     sync_parent: bool,
+    write_through: bool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    stage_and_replace_with_metadata(write_path, sync, sync_parent, write_through, None, write)
+}
+
+fn stage_and_replace_with_metadata(
+    write_path: &Path,
+    sync: bool,
+    sync_parent: bool,
+    write_through: bool,
+    original: Option<&File>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     let parent = write_path.parent().ok_or_else(|| {
@@ -203,7 +281,11 @@ fn stage_and_replace(
     if sync {
         std::fs::create_dir_all(parent)?;
     }
-    let permissions = match std::fs::metadata(write_path) {
+    let metadata = match original {
+        Some(original) => original.metadata(),
+        None => std::fs::metadata(write_path),
+    };
+    let permissions = match metadata {
         Ok(metadata) => {
             if metadata.permissions().readonly() {
                 return Err(io::Error::new(
@@ -231,21 +313,58 @@ fn stage_and_replace(
     // Clear Windows temporary attributes, then retain cleanup on rename failure.
     let (_file, path) = temporary.keep().map_err(|error| error.error)?;
     let path = tempfile::TempPath::try_from_path(path)?;
-    // std's Windows rename supports replacing a file held by an open reader.
-    std::fs::rename(&path, write_path)?;
-    if !sync_parent {
-        return Ok(());
-    }
-    sync_parent_directory(parent).map_err(|error| {
+    let uncertain_publication = |source: io::Error| {
         io::Error::new(
-            error.kind(),
-            format!(
-                "{} was replaced, but synchronizing its parent directory failed: {error}",
-                write_path.display()
-            ),
+            source.kind(),
+            PublishedAtomicWriteError {
+                destination: write_path.to_path_buf(),
+                source,
+            },
         )
-    })?;
+    };
+    if write_through {
+        if let Err(error) = rename_write_through(&path, write_path, parent) {
+            // A same-directory move takes away the staged name. If we cannot
+            // prove the source still exists, leave reconciliation to the caller.
+            return Err(if path.try_exists().unwrap_or(false) { error } else {
+                uncertain_publication(error)
+            });
+        }
+    } else {
+        // std's Windows rename supports replacing a file held by an open reader.
+        std::fs::rename(&path, write_path)?;
+    }
+    if sync_parent {
+        sync_parent_directory(parent).map_err(uncertain_publication)?;
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+fn rename_write_through(source: &Path, destination: &Path, parent: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING;
+    use windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let parent = std::fs::canonicalize(parent)?;
+    let wide_child = |path: &Path| -> io::Result<Vec<u16>> {
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "credential path has no file name")
+        })?;
+        crate::persist_synced::windows_path_z(&parent.join(name))
+    };
+    let source = wide_child(source)?;
+    let destination = wide_child(destination)?;
+    // SAFETY: Both pointers address live NUL-terminated path buffers.
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn rename_write_through(source: &Path, destination: &Path, _parent: &Path) -> io::Result<()> {
+    std::fs::rename(source, destination)
 }
 
 // std::fs::Permissions carries only the read-only flag on Windows. Preserve
@@ -253,7 +372,6 @@ fn stage_and_replace(
 // Inability to read or install the descriptor is a failure, not permission to
 // replace a protected file with a differently secured temporary file.
 pub(crate) fn copy_file_security(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
     use windows_sys::Win32::Security::GROUP_SECURITY_INFORMATION;
@@ -265,8 +383,8 @@ pub(crate) fn copy_file_security(source: &Path, destination: &Path) -> io::Resul
     use windows_sys::Win32::Security::SetFileSecurityW;
     use windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION;
 
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
-    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
+    let source = crate::persist_synced::windows_path_z(source)?;
+    let destination = crate::persist_synced::windows_path_z(destination)?;
     let information =
         OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut needed = 0;
@@ -476,6 +594,12 @@ pub(crate) fn create_preimage_with_source_dacl(
     })
 }
 
+#[cfg(not(windows))]
+fn sync_parent_directory(parent: &Path) -> io::Result<()> {
+    File::open(parent)?.sync_all()
+}
+
+#[cfg(windows)]
 fn sync_parent_directory(parent: &Path) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;

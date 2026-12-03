@@ -227,25 +227,32 @@ pub struct ThreadQueueReplaceStatusResponse {
     pub receipt: Option<ThreadQueueReplaceReceipt>,
 }
 
-const REPLACEMENT_OPERATION_ID_PATTERN: &str =
-    "^(0|[1-9][0-9]{0,19}):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+// Bound 20-digit revisions by u64::MAX: the first differing digit must be lower.
+const REPLACEMENT_OPERATION_ID_PATTERN: &str = "^(0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|18446744073709550[0-9]{3}|18446744073709551[0-5][0-9]{2}|1844674407370955160[0-9]{1}|1844674407370955161[0-4]|18446744073709551615):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
 fn replacement_operation_id_schema(
     generator: &mut schemars::r#gen::SchemaGenerator,
 ) -> schemars::schema::Schema {
-    operation_id_pattern(String::json_schema(generator))
+    operation_id_pattern(String::json_schema(generator), generator)
 }
 
 fn nullable_replacement_operation_id_schema(
     generator: &mut schemars::r#gen::SchemaGenerator,
 ) -> schemars::schema::Schema {
-    operation_id_pattern(Option::<String>::json_schema(generator))
+    operation_id_pattern(Option::<String>::json_schema(generator), generator)
 }
 
-fn operation_id_pattern(schema: schemars::schema::Schema) -> schemars::schema::Schema {
+fn operation_id_pattern(
+    schema: schemars::schema::Schema,
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
     let mut schema = schema.into_object();
-    schema.string.get_or_insert_with(Default::default).pattern =
-        Some(REPLACEMENT_OPERATION_ID_PATTERN.to_owned());
+    schema.string().pattern = Some(REPLACEMENT_OPERATION_ID_PATTERN.to_owned());
+    // Some regex validators let $ match before the final newline. The string
+    // type on this negated clause keeps an optional operation ID nullable.
+    let mut invalid_characters = String::json_schema(generator).into_object();
+    invalid_characters.string().pattern = Some("[^0-9a-f:-]".to_owned());
+    schema.subschemas().not = Some(Box::new(invalid_characters.into()));
     schema.into()
 }
 

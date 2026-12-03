@@ -123,6 +123,7 @@ pub(super) struct PendingClientOpen {
     seq_id: Option<u64>,
     admitted_initialize: Option<AdmittedInitialize>,
     message: JSONRPCMessage,
+    message_bytes: usize,
 }
 
 impl PendingClientOpen {
@@ -167,6 +168,7 @@ pub(crate) struct ClientTracker {
     status_lane: OutboundLane,
     unknown_replay: Arc<tokio::sync::Semaphore>,
     transport_event_tx: ControlReserveSender<TransportEvent>,
+    replay_retired_tx: watch::Sender<()>,
     // Unlike the child below, this is not cancelled by tracker-only shutdown.
     transport_shutdown_token: CancellationToken,
     shutdown_token: CancellationToken,
@@ -177,6 +179,7 @@ impl ClientTracker {
         server_event_tx: mpsc::Sender<QueuedServerEnvelope>,
         server_status_tx: mpsc::Sender<QueuedServerEnvelope>,
         transport_event_tx: ControlReserveSender<TransportEvent>,
+        replay_retired_tx: watch::Sender<()>,
         shutdown_token: &CancellationToken,
     ) -> Self {
         Self {
@@ -191,6 +194,7 @@ impl ClientTracker {
             status_lane: OutboundLane::new(server_status_tx, super::STATUS_REPLAY_BYTE_BUDGET),
             unknown_replay: Arc::new(tokio::sync::Semaphore::new(1)),
             transport_event_tx,
+            replay_retired_tx,
             transport_shutdown_token: shutdown_token.clone(),
             shutdown_token: shutdown_token.child_token(),
         }
@@ -277,6 +281,7 @@ impl ClientTracker {
             client.disconnect_token.cancel();
             self.spawn_connection_closed(key, client.connection_id);
         }
+        self.replay_retired_tx.send_replace(());
         self.publish_active_clients();
     }
 
@@ -326,10 +331,11 @@ impl ClientTracker {
         while self.join_set.join_next().await.is_some() {}
     }
 
-    pub(super) async fn handle_message(
+    pub(super) fn handle_message(
         &mut self,
         client_envelope: ClientEnvelope,
         initialize_cursor: Option<Arc<str>>,
+        message_bytes: Option<usize>,
         reservations: &OpeningReservations,
     ) -> Result<IngressEffect, Stopped> {
         let ClientEnvelope {
@@ -369,6 +375,7 @@ impl ClientTracker {
         let client_key = (client_id.clone(), stream_id.clone());
         match event {
             ClientEvent::ClientMessage { message } => {
+                let message_bytes = message_bytes.ok_or(Stopped)?;
                 // Only an exact admitted replay is redundant. A new initialize,
                 // even with a reset sequence, still replaces the old generation.
                 let admitted_initialize = if is_initialize && (initialize_cursor.is_some() || seq_id.is_some()) {
@@ -384,8 +391,7 @@ impl ClientTracker {
                     }
                     let bytes = match &initialize_cursor {
                         Some(cursor) => cursor.len(),
-                        None => crate::transport::serialized_request_bytes_up_to(
-                            &message, super::segment::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES),
+                        None => message_bytes,
                     };
                     let retained_bytes = self.clients.values().flat_map(|client| &client.admitted_initializes)
                         .map(|admitted| admitted.bytes).sum::<usize>() + reservations.bytes;
@@ -395,10 +401,27 @@ impl ClientTracker {
                         || bytes > super::segment::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES
                             .saturating_sub(retained_bytes)
                     {
-                        // Never evict an accepted identity and later replay its
-                        // effects. A new stream can start a fresh bounded ledger.
-                        warn!("remote control initialize replay identity capacity reached");
-                        return Err(Stopped);
+                        // Reject the initialize without evicting admitted
+                        // identities or reconnecting unrelated streams. The
+                        // reader still commits the envelope in receive order.
+                        warn!("remote control initialize replay identity capacity reached; rejecting initialize");
+                        if let Some(client) = self.clients.get(&client_key)
+                            && let JSONRPCMessage::Request(request) = message
+                        {
+                            // The RPC owner validates the request ID. With no
+                            // live route, no application reply is possible.
+                            let _ = crate::transport::enqueue_request_rejection(
+                                &self.transport_event_tx,
+                                client.connection_id,
+                                request.id,
+                                codex_app_server_protocol_types::JSONRPCErrorError {
+                                    code: -32603,
+                                    message: "Remote initialize history is full; use a new stream".to_string(),
+                                    data: None,
+                                },
+                            );
+                        }
+                        return Ok(IngressEffect::Ready);
                     }
                     let identity = match (initialize_cursor, seq_id) {
                         (Some(cursor), _) => InitializeIdentity::RelayCursor(cursor),
@@ -429,7 +452,7 @@ impl ClientTracker {
                     client.last_activity_at = Instant::now();
                     (client.connection_id, client.writer.clone())
                 }) {
-                    self.forward_message(&writer, connection_id, message).await?;
+                    self.forward_message(&writer, connection_id, message, message_bytes)?;
                     self.record_inbound_message_delivery(&client_key, seq_id);
                     return Ok(IngressEffect::Ready);
                 }
@@ -472,6 +495,7 @@ impl ClientTracker {
                     seq_id,
                     admitted_initialize,
                     message,
+                    message_bytes,
                 })))
             }
             ClientEvent::ClientMessageChunk { .. } | ClientEvent::Ack { .. } => Ok(IngressEffect::Ready),
@@ -484,7 +508,7 @@ impl ClientTracker {
 
                 // Unknown heartbeats are best effort. Waiting here would prevent the
                 // reader from handling ACKs that free outbound capacity.
-                let Some(cost) = super::replay_byte_cost(256, &client_id, &stream_id) else { return Ok(IngressEffect::Ready) };
+                let Some(cost) = super::status_replay_byte_cost(&client_id, &stream_id) else { return Ok(IngressEffect::Ready) };
                 let Ok(unknown) = Arc::clone(&self.unknown_replay).try_acquire_owned() else { return Ok(IngressEffect::Ready) };
                 let Ok(slot) = Arc::clone(&self.data_lane.slots).try_acquire_owned() else { return Ok(IngressEffect::Ready) };
                 let Ok(bytes) = Arc::clone(&self.data_lane.bytes).try_acquire_many_owned(cost) else { return Ok(IngressEffect::Ready) };
@@ -515,7 +539,7 @@ impl ClientTracker {
         }
     }
 
-    pub(super) async fn finish_open(&mut self, opening: PendingClientOpen) -> Result<(), Stopped> {
+    pub(super) fn finish_open(&mut self, opening: PendingClientOpen) -> Result<(), Stopped> {
         let PendingClientOpen {
             key: (client_id, stream_id),
             mut client,
@@ -525,6 +549,7 @@ impl ClientTracker {
             seq_id,
             admitted_initialize,
             message,
+            message_bytes,
             ..
         } = opening;
         let key = (client_id.clone(), stream_id.clone());
@@ -539,7 +564,7 @@ impl ClientTracker {
             self.status_lane.clone(),
             writer_rx,
             status_rx,
-            client.disconnect_token.clone(),
+            (client.disconnect_token.clone(), self.replay_retired_tx.clone()),
         ));
         client.last_activity_at = Instant::now();
         self.clients.insert(key.clone(), client);
@@ -548,7 +573,7 @@ impl ClientTracker {
             self.legacy_stream_ids.insert(client_id, stream_id);
         }
         info!(?connection_id, "remote control client opened");
-        if let Err(err) = self.forward_message(&writer, connection_id, message).await {
+        if let Err(err) = self.forward_message(&writer, connection_id, message, message_bytes) {
             self.close_client(&key, "initialize_forward_failed");
             return Err(err);
         }
@@ -571,7 +596,7 @@ impl ClientTracker {
         status_lane: OutboundLane,
         mut writer_rx: mpsc::Receiver<QueuedOutgoingMessage>,
         mut status_rx: watch::Receiver<PongStatus>,
-        disconnect_token: CancellationToken,
+        (disconnect_token, replay_retired_tx): (CancellationToken, watch::Sender<()>),
     ) -> (ClientId, StreamId, ConnectionId) {
         // Preserve a bounded replay window per stream. A data envelope
         // waiting for global capacity must not prevent polling the status slot.
@@ -656,6 +681,9 @@ impl ClientTracker {
             _ = status => {}
             _ = data => {}
         }
+        // The app-server and encoder may cancel the token directly without
+        // going through close_client. Wake replay cleanup in that case too.
+        replay_retired_tx.send_replace(());
         (client_id, stream_id, connection_id)
     }
 
@@ -690,6 +718,7 @@ impl ClientTracker {
         };
         observe_retirement(client.connection_id, retirement_reason);
         client.disconnect_token.cancel();
+        self.replay_retired_tx.send_replace(());
         self.spawn_connection_closed(client_key.clone(), client.connection_id);
         true
     }
@@ -707,13 +736,16 @@ impl ClientTracker {
         Some(client)
     }
 
-    async fn forward_message(
+    fn forward_message(
         &self,
         writer: &mpsc::Sender<QueuedOutgoingMessage>,
         connection_id: ConnectionId,
         message: JSONRPCMessage,
+        message_bytes: usize,
     ) -> Result<(), Stopped> {
-        if crate::transport::enqueue_incoming_message(&self.transport_event_tx, writer, connection_id, message).await {
+        if crate::transport::enqueue_incoming_message_with_prepared_size(
+            &self.transport_event_tx, writer, connection_id, message, message_bytes,
+        ) {
             Ok(())
         } else {
             Err(Stopped)

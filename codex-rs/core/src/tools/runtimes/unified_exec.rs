@@ -362,6 +362,8 @@ impl<'a> ToolRuntime<UnifiedExecRequest, Arc<UnifiedExecProcess>> for UnifiedExe
             ctx, &req.command_for_approval,
             native_cwd.as_ref().filter(|_| !req.turn_environment.environment.is_remote())
                 .map(codex_utils_absolute_path::AbsolutePathBuf::as_path),
+            (!req.turn_environment.environment.is_remote())
+                .then_some((shell_startup_command.as_slice(), &env)),
         ).await.map_err(ToolError::Rejected)?;
         crate::validation_task::begin_policy_attempt(ctx).await.map_err(ToolError::Rejected)?;
         let spawned = Arc::new(std::sync::atomic::AtomicBool::new(false));

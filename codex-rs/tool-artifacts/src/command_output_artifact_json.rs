@@ -61,7 +61,7 @@ fn validated_text<'a>(bytes: &'a [u8], cancelled: Option<&dyn Fn() -> bool>) -> 
     // RawValue's grammar check intentionally permits unpaired UTF-16
     // surrogates. Semantic JSON uses Unicode strings, even in skipped branches.
     if text.as_bytes().contains(&b'\\') {
-        let mut cursor = Cursor::new(text, cancelled);
+        let mut cursor = Cursor::new(text.as_bytes(), cancelled);
         while !cursor.remaining().is_empty() {
             let scan = cursor.remaining();
             let scan = &scan[..scan.len().min(Cursor::POLL_BYTES)];
@@ -106,11 +106,12 @@ pub(super) fn index_cancellable(
     bytes: &[u8], targets: &[String], cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<Index, IndexError> {
     let text = validated_text(bytes, cancelled)?;
-    index_text(text, bytes.as_ptr() as usize, targets, MAX_POINTER_ENTRIES, MAX_POINTER_BYTES, cancelled)
+    let offset = text.as_ptr() as usize - bytes.as_ptr() as usize;
+    index_bytes(text.as_bytes(), offset, targets, MAX_POINTER_ENTRIES, MAX_POINTER_BYTES, cancelled)
 }
 
-fn index_text(
-    text: &str, base: usize, targets: &[String], entries: usize, bytes: usize,
+fn index_bytes(
+    text: &[u8], base: usize, targets: &[String], entries: usize, bytes: usize,
     cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<Index, IndexError> {
     let mut cursor = Cursor::new(text, cancelled);
@@ -121,14 +122,61 @@ fn index_text(
     Ok(walker.index)
 }
 
+/// Pure syntax of one immutable authenticated observation. Keep the cache
+/// with its owning bytes, not a path, pointer request, or caller assertion.
+/// The cached range excludes outer JSON whitespace, not source coordinates.
+#[derive(Default)]
+pub(super) struct SnapshotJsonSyntax(
+    std::sync::OnceLock<Result<std::ops::Range<usize>, IndexError>>,
+);
+
+fn validated_range(
+    bytes: &[u8], cancelled: Option<&dyn Fn() -> bool>,
+) -> Result<std::ops::Range<usize>, IndexError> {
+    let text = validated_text(bytes, cancelled)?;
+    let start = text.as_ptr() as usize - bytes.as_ptr() as usize;
+    Ok(start..start + text.len())
+}
+
+impl SnapshotJsonSyntax {
+    fn range(
+        &self, bytes: &[u8], cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<std::ops::Range<usize>, IndexError> {
+        check_cancelled(cancelled)?;
+        if let Some(result) = self.0.get() {
+            return result.clone();
+        }
+        let result = validated_range(bytes, cancelled);
+        check_cancelled(cancelled)?;
+        if matches!(result, Err(IndexError::Cancelled)) {
+            return result;
+        }
+        // Concurrent cold targets can independently validate, but are never
+        // blocked behind another caller's cancellation or validation scan.
+        self.0.get_or_init(|| result).clone()
+    }
+}
+
 /// A rejected target must not invalidate an independently addressable sibling.
 /// Authenticate syntax once, before either the combined walk or its salvage.
 pub(super) fn index_with_sibling_salvage(
     bytes: &[u8], targets: &[String], cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<(Index, BTreeMap<String, IndexError>), IndexError> {
-    let text = validated_text(bytes, cancelled)?;
-    let base = bytes.as_ptr() as usize;
-    let original_error = match index_text(text, base, targets, MAX_POINTER_ENTRIES, MAX_POINTER_BYTES, cancelled) {
+    index_with_cached_syntax(bytes, targets, cancelled, None)
+}
+
+/// When supplied, syntax must belong to exactly these immutable bytes.
+pub(super) fn index_with_cached_syntax(
+    bytes: &[u8], targets: &[String], cancelled: Option<&dyn Fn() -> bool>,
+    syntax: Option<&SnapshotJsonSyntax>,
+) -> Result<(Index, BTreeMap<String, IndexError>), IndexError> {
+    let range = match syntax {
+        Some(syntax) => syntax.range(bytes, cancelled)?,
+        None => validated_range(bytes, cancelled)?,
+    };
+    let base = range.start;
+    let text = &bytes[range];
+    let original_error = match index_bytes(text, base, targets, MAX_POINTER_ENTRIES, MAX_POINTER_BYTES, cancelled) {
         Ok(index) => return Ok((index, BTreeMap::new())),
         Err(error) if error.is_target_specific() && targets.len() > 1 => error,
         Err(error) => return Err(error),
@@ -138,7 +186,7 @@ pub(super) fn index_with_sibling_salvage(
     let mut used = Budget::new(MAX_POINTER_ENTRIES, MAX_POINTER_BYTES);
     for target in targets.iter().collect::<BTreeSet<_>>() {
         check_cancelled(cancelled)?;
-        let selected = match index_text(
+        let selected = match index_bytes(
             text, base, std::slice::from_ref(target),
             MAX_POINTER_ENTRIES - used.entries, MAX_POINTER_BYTES - used.bytes, cancelled,
         ) {
@@ -298,7 +346,7 @@ impl Walker<'_> {
         }
         if let Some(pointer) = pointer {
             let len = cursor.pos - start;
-            let start = cursor.text.as_ptr() as usize - self.base + start;
+            let start = self.base + start;
             self.index.pointers.insert(pointer.to_owned(), CanonicalJsonPointer {
                 range: CanonicalByteRange::new(start as u64, (start + len) as u64),
                 exact_bytes: len as u64,
@@ -362,7 +410,10 @@ impl Walker<'_> {
     }
 }
 
-fn key_text(quoted: &str) -> Result<std::borrow::Cow<'_, str>, IndexError> {
+fn key_text(quoted: &[u8]) -> Result<std::borrow::Cow<'_, str>, IndexError> {
+    // The source is valid UTF-8. Convert only the keys actually consumed
+    // instead of re-validating the entire document for each target walk.
+    let quoted = std::str::from_utf8(quoted).map_err(|error| IndexError::Parser(error.to_string()))?;
     let content = &quoted[1..quoted.len() - 1];
     if content.as_bytes().contains(&b'\\') {
         serde_json::from_str(quoted).map(std::borrow::Cow::Owned)
@@ -379,7 +430,7 @@ pub(super) fn child_pointer(parent: &str, key: &str) -> String {
 /// Lexical walking only after borrowed serde grammar validation. String
 /// decoding is needed for map keys but not for skipped values or sizing.
 struct Cursor<'a> {
-    text: &'a str,
+    text: &'a [u8],
     pos: usize,
     cancelled: Option<&'a dyn Fn() -> bool>,
     poll_at: usize,
@@ -387,7 +438,7 @@ struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     const POLL_BYTES: usize = 16 * 1024;
 
-    fn new(text: &'a str, cancelled: Option<&'a dyn Fn() -> bool>) -> Self {
+    fn new(text: &'a [u8], cancelled: Option<&'a dyn Fn() -> bool>) -> Self {
         Self { text, pos: 0, cancelled, poll_at: 0 }
     }
 
@@ -398,7 +449,7 @@ impl<'a> Cursor<'a> {
         }
         Ok(())
     }
-    fn remaining(&self) -> &'a [u8] { &self.text.as_bytes()[self.pos..] }
+    fn remaining(&self) -> &'a [u8] { &self.text[self.pos..] }
     fn peek(&self) -> u8 { self.remaining().first().copied().unwrap_or_default() }
     fn ws(&mut self) -> Result<(), IndexError> {
         while matches!(self.peek(), b' ' | b'\n' | b'\r' | b'\t') {
@@ -481,7 +532,7 @@ impl<'a> Cursor<'a> {
             decoded += chunk;
             encoded += chunk;
             self.pos += chunk + 1;
-            if self.text.as_bytes()[self.pos - 1] == b'"' {
+            if self.text[self.pos - 1] == b'"' {
                 return Ok((decoded, encoded));
             }
             let escape = self.peek();
@@ -514,7 +565,7 @@ impl<'a> Cursor<'a> {
     fn hex(&mut self) -> Option<u16> {
         let digits = self.text.get(self.pos..self.pos + 4)?;
         self.pos += 4;
-        u16::from_str_radix(digits, 16).ok()
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
     }
 }
 
@@ -527,7 +578,7 @@ pub(super) fn for_each_child(
     mut child: impl FnMut(&str) -> bool,
 ) -> Result<bool, IndexError> {
     let text = std::str::from_utf8(bytes).map_err(|error| IndexError::Parser(error.to_string()))?;
-    let mut cursor = Cursor::new(text, cancelled);
+    let mut cursor = Cursor::new(text.as_bytes(), cancelled);
     cursor.poll()?;
     match cursor.peek() {
         b'{' => {
@@ -572,7 +623,7 @@ pub(super) fn semantic_bytes_exceed(
     {
         return false;
     }
-    let mut cursor = Cursor::new(text, cancelled);
+    let mut cursor = Cursor::new(text.as_bytes(), cancelled);
     let mut size = 0usize;
     while cursor.pos < text.len() {
         if cursor.poll().and_then(|()| cursor.ws()).is_err() { return false; }
@@ -601,7 +652,7 @@ pub(super) fn semantic_bytes_exceed(
 }
 
 fn has_private_key(text: &str, cancelled: Option<&dyn Fn() -> bool>) -> Result<bool, IndexError> {
-    let mut cursor = Cursor::new(text, cancelled);
+    let mut cursor = Cursor::new(text.as_bytes(), cancelled);
     while !cursor.remaining().is_empty() {
         cursor.poll()?;
         let scan = cursor.remaining();
@@ -619,7 +670,7 @@ fn has_private_key(text: &str, cancelled: Option<&dyn Fn() -> bool>) -> Result<b
             .rev().find(|byte| !byte.is_ascii_whitespace());
         if preceding == Some(b'{') && cursor.peek() == b':'
             && (decoded == "$serde_json::private::RawValue".len() || decoded == "$serde_json::private::Number".len())
-            && key_text(&text[start..end]).is_ok_and(|key| matches!(key.as_ref(),
+            && key_text(&text.as_bytes()[start..end]).is_ok_and(|key| matches!(key.as_ref(),
                 "$serde_json::private::RawValue" | "$serde_json::private::Number"))
         {
             return Ok(true);

@@ -88,6 +88,13 @@ impl WorldStateSection for SubagentsState {
         role == "user" && Self::matches_text(text)
     }
 
+    fn needs_full_history_retraction(&self, items: &[codex_protocol::models::ResponseItem]) -> bool {
+        self.0.is_empty()
+            && super::retained_texts(items, "user")
+                .rfind(|text| Self::matches_legacy_fragment("user", text))
+                .is_some_and(|text| !text.contains(&self.render()))
+    }
+
     fn render_diff(
         &self,
         previous: PreviousSectionState<'_, SubagentsSnapshot>,

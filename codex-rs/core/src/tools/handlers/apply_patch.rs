@@ -142,6 +142,10 @@ impl ApplyPatchHandler {
 struct ApplyPatchArgumentDiffConsumer {
     parser: StreamingPatchParser,
     input: String,
+    prefix_scanned: usize,
+    prefix_line_start: usize,
+    prefix_has_begin: bool,
+    envelope_kind: Option<bool>,
     parse_error: Option<ParseError>,
     last_sent_at: Option<Instant>,
     pending: Option<String>,
@@ -174,12 +178,53 @@ impl ToolArgumentDiffConsumer for ApplyPatchArgumentDiffConsumer {
 
 impl ApplyPatchArgumentDiffConsumer {
     fn push_delta(&mut self, call_id: String, delta: &str) -> Option<PatchApplyUpdatedEvent> {
-        self.input.push_str(delta);
-        if self.input.contains("*** Operation ID:") || self.input.contains("*** Evidence Review:")
-            || apply_patch_retries::is_retry(&self.input) || self.parse_error.is_some() {
+        if self.parse_error.is_some() {
             return None;
         }
-        match self.parser.push_delta_in_place(delta) {
+        let delta = match self.envelope_kind {
+            Some(false) => delta,
+            Some(true) => {
+                self.input.push_str(delta);
+                return None;
+            }
+            None => {
+                self.input.push_str(delta);
+                // Inspect complete leading lines once; body lines (including
+                // diff content containing marker strings) belong to the parser.
+                for (relative, _) in self.input[self.prefix_scanned..].match_indices('\n') {
+                    let end = self.prefix_scanned + relative;
+                    let line = self.input[self.prefix_line_start..end].trim_end_matches('\r');
+                    self.prefix_line_start = end + 1;
+                    if !self.prefix_has_begin {
+                        let line = line.trim_start();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        self.prefix_has_begin = line == "*** Begin Patch";
+                        if self.prefix_has_begin {
+                            continue;
+                        }
+                        self.envelope_kind = Some(line.starts_with("*** Retry Patch: "));
+                    } else {
+                        self.envelope_kind = Some(
+                            line.starts_with("*** Operation ID: ")
+                                || line.starts_with("*** Evidence Review:")
+                                || line.starts_with("*** Retry Patch: "),
+                        );
+                    }
+                    break;
+                }
+                self.prefix_scanned = self.input.len();
+                if self.envelope_kind != Some(false) {
+                    return None;
+                }
+                &self.input
+            }
+        };
+        let includes_newline = delta.contains('\n');
+        let parsed = self.parser.push_delta_in_place(delta);
+        self.input = String::new();
+        match parsed {
             Ok(()) => {}
             Err(err) => {
                 self.parse_error = Some(err);
@@ -192,7 +237,7 @@ impl ApplyPatchArgumentDiffConsumer {
         }
         // A fragment without a newline is buffered by the parser and cannot
         // change the preview. Only use it to flush an already pending update.
-        if self.pending.is_none() && !delta.contains('\n') {
+        if self.pending.is_none() && !includes_newline {
             return None;
         }
 
@@ -236,7 +281,12 @@ impl ApplyPatchArgumentDiffConsumer {
             )));
         }
 
-        if let Err(err) = self.parser.finish_in_place() {
+        let end = if self.envelope_kind.is_none() {
+            self.parser.push_delta_in_place(&self.input)
+        } else {
+            Ok(())
+        };
+        if let Err(err) = end.and_then(|()| self.parser.finish_in_place()) {
             self.pending = None;
             let response = FunctionCallError::structured(crate::tools::runtimes::apply_patch::patch_failure(
                 &codex_apply_patch::ApplyPatchError::ParseError(err.clone()),
@@ -359,6 +409,7 @@ fn write_permissions_for_paths(
     file_system_sandbox_policy: &codex_protocol::permissions::FileSystemSandboxPolicy,
     cwd: &AbsolutePathBuf,
 ) -> Option<AdditionalPermissionProfile> {
+    let write_access = file_system_sandbox_policy.prepare_access_with_cwd(cwd.as_path());
     let write_paths = file_paths
         .iter()
         .map(|path| {
@@ -366,9 +417,7 @@ fn write_permissions_for_paths(
                 .unwrap_or_else(|| path.clone())
                 .into_path_buf()
         })
-        .filter(|path| {
-            !file_system_sandbox_policy.can_write_path_with_cwd(path.as_path(), cwd.as_path())
-        })
+        .filter(|path| !write_access.can_write_path(path.as_path()))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(AbsolutePathBuf::from_absolute_path)
@@ -1596,13 +1645,15 @@ async fn run_owned_patch(
             Some(ToolFailure::new(ToolFailureCode::PermissionDenied, "Patch execution was denied by the active permission policy."))
         } else { runtime.failure().cloned() };
         let result = emitter.finish(event_ctx, out, delta.as_ref()).await;
-        let parsed = codex_apply_patch::parse_patch(&req.action.patch).ok();
-        let exact_anchor = parsed.as_ref().is_some_and(|args|
-            args.hunks.iter().any(codex_apply_patch::Hunk::has_exact_anchor));
-        let unattempted = parsed.map(|args|
-            codex_apply_patch::AppliedPatchDelta::unattempted(&args.hunks, &req.action.cwd))
-            .unwrap_or_default();
+        let parsed = (runtime.committed_delta().manifest().is_empty()
+            || matches!(&result, Err(FunctionCallError::RespondToModel(_))))
+            .then(|| codex_apply_patch::parse_patch(&req.action.patch).ok())
+            .flatten();
+        let unattempted;
         let receipt_delta = if runtime.committed_delta().manifest().is_empty() {
+            unattempted = parsed.as_ref().map(|args|
+                codex_apply_patch::AppliedPatchDelta::unattempted(&args.hunks, &req.action.cwd))
+                .unwrap_or_default();
             &unattempted
         } else { runtime.committed_delta() };
         let result = match result {
@@ -1614,6 +1665,8 @@ async fn run_owned_patch(
                 Some(req.turn_environment.environment_id.clone()),
             )),
             Err(FunctionCallError::RespondToModel(text)) => {
+                let exact_anchor = parsed.as_ref().is_none_or(|args|
+                    args.hunks.iter().any(codex_apply_patch::Hunk::has_exact_anchor));
                 // Shell interception can verify relative paths after `cd`.
                 // The dedicated tool cannot select that working directory, so
                 // never offer a receipt that would replay those paths elsewhere.

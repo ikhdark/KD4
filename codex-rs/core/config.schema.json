@@ -51,7 +51,7 @@
         "job_max_runtime_seconds": {
           "description": "Default maximum runtime in seconds for agent job workers.",
           "format": "uint64",
-          "maximum": 18446744073709551615,
+          "maximum": 9223372036854775807,
           "minimum": 1.0,
           "type": "integer"
         },
@@ -65,6 +65,7 @@
         "max_threads": {
           "description": "Maximum concurrent non-root agent threads for the legacy runtime. When unset, the runtime default applies. In V2, this legacy cap is only used with the default V2 slot count. Use `features.multi_agent_v2.max_concurrent_threads_per_session` for a custom V2 cap.",
           "format": "uint",
+          "maximum": 9223372036854775807,
           "minimum": 1.0,
           "type": "integer"
         }
@@ -448,6 +449,7 @@
         "glob_scan_max_depth": {
           "description": "Optional maximum depth for expanding unreadable glob patterns on platforms that snapshot glob matches before sandbox startup.",
           "format": "uint",
+          "maximum": 9223372036854775807,
           "minimum": 1.0,
           "type": "integer"
         }
@@ -514,6 +516,7 @@
         "max_bytes": {
           "description": "If set, the maximum size of the history file in bytes. The oldest entries are dropped once the file exceeds this limit.",
           "format": "uint",
+          "maximum": 9223372036854775807,
           "minimum": 0.0,
           "type": "integer"
         },
@@ -551,6 +554,12 @@
       "oneOf": [
         {
           "additionalProperties": false,
+          "not": {
+            "required": [
+              "commandWindows",
+              "command_windows"
+            ]
+          },
           "properties": {
             "async": {
               "default": false,
@@ -570,7 +579,7 @@
             },
             "timeout": {
               "format": "uint64",
-              "maximum": 18446744073709551615,
+              "maximum": 9223372036854775807,
               "minimum": 0.0,
               "type": "integer"
             },
@@ -603,7 +612,7 @@
             },
             "timeout": {
               "format": "uint64",
-              "maximum": 18446744073709551615,
+              "maximum": 9223372036854775807,
               "minimum": 0.0,
               "type": "integer"
             },
@@ -970,7 +979,7 @@
           "default": 300000,
           "description": "Maximum age for the cached token before rerunning the command. Set to `0` to disable proactive refresh and only rerun after a 401 retry path.",
           "format": "uint64",
-          "maximum": 18446744073709551615,
+          "maximum": 9223372036854775807,
           "minimum": 0.0,
           "type": "integer"
         },
@@ -978,7 +987,7 @@
           "default": 5000,
           "description": "Maximum time to wait for the token command to exit successfully.",
           "format": "uint64",
-          "maximum": 18446744073709551615,
+          "maximum": 9223372036854775807,
           "minimum": 1.0,
           "type": "integer"
         }
@@ -1068,7 +1077,7 @@
         "request_max_retries": {
           "description": "Maximum number of times to retry a failed HTTP request to this provider.",
           "format": "uint64",
-          "maximum": 18446744073709551615,
+          "maximum": 9223372036854775807,
           "minimum": 0.0,
           "type": "integer"
         },
@@ -1084,14 +1093,14 @@
         "stream_idle_timeout_ms": {
           "description": "Idle timeout (in milliseconds) to wait for activity on a streaming response before treating the connection as lost.",
           "format": "uint64",
-          "maximum": 18446744073709551615,
+          "maximum": 9223372036854775807,
           "minimum": 1.0,
           "type": "integer"
         },
         "stream_max_retries": {
           "description": "Number of times to retry reconnecting a dropped streaming response before failing.",
           "format": "uint64",
-          "maximum": 18446744073709551615,
+          "maximum": 9223372036854775807,
           "minimum": 0.0,
           "type": "integer"
         },
@@ -1108,7 +1117,7 @@
         "websocket_connect_timeout_ms": {
           "description": "Maximum time (in milliseconds) to wait for a websocket connection attempt before treating it as failed.",
           "format": "uint64",
-          "maximum": 18446744073709551615,
+          "maximum": 9223372036854775807,
           "minimum": 1.0,
           "type": "integer"
         },
@@ -1140,6 +1149,7 @@
           "type": "boolean"
         },
         "max_concurrent_threads_per_session": {
+          "maximum": 9223372036854775807,
           "minimum": 1.0,
           "type": "integer"
         },
@@ -1668,7 +1678,7 @@
         },
         "startup_timeout_ms": {
           "format": "uint64",
-          "maximum": 18446744073709551615,
+          "maximum": 9223372036854775807,
           "minimum": 0.0,
           "type": "integer"
         },
@@ -1834,6 +1844,7 @@
         "name": {
           "description": "Name-based selector. Surrounding whitespace is ignored.",
           "minLength": 1,
+          "pattern": "[^\\u0009-\\u000D\\u0020\\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
           "type": "string"
         },
         "path": {
@@ -2100,6 +2111,7 @@
         "terminal_resize_reflow_max_rows": {
           "description": "Trim terminal resize-reflow replay to the most recent rendered terminal rows when the transcript exceeds this cap. Omit to use Codex's terminal-specific default. Set to `0` to keep all rendered rows.",
           "format": "uint",
+          "maximum": 9223372036854775807,
           "minimum": 0.0,
           "type": "integer"
         },
@@ -3214,7 +3226,7 @@
       ]
     },
     "ValidationMode": {
-      "description": "Serialized identity of the fixed Full .5 validation policy.",
+      "description": "Serialized identity of the fixed Full .5 validation policy, which permits correctness verification, including tests and controlled fault injection.",
       "enum": [
         "full.5"
       ],
@@ -3376,7 +3388,7 @@
     "background_terminal_max_timeout": {
       "description": "Maximum poll window for background terminal output (`write_stdin`), in milliseconds. Default: `300000` (5 minutes).",
       "format": "uint64",
-      "maximum": 18446744073709551615,
+      "maximum": 9223372036854775807,
       "minimum": 0.0,
       "type": "integer"
     },
@@ -3811,6 +3823,7 @@
       "default": 32768,
       "description": "Maximum combined source bytes to retain from AGENTS.md project docs. The rendered project-doc payload, including generated provenance and notices, is separately capped at this value plus 4 KiB.",
       "format": "uint",
+      "maximum": 9223372036854775807,
       "minimum": 0.0,
       "type": "integer"
     },
@@ -3887,6 +3900,7 @@
     "tool_output_token_limit": {
       "description": "Token budget applied when storing tool/function outputs in the context manager.",
       "format": "uint",
+      "maximum": 9223372036854775807,
       "minimum": 0.0,
       "type": "integer"
     },

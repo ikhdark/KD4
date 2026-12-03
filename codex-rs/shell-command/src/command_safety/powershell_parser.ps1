@@ -1,3 +1,5 @@
+Remove-Item Env:CODEX_INTERNAL_POWERSHELL_PARSER_SOURCE -ErrorAction SilentlyContinue
+
 # Snapshot stock semantic variables before parser-local bindings are introduced.
 $script:kd4ReservedBindingNames = @{}
 foreach ($variable in @(Microsoft.PowerShell.Utility\Get-Variable)) {

@@ -21,7 +21,7 @@ def retry_on_overload(
     timeout_s: float = 300.0,
     _cancelled: threading.Event | None = None,
 ) -> T:
-    """Retry overload errors within one wall-clock budget.
+    """Retry explicitly replayable overload errors within one wall-clock budget.
 
     SDK operations enforce this budget during I/O; arbitrary callables must
     themselves be interruptible. A late callable result is never accepted.

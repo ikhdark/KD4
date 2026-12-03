@@ -7,18 +7,17 @@
 
 use codex_websocket_client::TcpPathState;
 use codex_websocket_client::WebSocketConnection;
-use futures::SinkExt;
-use serde::Deserialize;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 
 /// Longer than most waits for a first frame, so few healthy responses are probed.
@@ -28,7 +27,6 @@ const FIRST_CHECK_AFTER: Duration = Duration::from_secs(6);
 const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// A live path answers well within this.
 const ANSWER_GRACE: Duration = Duration::from_secs(5);
-const PROBE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Longer than scheduling jitter.
 const CLIENT_STALL: Duration = Duration::from_secs(1);
 const MAX_FRAME_TYPE_BYTES: usize = 64;
@@ -114,14 +112,10 @@ struct OutstandingPing {
 
 #[derive(Default)]
 struct LinkState {
-    /// Never reset, so a late Pong cannot answer a Ping of a newer silence.
-    last_ping_id: u64,
     /// When the oldest probe that the socket task has not started was requested.
     waiting_since: Option<Instant>,
     /// How long the current response may go without progress.
     idle_timeout: Duration,
-    /// TCP may resend for `idle_timeout` until the next request is sent.
-    resend_extended: bool,
     observation: LinkObservation,
 }
 
@@ -154,11 +148,22 @@ struct LinkObservation {
 /// Probe bookkeeping shared by the socket task, which owns the connection, and the response
 /// reader, which decides when to probe. It is untouched while data frames keep arriving.
 #[derive(Clone, Default)]
-pub(super) struct LinkProbe(Arc<StdMutex<LinkState>>);
+pub(super) struct LinkProbe(Arc<LinkProbeState>);
+
+#[derive(Default)]
+struct LinkProbeState {
+    state: StdMutex<LinkState>,
+    stopped: AtomicBool,
+}
 
 impl LinkProbe {
+    pub(super) fn is_active(&self) -> bool {
+        !self.0.stopped.load(Ordering::Acquire)
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, LinkState> {
         self.0
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -168,16 +173,18 @@ impl LinkProbe {
         self.state().waiting_since.get_or_insert_with(Instant::now);
     }
 
-    /// Sends one Ping. A failed write is recorded, not raised: the read side reports a broken
-    /// connection, as it does without probes.
-    pub(super) async fn ping(&self, connection: &mut WebSocketConnection) {
+    pub(super) fn request_serviced(&self) {
+        self.state().socket_task_ran();
+    }
+
+    /// Prepare one Ping without waiting for socket writes. The pump drives both
+    /// reads and control writes, and records a failed diagnostic write separately.
+    pub(super) fn start_ping(&self, id: u64, connection: &WebSocketConnection) -> Message {
         let tcp = connection.tcp_path_state();
-        let (id, idle_timeout) = {
+        let idle_timeout = {
             let mut state = self.state();
             state.socket_task_ran();
-            state.resend_extended = true;
-            state.last_ping_id += 1;
-            let (id, idle_timeout) = (state.last_ping_id, state.idle_timeout);
+            let idle_timeout = state.idle_timeout;
             let observation = &mut state.observation;
             if observation.tcp_before.is_none() {
                 observation.tcp_before = tcp;
@@ -188,17 +195,15 @@ impl LinkProbe {
                 sent_at: Instant::now(),
                 written: false,
             });
-            (id, idle_timeout)
+            idle_timeout
         };
         // An unacknowledged Ping must not fail the connection before the response times out: an
         // outage that a quiet response survives without probes may still end in time.
         connection.set_tcp_resend_limit(Some(idle_timeout));
-        let payload = id.to_be_bytes().to_vec().into();
-        let written = matches!(
-            tokio::time::timeout(PROBE_WRITE_TIMEOUT, connection.send(Message::Ping(payload)))
-                .await,
-            Ok(Ok(()))
-        );
+        Message::Ping(id.to_be_bytes().to_vec().into())
+    }
+
+    pub(super) fn ping_finished(&self, id: u64, written: bool) {
         if let Some(ping) = self
             .state()
             .observation
@@ -207,13 +212,6 @@ impl LinkProbe {
             .find(|ping| ping.id == id)
         {
             ping.written = written;
-        }
-    }
-
-    /// Call before sending a request, which should find a dead connection as soon as ever.
-    pub(super) fn request_starting(&self, connection: &WebSocketConnection) {
-        if std::mem::take(&mut self.state().resend_extended) {
-            connection.set_tcp_resend_limit(None);
         }
     }
 
@@ -280,12 +278,19 @@ pub(super) struct SilenceMonitor {
     timer_lag: Duration,
     probing: bool,
     data_frames: u64,
-    last_frame: Option<Utf8Bytes>,
+    last_frame_type: String,
+}
+
+impl Drop for SilenceMonitor {
+    fn drop(&mut self) {
+        self.link.0.stopped.store(true, Ordering::Release);
+    }
 }
 
 impl SilenceMonitor {
-    pub(super) fn new(link: LinkProbe, idle_timeout: Duration) -> Self {
+    pub(super) fn new(idle_timeout: Duration) -> Self {
         let now = Instant::now();
+        let link = LinkProbe::default();
         link.state().idle_timeout = idle_timeout;
         // Short configured timeouts still leave room to probe and to judge the answer.
         let probe_after = PROBE_AFTER.min(idle_timeout / 4);
@@ -301,8 +306,12 @@ impl SilenceMonitor {
             timer_lag: Duration::ZERO,
             probing: false,
             data_frames: 0,
-            last_frame: None,
+            last_frame_type: String::new(),
         }
+    }
+
+    pub(super) fn link(&self) -> &LinkProbe {
+        &self.link
     }
 
     pub(super) fn next_probe_at(&self) -> Instant {
@@ -351,8 +360,17 @@ impl SilenceMonitor {
         evidence
     }
 
-    pub(super) fn retain_frame(&mut self, frame: Utf8Bytes) {
-        self.last_frame = Some(frame);
+    /// Keep only the protocol event name, and only when it looks like one.
+    pub(super) fn retain_frame_type(&mut self, kind: Option<&str>) {
+        self.last_frame_type.clear();
+        if let Some(name) = kind.filter(|name| {
+            name.len() <= MAX_FRAME_TYPE_BYTES
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        }) {
+            self.last_frame_type.push_str(name);
+        }
     }
 
     /// The response ended without completing. Returns evidence only if the silence was probed.
@@ -376,7 +394,6 @@ impl SilenceMonitor {
         end: Option<ConnectionEnd>,
     ) -> ResponseSilence {
         let mut silence = now.saturating_duration_since(self.silent_since);
-        let last_frame_type = self.last_frame.as_deref().and_then(frame_type);
         let link = self.link.state();
         let observation = &link.observation;
         let age = |at: Instant| now.saturating_duration_since(at);
@@ -414,7 +431,7 @@ impl SilenceMonitor {
             reason,
             silence_us: micros(silence),
             data_frames: self.data_frames,
-            last_frame_type,
+            last_frame_type: (!self.last_frame_type.is_empty()).then(|| self.last_frame_type.clone()),
             pings_sent: observation.pings_sent,
             pongs_received: observation.pongs_received,
             last_pong_age_us: observation.last_pong_at.map(age).map(micros),
@@ -487,24 +504,6 @@ fn attribute_link(
         }
         Some(_) => ("undetermined", "ping_answered_late"),
     }
-}
-
-/// The protocol event name only, and only when it looks like one.
-fn frame_type(frame: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Frame {
-        r#type: String,
-    }
-    serde_json::from_str::<Frame>(frame)
-        .ok()
-        .map(|frame| frame.r#type)
-        .filter(|name| {
-            !name.is_empty()
-                && name.len() <= MAX_FRAME_TYPE_BYTES
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        })
 }
 
 fn micros(duration: Duration) -> u64 {

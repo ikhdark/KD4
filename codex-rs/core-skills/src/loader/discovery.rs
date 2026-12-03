@@ -99,7 +99,7 @@ pub(super) async fn discover_skills(
         }
     };
 
-    let has_retryable_read_failures = !walk.errors.is_empty();
+    let has_retryable_read_failures = walk.truncated || !walk.errors.is_empty();
     let inventory_complete = !walk.truncated && !has_retryable_read_failures;
     let mut warnings = walk
         .errors
@@ -153,21 +153,9 @@ pub(super) async fn discover_skills(
         }
     }
     if walk.truncated {
-        // Assets bundled deep inside a discovered skill are not a failed load.
-        // Older remote backends report no frontier and stay conservative.
-        let skill_dirs = skill_files
-            .iter()
-            .filter_map(PathUri::parent)
-            .collect::<HashSet<_>>();
-        let only_skill_assets = !walk.unexplored.is_empty()
-            && walk.unexplored.iter().all(|stop| {
-                stop.reason == "depth_limit" && has_ancestor_in(&stop.path, root, &skill_dirs)
-            });
-        if !only_skill_assets {
-            warnings.push(format!(
-                "skills scan reached its traversal limit (root: {root})"
-            ));
-        }
+        // Discovery permits nested skills. A stopped subtree cannot be
+        // classified as assets just because its parent has a SKILL.md.
+        warnings.push(format!("skills scan reached its traversal limit (root: {root})"));
     }
     let skills = skill_files
         .into_iter()
@@ -199,20 +187,6 @@ fn has_hidden_ancestor_below_root(path: &PathUri, root: &PathUri) -> bool {
         }
         if current.basename().is_some_and(|name| name.starts_with('.')) {
             return true;
-        }
-        ancestor = current.parent();
-    }
-    false
-}
-
-fn has_ancestor_in(path: &PathUri, root: &PathUri, directories: &HashSet<PathUri>) -> bool {
-    let mut ancestor = path.parent();
-    while let Some(current) = ancestor {
-        if directories.contains(&current) {
-            return true;
-        }
-        if &current == root {
-            return false;
         }
         ancestor = current.parent();
     }

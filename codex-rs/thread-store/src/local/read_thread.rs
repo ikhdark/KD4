@@ -10,7 +10,6 @@ use codex_rollout::find_thread_name_by_id;
 use codex_rollout::load_rollout_history_with_summary;
 use codex_rollout::read_session_meta_line;
 use codex_rollout::read_thread_item_from_rollout_including_empty_preview;
-use codex_rollout::read_thread_preview_from_rollout;
 use codex_rollout::try_read_thread_item_from_rollout_including_empty_preview;
 use codex_state::ThreadMetadata;
 
@@ -77,17 +76,8 @@ pub(super) async fn read_thread_with_payload_versions(
             // SQLite metadata can outlive a moved/recreated rollout path. Fall through to the
             // canonical path resolver when the single history read does not match this thread.
         } else {
-            if !params.include_history
-                && let Some(rollout_path) = thread.rollout_path.clone()
-                && let Ok(Some((preview_thread_id, preview))) =
-                    read_thread_preview_from_rollout(&rollout_path).await
-                && preview_thread_id == thread_id
-                && !preview.is_empty()
-            {
-                // Preview extraction can be newer than the last SQLite flush, but the SQLite-backed
-                // object remains authoritative for every persisted metadata field.
-                thread.preview = preview;
-            }
+            // A committed SQLite preview is authoritative. Rollout reconciliation,
+            // not the presence of an older nonempty string, repairs stale rows.
             if let Some(history) = preloaded_history {
                 thread.history = Some(history);
             }
@@ -163,6 +153,15 @@ pub(super) async fn read_thread_history_mode(
         return Ok(header
             .filter(|line| line.meta.id == thread_id)
             .map_or(metadata.history_mode, |line| line.meta.history_mode));
+    }
+    // A lazy writer can own the canonical mode before its first record exists.
+    if let Some(resolved) =
+        resolve_rollout_path(store, thread_id, include_archived, /*require_materialized*/ false).await?
+        && codex_rollout::try_existing_rollout_path(&resolved.path)
+            .await.map_err(crate::error::thread_store_io_error)?.is_none()
+        && let Some(mode) = store.live_recorders.lock().await.get(&thread_id).map(|entry| entry.history_mode)
+    {
+        return Ok(mode);
     }
     // Preserve legacy scan and error behavior where SQLite has no visible row.
     let path = resolve_materialized_rollout(store, thread_id, include_archived).await?;
@@ -253,7 +252,7 @@ async fn read_thread_from_resolved_rollout(
         }
         return Ok(thread);
     }
-    let mut thread = read_thread_from_rollout_path(store, path.clone(), summary_read).await?;
+    let mut thread = read_thread_from_rollout_path(store, path.clone(), summary_read, true).await?;
     if let Some(metadata) = read_sqlite_metadata(store, thread_id).await? {
         thread.name = sqlite_metadata_name(store, &metadata).await;
     }
@@ -316,6 +315,25 @@ pub(super) async fn read_thread_by_rollout_path_with_payload_versions(
     include_history: bool,
     payload_versions: Option<&mut Option<Vec<codex_rollout::PayloadDependencyVersion>>>,
 ) -> ThreadStoreResult<StoredThread> {
+    read_thread_at_path(store, rollout_path, include_archived, include_history, payload_versions, true).await
+}
+
+pub(super) async fn read_thread_for_search(
+    store: &LocalThreadStore,
+    rollout_path: std::path::PathBuf,
+) -> ThreadStoreResult<StoredThread> {
+    // Search resolves all names together, including explicit clears, after hydration.
+    read_thread_at_path(store, rollout_path, true, false, None, false).await
+}
+
+async fn read_thread_at_path(
+    store: &LocalThreadStore,
+    rollout_path: std::path::PathBuf,
+    include_archived: bool,
+    include_history: bool,
+    payload_versions: Option<&mut Option<Vec<codex_rollout::PayloadDependencyVersion>>>,
+    resolve_name: bool,
+) -> ThreadStoreResult<StoredThread> {
     let path = resolve_requested_rollout_path(store, rollout_path).await?;
     let archived = rollout_path_is_archived(store.config.codex_home.as_path(), &path);
     // The legacy archive timestamp comes from the rollout summary. Active
@@ -325,7 +343,7 @@ pub(super) async fn read_thread_by_rollout_path_with_payload_versions(
         if let Some(mut metadata) = read_sqlite_metadata(store, header.meta.id).await? {
             metadata.rollout_path = path;
             metadata.archived_at = None;
-            let name = sqlite_metadata_name(store, &metadata).await;
+            let name = if resolve_name { sqlite_metadata_name(store, &metadata).await } else { None };
             let mut thread =
                 stored_thread_from_resolved_sqlite_metadata(store, metadata, name, Some(header));
             reject_paginated_history(&thread, include_history)?;
@@ -338,7 +356,7 @@ pub(super) async fn read_thread_by_rollout_path_with_payload_versions(
         checked_missing_sqlite_id = Some(header.meta.id);
     }
     let mut thread =
-        read_thread_from_rollout_path(store, path, RolloutSummaryRead::BestEffort).await?;
+        read_thread_from_rollout_path(store, path, RolloutSummaryRead::BestEffort, resolve_name).await?;
     if !include_archived && thread.archived_at.is_some() {
         return Err(ThreadStoreError::InvalidRequest {
             message: format!("thread {} is archived", thread.thread_id),
@@ -351,7 +369,8 @@ pub(super) async fn read_thread_by_rollout_path_with_payload_versions(
         // the current row owns explicit metadata (including Git null clears).
         metadata.rollout_path = thread.rollout_path.clone().unwrap_or(metadata.rollout_path);
         metadata.archived_at = thread.archived_at;
-        thread = stored_thread_from_sqlite_metadata(store, metadata).await?;
+        let name = if resolve_name { sqlite_metadata_name(store, &metadata).await } else { None };
+        thread = stored_thread_from_sqlite_metadata_with_name(store, metadata, name).await?;
     }
     reject_paginated_history(&thread, include_history)?;
     attach_history_if_requested(&mut thread, include_history, payload_versions).await?;
@@ -368,7 +387,7 @@ pub(super) async fn thread_id_at_rollout_path(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Legacy recoverable suffixes may only have the filename identity.
             // Let the existing reader decide whether that history is readable.
-            read_thread_from_rollout_path(store, path, RolloutSummaryRead::BestEffort)
+            read_thread_from_rollout_path(store, path, RolloutSummaryRead::BestEffort, true)
                 .await
                 .map(|thread| thread.thread_id)
         }
@@ -494,7 +513,7 @@ async fn read_legacy_rollout_with_history(
         .await
         .map_err(|error| history_load_error(&path, thread_id, error))?;
     let mut thread =
-        project_rollout_summary(store, path.clone(), history.summary, Some(header)).await?;
+        project_rollout_summary(store, path.clone(), history.summary, Some(header), true).await?;
     reject_paginated_history(&thread, true)?;
     if history.thread_id != Some(thread_id) || thread.thread_id != thread_id {
         return Err(ThreadStoreError::Internal {
@@ -534,6 +553,7 @@ async fn read_thread_from_rollout_path(
     store: &LocalThreadStore,
     path: std::path::PathBuf,
     summary_read: RolloutSummaryRead,
+    resolve_name: bool,
 ) -> ThreadStoreResult<StoredThread> {
     let item = match summary_read {
         RolloutSummaryRead::BestEffort => {
@@ -547,7 +567,7 @@ async fn read_thread_from_rollout_path(
                 })?
         }
     };
-    project_rollout_summary(store, path, item, None).await
+    project_rollout_summary(store, path, item, None, resolve_name).await
 }
 
 async fn project_rollout_summary(
@@ -555,10 +575,13 @@ async fn project_rollout_summary(
     path: std::path::PathBuf,
     item: Option<codex_rollout::ThreadItem>,
     header: Option<SessionMetaLine>,
+    resolve_name: bool,
 ) -> ThreadStoreResult<StoredThread> {
     let archived = rollout_path_is_archived(store.config.codex_home.as_path(), path.as_path());
     let Some(item) = item else {
-        return stored_thread_from_session_meta(store, path, archived, header).await;
+        let mut thread = stored_thread_from_session_meta(store, path, archived, header).await?;
+        hydrate_legacy_name(store, &mut thread, resolve_name).await;
+        return Ok(thread);
     };
     if item.preview.is_none() && item.source.is_some() {
         // Keep the legacy head-based fallback for creation facts before
@@ -572,6 +595,7 @@ async fn project_rollout_summary(
                 thread.git_info = git_info;
             }
         }
+        hydrate_legacy_name(store, &mut thread, resolve_name).await;
         return Ok(thread);
     }
     let mut thread = stored_thread_from_rollout_item(
@@ -614,12 +638,17 @@ async fn project_rollout_summary(
     }
     // The rollout summary already applies later persisted settings to the provider.
     // SessionMeta supplies creation-only fields, not the current provider.
-    if let Ok(Some(title)) =
-        find_thread_name_by_id(store.config.codex_home.as_path(), &thread.thread_id).await
-    {
-        set_thread_name_from_title(&mut thread, title);
-    }
+    hydrate_legacy_name(store, &mut thread, resolve_name).await;
     Ok(thread)
+}
+
+async fn hydrate_legacy_name(store: &LocalThreadStore, thread: &mut StoredThread, resolve_name: bool) {
+    if resolve_name
+        && let Ok(Some(title)) =
+            find_thread_name_by_id(store.config.codex_home.as_path(), &thread.thread_id).await
+    {
+        set_thread_name_from_title(thread, title);
+    }
 }
 
 // Resolve only missing indexed paths. Lazily materialized rows remain readable when no

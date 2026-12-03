@@ -1,10 +1,12 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
   "definitions": {
     "AdditionalFileSystemPermissions": {
+      "additionalProperties": false,
       "properties": {
         "entries": {
-          "description": "When present, replaces legacy `read` and `write`, including when empty.",
+          "description": "A non-null array replaces legacy `read` and `write`, even when empty. Omission and explicit null both fall back to the legacy fields.",
           "items": {
             "$ref": "#/definitions/V2FileSystemSandboxEntry"
           },
@@ -15,6 +17,7 @@
         },
         "globScanMaxDepth": {
           "format": "uint",
+          "maximum": 18446744073709551615,
           "minimum": 1.0,
           "type": [
             "integer",
@@ -45,6 +48,7 @@
       "type": "object"
     },
     "AdditionalNetworkPermissions": {
+      "additionalProperties": false,
       "properties": {
         "enabled": {
           "type": [
@@ -56,6 +60,7 @@
       "type": "object"
     },
     "GrantedPermissionProfile": {
+      "additionalProperties": false,
       "properties": {
         "fileSystem": {
           "anyOf": [
@@ -101,6 +106,7 @@
     "V2FileSystemPath": {
       "oneOf": [
         {
+          "additionalProperties": false,
           "properties": {
             "path": {
               "$ref": "#/definitions/LegacyAppPathString"
@@ -121,6 +127,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "pattern": {
               "type": "string"
@@ -141,6 +148,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "type": {
               "enum": [
@@ -163,6 +171,25 @@
       ]
     },
     "V2FileSystemSandboxEntry": {
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "path": {
+            "properties": {
+              "type": {
+                "const": "glob_pattern"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
       "properties": {
         "access": {
           "$ref": "#/definitions/V2FileSystemAccessMode"
@@ -175,11 +202,19 @@
         "access",
         "path"
       ],
+      "then": {
+        "properties": {
+          "access": {
+            "const": "deny"
+          }
+        }
+      },
       "type": "object"
     },
     "V2FileSystemSpecialPath": {
       "oneOf": [
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "enum": [
@@ -195,6 +230,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "enum": [
@@ -210,6 +246,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "enum": [
@@ -227,10 +264,11 @@
           "required": [
             "kind"
           ],
-          "title": "KindV2FileSystemSpecialPath",
+          "title": "ProjectRootsV2FileSystemSpecialPath",
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "enum": [
@@ -246,6 +284,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "enum": [
@@ -261,6 +300,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "enum": [
@@ -282,6 +322,29 @@
             "kind",
             "path"
           ],
+          "title": "UnknownV2FileSystemSpecialPath",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "current_working_directory"
+              ],
+              "type": "string"
+            },
+            "subpath": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "title": "CurrentWorkingDirectoryV2FileSystemSpecialPath",
           "type": "object"
         }
       ]

@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::fs;
 use std::sync::Arc;
 use std::sync::PoisonError;
 use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use codex_core_skills::config_rules::SkillConfigRules;
@@ -68,20 +68,42 @@ pub(crate) struct ToolSuggestMetadataCache {
 #[derive(Default)]
 struct ToolSuggestMetadataCacheState {
     generation: u64,
-    entries: HashMap<PluginArtifactIdentity, ToolSuggestMetadataEntry>,
+    entries: HashMap<PluginArtifactIdentity, RetainedMetadata>,
+    access_clock: AtomicU64,
     loading: HashMap<PluginArtifactIdentity, ToolSuggestMetadataInFlight>,
 }
 
+struct RetainedMetadata {
+    value: ToolSuggestMetadataEntry,
+    last_access: AtomicU64,
+}
+
 impl ToolSuggestMetadataCacheState {
+    fn get(&self, artifact: &PluginArtifactIdentity) -> Option<ToolSuggestMetadataEntry> {
+        let entry = self.entries.get(artifact)?;
+        let access = self.access_clock.fetch_add(1, Ordering::Relaxed);
+        // Concurrent readers may finish out of order; never move a hit backwards.
+        entry.last_access.fetch_max(access, Ordering::Relaxed);
+        Some(entry.value.clone())
+    }
+
     fn retain(&mut self, artifact: &PluginArtifactIdentity, entry: &ToolSuggestMetadataEntry) {
-        // A full cache still shares the active load, but keeps existing warm entries.
-        if self.entries.len() < MAX_TOOL_SUGGEST_METADATA_CACHE_ENTRIES
-            && artifact.should_retain(entry)
-        {
-            self.entries
-                .entry(artifact.clone())
-                .or_insert_with(|| entry.clone());
+        if !artifact.should_retain(entry) || self.entries.contains_key(artifact) {
+            return;
         }
+        if self.entries.len() >= MAX_TOOL_SUGGEST_METADATA_CACHE_ENTRIES {
+            // Capacity is fixed; scan only on admission, not on retained hits.
+            let oldest = self.entries.iter()
+                .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(artifact.clone(), RetainedMetadata {
+            value: entry.clone(),
+            last_access: AtomicU64::new(self.access_clock.fetch_add(1, Ordering::Relaxed)),
+        });
     }
 }
 
@@ -222,8 +244,8 @@ impl ToolSuggestMetadataCache {
         loop {
             let generation = {
                 let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-                if let Some(entry) = state.entries.get(&artifact) {
-                    return entry.clone().map_err(MarketplaceError::from);
+                if let Some(entry) = state.get(&artifact) {
+                    return entry.map_err(MarketplaceError::from);
                 }
                 state.generation
             };
@@ -243,8 +265,8 @@ impl ToolSuggestMetadataCache {
 
             let (generation, mut receiver, current, load) = {
                 let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-                if let Some(entry) = state.entries.get(&artifact) {
-                    return entry.clone().map_err(MarketplaceError::from);
+                if let Some(entry) = state.get(&artifact) {
+                    return entry.map_err(MarketplaceError::from);
                 }
                 let generation = state.generation;
                 if let Some(in_flight) = state.loading.get(&artifact) {
@@ -408,7 +430,10 @@ fn read_local_manifest(
     };
     let manifest_path =
         find_plugin_manifest_path(plugin_root.as_path()).ok_or_else(unavailable_manifest)?;
-    let contents = fs::read_to_string(&manifest_path).map_err(|_| unavailable_manifest())?;
+    let contents = crate::manifest::read_manifest_text(&manifest_path).map_err(|err| {
+        tracing::warn!(path = %manifest_path.display(), "failed to read plugin manifest: {err}");
+        unavailable_manifest()
+    })?;
     parse_plugin_manifest(plugin_root.as_path(), &manifest_path, &contents).map_err(|err| {
         tracing::warn!(path = %manifest_path.display(), "failed to parse plugin manifest: {err}");
         if err.is_syntax() || err.is_data() {

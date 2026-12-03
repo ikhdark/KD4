@@ -95,6 +95,15 @@ fn session_configuration_to_lock_config_toml(
 
     if config.config_lock_save_fields_resolved_from_model_catalog {
         save_session_resolved_fields(sc, &mut lock_config);
+    } else {
+        // These paths are removed from the replay lock below. Preserve their
+        // effective input without freezing a model-catalog fallback.
+        if lock_config.model_instructions_file.is_some() {
+            lock_config.instructions = config.base_instructions.clone();
+        }
+        if lock_config.experimental_compact_prompt_file.is_some() {
+            lock_config.compact_prompt = config.compact_prompt.clone();
+        }
     }
 
     save_config_resolved_fields(config, &mut lock_config)?;

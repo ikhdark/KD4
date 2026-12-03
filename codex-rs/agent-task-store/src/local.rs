@@ -133,17 +133,6 @@ fn workspace_actor_lease_state(
     })
 }
 
-fn sqlite_contention_code(error: &sqlx::Error) -> Option<&str> {
-    let sqlx::Error::Database(error) = error else {
-        return None;
-    };
-    match error.code().as_deref() {
-        Some("5") => Some("busy"),
-        Some("6") => Some("locked"),
-        _ => None,
-    }
-}
-
 fn record_coordination_timing(
     operation: &'static str,
     phase: &'static str,
@@ -151,22 +140,24 @@ fn record_coordination_timing(
     error: Option<&sqlx::Error>,
 ) {
     let elapsed_ms = started_at.elapsed().as_secs_f64() * 1_000.0;
-    let contention = error.and_then(sqlite_contention_code);
+    let contention = error.and_then(crate::error::sqlite_contention);
     tracing::info!(
         target: "codex_agent_task_store::coordination",
         operation,
         phase,
         elapsed_ms,
-        sqlite_contention = contention,
+        sqlite_contention = contention.map(|(family, _)| family),
+        sqlite_extended_code = contention.map(|(_, code)| code),
         "agent-task coordination timing"
     );
-    if let Some(sqlite_contention) = contention {
+    if let Some((sqlite_contention, sqlite_extended_code)) = contention {
         tracing::warn!(
             target: "codex_agent_task_store::coordination",
             operation,
             phase,
             elapsed_ms,
             sqlite_contention,
+            sqlite_extended_code,
             "agent-task SQLite contention"
         );
     }
@@ -582,8 +573,33 @@ impl LocalAgentTaskStore {
             created_at: Utc::now(),
             sealed_at: None,
         };
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        ensure_task_workspace_tx(&mut transaction, &repository).await?;
+        let source_sensitive = !assignment.dependencies.is_empty()
+            || assignment.architecture_contract_ref.is_some();
+        source_sensitive_write(|eager| {
+            Box::pin(self.publish_assignment(
+                &repository, assignment.clone(), &attempt, &scope_case,
+                selective, launch.clone(), eager || !source_sensitive,
+            ))
+        }).await
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "retry receives one immutable admission and its original invocation parameters")]
+    async fn publish_assignment(
+        &self,
+        repository: &RepositoryIdentity,
+        mut assignment: Assignment,
+        attempt: &Attempt,
+        scope_case: &CandidateScopeCase,
+        selective: bool,
+        launch: Option<(String, String, String)>,
+        eager: bool,
+    ) -> StoreResult<AdmittedAssignment> {
+        let mut transaction = self.pool.begin_with(
+            if eager { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" }
+        ).await?;
+        if eager {
+            ensure_task_workspace_tx(&mut transaction, repository).await?;
+        }
         let judged_targets = judged_dependency_targets(&assignment);
         for &target in judged_targets {
             // The evaluation handoff can only expose a same-root result.
@@ -620,11 +636,15 @@ impl LocalAgentTaskStore {
             Path::new(&repository.canonical_path),
         )
         .await?;
+        if !eager {
+            ensure_task_workspace_tx(&mut transaction, repository).await
+                .map_err(source_promotion_error)?;
+        }
         let (overlaps, integration_plan) = if selective {
             selective_admission_tx(
                 &mut transaction,
                 &assignment,
-                &scope_case,
+                scope_case,
             )
             .await?
         } else {
@@ -655,7 +675,7 @@ impl LocalAgentTaskStore {
             .bind(&repository.workspace_id)
             .execute(&mut *transaction)
             .await?;
-        insert_attempt(&mut transaction, &attempt).await?;
+        insert_attempt(&mut transaction, attempt).await?;
         for dependency in &dependency_admissions {
             sqlx::query("INSERT INTO dependency_admissions (assignment_id, dependency_id, body_json) VALUES (?, ?, ?)")
                 .bind(assignment.assignment_id.to_string()).bind(dependency.assignment_id.to_string())
@@ -731,7 +751,7 @@ impl LocalAgentTaskStore {
         transaction.commit().await?;
         Ok(AdmittedAssignment {
             assignment,
-            attempt,
+            attempt: attempt.clone(),
             dependency_admissions,
             overlaps,
             integration_plan,
@@ -787,68 +807,90 @@ impl LocalAgentTaskStore {
         .flatten()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "task capsule publication is busy"))?;
         let staging_path = task_capsule_staging_path(&self.coordination_root, assignment_id);
-        let staging_payload = canonical_payload.clone();
-        let durable_payload = canonical_payload.clone();
         let pool = self.pool.clone();
-        // Reuse Assignment's existing immutable capsule slot as an independent
-        // authoritative copy. The worker owns publication AND DB commit through
-        // observer cancellation; the sidecar alone is not an attachment receipt.
+        // The sidecar alone is not a receipt; own filesystem publication and
+        // database settlement even if the observer goes away.
         tokio::task::spawn_blocking(move || -> StoreResult<Assignment> {
             let _capsule_lease = capsule_lease;
             if let Some(parent) = staging_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            if staging_path.try_exists()? {
-                return Err(StoreError::CorruptData(format!(
-                    "unresolved capsule stage retained at {}", staging_path.display()
-                )));
-            }
-            let writing_path = staging_path.with_extension(format!("{}.writing", AttemptId::new()));
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&writing_path)?;
-            if let Err(error) = file
-                .write_all(staging_payload.as_bytes())
-                .and_then(|()| file.sync_all())
-            {
-                drop(file);
-                let _ = std::fs::remove_file(&writing_path);
-                return Err(error.into());
-            }
-            drop(file);
-            // Staging/fsync owns only the capsule lease. Acquire the shared
-            // database writer afterwards, then recheck all durable authority.
-            let authority = tokio::runtime::Handle::current().block_on(async {
+            let matches_retained = |path: &Path| -> StoreResult<bool> {
+                use std::io::Read as _;
+                let file = match std::fs::File::open(path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(error) => return Err(error.into()),
+                };
+                let mut bytes = Vec::new();
+                file.take(canonical_payload.len() as u64 + 1).read_to_end(&mut bytes)?;
+                if bytes != canonical_payload.as_bytes() {
+                    return Err(StoreError::CorruptData(format!(
+                        "retained capsule bytes conflict with the attachment at {}", path.display()
+                    )));
+                }
+                Ok(true)
+            };
+            let published = matches_retained(&capsule_path)?;
+            let staged = matches_retained(&staging_path)?;
+            let writing_path = if published || staged {
+                None
+            } else {
+                let path = staging_path.with_extension(format!("{}.writing", AttemptId::new()));
+                let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+                if let Err(error) = file.write_all(canonical_payload.as_bytes())
+                    .and_then(|()| file.sync_all())
+                {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(error.into());
+                }
+                Some(path)
+            };
+
+            let runtime = tokio::runtime::Handle::current();
+            let authority = runtime.block_on(async {
                 let mut transaction = pool.begin().await?;
                 lock_assignment_tx(&mut transaction, assignment_id).await?;
                 let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
                 validate_capsule_contract_tx(&mut transaction, &assignment, &capsule).await
                     .map_err(|error| StoreError::InvalidTaskCapsule(error.to_string()))?;
+                if let Some(attached) = assignment.task_capsule.as_deref() {
+                    if attached == canonical_payload && published {
+                        return Ok((assignment, None));
+                    }
+                    return Err(StoreError::TaskCapsuleAlreadyAttached(assignment_id));
+                }
                 let attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
                 if attempt.attempt_id != attempt_id || attempt.state != AttemptState::Active {
                     return Err(StoreError::AttemptNotActive(attempt_id));
                 }
-                if assignment.task_capsule.is_some() || capsule_path.try_exists()? {
-                    return Err(StoreError::TaskCapsuleAlreadyAttached(assignment_id));
-                }
-                Ok::<_, StoreError>((assignment, transaction))
+                Ok::<_, StoreError>((assignment, Some(transaction)))
             });
-            let (mut assignment, mut transaction) = match authority {
+            let (mut assignment, transaction) = match authority {
                 Ok(authority) => authority,
                 Err(error) => {
-                    let _ = std::fs::remove_file(&writing_path);
+                    if let Some(path) = writing_path {
+                        let _ = std::fs::remove_file(path);
+                    }
                     return Err(error);
                 }
             };
-            if let Err(error) = std::fs::rename(&writing_path, &staging_path) {
-                let _ = std::fs::remove_file(&writing_path);
+            let Some(mut transaction) = transaction else {
+                return Ok(assignment);
+            };
+            if let Some(path) = writing_path
+                && let Err(error) = std::fs::rename(&path, &staging_path)
+            {
+                let _ = std::fs::remove_file(path);
                 return Err(error.into());
             }
-            std::fs::rename(&staging_path, &capsule_path)?;
-            tokio::runtime::Handle::current().block_on(async move {
+            if !published {
+                std::fs::rename(&staging_path, &capsule_path)?;
+            }
+            runtime.block_on(async {
                 sqlx::query("UPDATE assignments SET body_json = json_set(body_json, '$.task_capsule', ?) WHERE assignment_id = ?")
-                    .bind(durable_payload).bind(assignment_id.to_string())
+                    .bind(&canonical_payload).bind(assignment_id.to_string())
                     .execute(&mut *transaction).await?;
                 transaction.commit().await?;
                 Ok::<_, StoreError>(())
@@ -1597,6 +1639,20 @@ LIMIT 1
                     call.command_summary
                 )));
             }
+            // Reserve capacity only for a new call; a replay or settlement
+            // of existing immutable history must still work at the bound.
+            let full = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM validation_calls WHERE attempt_id = ? LIMIT 1 OFFSET ?)",
+            )
+            .bind(call.attempt_id.to_string())
+            .bind((crate::MAX_VALIDATION_CALLS_PER_TASK - 1) as i64)
+            .fetch_one(&mut *transaction).await?;
+            if full {
+                return Err(StoreError::InvalidAssignment(format!(
+                    "validation history limit reached ({} calls for this attempt)",
+                    crate::MAX_VALIDATION_CALLS_PER_TASK,
+                )));
+            }
             call.evidence.start_epoch = 0;
             call.evidence.end_epoch = completed_native_observation.then_some(0);
             call.evidence.lease_expires_at = (!completed_native_observation).then(||
@@ -1718,11 +1774,26 @@ LIMIT 1
     async fn submit_agent_receipt_impl(
         &self,
         attempt_id: AttemptId,
-        mut draft: ReceiptDraft,
+        draft: ReceiptDraft,
         host_legacy_outcome: bool,
         host_completion: Option<(String, String)>,
     ) -> StoreResult<AgentReceipt> {
-        if let Some((origin, summary)) = &host_completion {
+        source_sensitive_write(|eager| {
+            Box::pin(self.publish_agent_receipt(
+                attempt_id, draft.clone(), host_legacy_outcome, host_completion.as_ref(), eager,
+            ))
+        }).await
+    }
+
+    async fn publish_agent_receipt(
+        &self,
+        attempt_id: AttemptId,
+        mut draft: ReceiptDraft,
+        host_legacy_outcome: bool,
+        host_completion: Option<&(String, String)>,
+        eager: bool,
+    ) -> StoreResult<AgentReceipt> {
+        if let Some((origin, summary)) = host_completion {
             validate_host_completion_observation(origin, summary, None)?;
         }
         if draft.summary.trim().is_empty() {
@@ -1740,8 +1811,9 @@ LIMIT 1
             hydrate_task_capsule(&self.pool, &self.coordination_root, &mut assignment).await?;
             Some((assignment, lease))
         } else { None };
-        let mut transaction = self.pool.begin().await?;
-        lock_attempt_tx(&mut transaction, attempt_id).await?;
+        let mut transaction = self.pool.begin_with(
+            if eager { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" }
+        ).await?;
         let attempt = load_attempt_tx(&mut transaction, attempt_id).await?;
         if attempt.state.is_terminal() || attempt.sealed_at.is_some() {
             return Err(StoreError::AttemptSealed(attempt_id));
@@ -1815,6 +1887,7 @@ LIMIT 1
             }
             crate::require_write_contract(&assignment, attempt.amendment.as_ref())?;
             validate_criterion_results(&assignment, attempt.amendment.as_ref(), &draft)?;
+            validate_receipt_citations_tx(&mut transaction, attempt_id, &draft.validation_call_ids).await?;
             let assessments = source_inspection::assess_tx(
                 &mut transaction, &assignment, &attempt, &draft.criterion_results,
                 &draft.validation_call_ids, false,
@@ -1835,6 +1908,9 @@ LIMIT 1
             draft.architecture_contract.take(),
         )
         .await?;
+        if !eager {
+            lock_attempt_tx(&mut transaction, attempt_id).await.map_err(source_promotion_error)?;
+        }
         let receipt = AgentReceipt {
             assignment_id: attempt.assignment_id,
             attempt_id,
@@ -1854,7 +1930,21 @@ LIMIT 1
             handoff_source_manifest,
             sealed_at: Utc::now(),
         };
-        let state = receipt.status.attempt_state();
+        let mut state = receipt.status.attempt_state();
+        if state == AttemptState::Completed
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM gate_verdicts
+                 WHERE attempt_id = ? AND kind IN (?, ?) AND status IN (?, ?))"
+            )
+            .bind(attempt_id.to_string())
+            .bind(encode(&GateKind::Review)?)
+            .bind(encode(&GateKind::Verification)?)
+            .bind(encode(&GateStatus::Failed)?)
+            .bind(encode(&GateStatus::ChangesRequested)?)
+            .fetch_one(&mut *transaction).await?
+        {
+            state = AttemptState::NeedsMain;
+        }
         sqlx::query("INSERT INTO receipts (attempt_id, assignment_id, status, body_json, sealed_at) VALUES (?, ?, ?, ?, ?)")
             .bind(attempt_id.to_string())
             .bind(attempt.assignment_id.to_string())
@@ -1883,14 +1973,15 @@ LIMIT 1
         }
         if let Some((origin, summary)) = host_completion {
             append_host_completion_tx(
-                &mut transaction, &assignment, attempt_id, origin, summary, None,
+                &mut transaction, &assignment, attempt_id, origin.clone(), summary.clone(), None,
             ).await?;
         }
         append_observation_tx(
             &mut transaction,
             &assignment,
             attempt_id,
-            receipt_observation_kind(receipt.status),
+            if state == AttemptState::NeedsMain { ObservationKind::NeedsMain }
+            else { receipt_observation_kind(receipt.status) },
             "agent receipt sealed".to_string(),
             None,
         )
@@ -1904,12 +1995,32 @@ LIMIT 1
         &self,
         actor: TaskActor,
         assignment_id: AssignmentId,
-        mut amendment: AttemptAmendment,
+        amendment: AttemptAmendment,
         host_legacy_followup: bool,
     ) -> StoreResult<(Attempt, Option<AgentTaskBinding>)> {
         actor.require_root()?;
-        let mut transaction = self.pool.begin().await?;
-        lock_assignment_tx(&mut transaction, assignment_id).await?;
+        source_sensitive_write(|eager| {
+            Box::pin(self.publish_amendment(
+                &actor, assignment_id, amendment.clone(), host_legacy_followup,
+                eager || host_legacy_followup,
+            ))
+        }).await
+    }
+
+    async fn publish_amendment(
+        &self,
+        actor: &TaskActor,
+        assignment_id: AssignmentId,
+        mut amendment: AttemptAmendment,
+        host_legacy_followup: bool,
+        eager: bool,
+    ) -> StoreResult<(Attempt, Option<AgentTaskBinding>)> {
+        let mut transaction = self.pool.begin_with(
+            if eager { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" }
+        ).await?;
+        if eager {
+            lock_assignment_tx(&mut transaction, assignment_id).await?;
+        }
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         actor.require_root_for(&assignment.root_session_id)?;
         amendment.validate_for_assignment(&assignment)?;
@@ -1964,6 +2075,9 @@ LIMIT 1
             Some(tokio::task::spawn_blocking(move || crate::capture_source_manifest(Path::new(&root), &scopes))
                 .await.map_err(|error| StoreError::CorruptData(error.to_string()))??)
         } else { None };
+        if !eager {
+            lock_assignment_tx(&mut transaction, assignment_id).await.map_err(source_promotion_error)?;
+        }
         let next = Attempt {
             attempt_id: AttemptId::new(),
             assignment_id,
@@ -2192,8 +2306,31 @@ LIMIT 1
                 gate: kind.to_string(),
             });
         }
-        let mut transaction = self.pool.begin().await?;
-        lock_assignment_tx(&mut transaction, assignment_id).await?;
+        source_sensitive_write(|eager| {
+            Box::pin(self.publish_agent_gate(
+                &actor, assignment_id, expected_attempt_id, kind, status, reason.as_str(),
+                eager || !matches!(actor, TaskActor::Attempt(_)),
+            ))
+        }).await
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "retry carries the original target and gate authority")]
+    async fn publish_agent_gate(
+        &self,
+        actor: &TaskActor,
+        assignment_id: AssignmentId,
+        expected_attempt_id: AttemptId,
+        kind: GateKind,
+        status: GateStatus,
+        reason: &str,
+        eager: bool,
+    ) -> StoreResult<AgentGate> {
+        let mut transaction = self.pool.begin_with(
+            if eager { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" }
+        ).await?;
+        if eager {
+            lock_assignment_tx(&mut transaction, assignment_id).await?;
+        }
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
         require_gate_actor_tx(&mut transaction, actor.clone(), &assignment, kind).await?;
         let attempt = load_current_attempt_tx(&mut transaction, assignment_id).await?;
@@ -2236,13 +2373,16 @@ LIMIT 1
             ).await?;
             source_inspection::require_passed(&assessments, &[], AgentStatusClaim::Completed)?;
         }
+        if !eager {
+            lock_assignment_tx(&mut transaction, assignment_id).await.map_err(source_promotion_error)?;
+        }
         let now = Utc::now();
         let evidence_epoch = 0;
         let gate = AgentGate {
             assignment_id,
             kind,
             status,
-            reason,
+            reason: reason.to_owned(),
             waiver_reason: None,
             evidence_epoch,
             updated_at: now,
@@ -2901,6 +3041,7 @@ LIMIT 1
         let capsule_dir = self.coordination_root.join("task_capsules");
         tokio::fs::create_dir_all(&capsule_dir).await?;
         let mut entries = tokio::fs::read_dir(&capsule_dir).await?;
+        let mut page = Vec::with_capacity(128);
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -2915,21 +3056,45 @@ LIMIT 1
             }
             let stem = if is_stage {
                 name.strip_prefix('.').and_then(|name| name.strip_suffix(".staged.json"))
-            } else { name.strip_suffix(".json") };
+            } else {
+                name.strip_suffix(".json")
+            };
             let Some(stem) = stem else { continue; };
-            if !is_stage {
-                // A committed copy is immutable (0031) and every read checks its
-                // sidecar against it, so only stages and uncommitted publications
-                // are crash leftovers to settle here.
-                let committed = sqlx::query_scalar::<_, i64>(
-                    "SELECT 1 FROM assignments WHERE assignment_id = ? AND CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.task_capsule') END IS NOT NULL",
-                )
-                .bind(stem)
-                .fetch_optional(&self.pool)
-                .await?;
-                if committed.is_some() {
-                    continue;
-                }
+            let stem = stem.to_owned();
+            page.push((path, stem, is_stage));
+            if page.len() == 128 {
+                self.reconcile_task_capsule_page(&capsule_dir, &mut page).await?;
+            }
+        }
+        self.reconcile_task_capsule_page(&capsule_dir, &mut page).await
+    }
+
+    async fn reconcile_task_capsule_page(
+        &self,
+        capsule_dir: &Path,
+        page: &mut Vec<(PathBuf, String, bool)>,
+    ) -> StoreResult<()> {
+        let published_ids = page.iter().filter_map(|(_, stem, is_stage)|
+            (!is_stage).then_some(stem)).collect::<Vec<_>>();
+        let committed = if published_ids.is_empty() {
+            HashSet::new()
+        } else {
+            // Committed copies are immutable and their reads compare exact
+            // sidecar bytes. Batch only the healthy-path membership lookup.
+            sqlx::query_scalar::<_, String>(
+                "SELECT assignment_id FROM assignments
+                 WHERE assignment_id IN (SELECT value FROM json_each(?))
+                 AND CASE WHEN json_valid(body_json) THEN json_extract(body_json, '$.task_capsule') END IS NOT NULL",
+            )
+            .bind(encode(&published_ids)?)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .collect()
+        };
+        for (path, stem, is_stage) in page.drain(..) {
+            if !is_stage && committed.contains(&stem) {
+                continue;
             }
             let lease_path = capsule_dir.join(format!("{stem}.lock"));
             let _capsule_lease = match try_capsule_lease(lease_path.clone()).await {
@@ -3110,26 +3275,34 @@ LIMIT 1
     async fn wake_streams_are_current(&self) -> StoreResult<bool> {
         let mismatch = sqlx::query_scalar::<_, i64>(
             r#"
-            WITH expected_streams AS (
-                SELECT observations.root_session_id,
-                    MAX(observations.wake_sequence) + 1 AS next_sequence,
-                    MAX(MAX(observations.wake_sequence) - ? + 1, 1) AS retained_from_sequence,
+            WITH RECURSIVE observation_roots(root_id) AS (
+                SELECT (SELECT root_session_id FROM observations ORDER BY root_session_id LIMIT 1)
+                UNION ALL
+                SELECT (SELECT root_session_id FROM observations
+                        WHERE root_session_id > observation_roots.root_id
+                        ORDER BY root_session_id LIMIT 1)
+                FROM observation_roots WHERE root_id IS NOT NULL
+            ), tails AS (
+                SELECT root_id,
+                    (SELECT latest.wake_sequence FROM observations AS latest
+                     WHERE latest.root_session_id = root_id
+                     ORDER BY latest.wake_sequence DESC LIMIT 1) AS last_sequence,
                     (SELECT latest.wake_event_id FROM observations AS latest
-                     WHERE latest.root_session_id = observations.root_session_id
+                     WHERE latest.root_session_id = root_id
                      ORDER BY latest.wake_sequence DESC LIMIT 1) AS latest_event_id
-                FROM observations GROUP BY observations.root_session_id
+                FROM observation_roots WHERE root_id IS NOT NULL
             )
             SELECT EXISTS (
-                SELECT 1 FROM expected_streams
-                LEFT JOIN wake_streams USING (root_session_id)
+                SELECT 1 FROM tails
+                LEFT JOIN wake_streams ON wake_streams.root_session_id = tails.root_id
                 WHERE wake_streams.root_session_id IS NULL
-                    OR wake_streams.next_sequence != expected_streams.next_sequence
-                    OR wake_streams.retained_from_sequence != expected_streams.retained_from_sequence
-                    OR wake_streams.latest_event_id IS NOT expected_streams.latest_event_id
+                    OR wake_streams.next_sequence != tails.last_sequence + 1
+                    OR wake_streams.retained_from_sequence != MAX(tails.last_sequence - ? + 1, 1)
+                    OR wake_streams.latest_event_id IS NOT tails.latest_event_id
                 UNION ALL
                 SELECT 1 FROM wake_streams
-                LEFT JOIN expected_streams USING (root_session_id)
-                WHERE expected_streams.root_session_id IS NULL
+                WHERE NOT EXISTS (SELECT 1 FROM observations
+                                  WHERE observations.root_session_id = wake_streams.root_session_id)
             )
             "#,
         )
@@ -3704,37 +3877,53 @@ impl LocalAgentTaskStore {
     ) -> TaskStoreFuture<'_, Option<crate::SourceInspectionStart>> {
         Box::pin(async move {
             let context = validation_context(&self.pool, attempt_id).await?;
-            if !context
-                .assignment
-                .required_evidence
-                .iter()
-                .any(|item| item.starts_with("inspect:"))
-            {
+            let required = context.assignment.required_evidence;
+            if !required.iter().any(|item| item.starts_with("inspect:")) {
                 return Ok(None);
             }
-            let Ok(absolute_path) = tokio::fs::canonicalize(&absolute_path).await else {
-                return Ok(None);
-            };
-            let Ok(relative_path) = absolute_path.strip_prefix(&context.repo_root) else {
-                return Ok(None);
-            };
-            let Ok(path) = crate::scope::normalize_repo_path_async(
-                &context.repo_root,
-                &relative_path.to_string_lossy(),
-            )
-            .await
-            else {
-                return Ok(None);
-            };
-            if !context
-                .assignment
-                .required_evidence
-                .contains(&format!("inspect:{path}"))
-            {
-                return Ok(None);
-            }
-            Ok(Some(crate::SourceInspectionStart {
-                canonical_path: Some(absolute_path),
+            let root = context.repo_root;
+            let binding = tokio::task::spawn_blocking(move || {
+                let requested = Path::new(&absolute_path);
+                if !requested.is_absolute() {
+                    return None;
+                }
+                let canonical = std::fs::canonicalize(requested).ok()?;
+                let relative = crate::scope::native_relative_path(canonical.strip_prefix(&root).ok()?).ok()?;
+                let mut canonical_binding = None;
+                let mut alternate = None;
+                let mut ambiguous = false;
+                for requirement in &required {
+                    let Some(path) = requirement.strip_prefix("inspect:").filter(|path| {
+                        *path != "." && is_normalized_repository_relative_scope(path)
+                    }) else { continue; };
+                    if path == relative {
+                        canonical_binding = Some(path);
+                    } else if std::fs::canonicalize(root.join(path)).ok().as_ref() != Some(&canonical) {
+                        continue;
+                    }
+                    // If the read names an admitted alias explicitly, preserve
+                    // that binding even when the canonical name is also required.
+                    let endpoint = Path::new(path);
+                    if requested.ends_with(endpoint)
+                        && requested.ancestors().nth(endpoint.components().count())
+                            .and_then(|ancestor| std::fs::canonicalize(ancestor).ok())
+                            .as_ref() == Some(&root)
+                    {
+                        return Some((canonical, path.to_owned()));
+                    }
+                    if alternate.is_some_and(|previous| previous != path) {
+                        ambiguous = true;
+                    }
+                    alternate = Some(path);
+                }
+                // One canonical acquisition is retained under one immutable
+                // requirement. If several aliases match, the caller can read
+                // any of the exact required spellings to select that obligation.
+                let path = canonical_binding.or_else(|| if ambiguous { None } else { alternate })?;
+                Some((canonical, path.to_owned()))
+            }).await.map_err(|error| StoreError::CorruptData(error.to_string()))?;
+            Ok(binding.map(|(canonical_path, path)| crate::SourceInspectionStart {
+                canonical_path: Some(canonical_path),
                 attempt_id,
                 path,
                 workspace_id: context.assignment.workspace_id,
@@ -3781,6 +3970,7 @@ impl LocalAgentTaskStore {
             // The read already completed. Publish its result atomically; a
             // cancelled publisher must never leave a durable Running row.
             self.record_validation_call_transaction(call, true, None).await?;
+            self.notify_wake_waiters();
             let recorded = self
                 .get_validation_call(call_id.clone())
                 .await?
@@ -4443,8 +4633,8 @@ fn stored_covered_paths_are_normalized(covered_paths: &[String]) -> bool {
         if !is_normalized_repository_relative_scope(path) {
             return false;
         }
-        let identity = path.to_ascii_lowercase();
-        seen.insert(identity)
+        // Historical wire paths have no live filesystem case policy.
+        seen.insert(path.as_str())
     })
 }
 
@@ -4479,6 +4669,36 @@ async fn assignment_workspace_id_tx(
     .fetch_optional(&mut **transaction)
     .await?
     .ok_or(StoreError::RepositoryBindingMissing(assignment_id))
+}
+
+// WAL read snapshots do not reserve the home-wide writer while hashing source.
+// A write cannot promote a snapshot that another connection has superseded.
+// Retry only an explicitly marked promotion failure before publication, then
+// retain the original eager path as a bounded progress guarantee under churn.
+async fn source_sensitive_write<'a, T>(
+    mut operation: impl FnMut(bool) -> Pin<Box<dyn Future<Output = StoreResult<T>> + Send + 'a>>
+        + Send,
+) -> StoreResult<T> {
+    const OPTIMISTIC_ATTEMPTS: usize = 2;
+    for _ in 0..OPTIMISTIC_ATTEMPTS {
+        match operation(false).await {
+            Err(StoreError::SourceSnapshotContention(_)) => {}
+            result => return result,
+        }
+    }
+    operation(true).await
+}
+
+fn source_promotion_error(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Sql(error)
+            if crate::error::sqlite_contention(&error)
+                .is_some_and(|(family, _)| family == "busy") =>
+        {
+            StoreError::SourceSnapshotContention(error)
+        }
+        error => error,
+    }
 }
 
 async fn lock_attempt_tx(
@@ -4901,8 +5121,7 @@ async fn load_receipt_tx(
                     "gate verdict does not match its relational seal".into(),
                 ));
             }
-            state_matches |= gate_sealed_at >= sealed_at
-                && gate.status.is_sealed()
+            state_matches |= gate.status.is_sealed()
                 && (matches!((gate.kind, gate.status),
                     (GateKind::Review, GateStatus::Failed)
                     | (GateKind::Verification, GateStatus::Failed | GateStatus::ChangesRequested))
@@ -5107,29 +5326,57 @@ async fn require_active_current_attempt_tx(
     attempt_id: AttemptId,
 ) -> StoreResult<Attempt> {
     let attempt = load_attempt_tx(transaction, attempt_id).await?;
+    require_loaded_active_current_attempt_tx(transaction, &attempt).await?;
+    Ok(attempt)
+}
+
+async fn require_loaded_active_current_attempt_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    attempt: &Attempt,
+) -> StoreResult<()> {
     let current = load_current_attempt_tx(transaction, attempt.assignment_id).await?;
-    if current.attempt_id != attempt_id
+    if current.attempt_id != attempt.attempt_id
         || attempt.state != AttemptState::Active
         || attempt.sealed_at.is_some()
     {
-        return Err(StoreError::AttemptNotActive(attempt_id));
+        return Err(StoreError::AttemptNotActive(attempt.attempt_id));
     }
-    Ok(attempt)
+    Ok(())
+}
+
+#[derive(Default)]
+struct DependencyGraphCache {
+    adjacency: HashMap<AssignmentId, Vec<AssignmentId>>,
+    acyclic_subtrees: HashSet<AssignmentId>,
 }
 
 async fn dependency_reaches_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     start: AssignmentId,
     target: AssignmentId,
-    cached_dependencies: &mut HashMap<AssignmentId, Vec<AssignmentId>>,
+    cache: &mut DependencyGraphCache,
 ) -> StoreResult<bool> {
-    let mut pending = vec![start];
+    // For top-level checks the target is fixed. For all subsequent checks the
+    // edge from target to start already exists; an acyclic subtree cannot
+    // return to that parent. Keep the cache within this database snapshot.
+    let mut pending = vec![(start, false)];
     let mut seen = HashSet::new();
-    while let Some(next) = pending.pop() {
-        if !seen.insert(next) {
+    let mut active = HashSet::new();
+    let mut cyclic = false;
+    while let Some((next, exiting)) = pending.pop() {
+        if exiting {
+            active.remove(&next);
             continue;
         }
-        let dependencies = match cached_dependencies.entry(next) {
+        if cache.acyclic_subtrees.contains(&next) {
+            continue;
+        }
+        if !seen.insert(next) {
+            cyclic |= active.contains(&next);
+            continue;
+        }
+        active.insert(next);
+        let dependencies = match cache.adjacency.entry(next) {
             hash_map::Entry::Occupied(entry) => entry.into_mut(),
             hash_map::Entry::Vacant(entry) => {
                 let json = sqlx::query_scalar::<_, String>(
@@ -5148,11 +5395,14 @@ async fn dependency_reaches_tx(
         if dependencies.contains(&target) {
             return Ok(true);
         }
-        pending.extend(dependencies.iter().copied());
+        pending.push((next, true));
+        pending.extend(dependencies.iter().map(|child| (*child, false)));
+    }
+    if !cyclic {
+        cache.acyclic_subtrees.extend(seen);
     }
     Ok(false)
 }
-
 
 async fn validate_dependencies_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -5162,11 +5412,9 @@ async fn validate_dependencies_tx(
     judged_targets: &[AssignmentId],
     observes_live_source: &mut bool,
 ) -> StoreResult<Vec<crate::DependencyAdmission>> {
-    // Reuse adjacency for a single-prerequisite closure, never authority.
-    // Multi-prerequisite roots retain the original per-direct-check lifetime.
-    let mut cached_dependencies = (dependencies.len() == 1).then(HashMap::new);
+    let mut graph = DependencyGraphCache::default();
     let admitted = validate_direct_dependencies_tx(
-        transaction, candidate_id, repository_id, dependencies, judged_targets, cached_dependencies.as_mut(),
+        transaction, candidate_id, repository_id, dependencies, judged_targets, &mut graph,
         observes_live_source,
     ).await?;
     // Follow prerequisite provenance iteratively: a sealed intermediate result
@@ -5184,7 +5432,7 @@ async fn validate_dependencies_tx(
         let judged_targets = judged_dependency_targets(&dependency);
         let current = validate_direct_dependencies_tx(
             transaction, dependency_id, Some(&dependency.repository_id), &dependency.dependencies,
-            judged_targets, cached_dependencies.as_mut(),
+            judged_targets, &mut graph,
             observes_live_source,
         ).await?;
         let captured = load_dependency_admissions_tx(transaction, dependency_id).await?;
@@ -5299,13 +5547,11 @@ async fn validate_direct_dependencies_tx(
     repository_id: Option<&str>,
     dependencies: &[AssignmentId],
     judged_targets: &[AssignmentId],
-    cached_dependencies: Option<&mut HashMap<AssignmentId, Vec<AssignmentId>>>,
+    graph: &mut DependencyGraphCache,
     observes_live_source: &mut bool,
 ) -> StoreResult<Vec<crate::DependencyAdmission>> {
     let mut blockers = Vec::new();
     let mut admitted = Vec::new();
-    let mut local_cached_dependencies = HashMap::new();
-    let cached_dependencies = cached_dependencies.unwrap_or(&mut local_cached_dependencies);
     for dependency in dependencies {
         if *dependency == candidate_id {
             blockers.push(DependencyBlocker {
@@ -5331,7 +5577,8 @@ async fn validate_direct_dependencies_tx(
             continue;
         }
         let dependency_assignment = load_assignment_tx(transaction, *dependency).await?;
-        cached_dependencies.insert(*dependency, dependency_assignment.dependencies.clone());
+        graph.adjacency.entry(*dependency)
+            .or_insert_with(|| dependency_assignment.dependencies.clone());
         if let Some(repository_id) = repository_id {
             let bound_repository_id = sqlx::query_scalar::<_, String>(
                 "SELECT repository_id FROM assignment_repositories WHERE assignment_id = ?",
@@ -5351,7 +5598,7 @@ async fn validate_direct_dependencies_tx(
                 continue;
             }
         }
-        if dependency_reaches_tx(transaction, *dependency, candidate_id, cached_dependencies).await? {
+        if dependency_reaches_tx(transaction, *dependency, candidate_id, graph).await? {
             blockers.push(DependencyBlocker {
                 assignment_id: *dependency,
                 state: DependencyState::Cyclic,
@@ -5684,6 +5931,31 @@ fn canonicalize_architecture_contract(
         "architecture required evidence",
         &mut contract.required_evidence,
     )?;
+    for criterion in &contract.acceptance_criteria {
+        criterion.validate_evidence_binding(&contract.required_evidence)?;
+    }
+    {
+        use crate::CriterionEvidenceRequirement as Kind;
+        let allowed = |policy: &crate::CriterionEvidencePolicy| {
+            policy.kind == Kind::SourceInspection
+                || policy.kind == Kind::ValidationExecution && policy.freshness == crate::EvidenceFreshness::Current
+        };
+        let criteria = &contract.acceptance_criteria;
+        if contract.write_scope.is_empty()
+            || contract.prohibited_changes.iter().any(|p| matches!(p, crate::WriteProhibition::Legacy(_)))
+            || !criteria.iter().any(|criterion| criterion.evidence_policy.as_ref()
+                .is_some_and(|policy| policy.kind == Kind::SourceInspection))
+            || criteria.iter().any(|criterion| criterion.evidence_policy.as_ref()
+                .is_none_or(|policy| !(allowed(policy) || policy.kind == Kind::ReportOnly)))
+            || contract.required_evidence.iter().any(|required| !criteria.iter().any(|criterion|
+                criterion.evidence_policy.as_ref().is_some_and(|policy| allowed(policy)
+                    && policy.required_evidence.as_ref() == Some(required))))
+        {
+            return Err(StoreError::InvalidAssignment(
+                "architecture contract must project to a writable Worker's scope and evidence policies".into(),
+            ));
+        }
+    }
     contract.prohibited_changes = crate::normalize_write_prohibitions(repo_root, &contract.prohibited_changes)?;
     contract.prohibited_changes.sort_by_key(|value| serde_json::to_string(value).unwrap_or_default());
     contract.prohibited_changes.dedup();
@@ -5831,67 +6103,113 @@ async fn validate_declared_changes_tx(
         }
         return Ok(None);
     }
-    crate::require_write_contract(assignment, attempt.amendment.as_ref())?;
     let before = crate::dispatch_manifest(assignment, attempt.amendment.as_ref())?;
     let scopes = assignment.write_scope.clone();
+    let capture_root = canonical_root.clone();
     let after = tokio::task::spawn_blocking(move ||
-        crate::capture_source_manifest(Path::new(&canonical_root), &scopes))
+        crate::capture_source_manifest(Path::new(&capture_root), &scopes))
         .await.map_err(|error| StoreError::CorruptData(error.to_string()))??;
+    validate_completion_manifest_delta(Path::new(&canonical_root), assignment, attempt, &before, &after, &declared, draft)?;
+    Ok(Some(after))
+}
+
+fn validate_completion_manifest_delta(
+    root: &Path,
+    assignment: &Assignment,
+    attempt: &Attempt,
+    before: &crate::SourceManifest,
+    after: &crate::SourceManifest,
+    declared: &BTreeSet<String>,
+    draft: &mut ReceiptDraft,
+) -> StoreResult<()> {
+    let mut authorizer = crate::write_contract::SourceWriteAuthorizer::new(root, assignment, attempt.amendment.as_ref())?;
     let old = before.entries.iter().map(|entry|
-        (entry.path.clone(), entry.content_hash.clone())).collect::<BTreeMap<_, _>>();
+        (entry.path.as_str(), entry.content_hash.as_deref())).collect::<BTreeMap<_, _>>();
     let new = after.entries.iter().map(|entry|
-        (entry.path.clone(), entry.content_hash.clone())).collect::<BTreeMap<_, _>>();
-    let mut changed = BTreeSet::new();
-    for path in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
-        let left = old.get(path).and_then(Option::as_ref);
-        let right = new.get(path).and_then(Option::as_ref);
+        (entry.path.as_str(), entry.content_hash.as_deref())).collect::<BTreeMap<_, _>>();
+    let mut changed = Vec::new();
+    for path in old.keys().chain(new.keys()).copied().collect::<BTreeSet<_>>() {
+        let left = old.get(path).copied().flatten();
+        let right = new.get(path).copied().flatten();
         if left == right { continue; }
         let operation = match (left.is_some(), right.is_some()) {
             (false, true) => crate::SourceWriteOperation::Create,
             (true, false) => crate::SourceWriteOperation::Delete,
             _ => crate::SourceWriteOperation::Update,
         };
-        crate::authorize_source_write(assignment, attempt.amendment.as_ref(), path, operation)?;
-        changed.insert(path.clone());
+        changed.push((path, operation));
     }
-    let Some(written) = draft.host_written_paths.take() else {
-        // Without the attempt's own write ledger nothing attributes a change.
-        if changed != declared {
-            return Err(StoreError::InvalidAssignment(format!(
-                "declared changes do not match the observed scoped dispatch-to-handoff delta; expected {changed:?}, declared {declared:?}; this comparison does not attribute edits to a worker")));
+
+    let written = draft.host_written_paths.take();
+    let paths = changed.iter().map(|(path, _)| (*path).to_owned())
+        .chain(declared.iter().cloned())
+        .chain(written.iter().flatten().cloned()).collect::<Vec<_>>();
+    let identities = crate::scope::ownership_path_identity_keys(root, &paths)?;
+    let by_path = paths.iter().zip(&identities)
+        .map(|(path, key)| (path.as_str(), key.as_str())).collect::<BTreeMap<_, _>>();
+    let key_of = |path: &str| by_path[path];
+    let mut declared_keys = BTreeSet::new();
+    for path in declared {
+        if !declared_keys.insert(key_of(path)) {
+            return Err(StoreError::InvalidAssignment(format!("duplicate declared change {path}")));
         }
-        return Ok(Some(after));
+    }
+    let observed = changed.iter().map(|(path, _)| key_of(path)).collect::<BTreeSet<_>>();
+    let Some(written) = written.as_ref() else {
+        // Without ownership evidence, keep the existing unattributed, all-delta
+        // comparison and enforce the contract conservatively on every operation.
+        for &(path, operation) in &changed {
+            authorizer.authorize(path, operation)?;
+        }
+        if observed != declared_keys {
+            let expected = changed.iter().map(|(path, _)| *path).collect::<Vec<_>>();
+            return Err(StoreError::InvalidAssignment(format!(
+                "declared changes do not match the observed scoped dispatch-to-handoff delta; expected {expected:?}, declared {declared:?}; this comparison does not attribute edits to a worker")));
+        }
+        return Ok(());
     };
-    // The host knows which paths this attempt patched. A worker must declare
-    // exactly those that changed; a path someone else changed in its scope is
-    // not its edit, and rejecting the receipt for it cost the audited worker
-    // five requests before it claimed the parent's change as its own.
-    let unchanged = declared.difference(&changed).cloned().collect::<Vec<_>>();
+    let unchanged = declared.iter().filter(|path| !observed.contains(key_of(path))).collect::<Vec<_>>();
     if !unchanged.is_empty() {
         return Err(StoreError::InvalidAssignment(format!(
-            "declared changes name paths with no observed change since dispatch: {unchanged:?}; observed scoped changes are {changed:?}")));
+            "declared changes name paths with no observed change since dispatch: {unchanged:?}; observed scoped changes are {observed:?}")));
     }
-    let written = written.iter().map(|path| path.to_ascii_lowercase()).collect::<BTreeSet<_>>();
-    let (own, foreign): (Vec<_>, Vec<_>) = changed
-        .difference(&declared)
-        .cloned()
-        .partition(|path| written.contains(&path.to_ascii_lowercase()));
-    if !own.is_empty() {
+    let written = written.iter().map(|path| key_of(path)).collect::<BTreeSet<_>>();
+    let claimed_foreign = declared.iter().filter(|path| !written.contains(key_of(path))).collect::<Vec<_>>();
+    if !claimed_foreign.is_empty() {
         return Err(StoreError::InvalidAssignment(format!(
-            "this attempt patched {own:?} but the receipt does not declare them; declare every path this attempt changed (declared {declared:?})")));
+            "receipt declares source changes not written by this attempt: {claimed_foreign:?}")));
+    }
+    let mut omitted = Vec::new();
+    let mut foreign = Vec::new();
+    for (path, operation) in changed {
+        let key = key_of(path);
+        if !written.contains(key) {
+            foreign.push(path);
+            continue;
+        }
+        // Typed prohibitions govern this actor's mutations, not another
+        // writer's workspace drift when the complete host ledger separates it.
+        authorizer.authorize(path, operation)?;
+        if !declared_keys.contains(key) {
+            omitted.push(path);
+        }
+    }
+    if !omitted.is_empty() {
+        return Err(StoreError::InvalidAssignment(format!(
+            "this attempt patched {omitted:?} but the receipt does not declare them; declare every path this attempt changed (declared {declared:?})")));
     }
     if !foreign.is_empty() {
         const LISTED: usize = 12;
         let mut note = format!(
             "Scoped paths changed since dispatch by another writer, not by this attempt and not declared in this receipt: {}",
-            foreign.iter().take(LISTED).cloned().collect::<Vec<_>>().join(", "),
+            foreign.iter().take(LISTED).copied().collect::<Vec<_>>().join(", "),
         );
         if foreign.len() > LISTED {
             note.push_str(&format!(", and {} more", foreign.len() - LISTED));
         }
         draft.risks.push(note);
     }
-    Ok(Some(after))
+    Ok(())
 }
 
 pub(crate) async fn heartbeat_typed_workspace_actor_tx(
@@ -6551,6 +6869,44 @@ fn attempt_from_row(attempt_id: AttemptId, row: &sqlx::sqlite::SqliteRow) -> Sto
             .map(|value| decode(&value))
             .transpose()?,
     })
+}
+
+async fn validate_receipt_citations_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    attempt_id: AttemptId,
+    citations: &[String],
+) -> StoreResult<()> {
+    if citations.is_empty() {
+        return Ok(());
+    }
+    let unique = citations.iter().collect::<HashSet<_>>();
+    if unique.len() != citations.len() {
+        return Err(StoreError::CriterionResultsInvalid("duplicate validation call citations".into()));
+    }
+    let rows = sqlx::query(
+        "SELECT citation.value AS call_id, v.attempt_id, v.status FROM json_each(?) AS citation
+         LEFT JOIN validation_calls AS v ON v.call_id = citation.value",
+    )
+    .bind(encode(&citations)?)
+    .fetch_all(&mut **transaction).await?;
+    let owner = attempt_id.to_string();
+    let mut unowned = Vec::new();
+    let mut unsettled = Vec::new();
+    for row in rows {
+        let call_id = row.get::<String, _>("call_id");
+        if row.get::<Option<String>, _>("attempt_id").as_deref() != Some(owner.as_str()) {
+            unowned.push(call_id);
+        } else if !decode::<ValidationCallStatus>(&row.get::<String, _>("status"))?.is_terminal() {
+            unsettled.push(call_id);
+        }
+    }
+    if !unowned.is_empty() {
+        return Err(StoreError::ValidationCallOwnership { call_ids: unowned });
+    }
+    if !unsettled.is_empty() {
+        return Err(StoreError::ValidationCallStatusInvalid { call_ids: unsettled });
+    }
+    Ok(())
 }
 
 async fn pending_gate_count(

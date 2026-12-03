@@ -1,9 +1,11 @@
 use std::ffi::OsString;
 use std::io;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -17,15 +19,19 @@ use codex_code_mode_protocol::CodeModeSessionProviderFuture;
 use codex_code_mode_protocol::CodeModeSessionResultFuture;
 use codex_code_mode_protocol::ExecuteRequest;
 use codex_code_mode_protocol::RUNTIME_REPLACED_NOTICE;
+use codex_code_mode_protocol::ReceiptRecovery;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::WaitRequest;
+use codex_code_mode_protocol::host::MAX_OPEN_SESSIONS;
+use codex_code_mode_protocol::host::SESSION_OPEN_CAPACITY;
 use codex_code_mode_protocol::host::SessionId;
 use futures::FutureExt;
 use tokio::sync::Semaphore;
 use tokio::sync::watch;
 
 use self::connection::Connection;
+use self::connection::ControlRequestError;
 use self::connection::RemoteSession;
 use self::connection::SessionCleanup;
 use crate::NoopCodeModeSessionDelegate;
@@ -43,34 +49,19 @@ struct RetainedWait {
     future: CodeModeSessionResultFuture<'static, WaitOutcome>,
     /// Asks the host to release this observation while it is still received.
     release: tokio_util::sync::CancellationToken,
+    recovery: Option<ReceiptRecovery>,
 }
 
-/// Creates code-mode sessions backed by one lazily spawned process host.
+/// Creates code-mode sessions on a primary host and one bounded overflow host.
 pub struct ProcessOwnedCodeModeSessionProvider {
-    host_program: PathBuf,
-    process_host: StdMutex<Option<Arc<OwnedProcessHost>>>,
+    hosts: Arc<ProcessHosts>,
 }
 
 impl ProcessOwnedCodeModeSessionProvider {
     pub fn with_host_program(host_program: PathBuf) -> Self {
         Self {
-            host_program,
-            process_host: StdMutex::new(None),
+            hosts: Arc::new(ProcessHosts::new(host_program)),
         }
-    }
-
-    fn process_host(&self) -> Arc<OwnedProcessHost> {
-        let mut process_host = self
-            .process_host
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(process_host) = process_host.as_ref() {
-            return Arc::clone(process_host);
-        }
-
-        let new_process_host = Arc::new(OwnedProcessHost::new(self.host_program.clone()));
-        *process_host = Some(Arc::clone(&new_process_host));
-        new_process_host
     }
 }
 
@@ -82,21 +73,15 @@ impl Default for ProcessOwnedCodeModeSessionProvider {
 
 impl CodeModeSessionProvider for ProcessOwnedCodeModeSessionProvider {
     fn availability(&self) -> Result<(), String> {
-        if self.host_program.is_file() {
-            Ok(())
-        } else {
-            Err(format!(
-                "failed to spawn code-mode host {}: host executable was not found",
-                self.host_program.display()
-            ))
-        }
+        let host_program = &self.hosts.lanes[0].host_program;
+        locate_host_program(host_program).map(|_| ())
     }
 
     fn create_session<'a>(
         &'a self,
         delegate: Arc<dyn CodeModeSessionDelegate>,
     ) -> CodeModeSessionProviderFuture<'a> {
-        let session = ProcessOwnedCodeModeSession::with_process_host(delegate, self.process_host());
+        let session = ProcessOwnedCodeModeSession::with_hosts(delegate, Arc::clone(&self.hosts));
         Box::pin(async move {
             session.connection().await?;
             let session: Arc<dyn CodeModeSession> = Arc::new(session);
@@ -122,11 +107,48 @@ impl CodeModeSessionProvider for DisabledCodeModeSessionProvider {
     }
 }
 
+struct ProcessHosts {
+    // The second host starts only on session pressure. Bound the total host
+    // count as well as each host's retained storage and execution capacity.
+    lanes: [Arc<OwnedProcessHost>; 2],
+    next_session_id: AtomicU64,
+}
+
+impl ProcessHosts {
+    fn new(host_program: PathBuf) -> Self {
+        Self {
+            lanes: [
+                Arc::new(OwnedProcessHost::new(host_program.clone())),
+                Arc::new(OwnedProcessHost::new(host_program)),
+            ],
+            next_session_id: AtomicU64::new(1),
+        }
+    }
+
+    fn in_preferred_order<'a>(
+        &'a self,
+        preferred: Option<&'a Arc<OwnedProcessHost>>,
+    ) -> impl Iterator<Item = &'a Arc<OwnedProcessHost>> {
+        preferred.into_iter().chain(
+            self.lanes
+                .iter()
+                .filter(move |host| !preferred.is_some_and(|preferred| Arc::ptr_eq(preferred, host))),
+        )
+    }
+
+    fn allocate_session_id(&self) -> SessionId {
+        let value = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        match SessionId::new(format!("session-{value}")) {
+            Ok(session_id) => session_id,
+            Err(_) => unreachable!("a generated code-mode session ID is nonempty"),
+        }
+    }
+}
+
 struct OwnedProcessHost {
     host_program: PathBuf,
     state: StdMutex<OwnedProcessHostState>,
     spawn_permit: Semaphore,
-    next_session_id: AtomicU64,
 }
 
 #[derive(Default)]
@@ -148,7 +170,6 @@ impl OwnedProcessHost {
             host_program,
             state: StdMutex::new(OwnedProcessHostState::default()),
             spawn_permit: Semaphore::new(/*permits*/ 1),
-            next_session_id: AtomicU64::new(1),
         }
     }
 
@@ -186,7 +207,10 @@ impl OwnedProcessHost {
                 return Err(error.clone());
             }
         }
-        let spawned = Connection::spawn(&self.host_program).await;
+        let spawned = match locate_host_program(&self.host_program) {
+            Ok(program) => Connection::spawn(&program).await,
+            Err(error) => Err(error),
+        };
         let mut state = self
             .state
             .lock()
@@ -218,22 +242,21 @@ impl OwnedProcessHost {
             .cloned()
     }
 
-    fn acquire_session(self: &Arc<Self>) -> HostSessionLease {
-        self.state
+    fn try_acquire_session(self: &Arc<Self>) -> Option<HostSessionLease> {
+        // Reserve before sending OpenSession so concurrent callers do not
+        // all select the same remaining slot. The remote host still enforces
+        // its own cap, including abandoned opens it is still cleaning up.
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active_sessions += 1;
-        HostSessionLease {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.active_sessions >= MAX_OPEN_SESSIONS {
+            return None;
+        }
+        state.active_sessions += 1;
+        Some(HostSessionLease {
             process_host: Arc::clone(self),
-        }
-    }
-
-    fn allocate_session_id(&self) -> SessionId {
-        let value = self.next_session_id.fetch_add(1, Ordering::Relaxed);
-        match SessionId::new(format!("session-{value}")) {
-            Ok(session_id) => session_id,
-            Err(_) => unreachable!("a generated code-mode session ID is nonempty"),
-        }
+        })
     }
 }
 
@@ -286,15 +309,60 @@ struct RuntimeRecovery {
     pending: bool,
 }
 
+// Admission runs under the same binding lock as replacement. The receipt
+// callback owns this registration until acknowledgement, uncertainty or refusal.
+struct ExecuteAdmission {
+    inner: Weak<SessionInner>,
+    generation: u64,
+    registered: AtomicBool,
+}
+
+impl ExecuteAdmission {
+    fn register(&self) -> bool {
+        let Some(inner) = self.inner.upgrade() else {
+            return false;
+        };
+        let state = inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(&*state, SessionState::Open(binding)
+            if binding.remote.generation == self.generation && binding.connection.is_alive())
+        {
+            return false;
+        }
+        let mut pending = inner.pending_executions.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *pending.entry(self.generation).or_default() += 1;
+        self.registered.store(true, Ordering::Release);
+        true
+    }
+}
+
+impl Drop for ExecuteAdmission {
+    fn drop(&mut self) {
+        if self.registered.load(Ordering::Acquire)
+            && let Some(inner) = self.inner.upgrade()
+        {
+            let mut pending = inner.pending_executions.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = pending.entry(self.generation) {
+                *entry.get_mut() -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
+            }
+        }
+    }
+}
+
 struct SessionInner {
     runtime: OnceLock<tokio::runtime::Handle>,
-    process_host: Arc<OwnedProcessHost>,
+    hosts: Arc<ProcessHosts>,
     host_lease: StdMutex<Option<HostSessionLease>>,
     delegate: Arc<dyn CodeModeSessionDelegate>,
     state: StdMutex<SessionState>,
     next_generation: AtomicU64,
     /// The generation that last started or may have started a cell.
     executed_generation: AtomicU64,
+    pending_executions: StdMutex<std::collections::HashMap<u64, usize>>,
     /// A loss notice fences every execute already issued when it is observed.
     /// Only a new call after that observation may enter the replacement runtime.
     recovery: StdMutex<RuntimeRecovery>,
@@ -315,26 +383,23 @@ pub struct ProcessOwnedCodeModeSession {
 
 impl ProcessOwnedCodeModeSession {
     pub fn new() -> Self {
-        Self::with_process_host(
+        Self::with_hosts(
             Arc::new(NoopCodeModeSessionDelegate),
-            Arc::new(OwnedProcessHost::new(default_host_program())),
+            Arc::new(ProcessHosts::new(default_host_program())),
         )
     }
 
-    fn with_process_host(
-        delegate: Arc<dyn CodeModeSessionDelegate>,
-        process_host: Arc<OwnedProcessHost>,
-    ) -> Self {
-        let host_lease = process_host.acquire_session();
+    fn with_hosts(delegate: Arc<dyn CodeModeSessionDelegate>, hosts: Arc<ProcessHosts>) -> Self {
         Self {
             inner: Arc::new(SessionInner {
                 runtime: OnceLock::new(),
-                process_host,
-                host_lease: StdMutex::new(Some(host_lease)),
+                hosts,
+                host_lease: StdMutex::new(None),
                 delegate,
                 state: StdMutex::new(SessionState::New),
                 next_generation: AtomicU64::new(1),
                 executed_generation: AtomicU64::new(0),
+                pending_executions: StdMutex::new(std::collections::HashMap::new()),
                 recovery: StdMutex::new(RuntimeRecovery::default()),
                 shutdown_requested: AtomicBool::new(false),
                 shutdown_result: StdMutex::new(None),
@@ -354,13 +419,22 @@ impl ProcessOwnedCodeModeSession {
         if self.inner.acknowledge_runtime_loss(Some(attempt)) {
             return Err(RUNTIME_REPLACED_NOTICE.to_string());
         }
-        let inner = Arc::downgrade(&self.inner);
-        let generation = binding.remote.generation;
-        binding.connection.execute(binding.remote, request, Box::new(move || {
-            if let Some(inner) = inner.upgrade() {
-                inner.record_execution_generation(generation);
-            }
-        })).await
+        let admission = Arc::new(ExecuteAdmission {
+            inner: Arc::downgrade(&self.inner),
+            generation: binding.remote.generation,
+            registered: AtomicBool::new(false),
+        });
+        let before = Arc::clone(&admission);
+        binding.connection.execute(
+            binding.remote,
+            request,
+            Box::new(move || before.register()),
+            Box::new(move || {
+                if let Some(inner) = admission.inner.upgrade() {
+                    inner.record_execution_generation(admission.generation);
+                }
+            }),
+        ).await
     }
 
     #[expect(
@@ -405,6 +479,9 @@ impl ProcessOwnedCodeModeSession {
         let mut receiving = pending.lock().await;
         let mut retained_result = None;
         if let Some(retained) = receiving.as_mut() {
+            if retained.recovery != request.recovery {
+                return Err("resume the earlier cell observation with its original recovery policy first".into());
+            }
             // A host answer that reached the dropped observer belongs to this
             // caller. A still-held observation must not hold this wait to its
             // older yield deadline: release it, but keep receiving so a yield
@@ -426,15 +503,16 @@ impl ProcessOwnedCodeModeSession {
             Some(result) => result,
             None => {
                 let release = tokio_util::sync::CancellationToken::new();
-                let host_release = release.clone();
+                let recovery = request.recovery.clone();
+                // Await admission outside the retained future. Cancellation
+                // here releases any permit assigned but not yet consumed.
+                let response = binding.connection.submit_wait(
+                    binding.remote, request, release.clone(),
+                ).await?;
                 let retained = receiving.insert(RetainedWait {
-                    future: Box::pin(async move {
-                        binding
-                            .connection
-                            .wait_releasable(binding.remote, request, host_release)
-                            .await
-                    }),
+                    future: response,
                     release,
+                    recovery,
                 });
                 let result = retained.future.as_mut().await;
                 *receiving = None;
@@ -568,7 +646,7 @@ impl SessionInner {
                     SessionState::New => {
                         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
                         let remote = RemoteSession {
-                            id: self.process_host.allocate_session_id(),
+                            id: self.hosts.allocate_session_id(),
                             generation,
                         };
                         let (result_tx, result_rx) = watch::channel(None);
@@ -585,6 +663,9 @@ impl SessionInner {
                     SessionState::Open(binding) => {
                         if self.executed_generation.load(Ordering::Acquire)
                             == binding.remote.generation
+                            || self.pending_executions.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .contains_key(&binding.remote.generation)
                         {
                             self.note_runtime_loss(binding.remote.generation);
                         }
@@ -612,19 +693,7 @@ impl SessionInner {
         remote: RemoteSession,
         result_tx: watch::Sender<Option<Result<SessionBinding, String>>>,
     ) {
-        let result = match self.process_host.connection().await {
-            Ok(connection) => {
-                let cleanup = connection
-                    .open_session(remote.clone(), Arc::clone(&self.delegate))
-                    .await;
-                cleanup.map(|cleanup| SessionBinding {
-                    connection,
-                    remote: remote.clone(),
-                    cleanup,
-                })
-            }
-            Err(err) => Err(err),
-        };
+        let result = self.open_on_available_host(&remote).await;
         {
             let mut state = self
                 .state
@@ -644,6 +713,52 @@ impl SessionInner {
             }
         }
         result_tx.send_replace(Some(result));
+    }
+
+    async fn open_on_available_host(&self, remote: &RemoteSession) -> Result<SessionBinding, String> {
+        let preferred = self
+            .host_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|lease| Arc::clone(&lease.process_host));
+        for host in self.hosts.in_preferred_order(preferred.as_ref()) {
+            let lease = if preferred.as_ref().is_some_and(|current| Arc::ptr_eq(current, host)) {
+                None // Reuse the logical session's reservation during recovery.
+            } else if let Some(lease) = host.try_acquire_session() {
+                Some(lease)
+            } else {
+                continue;
+            };
+            let connection = host.connection().await?;
+            let cleanup = match connection
+                .open_session(remote.clone(), Arc::clone(&self.delegate))
+                .await
+            {
+                Ok(cleanup) => cleanup,
+                // A pre-admission rejection is the only remote failure that
+                // may route elsewhere. A timeout could still own a session.
+                Err(err) if err == SESSION_OPEN_CAPACITY => continue,
+                Err(err) => return Err(err),
+            };
+            if let Some(lease) = lease {
+                let released = self
+                    .host_lease
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .replace(lease);
+                drop(released);
+            }
+            return Ok(SessionBinding {
+                connection,
+                remote: remote.clone(),
+                cleanup,
+            });
+        }
+        Err(
+            "Code Mode session capacity is full. Close unused threads and retry. No new cell started."
+                .to_string(),
+        )
     }
 
     fn request_shutdown(self: &Arc<Self>) -> ShutdownResultReceiver {
@@ -744,9 +859,10 @@ impl SessionInner {
                             .connection
                             .shutdown_session(binding.remote.clone())
                             .await;
-                        if result.as_ref().is_err_and(|error| {
-                            error == codex_code_mode_protocol::host::SESSION_SHUTDOWN_PENDING
-                        }) {
+                        if matches!(&result, Err(ControlRequestError::SubmissionTimeout(_)))
+                            || matches!(&result, Err(ControlRequestError::Failed(error))
+                                if error == codex_code_mode_protocol::host::SESSION_SHUTDOWN_PENDING)
+                        {
                             // Only re-observe close, never execution. The owned
                             // driver and host lease survive an observer timeout.
                             let ceiling = 100u64.saturating_mul(1u64 << retry.min(5)).min(2_000);
@@ -758,12 +874,12 @@ impl SessionInner {
                         }
                         break result;
                     };
-                    if result.is_err() && !binding.connection.is_alive() {
+                    if result.is_err() {
                         binding.cleanup.wait().await;
                     }
                     self.wait_for_retired_cleanups().await;
                     self.transition_to_closed();
-                    return result;
+                    return result.map_err(ControlRequestError::into_message);
                 }
             }
         };
@@ -905,11 +1021,17 @@ fn resolve_host_program(
     if let Some(path) = override_path {
         return PathBuf::from(path);
     }
-    let executable_name = "codex-code-mode-host.exe";
+    let executable_name = format!("codex-code-mode-host{}", std::env::consts::EXE_SUFFIX);
     if let Ok(current_exe) = current_exe
         && let Some(parent) = current_exe.parent()
     {
-        return parent.join(executable_name);
+        return parent.join(&executable_name);
     }
     PathBuf::from(executable_name)
+}
+
+fn locate_host_program(program: &Path) -> Result<PathBuf, String> {
+    which::which(program).map_err(|error| {
+        format!("failed to locate code-mode host {}: {error}", program.display())
+    })
 }

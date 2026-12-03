@@ -17,6 +17,22 @@
     }
   },
   "description": "A successful (non-error) response to a request.",
+  "not": {
+    "anyOf": [
+      {
+        "required": [
+          "method"
+        ],
+        "title": "MethodJSONRPCResponse"
+      },
+      {
+        "required": [
+          "error"
+        ],
+        "title": "ErrorJSONRPCResponse"
+      }
+    ]
+  },
   "properties": {
     "id": {
       "$ref": "#/definitions/RequestId"

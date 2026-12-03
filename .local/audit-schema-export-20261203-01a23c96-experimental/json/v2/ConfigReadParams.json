@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "cwd": {
+      "description": "Optional working directory to resolve project config layers. If specified, return the effective config as seen from that directory (i.e., including any project layers between `cwd` and the project/repo root).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "explainPaths": {
+      "description": "Explain selected dotted key paths instead of returning config values and layers. Only allowlisted scalar settings can expose raw values; environment values and layer filenames are not returned.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "includeLayers": {
+      "type": "boolean"
+    }
+  },
+  "title": "ConfigReadParams",
+  "type": "object"
+}

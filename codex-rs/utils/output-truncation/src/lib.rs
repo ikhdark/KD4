@@ -9,12 +9,17 @@ use std::borrow::Cow;
 use std::fmt::Write;
 
 mod tokenizer;
+pub use tokenizer::OutputAttribution;
+pub use tokenizer::SearchRecord;
+pub use tokenizer::SourceFrame;
 pub use tokenizer::model_token_count;
+pub use tokenizer::model_token_count_capped;
 pub use tokenizer::truncate_model_text;
 pub use tokenizer::truncate_model_text_at_lines;
 pub use tokenizer::truncate_model_text_at_lines_with_artifact;
 pub use tokenizer::truncate_model_text_at_lines_with_limits;
 pub use tokenizer::truncate_model_text_at_lines_with_recovery;
+pub use tokenizer::truncate_model_text_with_attribution;
 pub use tokenizer::warm_model_tokenizer;
 
 pub use codex_protocol::protocol::TruncationPolicy;
@@ -179,7 +184,7 @@ fn truncate_text_to_token_ceiling_cow(content: &str, max_tokens: usize) -> Cow<'
 }
 
 fn truncate_over_budget_text(content: &str, max_tokens: usize) -> String {
-    truncate_over_budget_text_with_markers(content, max_tokens, false, false).0
+    truncate_over_budget_text_with_markers(content, max_tokens, false, false, None).0
 }
 
 /// Projection-boundary truncation. Line coordinates refer to the original text,
@@ -188,47 +193,80 @@ pub fn truncate_text_with_line_markers(content: &str, max_tokens: usize) -> Stri
     if !approx_token_count_exceeds(content, max_tokens) {
         return content.to_string();
     }
-    truncate_over_budget_text_with_markers(content, max_tokens, true, false).0
+    truncate_over_budget_text_with_markers(content, max_tokens, true, false, None).0
 }
 
 
-fn omitted_line_marker_at_lines(
-    content: &str,
-    start: usize,
-    end: usize,
-    offset: usize,
-    total: usize,
-) -> String {
-    let (first, last, partial) = omitted_line_span(content, start, end);
-    let first = first + offset;
-    let last = last + offset;
-    format!(
-        "\n[omitted lines {first}-{last} of {total}{}]\n",
-        if partial {
-            "; boundary lines partially retained"
-        } else {
-            ""
+/// Prefix newline counts at the beginning, midpoint, and end. The retained
+/// regions shrink toward those anchors, so fitting scans only nearby bytes.
+#[derive(Clone, Copy)]
+struct NewlineAnchors {
+    middle: usize,
+    middle_count: usize,
+    total_count: usize,
+}
+
+impl NewlineAnchors {
+    fn new(content: &str) -> Self {
+        let middle = content.len() / 2;
+        let (before, after) = content.as_bytes().split_at(middle);
+        let middle_count = count_newlines(before);
+        Self {
+            middle,
+            middle_count,
+            total_count: middle_count + count_newlines(after),
         }
-    )
+    }
+
+    fn line_count(self, content: &str) -> usize {
+        self.total_count + usize::from(!content.is_empty() && !content.ends_with('\n'))
+    }
+
+    fn count_before(self, content: &str, seam: usize) -> usize {
+        let bytes = content.as_bytes();
+        let anchors = [(0, 0), (self.middle, self.middle_count), (bytes.len(), self.total_count)];
+        let (anchor, count) = anchors
+            .into_iter()
+            .min_by_key(|(anchor, _)| seam.abs_diff(*anchor))
+            .unwrap();
+        if seam >= anchor {
+            count + count_newlines(&bytes[anchor..seam])
+        } else {
+            count - count_newlines(&bytes[seam..anchor])
+        }
+    }
+
+    fn omission(self, content: &str, (start, end): (usize, usize)) -> OmittedLineSpan {
+        let bytes = content.as_bytes();
+        let follows_newline = |seam: usize| seam > 0 && bytes[seam - 1] == b'\n';
+        OmittedLineSpan {
+            first: self.count_before(content, start) + 1,
+            last: self.count_before(content, end) + 1 - usize::from(follows_newline(end)),
+            partial: (start > 0 && !follows_newline(start))
+                || (end < bytes.len() && end > 0 && !follows_newline(end)),
+        }
+    }
 }
 
-/// 1-based inclusive lines touched by the omitted byte range, and whether a
-/// boundary line is partially retained.
-fn omitted_line_span(content: &str, start: usize, end: usize) -> (usize, usize, bool) {
-    let first = content[..start]
-        .bytes()
-        .filter(|byte| *byte == b'\n')
-        .count()
-        + 1;
-    let last = first
-        + content[start..end]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count()
-        - usize::from(content[..end].ends_with('\n'));
-    let partial = (start > 0 && content.as_bytes()[start - 1] != b'\n')
-        || (end < content.len() && end > 0 && content.as_bytes()[end - 1] != b'\n');
-    (first, last, partial)
+fn count_newlines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&byte| byte == b'\n').count()
+}
+
+/// 1-based inclusive lines touched by an omitted byte range.
+struct OmittedLineSpan {
+    first: usize,
+    last: usize,
+    partial: bool,
+}
+
+impl OmittedLineSpan {
+    fn marker(&self, total: usize) -> String {
+        let Self { first, last, partial } = self;
+        format!(
+            "\n[omitted lines {first}-{last} of {total}{}]\n",
+            if *partial { "; boundary lines partially retained" } else { "" },
+        )
+    }
 }
 
 const OMITTED_RANGE_MAX_LINES: usize = 200;
@@ -440,19 +478,15 @@ fn push_omitted_line_range(ranges: &mut Vec<(usize, usize)>, first: usize, last:
     }
 }
 
-fn omitted_lines_from_spans(content: &str, spans: DisplayedSourceSpans) -> Vec<(usize, usize)> {
+fn recover_omitted_lines(
+    gaps: [(usize, usize); 2],
+    spans: [OmittedLineSpan; 2],
+) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
-    let mut end = 0;
-    for (start, next_end) in spans
-        .into_iter()
-        .filter(|(start, end)| start < end)
-        .chain(std::iter::once((content.len(), content.len())))
-    {
-        if end < start {
-            let (first, last, _) = omitted_line_span(content, end, start);
-            push_omitted_line_range(&mut ranges, first, last);
+    for ((start, end), span) in gaps.into_iter().zip(spans) {
+        if start < end {
+            push_omitted_line_range(&mut ranges, span.first, span.last);
         }
-        end = next_end;
     }
     ranges
 }
@@ -464,11 +498,12 @@ fn truncate_over_budget_text_with_markers(
     max_tokens: usize,
     line_markers: bool,
     recovery_coordinates: bool,
+    source_lines: Option<NewlineAnchors>,
 ) -> (String, OmissionCoordinates, Option<DisplayedSourceSpans>) {
     if max_tokens == 0 {
         let spans = [(0, 0); 3];
-        let omitted = if recovery_coordinates {
-            omitted_lines_from_spans(content, spans)
+        let omitted = if recovery_coordinates && !content.is_empty() {
+            vec![(1, content.lines().count())]
         } else {
             Vec::new()
         };
@@ -496,6 +531,7 @@ fn truncate_over_budget_text_with_markers(
             max_tokens,
             line_markers,
             recovery_coordinates,
+            None,
         );
         if coordinates.lines.is_empty() {
             coordinates.lines = outlined_lines;
@@ -508,7 +544,9 @@ fn truncate_over_budget_text_with_markers(
         }
         return (text, coordinates, None);
     }
-    truncate_over_budget_lines_with_markers(content, max_tokens, line_markers, recovery_coordinates)
+    truncate_over_budget_lines_with_markers(
+        content, max_tokens, line_markers, recovery_coordinates, source_lines,
+    )
 }
 
 fn truncate_over_budget_lines_with_markers(
@@ -516,11 +554,15 @@ fn truncate_over_budget_lines_with_markers(
     max_tokens: usize,
     line_markers: bool,
     recovery_coordinates: bool,
+    source_lines: Option<NewlineAnchors>,
 ) -> (String, OmissionCoordinates, Option<DisplayedSourceSpans>) {
-    let truncate_middle = || {
+    let truncate_middle = |source_lines: Option<NewlineAnchors>| {
         let (text, spans) = truncate_middle_to_token_ceiling(content, max_tokens);
-        let omitted = if recovery_coordinates {
-            omitted_lines_from_spans(content, spans)
+        let gap = (spans[0].1, spans[2].0);
+        let omitted = if recovery_coordinates && gap.0 < gap.1 {
+            let lines = source_lines.unwrap_or_else(|| NewlineAnchors::new(content));
+            let span = lines.omission(content, gap);
+            vec![(span.first, span.last)]
         } else {
             Vec::new()
         };
@@ -535,15 +577,14 @@ fn truncate_over_budget_lines_with_markers(
     let marker_tokens = approx_token_count(BEFORE_MIDDLE) + approx_token_count(AFTER_MIDDLE);
     // Leave room for useful UTF-8 content in each retained region.
     if max_tokens <= marker_tokens + 4 {
-        return truncate_middle();
+        return truncate_middle(source_lines);
     }
 
     let mut retained_bytes =
         approx_bytes_for_tokens(max_tokens - marker_tokens).min(content.len().saturating_sub(1));
     let mut candidate = String::new();
-    // Every fitting attempt refers to the same source. Count its lines once,
-    // rather than scanning the entire output twice for each candidate.
-    let total_lines = line_markers.then(|| content.lines().count());
+    let source_lines =
+        source_lines.or_else(|| line_markers.then(|| NewlineAnchors::new(content)));
     loop {
         let head = retained_bytes.saturating_mul(2) / 5;
         let middle = retained_bytes / 5;
@@ -567,17 +608,21 @@ fn truncate_over_budget_lines_with_markers(
             (head_text.len(), middle_offset),
             (middle_offset + middle_text.len(), tail_offset),
         ];
-        let before = total_lines
-            .map(|total| omitted_line_marker_at_lines(content, gaps[0].0, gaps[0].1, 0, total));
-        let after = total_lines
-            .map(|total| omitted_line_marker_at_lines(content, gaps[1].0, gaps[1].1, 0, total));
+        let markers = source_lines.filter(|_| line_markers).map(|lines| {
+            let spans = gaps.map(|gap| lines.omission(content, gap));
+            let total = lines.line_count(content);
+            ([spans[0].marker(total), spans[1].marker(total)], spans)
+        });
+        let [before, after] = markers.as_ref().map_or([BEFORE_MIDDLE, AFTER_MIDDLE], |(text, _)| {
+            [text[0].as_str(), text[1].as_str()]
+        });
         let _ = write!(
             candidate,
             "{}{}{}{}{}",
             head_text,
-            before.as_deref().unwrap_or(BEFORE_MIDDLE),
+            before,
             middle_text,
-            after.as_deref().unwrap_or(AFTER_MIDDLE),
+            after,
             tail_text
         );
         let actual_tokens = approx_token_count(&candidate);
@@ -588,7 +633,13 @@ fn truncate_over_budget_lines_with_markers(
                 (tail_offset, tail_offset + tail_text.len()),
             ];
             let omitted = if recovery_coordinates {
-                omitted_lines_from_spans(content, spans)
+                // An empty retained middle merely splits a single gap.
+                // Merging touched line ranges coalesces it again.
+                let omitted_spans = markers.map(|(_, spans)| spans).unwrap_or_else(|| {
+                    let lines = source_lines.unwrap_or_else(|| NewlineAnchors::new(content));
+                    gaps.map(|gap| lines.omission(content, gap))
+                });
+                recover_omitted_lines(gaps, omitted_spans)
             } else {
                 Vec::new()
             };
@@ -607,7 +658,7 @@ fn truncate_over_budget_lines_with_markers(
             // changes across UTF-8 boundaries or retained regions.
             .min(retained_bytes.saturating_sub(retained_bytes.div_ceil(8)));
         if retained_bytes < 3 {
-            return truncate_middle();
+            return truncate_middle(source_lines);
         }
     }
 }
@@ -751,6 +802,7 @@ fn formatted_truncate_text_to_token_ceiling(
             max_tokens,
             line_markers,
             recovery_coordinates,
+            None,
         );
         return (
             TruncatedTextOutput {
@@ -773,9 +825,10 @@ fn formatted_truncate_text_to_token_ceiling(
             Some([(0, content.len()), (0, 0), (0, 0)]),
         );
     }
+    let source_lines = NewlineAnchors::new(content);
     let warning = format!(
         "Warning: truncated output (estimated original tokens: {original_tokens})\nTotal output lines: {}\n\n",
-        content.lines().count(),
+        source_lines.line_count(content),
     );
     let warning_tokens = approx_token_count(&warning);
     // Keep at least half the budget for source evidence. At small budgets the
@@ -787,10 +840,13 @@ fn formatted_truncate_text_to_token_ceiling(
             max_tokens - warning_tokens,
             line_markers,
             recovery_coordinates,
+            Some(source_lines),
         );
         (format!("{warning}{text}"), omitted_lines, bytes)
     } else {
-        truncate_over_budget_text_with_markers(content, max_tokens, line_markers, recovery_coordinates)
+        truncate_over_budget_text_with_markers(
+            content, max_tokens, line_markers, recovery_coordinates, Some(source_lines),
+        )
     };
     let output = TruncatedTextOutput {
         text,

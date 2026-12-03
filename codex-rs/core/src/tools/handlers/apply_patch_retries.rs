@@ -184,9 +184,12 @@ fn parse_retry(input: &str) -> Result<(String, Vec<Amendment>), String> {
         }
         let hunk = indexes[0] - 1;
         let part = if chunk { Some(indexes[1] - 1) } else { None };
-        if seen.iter().any(|&(other, piece)| {
-            other == hunk && (piece == part || piece.is_none() || part.is_none())
-        }) {
+        let overlaps = if part.is_some() {
+            seen.contains(&(hunk, None)) || seen.contains(&(hunk, part))
+        } else {
+            seen.range((hunk, None)..=(hunk, Some(usize::MAX))).next().is_some()
+        };
+        if overlaps {
             return Err("retry amendments overlap; replace each hunk or chunk only once".into());
         }
         seen.insert((hunk, part));
@@ -388,9 +391,17 @@ impl RetainedPatches {
         if count >= args.hunks.len() {
             return None;
         }
+        let mut by_endpoint: std::collections::HashMap<PathUri, Vec<(usize, &Hunk)>> = std::collections::HashMap::new();
+        if count != 0 {
+            for (index, hunk) in args.hunks.iter().enumerate() {
+                if let Ok(endpoint) = hunk.resolve_path(cwd) {
+                    by_endpoint.entry(endpoint).or_default().push((index, hunk));
+                }
+            }
+        }
         let mut excluded = BTreeSet::new();
         for applied in committed.changes() {
-            let mut candidates = args.hunks.iter().enumerate()
+            let mut candidates = by_endpoint.get(applied.path_uri())?.iter().copied()
                 .filter(|(_, hunk)| applied.matches_hunk(hunk, cwd));
             let (index, _) = candidates.next()?;
             // Ambiguous repeated operations and split moves remain withheld.

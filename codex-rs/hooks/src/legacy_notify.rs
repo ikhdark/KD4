@@ -48,6 +48,61 @@ fn legacy_notification<'a>(
 /// `CreateProcessW` includes the terminating NUL in its UTF-16 limit.
 #[cfg(windows)]
 const MAX_NOTIFY_COMMAND_LINE: usize = 32_767;
+#[cfg(windows)]
+const MAX_BATCH_COMMAND_LINE: usize = 8_191;
+
+#[cfg(windows)]
+fn windows_batch_target(program: &str) -> bool {
+    // Windows strips trailing dots and spaces on ordinary paths.
+    ["bat", "cmd"].into_iter().any(|batch| {
+        std::path::Path::new(program.trim_end_matches(['.', ' ']))
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(batch))
+    })
+}
+
+#[cfg(windows)]
+fn windows_batch_invocation_prefix(argv: &[String]) -> anyhow::Result<usize> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    let (program, arguments) = argv.split_first().ok_or_else(|| anyhow::anyhow!("missing batch program"))?;
+    let script = Path::new(program);
+    let script_len = if script.file_name().is_some_and(|name| name == script.as_os_str()) {
+        // The standard library resolves bare .cmd/.bat programs before invoking
+        // cmd.exe. Budget the longest candidate rather than the short argv[0].
+        let path = std::env::var_os("PATH");
+        let current_exe = std::env::current_exe()?;
+        let parent_len = path.as_deref().into_iter().flat_map(std::env::split_paths)
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|dir| std::path::absolute(dir).map(|p| p.as_os_str().encode_wide().count()))
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .chain(current_exe.parent().map(|p| p.as_os_str().encode_wide().count()))
+            // Cover system directories not taken from PATH.
+            .chain([260])
+            .max()
+            .unwrap_or(260);
+        parent_len.saturating_add(1 + program.encode_utf16().count())
+    } else {
+        std::path::absolute(script)?.as_os_str().encode_wide().count()
+    };
+    // cmd.exe wrapper, program quotes, final wrapper quote, terminating NUL,
+    // and the separator before the JSON argument.
+    let prefix = "cmd.exe /e:ON /v:OFF /d /c \"".len().saturating_add(script_len + 5);
+    arguments.iter().try_fold(prefix, |len, arg| {
+        anyhow::ensure!(!arg.contains(['\r', '\n']), "Windows batch notify arguments cannot contain line breaks");
+        // Allow an outer quote pair even when the native exe rules don't need
+        // one; also allow for doubled trailing slashes and percent expansion
+        // guards produced by std's batch encoder.
+        let trailing = arg.as_bytes().iter().rev().take_while(|byte| **byte == b'\\').count();
+        let percent = arg.bytes().filter(|byte| *byte == b'%').count();
+        Ok(len.saturating_add(windows_argument_len(arg))
+            .saturating_add(3 + trailing)
+            .saturating_add(percent.saturating_mul(7)))
+    })
+}
 
 /// Length after `std::process::Command` escapes a regular Windows argument.
 /// Unlike shell-command's renderer, std only surrounds empty arguments or
@@ -88,8 +143,8 @@ fn windows_notify_command_line_len(argv: &[String], payload: &str) -> usize {
 }
 
 /// `Config::notify` appends one JSON argument, not a path or stdin payload.
-/// Preserve its exact bytes on Unix; Windows keeps its existing bounded
-/// serialization, which preserves the payload shape when shortening messages.
+/// Keep Windows' bounded serialization and preserve the payload shape when
+/// shortening messages.
 fn legacy_notify_argument(payload: &HookPayload, argv: &[String]) -> anyhow::Result<String> {
     #[cfg(windows)]
     {
@@ -98,107 +153,20 @@ fn legacy_notify_argument(payload: &HookPayload, argv: &[String]) -> anyhow::Res
     #[cfg(not(windows))]
     {
         let _ = argv;
-        #[cfg(unix)]
-        if let Some(limit) = unix_notify_argument_limit() {
-            return bounded_unix_notify_json(payload, limit);
-        }
         Ok(legacy_notify_json(payload)?)
     }
 }
 
-/// Upper bound for one JSON argument in bytes, excluding its terminating NUL.
-/// Inherited environment, argv overhead and interpreter arguments can still
-/// cause native exec to reject a payload below this bound.
-#[cfg(unix)]
-fn unix_notify_argument_limit() -> Option<usize> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        unsafe extern "C" {
-            fn getpagesize() -> std::ffi::c_int;
-        }
-        // Linux MAX_ARG_STRLEN is 32 kernel pages, including the terminating NUL.
-        // SAFETY: getpagesize takes no arguments and returns the system page size.
-        let page_size = usize::try_from(unsafe { getpagesize() }).ok()?;
-        page_size.checked_mul(32)?.checked_sub(1)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::c_char;
-        use std::ffi::c_int;
-        use std::ffi::c_void;
-
-        unsafe extern "C" {
-            fn sysctlbyname(
-                name: *const c_char,
-                oldp: *mut c_void,
-                oldlenp: *mut usize,
-                newp: *mut c_void,
-                newlen: usize,
-            ) -> c_int;
-        }
-        let mut arg_max: c_int = 0;
-        let mut size = std::mem::size_of_val(&arg_max);
-        // SAFETY: the output buffer has the indicated length and the null
-        // input pointer makes this a read-only query for a NUL-terminated name.
-        let result = unsafe {
-            sysctlbyname(
-                c"kern.argmax".as_ptr(),
-                (&raw mut arg_max).cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if result != 0 || size != std::mem::size_of_val(&arg_max) {
-            return None;
-        }
-        // The aggregate native limit is also an upper bound for a single arg.
-        usize::try_from(arg_max).ok()?.checked_sub(1)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    {
-        None
-    }
-}
-
-#[cfg(unix)]
-fn bounded_unix_notify_json(payload: &HookPayload, limit: usize) -> anyhow::Result<String> {
-    use std::io;
-
-    struct ArgumentWriter {
-        bytes: Vec<u8>,
-        limit: usize,
-    }
-
-    impl io::Write for ArgumentWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if bytes.len() > self.limit - self.bytes.len() {
-                return Err(io::Error::from(io::ErrorKind::ArgumentListTooLong));
-            }
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
+#[cfg(windows)]
+fn notify_fields_lower_bound(payload: &HookPayload, bytes_per_unit: usize, include_assistant: bool) -> usize {
     let HookEvent::AfterAgent { event } = &payload.hook_event;
-    let notification = legacy_notification(payload, event.last_assistant_message.as_deref());
-    let mut writer = ArgumentWriter {
-        bytes: Vec::new(),
-        limit,
-    };
-    if let Err(err) = serde_json::to_writer(&mut writer, &notification) {
-        if err.io_error_kind() == Some(io::ErrorKind::ArgumentListTooLong) {
-            anyhow::bail!(
-                "legacy AfterAgent JSON argument exceeds the Unix argv size ceiling of {limit} bytes; the hook was not launched"
-            );
-        }
-        return Err(err.into());
-    }
-    Ok(String::from_utf8(writer.bytes)?)
+    // A UTF-16 unit accounts for at most three UTF-8 bytes. JSON syntax and
+    // escaping cannot make these borrowed fields smaller.
+    let assistant = include_assistant.then_some(event.last_assistant_message.as_deref()).flatten();
+    [event.turn_id.len(), payload.client.as_deref().map_or(0, str::len), assistant.map_or(0, str::len)]
+        .into_iter()
+        .chain(event.input_messages.iter().map(String::len))
+        .fold(0, |sum: usize, len| sum.saturating_add(len.div_ceil(bytes_per_unit)))
 }
 
 /// Count std's Windows argument escaping while serde emits JSON. UTF-8 lead
@@ -212,14 +180,23 @@ struct NotifyArgumentWriter {
     length: usize,
     backslashes: usize,
     quoted: bool,
+    batch: bool,
     limit: usize,
     exceeded: bool,
 }
 
 #[cfg(windows)]
 impl NotifyArgumentWriter {
-    fn new(limit: usize) -> Self {
-        Self { bytes: Vec::new(), length: 0, backslashes: 0, quoted: false, limit, exceeded: false }
+    fn new(limit: usize, batch: bool) -> Self {
+        Self {
+            bytes: Vec::new(),
+            length: 0,
+            backslashes: 0,
+            quoted: batch, // A JSON object uses characters that force batch quotes.
+            batch,
+            limit,
+            exceeded: false,
+        }
     }
 
     fn append_json(&mut self, value: &impl Serialize) -> anyhow::Result<bool> {
@@ -257,6 +234,8 @@ impl std::io::Write for NotifyArgumentWriter {
                 } else {
                     if byte == b'"' {
                         self.length += self.backslashes + 1;
+                    } else if self.batch && byte == b'%' {
+                        self.length += 7; // std protects literal percent characters.
                     }
                     self.backslashes = 0;
                 }
@@ -287,21 +266,28 @@ impl std::io::Write for NotifyArgumentWriter {
 fn truncated_notify_json(payload: &HookPayload, argv: &[String]) -> anyhow::Result<String> {
     use std::io::Write;
     let HookEvent::AfterAgent { event } = &payload.hook_event;
+    let batch = argv.first().is_some_and(|program| windows_batch_target(program));
+    let (command_limit, prefix_length) = if batch {
+        (MAX_BATCH_COMMAND_LINE, windows_batch_invocation_prefix(argv)?)
+    } else {
+        // Subtract only the empty payload's quote pair, keeping its separator.
+        (MAX_NOTIFY_COMMAND_LINE, windows_notify_command_line_len(argv, "").saturating_sub(2))
+    };
     let oversized = || anyhow::anyhow!(
-        "legacy notify command exceeds the Windows command-line limit of {MAX_NOTIFY_COMMAND_LINE} UTF-16 units even without the assistant message; shorten notify arguments or non-assistant notification fields"
+        "legacy notify command exceeds the Windows command-line limit of {command_limit} UTF-16 units even without the assistant message; shorten notify arguments or non-assistant notification fields"
     );
-    // An empty regular argument costs two quotes. Remove only that payload
-    // cost, keeping argv[0], fixed arguments, separators and the terminal NUL.
-    let prefix_length = windows_notify_command_line_len(argv, "").saturating_sub(2);
-    let limit = MAX_NOTIFY_COMMAND_LINE.checked_sub(prefix_length).ok_or_else(oversized)?;
-    let mut envelope = NotifyArgumentWriter::new(limit + 5);
+    let limit = command_limit.checked_sub(prefix_length).ok_or_else(oversized)?;
+    if notify_fields_lower_bound(payload, 3, false) > limit {
+        return Err(oversized());
+    }
+    let mut envelope = NotifyArgumentWriter::new(limit + 5, batch);
     if !envelope.append_json(&legacy_notification(payload, None))? {
         return Err(oversized());
     }
     let envelope = String::from_utf8(envelope.bytes)?;
     let prefix = envelope.strip_suffix("null}")
         .ok_or_else(|| anyhow::anyhow!("legacy notification assistant field is not terminal"))?;
-    let mut writer = NotifyArgumentWriter::new(limit);
+    let mut writer = NotifyArgumentWriter::new(limit, batch);
     if writer.write_all(prefix.as_bytes()).is_err() {
         return Err(oversized());
     }
@@ -320,7 +306,7 @@ fn truncated_notify_json(payload: &HookPayload, argv: &[String]) -> anyhow::Resu
         // Geometric reduction bounds retries. Check the serialized and escaped
         // result each time: both JSON escaping and the truncation marker cost
         // space, so a raw-byte estimate is not a sufficient stopping condition.
-        let mut retained_bytes = (message.len() / 2).min(MAX_NOTIFY_COMMAND_LINE);
+        let mut retained_bytes = (message.len() / 2).min(command_limit);
         loop {
             let shortened = codex_utils_string::truncate_middle_chars(message, retained_bytes);
             if let Some(candidate) = writer.with_message(Some(&shortened))? {
@@ -357,18 +343,9 @@ pub fn notify_hook(argv: Vec<String>) -> Hook {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
 
+                crate::mark_command_effects_possible();
                 match command.spawn() {
                     Ok(_) => HookResult::Success,
-                    #[cfg(unix)]
-                    Err(err) if err.kind() == std::io::ErrorKind::ArgumentListTooLong => {
-                        HookResult::FailedContinue(
-                            std::io::Error::new(
-                                err.kind(),
-                                format!("legacy notify exceeded native argv or environment limits: {err}"),
-                            )
-                            .into(),
-                        )
-                    }
                     Err(err) => HookResult::FailedContinue(err.into()),
                 }
             })

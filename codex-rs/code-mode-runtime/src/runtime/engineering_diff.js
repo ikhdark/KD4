@@ -17,10 +17,17 @@ function compareEngineeringValues(left, right, options = {}) {
     function visit(depth) {
         if (++visits > 60000 || depth > 64) throw new RangeError("engineering diff exceeds the visit budget");
     }
+    function validate(value, depth) {
+        visit(depth);
+        checkNumber(value);
+        if (Array.isArray(value)) {
+            for (const entry of value) validate(entry, depth + 1);
+        } else if (isRecord(value)) {
+            for (const key of Object.keys(value)) validate(value[key], depth + 1);
+        }
+    }
     function equal(a, b, depth) {
         visit(depth);
-        checkNumber(a);
-        checkNumber(b);
         if (a === b) return true;
         if (Array.isArray(a) && Array.isArray(b)) {
             return a.length === b.length && a.every((entry, i) => equal(entry, b[i], depth + 1));
@@ -66,6 +73,9 @@ function compareEngineeringValues(left, right, options = {}) {
             if (changes.length > 4096) throw new RangeError("engineering diff exceeds 4096 changes");
         }
     }
+    // Validate before equality can bypass an added, removed, or shared subtree.
+    validate(left, 0);
+    if (!Object.is(left, right)) validate(right, 0);
     walk(left, right, "", 0);
     return changes;
 }

@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
+use std::io::{self, Read};
 use std::num::NonZero;
 use std::path::Path;
 use std::path::PathBuf;
@@ -448,6 +449,7 @@ struct SessionInner {
 
 struct IndexedPath {
     full_path: Arc<str>,
+    root_idx: usize,
     relative_start: usize,
     match_type: MatchType,
 }
@@ -548,23 +550,87 @@ fn build_override_matcher(
     Ok(Some(matcher))
 }
 
-fn get_file_path<'a>(path: &'a Path, search_directories: &[PathBuf]) -> Option<(usize, &'a str)> {
-    let mut best_match: Option<(usize, &Path)> = None;
-    for (idx, root) in search_directories.iter().enumerate() {
-        if let Ok(rel_path) = path.strip_prefix(root) {
-            let root_depth = root.components().count();
-            match best_match {
-                Some((best_idx, _))
-                    if search_directories[best_idx].components().count() >= root_depth => {}
-                _ => {
-                    best_match = Some((idx, rel_path));
-                }
+fn get_file_path<'a>(path: &'a Path, root_indices: &HashMap<&Path, usize>) -> Option<(usize, &'a str)> {
+    let (root, root_idx) = path
+        .ancestors()
+        .find_map(|ancestor| root_indices.get_key_value(ancestor))?;
+    Some((*root_idx, path.strip_prefix(root).ok()?.to_str()?))
+}
+
+
+const MAX_IGNORE_FILE_BYTES: usize = 512 * 1024;
+const MAX_IGNORE_SESSION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IGNORE_SESSION_LINES: usize = 100_000;
+
+struct SearchIgnoreReader {
+    inner: Arc<SessionInner>,
+    usage: Mutex<(usize, usize)>,
+}
+
+impl fmt::Debug for SearchIgnoreReader {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("SearchIgnoreReader").finish_non_exhaustive()
+    }
+}
+
+impl SearchIgnoreReader {
+    fn read_bounded(&self, path: &Path) -> io::Result<Vec<u8>> {
+        ignore::gitignore::IgnoreFileReader::check(self)?;
+        let (mut file, metadata) = codex_file_system::open_regular_file_for_read(path)?;
+        let mut usage = self.usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let max_bytes = MAX_IGNORE_FILE_BYTES.min(MAX_IGNORE_SESSION_BYTES.saturating_sub(usage.0));
+        let budget_error = || io::Error::other("ignore file byte or rule budget exceeded");
+        if metadata.len() > max_bytes as u64 {
+            return Err(budget_error());
+        }
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 8 * 1024];
+        loop {
+            ignore::gitignore::IgnoreFileReader::check(self)?;
+            let len = buffer.len().min(max_bytes - bytes.len() + 1);
+            let read = file.read(&mut buffer[..len])?;
+            if read == 0 {
+                break;
+            }
+            let chunk = &buffer[..read];
+            usage.0 += read;
+            usage.1 += chunk.iter().filter(|byte| **byte == b'\n').count();
+            if bytes.len() + read > max_bytes || usage.1 > MAX_IGNORE_SESSION_LINES {
+                return Err(budget_error());
+            }
+            bytes.extend_from_slice(chunk);
+        }
+        if bytes.last().is_some_and(|byte| *byte != b'\n') {
+            usage.1 += 1;
+            if usage.1 > MAX_IGNORE_SESSION_LINES {
+                return Err(budget_error());
             }
         }
+        Ok(bytes)
+    }
+}
+
+impl ignore::gitignore::IgnoreFileReader for SearchIgnoreReader {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let result = self.read_bounded(path);
+        // The matcher normally ignores I/O errors (including global config
+        // probe failures). Report bounded-reader failures at the walk owner.
+        if let Err(error) = &result
+            && !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::Interrupted)
+        {
+            self.inner.walk_diagnostics.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record(FileSearchIncompletenessReason::IgnoreFileError, None, Some(path), error);
+        }
+        result
     }
 
-    let (root_idx, rel_path) = best_match?;
-    rel_path.to_str().map(|p| (root_idx, p))
+    fn check(&self) -> io::Result<()> {
+        if self.inner.cancelled.load(Ordering::Relaxed) || self.inner.shutdown.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "ignore loading was cancelled"));
+        }
+        Ok(())
+    }
 }
 
 fn walker_worker(
@@ -574,11 +640,15 @@ fn walker_worker(
 ) {
     let stopped =
         || inner.cancelled.load(Ordering::Relaxed) || inner.shutdown.load(Ordering::Relaxed);
+    let mut root_indices = HashMap::with_capacity(inner.search_directories.len());
+    for (idx, root) in inner.search_directories.iter().enumerate() {
+        root_indices.entry(root.as_path()).or_insert(idx);
+    }
     let canonical_roots = inner
         .search_directories
         .iter()
         .filter_map(|root| fs::canonicalize(root).ok())
-        .collect::<Vec<_>>();
+        .collect::<HashSet<_>>();
     use FileSearchIncompletenessReason as Reason;
     use FileSearchWalkLimit as Limit;
 
@@ -593,6 +663,11 @@ fn walker_worker(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
 
+    let ignore_reader = Arc::new(SearchIgnoreReader {
+        inner: Arc::clone(&inner),
+        usage: Mutex::new((0, 0)),
+    });
+
     'roots: for (root, overrides) in walk_roots {
         if stopped() {
             break;
@@ -602,6 +677,7 @@ fn walker_worker(
             .hidden(false)
             .follow_links(true)
             .require_git(true)
+            .ignore_file_reader(ignore_reader.clone())
             .add_custom_ignore_filename(".rgignore");
         if !inner.respect_gitignore {
             builder
@@ -671,11 +747,7 @@ fn walker_worker(
             let depth = entry.depth();
             if depth > 0
                 && (is_vcs_metadata(entry.file_name())
-                    || (is_dir
-                        && inner
-                            .search_directories
-                            .iter()
-                            .any(|nested| nested != &root && nested == entry.path())))
+                    || (is_dir && entry.path() != root && root_indices.contains_key(entry.path())))
             {
                 if is_dir {
                     walk.skip_current_dir();
@@ -686,7 +758,7 @@ fn walker_worker(
                 // Resolve containment only: in-root aliases remain distinct
                 // lexical results and use their own path-based ignore rules.
                 let target_within_roots = match fs::canonicalize(entry.path()) {
-                    Ok(target) => canonical_roots.iter().any(|root| target.starts_with(root)),
+                    Ok(target) => target.ancestors().any(|ancestor| canonical_roots.contains(ancestor)),
                     Err(error) => {
                         diagnostics().record(
                             Reason::TraversalError,
@@ -739,11 +811,11 @@ fn walker_worker(
                 );
                 continue;
             };
-            if let Some((_, relative_path)) = get_file_path(entry.path(), &inner.search_directories)
-            {
+            if let Some((root_idx, relative_path)) = get_file_path(entry.path(), &root_indices) {
                 injector.push(
                     IndexedPath {
                         full_path: Arc::from(full_path),
+                        root_idx,
                         relative_start: full_path.len() - relative_path.len(),
                         match_type: if is_dir {
                             MatchType::Directory
@@ -796,18 +868,37 @@ fn match_text(relative_path: &str) -> Cow<'_, str> {
     }
 }
 
-/// Rewrites Windows path separators in a query to the `/` that [`match_text`]
-/// indexes. A backslash before a character the pattern syntax can escape
-/// (space, `!`, `^`, `'`, `$`) keeps its escape meaning.
+/// Rewrites Windows path separators to the slash used by the index.
+/// Keep backslashes only where the nucleo atom grammar treats them as escapes.
 fn match_query(query: &str) -> Cow<'_, str> {
     if !cfg!(windows) || !query.contains('\\') {
         return Cow::Borrowed(query);
     }
     let mut normalized = String::with_capacity(query.len());
     let mut chars = query.chars().peekable();
+    let mut at_start = true;
+    let mut after_negation = false;
     while let Some(c) = chars.next() {
-        let escapes = matches!(chars.peek(), Some(' ' | '!' | '^' | '\'' | '$'));
-        normalized.push(if c == '\\' && !escapes { '/' } else { c });
+        if c == '\\' {
+            if chars.peek() == Some(&' ') {
+                normalized.push_str("\\ ");
+                chars.next();
+            } else {
+                let is_escape = match chars.peek() {
+                    Some('!') => at_start,
+                    Some('^' | '\'') => at_start || after_negation,
+                    Some('$') => chars.clone().nth(1).is_none_or(char::is_whitespace),
+                    _ => false,
+                };
+                normalized.push(if is_escape { '\\' } else { '/' });
+            }
+            at_start = false;
+            after_negation = false;
+        } else {
+            normalized.push(c);
+            after_negation = at_start && c == '!';
+            at_start = c.is_whitespace();
+        }
     }
     Cow::Owned(normalized)
 }
@@ -1038,8 +1129,7 @@ fn matcher_worker(
                     let matches: Vec<_> = ranked.into_iter().map(|(matched, _, _, _)| matched)
                         .filter_map(|match_| {
                             let item = snapshot.get_item(match_.idx)?;
-                            let full_path = item.data.full_path.as_ref();
-                            let (root_idx, relative_path) = get_file_path(Path::new(full_path), &inner.search_directories)?;
+                            let relative_path = &item.data.full_path[item.data.relative_start..];
                             let indices = if let Some(indices_matcher) = indices_matcher.as_mut() {
                                 let mut idx_vec = Vec::<u32>::new();
                                 let haystack = item.matcher_columns[0].slice(..);
@@ -1057,7 +1147,7 @@ fn matcher_worker(
                                 score: match_.score,
                                 path: PathBuf::from(relative_path),
                                 match_type: item.data.match_type,
-                                root: inner.search_directories[root_idx].clone(),
+                                root: inner.search_directories[item.data.root_idx].clone(),
                                 indices,
                             })
                         })

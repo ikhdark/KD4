@@ -433,12 +433,24 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
         let classification_schema = output["properties"]["classification"].clone();
         let binary_recovery_schema = output["properties"]["binary_recovery"].clone();
         if let Some(variants) = output["$defs"]["result"]["oneOf"].as_array_mut() {
-            for variant in variants {
+            for variant in variants.iter_mut() {
                 variant["properties"]["classification"] = classification_schema.clone();
                 variant["properties"]["binary_recovery"] = binary_recovery_schema.clone();
                 variant["properties"]["data_hex"] = json!({"type":"string", "description":"Lowercase hexadecimal of exactly canonical_range, two digits per source byte. Present only for encoding:hex; no text decoding."});
                 variant["properties"]["selector_index"] = json!({"type":"integer", "minimum":0, "description":"Original selector index for live byte pages. I/O unions share one guarded revision; each result retains its own encoding boundaries."});
             }
+        }
+        if let Some(variants) = output["$defs"]["result"]["oneOf"].as_array_mut() {
+            variants.push(json!({
+                "type": "object",
+                "properties": {
+                    "status": {"const": "not_found"},
+                    "complete": {"const": false},
+                    "text": {"type": "string"}
+                },
+                "required": ["status", "complete", "text"],
+                "additionalProperties": false
+            }));
         }
         output["properties"]["file_bytes"] = json!({"type":"integer", "minimum":0});
         output["properties"]["snapshot_original_utf8"] = json!({"const":true, "description":"The Code Mode full_snapshot represents original filesystem UTF-8 bytes, not decoded or rendered text. Does not certify whole-file delivery; check file_complete or finish immutable recovery."});
@@ -1384,8 +1396,12 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             // this undelivered packet; keep that failure's effects unknown.
             crate::tools::context::ensure_exact_model_delivery(&output, &invocation)
                 .map_err(|error| FunctionCallError::structured(error.failure()))?;
-            if complete_obligation_read {
-                crate::session::turn_execution::record_complete_obligation_read(&invocation, &args.path).await;
+            if ordinary_snapshot && successful
+                && let Some(uri) = output.value()["canonical_uri"].as_str()
+            {
+                crate::session::turn_execution::record_complete_obligation_read(
+                    &invocation, &args.path, uri, &environment_id, complete_obligation_read,
+                ).await;
             }
             Ok(boxed_tool_output(output))
         };
@@ -1553,13 +1569,19 @@ fn compact_file_diagnostics(value: &mut serde_json::Value, invocation: &ToolInvo
     if let Some(fields) = value.as_object_mut() {
         fields.remove("page_selectors");
     }
+    let mut fits = file_projection_fits(value, invocation);
     for (field, count) in [("selector_bindings", "selector_bindings_omitted"), ("selector_errors", "selector_errors_omitted")] {
-        while !file_projection_fits(value, invocation) {
-            let removed = value.get_mut(field).and_then(serde_json::Value::as_array_mut).and_then(Vec::pop);
-            if removed.is_none() {
+        while !fits {
+            let Some(rows) = value.get_mut(field).and_then(serde_json::Value::as_array_mut) else {
+                break;
+            };
+            let old_len = rows.len();
+            if old_len == 0 {
                 break;
             }
-            value[count] = json!(value[count].as_u64().unwrap_or(0) + 1);
+            rows.truncate(old_len / 2);
+            value[count] = json!(value[count].as_u64().unwrap_or(0) + (old_len - old_len / 2) as u64);
+            fits = file_projection_fits(value, invocation);
         }
     }
 }
@@ -2184,8 +2206,6 @@ mod html_text {
         let mut preformatted = 0usize;
         // The open link's target and where its text starts.
         let mut link = None::<(String, usize)>;
-        // Skipped elements never closed later; searching again is futile.
-        let mut unclosed = Vec::new();
         let mut position = 0;
         while let Some(offset) = html[position..].find('<') {
             let start = position + offset;
@@ -2223,13 +2243,16 @@ mod html_text {
             match name {
                 _ if !closing
                     && !self_closing
-                    && SKIPPED.contains(&name)
-                    && !unclosed.contains(&name) =>
+                    && SKIPPED.contains(&name) =>
                 {
-                    match closing_tag_end(&lower, position, name) {
+                    let end = if is_raw_skipped(name) {
+                        closing_tag_end(&lower, position, name)
+                    } else {
+                        skipped_container_end(&lower, position, name)
+                    };
+                    match end {
                         Some(end) => position = end,
-                        None if matches!(name, "script" | "style") => return out.finish(),
-                        None => unclosed.push(name),
+                        None => return out.finish(),
                     }
                 }
                 "br" => out.line_break(),
@@ -2246,7 +2269,11 @@ mod html_text {
                     out.line();
                     out.prefix = if closing { "" } else { "- " };
                 }
-                "td" | "th" if !closing => out.cell = true,
+                "tr" => {
+                    out.line();
+                    out.row_cells = 0;
+                }
+                "td" | "th" if !closing => out.start_cell(),
                 "a" if closing => {
                     if let Some((target, from)) = link.take()
                         && !out.text[from..].contains(&target)
@@ -2339,7 +2366,42 @@ mod html_text {
         Markup::Unterminated
     }
 
-    /// The end of the first `</name>` at or after `from`.
+    fn is_raw_skipped(name: &str) -> bool {
+        matches!(name, "script" | "style" | "iframe")
+    }
+
+    fn skipped_container_end(lower: &str, mut position: usize, container: &str) -> Option<usize> {
+        let mut depth = 1usize;
+        while let Some(offset) = lower[position..].find('<') {
+            let start = position + offset;
+            if lower[start..].starts_with("<!--") {
+                position = start + 4 + lower[start + 4..].find("-->")? + 3;
+                continue;
+            }
+            match markup(lower, start) {
+                Markup::Literal => position = start + 1,
+                Markup::Unterminated => return None,
+                Markup::Tag { name, closing, self_closing, end, .. } => {
+                    position = end;
+                    if name == container {
+                        if closing {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(position);
+                            }
+                        } else if !self_closing {
+                            depth += 1;
+                        }
+                    } else if !closing && !self_closing && is_raw_skipped(name) {
+                        position = closing_tag_end(lower, position, name)?;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The end of the first `</name>` at or after `from` in raw text.
     fn closing_tag_end(lower: &str, from: usize, name: &str) -> Option<usize> {
         let pattern = format!("</{name}");
         let mut search = from;
@@ -2523,8 +2585,8 @@ mod html_text {
         text: String,
         /// Whitespace separated the last word from the next.
         space: bool,
-        /// A table cell started since the last word.
-        cell: bool,
+        /// Number of cells opened in the current row, including blanks.
+        row_cells: usize,
         /// A heading or list marker owed to the next word.
         prefix: &'static str,
         /// The next preformatted text directly follows `<pre>`.
@@ -2536,18 +2598,21 @@ mod html_text {
             self.text.is_empty() || self.text.ends_with('\n')
         }
 
+        fn start_cell(&mut self) {
+            if self.row_cells > 0 || !self.at_line_start() {
+                self.text.push_str(" | ");
+            }
+            self.row_cells += 1;
+            self.space = false;
+        }
+
         fn word(&mut self, word: &str) {
-            if !self.at_line_start() {
-                if self.cell {
-                    self.text.push_str(" | ");
-                } else if self.space && !self.text.ends_with(' ') {
-                    self.text.push(' ');
-                }
+            if !self.at_line_start() && self.space && !self.text.ends_with(' ') {
+                self.text.push(' ');
             }
             self.text.push_str(std::mem::take(&mut self.prefix));
             self.text.push_str(word);
             self.space = false;
-            self.cell = false;
         }
 
         fn line(&mut self) {
@@ -2555,7 +2620,6 @@ mod html_text {
                 self.text.push('\n');
             }
             self.space = false;
-            self.cell = false;
         }
 
         fn paragraph(&mut self) {
@@ -2570,7 +2634,6 @@ mod html_text {
                 self.text.push('\n');
             }
             self.space = false;
-            self.cell = false;
         }
 
         fn text(&mut self, text: &str, preformatted: bool) {

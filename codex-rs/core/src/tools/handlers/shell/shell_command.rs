@@ -334,11 +334,6 @@ impl ShellCommandHandler {
             )
             .await
             .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
-        if let Some(refusal) = crate::validation_task::mode_refusal(
-            &turn, policy_classification,
-        ) {
-            return Ok(boxed_tool_output(refusal));
-        }
         let preflight = preflight_invocation_for_kd4_runtime(
             turn.config.features.enabled(Feature::Kd4Runtime),
             &original_invocation,
@@ -366,11 +361,6 @@ impl ShellCommandHandler {
                 )
                 .await
                 .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
-            if let Some(refusal) = crate::validation_task::mode_refusal(
-                &turn, policy_classification,
-            ) {
-                return Ok(boxed_tool_output(refusal));
-            }
         }
         let validation = crate::validation::resolve_command_validation_with_shell(
             &command_invocation,

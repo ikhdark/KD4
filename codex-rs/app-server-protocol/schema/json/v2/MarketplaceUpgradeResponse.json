@@ -23,18 +23,21 @@
   },
   "properties": {
     "errors": {
+      "description": "Upgrade and subsequent plugin cache refresh errors. A refresh error does not undo a reported activation; it can identify a marketplace, a path, or the whole selection.",
       "items": {
         "$ref": "#/definitions/MarketplaceUpgradeErrorInfo"
       },
       "type": "array"
     },
     "selectedMarketplaces": {
+      "description": "Selected configured Git marketplace names, including selections that failed.",
       "items": {
         "type": "string"
       },
       "type": "array"
     },
     "upgradedRoots": {
+      "description": "Activated marketplace roots. The final path component is the marketplace name; this array is not positionally aligned with `selectedMarketplaces`. Marketplaces that were already current have no entry here.",
       "items": {
         "$ref": "#/definitions/AbsolutePathBuf"
       },

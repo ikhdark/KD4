@@ -120,7 +120,7 @@ fn observe_ownership_candidates(
         }
         let sha256 = match file_identity(&physical_root.join(name), &mut budget, Some(&physical_root)) {
             Ok(FileIdentity::Missing) => None,
-            Ok(FileIdentity::Raw(hash)) => Some(hash),
+            Ok(FileIdentity::Raw { hash, .. }) => Some(hash),
             Ok(FileIdentity::NonRegular(_) | FileIdentity::Skipped) => continue,
             Err(_) => {
                 unavailable += 1;
@@ -308,6 +308,12 @@ pub async fn observe_working_tree_with_wait_observer(
     if let Some(index) = routes.get(2) {
         watches.push(WatchPath {
             path: index.clone(),
+            recursive: false,
+        });
+    }
+    for dependency in routes.iter().skip(3) {
+        watches.push(WatchPath {
+            path: dependency.clone(),
             recursive: false,
         });
     }
@@ -527,6 +533,7 @@ async fn capture(
             }
         }
         let physical_root = root.canonicalize().map_err(|error| error.to_string())?;
+        let track_file_mode = crate::historical::track_worktree_file_mode(&root, control)?;
         let mut budget = 64 * 1024 * 1024u64;
         let mut files = Vec::new();
         for (record, kind) in names {
@@ -548,7 +555,13 @@ async fn capture(
             }
             let identity = match file_identity(&physical_path, &mut budget, None)? {
                 FileIdentity::Missing => None,
-                FileIdentity::Raw(hash) | FileIdentity::NonRegular(hash) => Some(hash),
+                FileIdentity::Raw { hash, executable } => {
+                    if track_file_mode {
+                        field(if executable { b"100755" } else { b"100644" });
+                    }
+                    Some(hash)
+                }
+                FileIdentity::NonRegular(hash) => Some(hash),
                 FileIdentity::Skipped => return Err("incomplete whole-state file capture".into()),
             };
             field(identity.as_deref().unwrap_or("missing").as_bytes());
@@ -572,6 +585,35 @@ async fn capture(
 }
 
 fn watch_routes(root: &Path, control: &GitCommandControl) -> Result<Vec<PathBuf>, String> {
+    let mut routes = repository_watch_routes(root, control)?;
+    // Relative Git paths are relative to the command's checkout directory.
+    // Recompute on capture so a changed route returns rescan_required.
+    let result = read_git_command(
+        root,
+        &["config", "--null", "--path", "--get", "core.excludesFile"],
+        32 * 1024,
+        control,
+    )?;
+    let excludes = if result.status.success() {
+        let path = result.stdout.strip_suffix(b"\0").ok_or("invalid Git excludes path")?;
+        let path = crate::historical::path_from_git_bytes(path)?;
+        (!path.as_os_str().is_empty()).then(|| root.join(path))
+    } else if result.status.code() == Some(1) && result.stderr.is_empty() {
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty());
+        let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
+        #[cfg(windows)]
+        let home = home.or_else(|| std::env::var_os("USERPROFILE"));
+        xdg.map(PathBuf::from)
+            .or_else(|| home.map(|home| PathBuf::from(home).join(".config")))
+            .map(|base| root.join(base).join("git").join("ignore"))
+    } else {
+        return Err(format!("cannot resolve core.excludesFile: {}", git_diagnostic(&result.stderr)));
+    };
+    routes.extend(excludes);
+    Ok(routes)
+}
+
+fn repository_watch_routes(root: &Path, control: &GitCommandControl) -> Result<Vec<PathBuf>, String> {
     const MAX_ROUTE_BYTES: usize = 32 * 1024;
     // These queries print in argument order and can share a process. Their
     // line framing is not escaped; preserve the old per-query behavior for
@@ -700,7 +742,7 @@ fn nested_checkout_identity(
 
 enum FileIdentity {
     Missing,
-    Raw(String),
+    Raw { hash: String, executable: bool },
     NonRegular(String),
     Skipped,
 }
@@ -799,7 +841,8 @@ fn hash_regular_file(
     budget: &mut u64,
 ) -> Result<FileIdentity, String> {
     let limit = (*budget).min(8 * 1024 * 1024);
-    if file.metadata().map_err(|error| error.to_string())?.len() > limit {
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if metadata.len() > limit {
         return Err(format!(
             "working-tree capture exceeds 8 MiB/file or 64 MiB total at {}; narrow paths",
             path.display()
@@ -814,7 +857,10 @@ fn hash_regular_file(
     if bytes.len() as u64 > limit {
         return Err("working-tree file grew beyond capture limit".into());
     }
-    Ok(FileIdentity::Raw(hex(Sha256::digest(&bytes))))
+    Ok(FileIdentity::Raw {
+        hash: hex(Sha256::digest(&bytes)),
+        executable: crate::historical::worktree_is_executable(&metadata),
+    })
 }
 
 pub(crate) fn hex(bytes: impl AsRef<[u8]>) -> String {

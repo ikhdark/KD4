@@ -426,11 +426,7 @@ async fn build_pure_pending_turn_plan(
     mentioned_apps.sort_by(|left, right| left.0.cmp(&right.0));
 
     let mut injection_items =
-        build_bounded_skill_context_items(skill_plan.injections.items.iter().filter(|skill| {
-            injected_host_skill_prompts
-                .as_ref()
-                .is_none_or(|prompts| !prompts.contains_path(&skill.path))
-        }));
+        build_bounded_skill_context_items(skill_plan.legacy_delivery_items());
     injection_items.extend(recommended_plugin_items);
     injection_items.extend(plugin_items);
     injection_items.extend(extension_injection_items);
@@ -501,6 +497,9 @@ async fn build_pure_pending_turn_plan(
     );
     pending_token_estimate.total_tokens = pending_token_estimate
         .total_tokens
+        .saturating_add(context_tokens);
+    pending_token_estimate.input_tokens = pending_token_estimate
+        .input_tokens
         .saturating_add(context_tokens);
     pending_token_estimate.body_growth_tokens = pending_token_estimate
         .body_growth_tokens
@@ -1029,33 +1028,41 @@ fn projected_prompt_tokens_from_estimates(
 fn build_bounded_skill_context_items<'a>(
     skill_fragments: impl IntoIterator<Item = &'a codex_core_skills::injection::SkillInjection>,
 ) -> Vec<ResponseItem> {
-    let fragments = skill_fragments.into_iter().collect::<Vec<_>>();
-    let notices = fragments.iter().map(|skill| {
-        let mut notice = (*skill).clone();
-        // An undelivered replacement cannot retire successfully delivered rules.
-        notice.source_id = None;
-        notice.contents = "INCOMPLETE MODEL DELIVERY: instructions were loaded by the host but not delivered. Before using this selected skill, use read_file with the exact path above to read the complete instructions. Do not infer permission from an excerpt.".to_string();
-        notice.render()
+    let fragments = skill_fragments.into_iter().map(|skill| {
+        // An undelivered replacement does not carry revision authority.
+        let notice = codex_core_skills::injection::SkillInjection {
+            source_id: None,
+            name: skill.name.clone(),
+            path: skill.path.clone(),
+            scope: skill.scope,
+            contents: "INCOMPLETE MODEL DELIVERY: instructions were loaded by the host but not delivered. Before using this selected skill, use read_file with the exact path above to read the complete instructions. Do not infer permission from an excerpt.".to_owned(),
+        }.render();
+        // The raw body length is a lower bound on full rendered length.
+        let short = (skill.contents.len() <= notice.len()).then(|| skill.render());
+        (skill, notice, short)
     }).collect::<Vec<_>>();
     let mut budget = ModelContextBudget::default();
-    // Reserve every exact recovery identity before admitting instruction bodies.
-    // Recovery notices are never cut, even for an unusually large selection.
-    if !budget.try_take_bytes(notices.iter().map(String::len).sum()) {
+    // Reserve the least expensive intact representation for every skill first.
+    // Even when these do not fit, exact recovery identities must not be cut.
+    let reserved = fragments.iter().fold(0usize, |sum, (_, notice, short)| {
+        sum.saturating_add(short.as_ref().map_or(notice.len(), |full| full.len().min(notice.len())))
+    });
+    if !budget.try_take_bytes(reserved) {
         budget = ModelContextBudget::new(0);
     }
     fragments
         .into_iter()
-        .zip(notices)
-        .map(|(fragment, notice)| {
-            let full = fragment.render();
-            let complete = full.len() <= notice.len()
-                || budget.try_take_bytes(full.len() - notice.len());
-            let text =
-                if complete {
-                    full
+        .map(|(fragment, notice, short)| {
+            let (complete, text) = if fragment.contents.len() > notice.len().saturating_add(budget.remaining_bytes()) {
+                (false, notice)
+            } else {
+                let full = short.unwrap_or_else(|| fragment.render());
+                if budget.try_take_bytes(full.len().saturating_sub(notice.len())) {
+                    (true, full)
                 } else {
-                    notice
-                };
+                    (false, notice)
+                }
+            };
             let mut item: ResponseItem = ContextualUserFragment::into(
                 RenderedContextFragment::new(fragment.role(), text),
             );

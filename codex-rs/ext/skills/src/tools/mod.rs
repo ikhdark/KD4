@@ -20,7 +20,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::catalog::SkillAuthority;
-use crate::catalog::SkillCatalog;
+use crate::catalog::SharedSkillCatalog;
 use crate::catalog::SkillSourceKind;
 use crate::provider::SkillListQuery;
 use crate::sources::SkillProviders;
@@ -79,8 +79,8 @@ impl SkillToolContext {
     async fn continue_catalog(
         &self,
         turn_id: &str,
-        expected: &Arc<SkillCatalog>,
-    ) -> Arc<SkillCatalog> {
+        expected: &Arc<SharedSkillCatalog>,
+    ) -> Arc<SharedSkillCatalog> {
         self.thread_state
             .continue_orchestrator_catalog_shared(
                 &self.providers,
@@ -90,7 +90,7 @@ impl SkillToolContext {
             .await
     }
 
-    async fn catalog(&self, turn_id: &str, authority: SkillToolAuthority) -> Arc<SkillCatalog> {
+    async fn catalog(&self, turn_id: &str, authority: SkillToolAuthority) -> Arc<SharedSkillCatalog> {
         match authority {
             SkillToolAuthority::Orchestrator => {
                 self.thread_state
@@ -104,7 +104,7 @@ impl SkillToolContext {
         }
     }
 
-    async fn retry_catalog(&self, turn_id: &str, authority: SkillToolAuthority) -> Arc<SkillCatalog> {
+    async fn retry_catalog(&self, turn_id: &str, authority: SkillToolAuthority) -> Arc<SharedSkillCatalog> {
         match authority {
             SkillToolAuthority::Orchestrator => {
                 self.thread_state

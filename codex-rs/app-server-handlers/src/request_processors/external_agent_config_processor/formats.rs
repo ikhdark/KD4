@@ -36,18 +36,22 @@ pub(super) fn documents(source: &Path, target: &Path, agents: bool) -> io::Resul
     let mut plans: Vec<DocumentPlan> = Vec::new();
     let mut failures = Vec::new();
     if agents {
-        let mut role_names = std::collections::HashSet::new();
+        let mut installed_role_names = std::collections::HashSet::new();
         if target.is_dir() {
             for entry in fs::read_dir(target)? {
                 let entry = entry?;
                 if entry.file_type()?.is_file() && entry.path().extension().and_then(|ext| ext.to_str()) == Some("toml") {
                     let existing: TomlValue = toml::from_str(&fs::read_to_string(entry.path())?).map_err(io::Error::other)?;
                     if let Some(name) = existing.get("name").and_then(TomlValue::as_str) {
-                        role_names.insert(name.to_string());
+                        installed_role_names.insert(name.to_string());
                     }
                 }
             }
         }
+        // Keep one pending candidate per name, dropping it as soon as a
+        // second valid source disqualifies the entire collision group.
+        let mut role_candidates = BTreeMap::<String, Option<usize>>::new();
+        let mut candidates: Vec<Option<(PathBuf, PathBuf, ParsedDocument, AgentMetadata)>> = Vec::new();
         for file in agent_source_files(source)? {
             let target = subagent_target_file(&file, target).ok_or_else(|| invalid_data_error("invalid subagent filename"))?;
             if target.try_exists()? { continue; }
@@ -67,11 +71,27 @@ pub(super) fn documents(source: &Path, target: &Path, agents: bool) -> io::Resul
                 failures.push((file, "subagent has runtime controls that cannot be represented by a Codex role".to_string()));
                 continue;
             }
-            if !role_names.insert(metadata.name.clone()) {
-                plans.retain(|plan| plan.name != metadata.name);
-                failures.push((file, format!("source subagent name {:?} is duplicated", metadata.name)));
+            if installed_role_names.contains(&metadata.name) {
+                failures.push((file, format!("subagent name {:?} is already installed", metadata.name)));
                 continue;
             }
+            match role_candidates.entry(metadata.name.clone()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(Some(candidates.len()));
+                    candidates.push(Some((file, target, document, metadata)));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let message = format!("source subagent name {:?} is duplicated", metadata.name);
+                    if let Some(index) = entry.get_mut().take()
+                        && let Some((previous, ..)) = candidates[index].take()
+                    {
+                        failures.push((previous, message.clone()));
+                    }
+                    failures.push((file, message));
+                }
+            }
+        }
+        for (file, target, document, metadata) in candidates.into_iter().flatten() {
             let contents = render_agent_toml(&document.body, &metadata)?;
             if let Some(mode) = &metadata.permission_mode {
                 failures.push((
@@ -112,9 +132,10 @@ pub(super) fn documents(source: &Path, target: &Path, agents: bool) -> io::Resul
     Ok(DocumentConversions { plans, failures })
 }
 
-pub(super) fn hooks(source: &Path, target_config_dir: &Path) -> io::Result<(Vec<String>, String, ConversionFailures, HookAssets)> {
-    let assets = HookAssets::read(&source.join(EXTERNAL_AGENT_HOOKS_SUBDIR))?;
-    let (migration, failures) = hook_migration(source, &assets.target(target_config_dir), &assets)?;
+pub(super) fn hooks(source: &Path, target_config_dir: &Path) -> io::Result<(
+    Vec<String>, String, ConversionFailures, Option<HookAssets>,
+)> {
+    let (migration, failures, assets) = hook_migration(source, target_config_dir)?;
     let names = migration.keys().cloned().collect();
     let mut payload = serde_json::Map::new();
     payload.insert("hooks".to_string(), JsonValue::Object(migration));
@@ -150,8 +171,7 @@ struct AgentMetadata {
 fn hook_migration(
     source_external_agent_dir: &Path,
     target_config_dir: &Path,
-    assets: &HookAssets,
-) -> io::Result<(serde_json::Map<String, JsonValue>, ConversionFailures)> {
+) -> io::Result<(serde_json::Map<String, JsonValue>, ConversionFailures, Option<HookAssets>)> {
     let mut settings_files = Vec::new();
     let mut disabled = false;
     for name in ["settings.json", "settings.local.json"] {
@@ -162,7 +182,8 @@ fn hook_migration(
         if let Some(value) = settings.get("disableAllHooks").and_then(JsonValue::as_bool) { disabled = value; }
         settings_files.push((path, settings));
     }
-    if disabled { return Ok((Default::default(), Vec::new())); }
+    if disabled { return Ok((Default::default(), Vec::new(), None)); }
+    let mut assets = None;
     let mut migration = serde_json::Map::new();
     let mut failures = Vec::new();
     for (path, settings) in settings_files {
@@ -191,101 +212,116 @@ fn hook_migration(
                     }
                 } else { vec![group.clone()] };
                 for selection in selections {
-                    let mut events = serde_json::Map::new();
-                    events.insert(event.clone(), JsonValue::Array(vec![selection]));
-                    let mut selected = serde_json::Map::new();
-                    selected.insert("hooks".to_string(), JsonValue::Object(events));
-                    if let Err(err) = append_convertible_hook_groups(&JsonValue::Object(selected), &mut migration, target_config_dir, source_external_agent_dir, assets) {
-                        failures.push((path.clone(), err.to_string()));
-                    }
+                    let ConvertibleHookGroup { mut group, mut handler, command } = match convert_hook_group(event, &selection) {
+                        Ok(Some(converted)) => converted,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            failures.push((path.clone(), err.to_string()));
+                            continue;
+                        }
+                    };
+                    let unsupported = || format!("hook command cannot be safely relocated: {command}");
+                    let Some(relocations) = hook_command_relocations(command, source_external_agent_dir) else {
+                        failures.push((path.clone(), unsupported()));
+                        continue;
+                    };
+                    // Only active, representable command candidates need the full tree.
+                    // Retain sibling assets as hooks can access them at runtime.
+                    let snapshot = match &mut assets {
+                        Some(snapshot) => snapshot,
+                        empty => empty.insert(HookAssets::read(
+                            &source_external_agent_dir.join(EXTERNAL_AGENT_HOOKS_SUBDIR),
+                        )?),
+                    };
+                    let Some(command) = rewrite_hook_command(command, relocations, target_config_dir, snapshot) else {
+                        failures.push((path.clone(), unsupported()));
+                        continue;
+                    };
+                    handler.insert("command".to_string(), JsonValue::String(command));
+                    group.insert("hooks".to_string(), JsonValue::Array(vec![JsonValue::Object(handler)]));
+                    migration.entry(event.clone()).or_insert_with(|| JsonValue::Array(Vec::new()))
+                        .as_array_mut().ok_or_else(|| invalid_data_error("hook output group must be an array"))?
+                        .push(JsonValue::Object(group));
                 }
             }
         }
     }
-    Ok((migration, failures))
+    Ok((migration, failures, assets))
 }
 
-fn append_convertible_hook_groups(
-    settings: &JsonValue,
-    hooks_payload: &mut serde_json::Map<String, JsonValue>,
-    target_config_dir: &Path,
-    source_external_agent_dir: &Path,
-    assets: &HookAssets,
-) -> io::Result<()> {
-    let Some(config) = settings.get("hooks") else { return Ok(()); };
-    let config = config.as_object().ok_or_else(|| invalid_data_error("hooks must be an object"))?;
-    for (event_name, groups) in config {
-        let event = HookEventName::all().into_iter().find(|event| event.as_pascal_case_label() == event_name.as_str())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, format!("hook event {event_name:?} is not supported by the current hooks owner")))?;
-        let groups = groups.as_array().ok_or_else(|| invalid_data_error(format!("hook event {event_name:?} must contain an array")))?;
-        for group in groups {
-            let group = group.as_object().ok_or_else(|| invalid_data_error("hook group must be an object"))?;
-            if let Some(key) = group.keys().find(|key| !matches!(key.as_str(), "matcher" | "hooks")) {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, format!("hook event {event_name:?} uses unsupported group control {key:?}")));
-            }
-            let mut converted = Vec::new();
-            let hooks = group.get("hooks").and_then(JsonValue::as_array).ok_or_else(|| invalid_data_error("hook group requires a hooks array"))?;
-            for hook in hooks {
-                let hook = hook.as_object().ok_or_else(|| invalid_data_error("hook must be an object"))?;
-                let handler_type = match hook.get("type") {
-                    None => "command",
-                    Some(value) => value.as_str().ok_or_else(|| invalid_data_error("hook type must be a string"))?,
-                };
-                if handler_type != "command" {
-                    return Err(io::Error::new(io::ErrorKind::Unsupported, format!("hook event {event_name:?} uses a non-command handler")));
-                }
-                if let Some(key) = hook.keys().find(|key| !matches!(key.as_str(), "type" | "command" | "timeout" | "timeoutSec" | "statusMessage" | "async")) {
-                    return Err(io::Error::new(io::ErrorKind::Unsupported, format!("hook event {event_name:?} uses unsupported handler control {key:?}")));
-                }
-                if let Some(value) = hook.get("async")
-                    && value.as_bool() != Some(false)
-                {
-                    return Err(io::Error::new(io::ErrorKind::Unsupported, format!("hook event {event_name:?} requires asynchronous handler semantics")));
-                }
-                let command = hook.get("command").and_then(JsonValue::as_str).map(str::trim).filter(|command| !command.is_empty())
-                    .ok_or_else(|| invalid_data_error("command hook requires a non-empty command"))?;
-                let command = rewrite_hook_command(command, target_config_dir, source_external_agent_dir, assets)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, format!("hook command cannot be safely relocated: {command}")))?;
-                let mut handler = serde_json::Map::new();
-                handler.insert("type".to_string(), JsonValue::String("command".to_string()));
-                handler.insert("command".to_string(), JsonValue::String(command));
-                if let Some(timeout) = hook.get("timeout").or_else(|| hook.get("timeoutSec")) {
-                    let timeout = json_u64(timeout).ok_or_else(|| invalid_data_error("hook timeout must be an unsigned integer"))?;
-                    handler.insert("timeout".to_string(), JsonValue::from(timeout));
-                }
-                if let Some(status) = hook.get("statusMessage") {
-                    let status = status.as_str().ok_or_else(|| invalid_data_error("hook statusMessage must be a string"))?;
-                    handler.insert("statusMessage".to_string(), JsonValue::String(rewrite_external_agent_terms(status)));
-                }
-                converted.push(JsonValue::Object(handler));
-            }
-            if converted.is_empty() { continue; }
-            let mut converted_group = serde_json::Map::new();
-            if let Some(matcher) = group.get("matcher") {
-                let matcher = matcher.as_str().ok_or_else(|| invalid_data_error("hook matcher must be a string"))?;
-                if !hook_event_supports_matcher(event) && !matcher.is_empty() {
-                    return Err(io::Error::new(io::ErrorKind::Unsupported, format!("hook event {event_name:?} cannot preserve a matcher")));
-                }
-                if hook_event_supports_matcher(event) {
-                    converted_group.insert("matcher".to_string(), JsonValue::String(matcher.to_string()));
-                }
-            }
-            converted_group.insert("hooks".to_string(), JsonValue::Array(converted));
-            hooks_payload.entry(event_name.clone()).or_insert_with(|| JsonValue::Array(Vec::new()))
-                .as_array_mut().ok_or_else(|| invalid_data_error("hook output group must be an array"))?.push(JsonValue::Object(converted_group));
+struct ConvertibleHookGroup<'a> {
+    group: serde_json::Map<String, JsonValue>,
+    handler: serde_json::Map<String, JsonValue>,
+    command: &'a str,
+}
+
+// Each selection retains one handler so invalid handlers can be reported
+// separately from supported siblings in the same source group.
+fn convert_hook_group<'a>(
+    event_name: &str,
+    group: &'a JsonValue,
+) -> io::Result<Option<ConvertibleHookGroup<'a>>> {
+    let event = HookEventName::all().into_iter().find(|event| event.as_pascal_case_label() == event_name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, format!("hook event {event_name:?} is not supported by the current hooks owner")))?;
+    let group = group.as_object().ok_or_else(|| invalid_data_error("hook group must be an object"))?;
+    if let Some(key) = group.keys().find(|key| !matches!(key.as_str(), "matcher" | "hooks")) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("hook event {event_name:?} uses unsupported group control {key:?}")));
+    }
+    let hooks = group.get("hooks").and_then(JsonValue::as_array).ok_or_else(|| invalid_data_error("hook group requires a hooks array"))?;
+    let Some(hook) = hooks.first() else { return Ok(None); };
+    let hook = hook.as_object().ok_or_else(|| invalid_data_error("hook must be an object"))?;
+    let handler_type = match hook.get("type") {
+        None => "command",
+        Some(value) => value.as_str().ok_or_else(|| invalid_data_error("hook type must be a string"))?,
+    };
+    if handler_type != "command" {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("hook event {event_name:?} uses a non-command handler")));
+    }
+    if let Some(key) = hook.keys().find(|key| !matches!(key.as_str(), "type" | "command" | "timeout" | "timeoutSec" | "statusMessage" | "async")) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("hook event {event_name:?} uses unsupported handler control {key:?}")));
+    }
+    if let Some(value) = hook.get("async")
+        && value.as_bool() != Some(false)
+    {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, format!("hook event {event_name:?} requires asynchronous handler semantics")));
+    }
+    let command = hook.get("command").and_then(JsonValue::as_str).map(str::trim).filter(|command| !command.is_empty())
+        .ok_or_else(|| invalid_data_error("command hook requires a non-empty command"))?;
+    let mut handler = serde_json::Map::new();
+    handler.insert("type".to_string(), JsonValue::String("command".to_string()));
+    if let Some(timeout) = hook.get("timeout").or_else(|| hook.get("timeoutSec")) {
+        let timeout = json_u64(timeout).ok_or_else(|| invalid_data_error("hook timeout must be an unsigned integer"))?;
+        handler.insert("timeout".to_string(), JsonValue::from(timeout));
+    }
+    if let Some(status) = hook.get("statusMessage") {
+        let status = status.as_str().ok_or_else(|| invalid_data_error("hook statusMessage must be a string"))?;
+        handler.insert("statusMessage".to_string(), JsonValue::String(rewrite_external_agent_terms(status)));
+    }
+    let mut converted_group = serde_json::Map::new();
+    if let Some(matcher) = group.get("matcher") {
+        let matcher = matcher.as_str().ok_or_else(|| invalid_data_error("hook matcher must be a string"))?;
+        if !hook_event_supports_matcher(event) && !matcher.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, format!("hook event {event_name:?} cannot preserve a matcher")));
+        }
+        if hook_event_supports_matcher(event) {
+            converted_group.insert("matcher".to_string(), JsonValue::String(matcher.to_string()));
         }
     }
-    Ok(())
+    Ok(Some(ConvertibleHookGroup { group: converted_group, handler, command }))
 }
 
-// Relocate only complete static path tokens. Ambiguous source references cannot
-// safely be activated against a different hook tree.
-fn rewrite_hook_command(
-    command: &str,
-    target_config_dir: &Path,
+// Relocate only complete static file path tokens. Directory references and
+// ambiguous source references must not stay active against the original tree.
+struct HookRelocation<'a> {
+    start: usize,
+    end: usize,
+    suffix: &'a str,
+}
+
+fn hook_command_relocations<'a>(
+    command: &'a str,
     source_external_agent_dir: &Path,
-    assets: &HookAssets,
-) -> Option<String> {
+) -> Option<Vec<HookRelocation<'a>>> {
     if looks_like_windows_hook_command(command) || command.contains(['\n', '\r']) || command.contains("<<") {
         return None;
     }
@@ -308,8 +344,8 @@ fn rewrite_hook_command(
             .to_string_lossy()
             .replace('\\', "/")
     );
-    let target_root = target_config_dir;
-    let mut output = String::new();
+    let relative_dir = relative_root.trim_end_matches('/');
+    let absolute_dir = absolute_root.trim_end_matches('/');
     let mut start = 0;
     let mut quote = None;
     let mut escaped = false;
@@ -347,17 +383,30 @@ fn rewrite_hook_command(
     if start < command.len() {
         ranges.push((start, command.len()));
     }
-    let mut copied = 0;
+    let mut relocations = Vec::new();
     for (start, end) in ranges {
         let token = &command[start..end];
-        if !token.contains(&relative_root) && !token.contains(&absolute_root) {
-            continue;
-        }
         let path = token
             .strip_prefix('\'')
             .and_then(|s| s.strip_suffix('\''))
             .or_else(|| token.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
             .unwrap_or(token);
+        if path == absolute_dir || path.strip_prefix("./").unwrap_or(path) == relative_dir {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            let normalized = path.replace('\\', "/");
+            let relative = normalized.strip_prefix("./").unwrap_or(&normalized);
+            if relative.eq_ignore_ascii_case(relative_dir)
+                || windows_hook_dir(&normalized).eq_ignore_ascii_case(&windows_hook_dir(absolute_dir))
+            {
+                return None;
+            }
+        }
+        if !token.contains(&relative_root) && !token.contains(&absolute_root) {
+            continue;
+        }
         let suffix = path
             .strip_prefix(&absolute_root)
             .or_else(|| path.strip_prefix(&relative_root))
@@ -378,6 +427,31 @@ fn rewrite_hook_command(
         {
             return None;
         }
+        relocations.push(HookRelocation { start, end, suffix });
+    }
+    Some(relocations)
+}
+
+#[cfg(windows)]
+fn windows_hook_dir(path: &str) -> std::borrow::Cow<'_, str> {
+    let path = path.strip_prefix("//?/").unwrap_or(path);
+    if let Some(unc) = path.strip_prefix("UNC/") {
+        format!("//{unc}").into()
+    } else {
+        path.into()
+    }
+}
+
+fn rewrite_hook_command(
+    command: &str,
+    relocations: Vec<HookRelocation<'_>>,
+    target_config_dir: &Path,
+    assets: &HookAssets,
+) -> Option<String> {
+    let mut output = String::new();
+    let mut copied = 0;
+    let target_root = assets.target(target_config_dir);
+    for HookRelocation { start, end, suffix } in relocations {
         if !assets.entries.iter().any(|asset| asset.contents.is_some() && asset.relative == Path::new(suffix)) {
             return None;
         }

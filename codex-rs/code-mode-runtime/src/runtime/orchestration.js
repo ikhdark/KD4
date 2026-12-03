@@ -43,23 +43,22 @@
     return tool;
   };
 
-  // A packet may be retained by its caller and mutated during a native await.
-  // Cache its rendered cost only while its plain data descriptors still match.
-  // No getters, proxies, custom prototypes or toJSON hooks enter this path.
+  // Snapshot caller-owned receipts and give observers separate progress
+  // views. Account for immutable, privately owned packets only once.
   const nativeIsProxy = globalThis.__codex_is_proxy;
   const ownNames = Object.getOwnPropertyNames;
   const ownDescriptor = Object.getOwnPropertyDescriptor;
   const getPrototype = Object.getPrototypeOf;
   const nativeIsArray = Array.isArray;
-  const sameValue = Object.is;
   const nativeString = String;
+  const createObject = Object.create;
+  const NativeMap = Map;
   const NativeSet = Set;
   const setHas = Function.prototype.call.bind(Set.prototype.has);
   const setAdd = Function.prototype.call.bind(Set.prototype.add);
   const setDelete = Function.prototype.call.bind(Set.prototype.delete);
   const arrayPush = Function.prototype.call.bind(Array.prototype.push);
   const arrayMap = Function.prototype.call.bind(Array.prototype.map);
-  const arraySome = Function.prototype.call.bind(Array.prototype.some);
   const arrayEvery = Function.prototype.call.bind(Array.prototype.every);
   const objectPrototype = Object.prototype;
   const defineProperty = Object.defineProperty;
@@ -82,51 +81,47 @@
     ownDescriptor(bigintPrototype, "toString")?.value === bigintToString &&
     withoutToJSON(bigintPrototype) && withoutToJSON(objectPrototype) &&
     withoutToJSON(arrayPrototype);
-  const commandPacketSnapshot = (packet) => {
-    const records = [];
-    const seen = new NativeSet();
-    const active = new NativeSet();
-    const visit = (value, depth = 0) => {
-      if (value === null || typeof value !== "object")
-        return typeof value !== "function" && typeof value !== "symbol";
-      if (nativeIsProxy(value) || depth >= 128 || setHas(active, value)) return false;
-      if (setHas(seen, value)) return true;
-      if (records.length >= 4096) return false;
-      const prototype = getPrototype(value);
-      const array = nativeIsArray(value);
-      if ((prototype !== null && prototype !== (array ? arrayPrototype : objectPrototype)) ||
-          !withoutToJSON(value)) return false;
+  function copyCommandPacket(packet) {
+    const seen = new NativeMap(), active = new NativeSet();
+    let remainingProperties = 65_536;
+    function visit(value, depth = 0) {
+      if (value === null || typeof value !== "object") {
+        if (typeof value === "function" || typeof value === "symbol")
+          throw new TypeError("command receipt must contain plain data");
+        return value;
+      }
+      if (nativeIsProxy(value) || depth >= 128 || setHas(active, value))
+        throw new TypeError("command receipt must contain acyclic plain data");
+      if (seen.has(value)) return seen.get(value);
+      if (seen.size >= 4096 || !withoutToJSON(value))
+        throw new TypeError("command receipt exceeds plain-data limits");
+      const prototype = getPrototype(value), array = nativeIsArray(value);
+      if (prototype !== null && prototype !== (array ? arrayPrototype : objectPrototype))
+        throw new TypeError("command receipt has a custom prototype");
+      const copy = array ? [] : createObject(prototype);
+      seen.set(value, copy);
+      setAdd(active, value);
       const names = ownNames(value);
-      const fields = arrayMap(names, name => ownDescriptor(value, name));
-      if (arraySome(fields, field => !field || !("value" in field))) return false;
-      // JSON reads inherited numeric properties for sparse array holes.
+      remainingProperties -= names.length;
+      if (remainingProperties < 0) throw new TypeError("command receipt exceeds plain-data limits");
       if (array) {
         const length = ownDescriptor(value, "length").value;
-        if (length > 4096) return false;
-        for (let index = 0; index < length; ++index)
-          if (!ownDescriptor(value, nativeString(index))) return false;
+        if (length >= names.length) throw new TypeError("command receipt array must be dense");
+        for (let i = 0; i < length; ++i)
+          if (!ownDescriptor(value, nativeString(i)))
+            throw new TypeError("command receipt array must be dense");
       }
-      arrayPush(records, {value, prototype, names, fields});
-      setAdd(seen, value);
-      setAdd(active, value);
-      const valid = arrayEvery(fields, field => visit(field.value, depth + 1));
+      for (const name of names) {
+        const field = ownDescriptor(value, name);
+        if (!field || !("value" in field))
+          throw new TypeError("command receipt must contain data properties");
+        defineProperty(copy, name, { ...field, value: visit(field.value, depth + 1) });
+      }
       setDelete(active, value);
-      return valid;
-    };
-    return visit(packet) ? records : null;
-  };
-  const unchangedCommandPacket = (records) => arrayEvery(records, record => {
-    if (getPrototype(record.value) !== record.prototype || !withoutToJSON(record.value))
-      return false;
-    const names = ownNames(record.value);
-    return names.length === record.names.length && arrayEvery(names, (name, index) => {
-      if (name !== record.names[index]) return false;
-      const field = ownDescriptor(record.value, name), prior = record.fields[index];
-      return field && "value" in field && sameValue(field.value, prior.value) &&
-        field.enumerable === prior.enumerable && field.writable === prior.writable &&
-        field.configurable === prior.configurable;
-    });
-  });
+      return copy;
+    }
+    return visit(packet);
+  }
 
   Object.defineProperty(globalThis, "read_status", {
     value: async function read_status(paths, options = {}) {
@@ -635,6 +630,14 @@
         : await read(args);
       const evidence = { initial, pages: [], selection_complete: false };
       const reject = (message) => fail(`select_output: ${message}`, evidence);
+      const withinLimit = (result) => {
+        if (max_bytes !== undefined && bytes(nativeStringify(result, (_key, value) =>
+          typeof value === "bigint" ? JSON.rawJSON(value.toString()) : value)) > max_bytes) {
+          fail("select_output: aggregate selection byte budget exceeded",
+            { ...result, selection_complete: false });
+        }
+        return result;
+      };
       if (initial?.artifact_id !== artifact_id || initial.source_thread_id !== source_thread_id ||
           !isHash(initial.canonical_sha256) || !isSize(initial.canonical_bytes) ||
           (expected_sha256 !== undefined && initial.canonical_sha256 !== expected_sha256) ||
@@ -661,7 +664,7 @@
           evidence.line_windows = restoreLineWindows(requested, initial.results, reject);
         }
         evidence.selection_complete = true;
-        return evidence;
+        return withinLimit(evidence);
       }
       if (preserve_line_windows) reject("line windows need a complete native selection");
 
@@ -670,11 +673,11 @@
         // Only follow native cursors within the window already requested.
         const follow = initial.results[0].continuation;
         if (window?.kind === "lines" && (follow?.kind === "lines" || follow?.kind === "bytes"))
-          return recoverCommandWindow(evidence, window, initial_max_bytes, read, reject, max_calls, max_bytes);
+          return withinLimit(await recoverCommandWindow(evidence, window, initial_max_bytes, read, reject, max_calls, max_bytes));
         if (window?.kind === "bytes" && follow?.kind === "bytes") {
           // Native byte selectors clamp an oversized end to the retained EOF.
           const clamped = { ...window, end: Math.min(window.end, initial.canonical_bytes) };
-          return recoverCommandWindow(evidence, clamped, initial_max_bytes, read, reject, max_calls, max_bytes);
+          return withinLimit(await recoverCommandWindow(evidence, clamped, initial_max_bytes, read, reject, max_calls, max_bytes));
         }
       }
       if (initial.delivered_selection_complete !== false || authenticity !== "authenticated" ||
@@ -684,7 +687,7 @@
           !arrayEvery(stop.remaining_selectors, (selector) => selector.kind === "bytes"))
         reject("selection needs its owner; no automatic continuation was dispatched");
 
-      return globalThis.recover_output(initial, { max_calls, max_bytes });
+      return withinLimit(await globalThis.recover_output(initial, { max_calls, max_bytes }));
     },
   });
 
@@ -1634,8 +1637,19 @@
           });
           offset = end + 1;
         }
-      } else
-        for (const record of result.stdout.split("\n")) {
+      } else {
+        const commandOutput = result.stdout;
+        const recordAt = (offset) => {
+          const end = commandOutput.indexOf("\n", offset);
+          return end < 0 ? commandOutput.slice(offset) : commandOutput.slice(offset, end);
+        };
+        const identity = data => JSON.stringify([
+          data.absolute_offset ?? null, data.lines.text.replace(/\r?\n$/, ""), data.submatches ?? null,
+        ]);
+        for (let offset = 0; offset < commandOutput.length;) {
+          const recordOffset = offset;
+          const record = recordAt(offset);
+          offset += record.length + 1;
           if (!record.trim()) continue;
           let event;
           try {
@@ -1681,7 +1695,7 @@
               : { path: file }),
             count: 0,
             ...(lines ? { lines: [] } : {}),
-            pattern_counts: patterns.map(item => ({ ...item, occurrences: 0, matching_lines: 0 })),
+            pattern_counts: patterns.map(({ id }) => ({ id, occurrences: 0, matching_lines: 0 })),
           };
           if (file === null) unparsed = true;
           else if (file < entry.path) entry.path = file;
@@ -1694,16 +1708,15 @@
             const text = data.lines.text.replace(/\r?\n$/, "");
             const seen = occurrences.get(key) ?? new Map();
             occurrences.set(key, seen);
-            const identity = JSON.stringify([
-              data.absolute_offset ?? null,
-              text,
-              data.submatches ?? null,
-            ]);
-            if (seen.has(data.line_number)) {
-              if (seen.get(data.line_number) !== identity) unparsed = true;
+            const previous = seen.get(data.line_number);
+            if (previous !== undefined) {
+              // Keep only offsets into the immutable capture; compare full
+              // normalized identities only for actual overlapping observations.
+              const prior = recordAt(previous);
+              if (prior !== record && identity(JSON.parse(prior).data) !== identity(data)) unparsed = true;
               continue;
             }
-            seen.set(data.line_number, identity);
+            seen.set(data.line_number, recordOffset);
             if (lines && !paged && entry.count >= max_per_file) {
               entry.capped = true;
               files.set(key, entry);
@@ -1771,6 +1784,7 @@
           }
           files.set(key, entry);
         }
+      }
       if (code === 0 && files.size === 0) unparsed = true;
       if (unparsed)
         errors.push(
@@ -1807,8 +1821,8 @@
           max_files: max_hydrated_files, max_matches_per_file: 32,
           max_bytes_per_file: 1024 * 1024 };
         const encoder = new TextEncoder();
-        // Serial reads add no detached tasks or new scheduler/lock lifetime.
-        // A failed file never discards successful search/read siblings.
+        // Reserve priority-ordered slots before dispatch. A failed read
+        // never discards a sibling or changes the selected file set.
         const rank = new Map();
         const priorityKey = path => keyFor(path).replaceAll("\\", "/");
         for (const path of preferred_paths) {
@@ -1818,17 +1832,16 @@
         const priority = entry => entry.path === undefined ? rank.size : rank.get(priorityKey(entry.path)) ?? rank.size;
         const order = rank.size ? [...sorted].sort((left, right) =>
           priority(left) - priority(right)) : sorted;
-        for (const entry of order) {
+        const hydrateFile = async (entry, canRead) => {
           const hits = hydrationHits.get(entry) ?? [];
           const reasons = [];
           let truncated = false;
           if (entry.binary || !entry.path || !hits.length) {
             reasons.push("source_unavailable");
-          } else if (hydration.files_read >= max_hydrated_files) {
+          } else if (!canRead) {
             reasons.push("file_limit");
             truncated = true;
           } else {
-            ++hydration.files_read;
             const structural = enclosing && /\.(rs|py)$/i.test(entry.path);
             if (enclosing && !structural) reasons.push("enclosing_unsupported");
             if (entry.count > hits.length) {
@@ -1875,8 +1888,23 @@
           entry.hydration = { complete: reasons.length === 0, truncated, reasons,
             matches_selected: entry.source ? hits.length : 0,
             matches_omitted: entry.count - (entry.source ? hits.length : 0) };
+        };
+        const selected = new Set();
+        for (const entry of order) {
+          if (selected.size >= max_hydrated_files) break;
+          if (!entry.binary && entry.path && hydrationHits.get(entry)?.length) selected.add(entry);
+        }
+        hydration.files_read = selected.size;
+        // All started native calls settle before propagating an unexpected
+        // processing error. Ordinary per-file read errors remain in the rows.
+        for (let offset = 0; offset < order.length; offset += 8) {
+          const batch = await Promise.allSettled(order.slice(offset, offset + 8)
+            .map(entry => hydrateFile(entry, selected.has(entry))));
+          for (const result of batch) if (result.status === "rejected") throw result.reason;
+        }
+        for (const entry of order) {
           hydration.complete &&= entry.hydration.complete;
-          hydration.truncated ||= truncated;
+          hydration.truncated ||= entry.hydration.truncated;
         }
       }
       const previewTruncated = sorted.some(entry => entry.lines?.some(line => line.truncated));
@@ -2001,11 +2029,9 @@
       // Preserve the public terminal alias in JSON/storage; serializing both
       // fields can be larger than this explicitly scoped retained-byte budget.
       let observationBytes = 0;
-      const packetSnapshots = [];
-      let incremental = on_progress === undefined && typeof nativeIsProxy === "function";
       const evidenceFramingBytes = bytes('{"observations":[]}');
       let nextPrior = 0;
-      let current = prior[nextPrior++] ?? initial;
+      let current = prior[0] ?? initial;
       let session;
       let incarnation;
       const reject = (message, evidence, code = "failed", cause) => {
@@ -2046,6 +2072,18 @@
         };
         throw error;
       };
+      // Only launch and previously published packets can have external aliases.
+      let queued;
+      try {
+        queued = arrayMap([...prior, initial], copy => copyCommandPacket(copy));
+        current = queued[nextPrior++];
+      } catch (cause) {
+        // Do not read untrusted fields from a packet that failed the plain-data
+        // check. Retain the caller's exact object without invoking accessors.
+        const error = new Error("could not snapshot the command receipt; inspect the retained receipt before resuming", { cause });
+        error.evidence = { success: false, terminal: current, observations: [current] };
+        throw error;
+      }
       while (true) {
         arrayPush(observations, current);
         const evidence = { terminal: current, observations };
@@ -2089,22 +2127,18 @@
             evidence.streams_complete = true;
           }
         }
-        const replacer = (_key, value) => typeof value === 'bigint' ? value.toString() : value;
         let retainedBytes;
-        if (incremental) {
-          const snapshot = stableCommandJSON() && commandPacketSnapshot(current);
-          incremental = !!snapshot && arrayEvery(packetSnapshots, unchangedCommandPacket);
-          if (incremental) {
-            arrayPush(packetSnapshots, snapshot);
-            const serialized = JSON.stringify(current, replacer);
-            // Undefined is null in the observations array.
-            const packetBytes = serialized === undefined ? 4 : bytes(serialized);
-            observationBytes += packetBytes + (observations.length > 1 ? 1 : 0);
-            retainedBytes = observationBytes + evidenceFramingBytes;
-          }
+        try {
+          if (!stableCommandJSON()) throw new TypeError("command serialization intrinsics changed");
+          const serialized = nativeStringify(current, (_key, value) =>
+            typeof value === "bigint" ? bigintToString.call(value) : value);
+          observationBytes += (serialized === undefined ? 4 : bytes(serialized)) +
+            (observations.length > 1 ? 1 : 0);
+          retainedBytes = observationBytes + evidenceFramingBytes;
+        } catch (cause) {
+          reject("could not account for command evidence; retain and resume only the owner handle",
+            evidence, "failed", cause);
         }
-        if (!incremental)
-          retainedBytes = bytes(JSON.stringify({ observations }, replacer));
         if (
           !current ||
           current.error != null ||
@@ -2207,11 +2241,11 @@
         if (observations.length >= max_observations)
           reject("command observation limit reached", evidence);
         try {
-          if (current !== initial && nextPrior <= prior.length) {
-            current = prior[nextPrior++] ?? initial;
+          if (nextPrior < queued.length) {
+            current = queued[nextPrior++];
             continue;
           }
-          if (on_progress && (await on_progress(current)) !== true)
+          if (on_progress && (await on_progress(copyCommandPacket(current))) !== true)
             reject("command progress needs review", evidence);
           const remaining = Math.floor(deadline - now());
           if (remaining <= 0) {

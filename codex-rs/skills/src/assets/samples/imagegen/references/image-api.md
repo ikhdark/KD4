@@ -5,7 +5,7 @@ This file is for the fallback CLI mode only. Use it when the user explicitly ask
 These parameters describe the Image API and bundled CLI fallback surface. Do not assume they are normal arguments on the built-in `image_gen` tool.
 
 ## Scope
-- This fallback CLI is intended for GPT Image models (`gpt-image-2`, `gpt-image-1.5`, `gpt-image-1`, and `gpt-image-1-mini`).
+- This fallback CLI is intended for GPT Image models (`gpt-image-2` and its `gpt-image-2-2026-04-21` snapshot). For historical compatibility the CLI retains option validation for `gpt-image-1.5` and `gpt-image-1-mini`; see the [deprecation schedule](https://developers.openai.com/api/docs/deprecations) for service availability.
 - The built-in `image_gen` tool and the fallback CLI do not expose the same controls.
 
 ## Model summary
@@ -14,8 +14,7 @@ These parameters describe the Image API and bundled CLI fallback surface. Do not
 | --- | --- | --- | --- | --- |
 | `gpt-image-2` | `low`, `medium`, `high`, `auto` | Always high fidelity for image inputs; do not set `input_fidelity` | `auto` or flexible sizes that satisfy the constraints below | Default for new CLI/API workflows: high-quality generation and editing, text-heavy images, photorealism, compositing, identity-sensitive edits, and workflows where fewer retries matter |
 | `gpt-image-1.5` | `low`, `medium`, `high`, `auto` | `low`, `high` | `1024x1024`, `1024x1536`, `1536x1024`, `auto` | True transparent-background fallback and backward-compatible workflows |
-| `gpt-image-1` | `low`, `medium`, `high`, `auto` | `low`, `high` | `1024x1024`, `1024x1536`, `1536x1024`, `auto` | Legacy compatibility |
-| `gpt-image-1-mini` | `low`, `medium`, `high`, `auto` | `low`, `high` | `1024x1024`, `1024x1536`, `1536x1024`, `auto` | Cost-sensitive draft batches and lower-stakes previews |
+| `gpt-image-1-mini` | `low`, `medium`, `high`, `auto` | `low` only | `1024x1024`, `1024x1536`, `1536x1024`, `auto` | Cost-sensitive draft batches and lower-stakes previews |
 
 ## gpt-image-2 sizes
 
@@ -63,7 +62,7 @@ Square images are typically fastest to generate. For 4K-style output, use `3840x
 
 Model-specific note for `input_fidelity`:
 - `gpt-image-2` always uses high fidelity for image inputs and does not support setting `input_fidelity`.
-- `gpt-image-1` and `gpt-image-1-mini` preserve all input images, but the first image gets richer textures and finer details.
+- `gpt-image-1-mini` historically gives the first image richer textures and finer details.
 - `gpt-image-1.5` preserves the first 5 input images with higher fidelity.
 
 ## Transparent backgrounds
@@ -77,7 +76,7 @@ Use CLI `gpt-image-1.5` with `background=transparent` and a transparent-capable 
 - The bundled `scripts/image_gen.py` CLI decodes `b64_json` and writes output files for you.
 
 ## Limits and notes
-- Input images and masks must be under 50MB.
+- Edits accept up to 16 PNG, JPEG, or WebP images under 50 MB each. A mask must be PNG under 4 MB with alpha and match the first image's dimensions. The mask and image need not use the same format.
 - Use the edits endpoint when the user requests changes to an existing image.
 - Masking is prompt-guided; exact shapes are not guaranteed.
 - Large sizes and high quality increase latency and cost.

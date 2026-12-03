@@ -265,6 +265,7 @@ pub struct ExternalAgentConfigImportHistoryReadParams {
 #[ts(export_to = "v2/")]
 pub struct ExternalAgentConfigImportHistoryReadResponse {
     /// Null if the import has no persisted completion.
+    /// A pending completion can be read by ID before appearing in history lists.
     pub data: Option<ExternalAgentConfigImportHistory>,
 }
 
@@ -287,5 +288,10 @@ pub struct ExternalAgentConfigImportProgressNotification {
 pub struct ExternalAgentConfigImportCompletedNotification {
     pub import_id: String,
     pub item_type_results: Vec<ExternalAgentConfigImportTypeResult>,
+    /// False when durable history recovery could not be confirmed. Omitted
+    /// otherwise. This does not change the terminal outcomes of the import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub history_persisted: Option<bool>,
 }
 

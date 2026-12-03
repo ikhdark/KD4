@@ -148,6 +148,14 @@ impl ExecServerHandler {
             ));
         }
 
+        // Complete fallible preparation before publishing or attaching a session.
+        let capability_manifest = match self.capability_manifest_snapshot() {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                self.initialize_requested.store(false, Ordering::SeqCst);
+                return Err(error);
+            }
+        };
         let session = match self
             .session_registry
             .attach(
@@ -175,7 +183,7 @@ impl ExecServerHandler {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
         Ok(InitializeResponse {
             session_id,
-            capability_manifest: Some(self.capability_manifest_snapshot()?),
+            capability_manifest: Some(capability_manifest),
         })
     }
 
@@ -315,7 +323,8 @@ impl ExecServerHandler {
         self.require_initialized_for("environment info")?;
         tokio::task::spawn_blocking(EnvironmentInfo::local)
             .await
-            .map_err(|error| internal_error(format!("environment info worker failed: {error}")))
+            .map_err(|error| internal_error(format!("environment info worker failed: {error}")))?
+            .map_err(|error| internal_error(format!("environment info unavailable: {error}")))
     }
 
     pub(crate) async fn lookup_executables(
@@ -571,6 +580,24 @@ impl ExecServerHandler {
     ) -> Result<FsCreateDirectoryResponse, JSONRPCErrorError> {
         self.require_initialized_for("filesystem")?;
         self.file_system.create_directory(params).await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn fs_create_patch_parents(
+        &self,
+        params: crate::protocol::FsCreatePatchParentsParams,
+    ) -> Result<crate::protocol::FsCreatePatchParentsResponse, JSONRPCErrorError> {
+        self.require_initialized_for("filesystem")?;
+        self.file_system.create_patch_parents(params).await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn fs_settle_patch_parents(
+        &self,
+        params: crate::protocol::FsSettlePatchParentsParams,
+    ) -> Result<crate::protocol::FsSettlePatchParentsResponse, JSONRPCErrorError> {
+        self.require_initialized_for("filesystem")?;
+        self.file_system.settle_patch_parents(params).await
     }
 
     pub(crate) async fn fs_get_metadata(

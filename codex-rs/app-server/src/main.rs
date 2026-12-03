@@ -7,6 +7,7 @@ use codex_app_server::AppServerWebsocketAuthArgs;
 use codex_app_server::run_main;
 use codex_arg0::Arg0DispatchPaths;
 use codex_arg0::arg0_dispatch_or_else;
+use codex_arg0::exit_on_runtime_retirement_failure;
 use codex_config::LoaderOverrides;
 use codex_protocol::protocol::SessionSource;
 use codex_utils_cli::CliConfigOverrides;
@@ -55,8 +56,9 @@ struct AppServerArgs {
 }
 
 fn main() -> anyhow::Result<()> {
-    let remote_control_disabled = codex_app_server::take_remote_control_disabled_env();
-    arg0_dispatch_or_else(move |arg0_paths: Arg0DispatchPaths| async move {
+    // SAFETY: This binary has not started any threads or invoked runtime code.
+    let remote_control_disabled = unsafe { codex_app_server::take_remote_control_disabled_env() };
+    let run = move |arg0_paths: Arg0DispatchPaths| async move {
         let AppServerArgs {
             config_overrides,
             listen,
@@ -96,7 +98,9 @@ fn main() -> anyhow::Result<()> {
         )
         .await?;
         Ok(())
-    })
+    };
+    // SAFETY: No threads have started; `run` executes after startup is complete.
+    exit_on_runtime_retirement_failure(unsafe { arg0_dispatch_or_else(run) })
 }
 
 

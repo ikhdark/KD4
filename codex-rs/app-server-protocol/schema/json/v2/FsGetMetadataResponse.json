@@ -5,6 +5,8 @@
     "createdAtMs": {
       "description": "File creation time in Unix milliseconds when available, otherwise `0`.",
       "format": "int64",
+      "maximum": 9223372036854775807,
+      "minimum": -9223372036854775808,
       "type": "integer"
     },
     "isDirectory": {
@@ -22,12 +24,15 @@
     "modifiedAtMs": {
       "description": "File modification time in Unix milliseconds when available, otherwise `0`.",
       "format": "int64",
+      "maximum": 9223372036854775807,
+      "minimum": -9223372036854775808,
       "type": "integer"
     },
     "size": {
       "description": "Size in bytes.",
       "format": "uint64",
-      "minimum": 0.0,
+      "maximum": 18446744073709551615,
+      "minimum": 0,
       "type": "integer"
     }
   },

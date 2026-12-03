@@ -7,8 +7,20 @@ export type ThreadQueueReplaceParams = { threadId: string, queuedSubmissionId: s
 /**
  * Revision from the same queue snapshot as the selected submission.
  */
-expectedRevision: number, input: Array<UserInput>,
+expectedRevision: number,
 /**
- * Optional retry identity, formatted as `<expectedRevision>:<canonical lowercase UUID>`.
+ * Replacement input must contain usable content.
+ */
+input: Array<UserInput>,
+/**
+ * When true, omit input from the acknowledgement without changing the
+ * stored submission, revision, or retry identity. Older servers may
+ * still echo the full input. Omitted, null or false keeps the legacy response.
+ */
+omitEchoedInput?: boolean | null,
+/**
+ * Supply and retain this ID before sending if the outcome must be recoverable.
+ * Format: `<expectedRevision>:<canonical lowercase UUID>`. The decimal prefix
+ * must match `expectedRevision`; omission is supported but cannot be looked up.
  */
 operationId?: string, };

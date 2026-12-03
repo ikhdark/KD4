@@ -4,36 +4,6 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::sandboxing::ToolCtx;
 
-/// A distinct historical receipt, never an exec result with a fabricated exit
-/// status. Keep its structured shape in Code Mode as well as direct delivery.
-struct CompilationEvidenceOutput {
-    inner: crate::tools::context::FunctionToolOutput,
-    receipt: serde_json::Value,
-}
-
-impl codex_tools::ToolOutput for CompilationEvidenceOutput {
-    fn log_preview(&self) -> String { self.receipt.to_string() }
-    fn success_for_logging(&self) -> bool { true }
-    fn sampling_request_signal(&self) -> Option<serde_json::Value> {
-        let mut signal = self.receipt.clone();
-        // Reuse delivers history, not a new check that can settle validation debt.
-        signal["outcome"] = serde_json::json!("skipped");
-        Some(signal)
-    }
-    fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
-        self.inner.projection_metadata()
-    }
-    fn canonical_result(&self, _: &codex_tools::ToolPayload) -> Option<codex_tools::CanonicalToolResult> {
-        Some(codex_tools::CanonicalToolResult::json(self.receipt.clone()))
-    }
-    fn to_response_item(&self, call_id: &str, payload: &codex_tools::ToolPayload)
-        -> codex_protocol::models::ResponseInputItem
-    { self.inner.to_response_item(call_id, payload) }
-    fn code_mode_result(&self, _: &codex_tools::ToolPayload) -> serde_json::Value {
-        self.receipt.clone()
-    }
-}
-
 /// Historical proof supplied by the validation owner, not a command launch.
 pub(crate) fn is_compilation_evidence_reuse(receipt: &serde_json::Value) -> bool {
     receipt["compilation_evidence_reused"] == true
@@ -95,19 +65,8 @@ pub(crate) fn policy_refusal(
     ValidationPolicyRefusalOutput(output)
 }
 
-pub(crate) fn mode_refusal(
-    turn: &TurnContext,
-    classification: codex_command_analysis::validation::ValidationPolicyClassification,
-) -> Option<ValidationPolicyRefusalOutput> {
-    if codex_command_analysis::validation::validation_policy_allows(classification) {
-        return None;
-    }
-    Some(policy_refusal(
-        turn,
-        "Full .5 is the only validation policy. It does not permit tests, full test suites, or non-compilation checks outside applicable exceptions. No command was launched.",
-    ))
-}
-
+/// Full .5 refuses no workload for being a test or check; it only prevents
+/// duplicate launches and recompiles of unchanged inputs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn reserve_policy(
     session: &Session,
@@ -127,33 +86,31 @@ pub(crate) async fn reserve_policy(
 ) -> Result<Option<codex_command_analysis::command_preflight::FullSuitePermit>, Box<dyn codex_tools::ToolOutput>> {
     use codex_command_analysis::validation::ValidationPolicyClassification as Class;
     if classification == Class::ReadOnly { return Ok(None); }
-    if let Some(refusal) = mode_refusal(turn, classification) { return Err(Box::new(refusal)); }
     if !declared && !classification.is_validation() {
         return Ok(None);
     }
     let sandbox = turn.file_system_sandbox_context(None, cwd);
     let before_observation = turn.full_suite_budget.compilation_edit_clock();
-    let closed = if classification == Class::TargetedCompilation
+    let receipt_inputs = if classification == Class::TargetedCompilation
         && environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
     {
-        closed_syntax_inputs(command, cwd, environment, fs, &sandbox).await
+        node_syntax_receipt_inputs(command, cwd, environment, fs, &sandbox).await
     } else { None };
-    let (revision, may_reuse) = if let Some(paths) = closed {
-        let named = paths;
+    let revision = if let Some(named) = receipt_inputs {
         let fingerprints = compilation_reuse_fingerprints(fs, &sandbox, &named).await;
-        // A regular-file check or checksum can fail independently for either
-        // input. A matching subset on return does not prove a closed launch.
-        let closed = named.iter().all(|path| fingerprints.contains_key(path));
+        // A fresh command receipt still requires both named inputs. These
+        // fingerprints do not close Node startup: an unset OPENSSL_CONF can
+        // select default configuration and its dependencies, and supported
+        // behavior for an empty value is build-dependent. Never use this
+        // binding to skip a Node command.
+        let all_named_observed = named.iter().all(|path| fingerprints.contains_key(path));
         let scope = serde_json::json!([environment_id, execution_scope, command, sandbox]).to_string();
         let revision = turn.full_suite_budget.compilation_revision(
-            &scope, environment_id, &named, closed, fingerprints,
+            &scope, environment_id, &named, all_named_observed, fingerprints,
         );
-        match turn.full_suite_budget.bind_compilation_reuse(
+        turn.full_suite_budget.bind_compilation_reuse(
             &revision, &scope, environment_id, command, before_observation,
-        ) {
-            Some(bound) => (bound, true),
-            None => (revision, false),
-        }
+        ).unwrap_or(revision)
     } else if classification == Class::TargetedCompilation {
         // Cache invalidation is not source-change evidence. Keep it for other
         // command observations, but use exact edits/named inputs for repairs.
@@ -211,39 +168,14 @@ pub(crate) async fn reserve_policy(
             }
         }
         // These fingerprints can establish a repair, not reusable success.
-        // Do not deserialize the potentially large graph just to reject reuse.
-        (turn.full_suite_budget.compilation_revision(
+        turn.full_suite_budget.compilation_revision(
             &scope, environment_id, &paths, explicit_inputs.is_some(), fingerprints,
-        ), false)
+        )
     } else {
         let epoch = session.services.command_execution
             .observe_repository_revision(&turn.sub_id, 0).await;
-        (serde_json::json!([source_revision, epoch]).to_string(), false)
+        serde_json::json!([source_revision, epoch]).to_string()
     };
-    if may_reuse
-        && let Some(evidence) = turn.full_suite_budget.reusable_compilation_evidence(&revision)
-    {
-        let signal = serde_json::json!({
-            "compilation_evidence_reused": true,
-            "execution_state": "not_started",
-            "did_run": false,
-            "process_exited": false,
-            "exit_code": null,
-            "output": "",
-            "output_complete": false,
-            "output_reduced": false,
-            "raw_output_artifact_retention_limit_hit": false,
-            "status": "reused",
-            "dependency_coverage": "complete",
-            "original_evidence": evidence,
-            "notice": "No command was launched. This is the original successful compilation receipt, not a fresh execution or artifact.",
-        });
-        let mut output = crate::tools::context::FunctionToolOutput::from_text(
-            signal.to_string(), Some(true),
-        ).with_sampling_request_signal(signal.clone());
-        output.essential_inline = signal.as_object().cloned().unwrap_or_default();
-        return Err(Box::new(CompilationEvidenceOutput { inner: output, receipt: signal }));
-    }
     turn.full_suite_budget.reserve_policy(
         reservation_owner(session, turn, call_id),
         serde_json::json!([execution_scope, selection]).to_string(), revision,
@@ -252,42 +184,28 @@ pub(crate) async fn reserve_policy(
     ).map(Some).map_err(|reason| crate::tools::context::boxed_tool_output(policy_refusal(turn, reason)))
 }
 
-/// CommonJS syntax checking consumes one source without executing its imports.
-/// Other compiler graphs (Cargo macros/build scripts, Java/TS resolution, Python
-/// startup/imports, shell profiles and remote tools) are not closed by the named
-/// repair graph. Do not promote those observations to reusable passing proof.
-async fn closed_syntax_inputs(
+/// Identify the named source and executable for a freshly executed CommonJS
+/// syntax-check receipt. They do not prove that Node's startup inputs are closed.
+async fn node_syntax_receipt_inputs(
     command: &[String], cwd: &codex_utils_path_uri::PathUri,
     environment: &std::collections::HashMap<String, String>,
     fs: &dyn codex_exec_server::ExecutorFileSystem,
     sandbox: &codex_exec_server::FileSystemSandboxContext,
 ) -> Option<Vec<std::path::PathBuf>> {
-    let [program, flag, source] = command else { return None; };
-    let tool = std::path::PathBuf::from(program);
-    if !tool.is_absolute() || !tool.file_name()?.to_str()?.eq_ignore_ascii_case("node.exe")
-        || !matches!(flag.as_str(), "--check" | "-c")
-        || environment.iter().any(|(key, value)| !value.is_empty()
-            // This is Codex's Node REPL browser trust metadata, not a Node.js
-            // startup setting. Do not disable proof on an ordinary agent launch.
-            && !key.eq_ignore_ascii_case("NODE_REPL_TRUSTED_BROWSER_CLIENT_SHA256S")
-            && (key.to_ascii_uppercase().starts_with("NODE_")
-                || key.eq_ignore_ascii_case("OPENSSL_CONF")))
-    { return None; }
-    // Node treats "-" as stdin and leading dashes as options. Check the
-    // operand, not the extension of whatever it happens to resolve to.
-    use std::path::{Component, Path};
-    let source_path = Path::new(source);
-    if source.starts_with('-') || source_path.extension()?.to_str()? != "cjs"
-        || (!source_path.is_absolute()
-            && (source_path.has_root() || matches!(source_path.components().next(), Some(Component::Prefix(_)))))
-        || source_path.components().chain(tool.components()).any(|part| part == Component::ParentDir)
+    let (tool, source_path) = codex_agent_task_store::NativeCommandResult::closed_syntax_operands(command)?;
+    if environment.iter().any(|(key, value)| !value.is_empty()
+        // This is Codex's Node REPL browser trust metadata, not a Node.js
+        // startup setting. It does not disqualify fresh receipt binding.
+        && !key.eq_ignore_ascii_case("NODE_REPL_TRUSTED_BROWSER_CLIENT_SHA256S")
+        && (key.to_ascii_uppercase().starts_with("NODE_")
+            || key.eq_ignore_ascii_case("OPENSSL_CONF")))
     {
         return None;
     }
     let source = codex_utils_absolute_path::AbsolutePathBuf::resolve_literal_path_against_base(
         source_path, cwd.to_abs_path().ok()?,
     );
-    let tool = codex_utils_absolute_path::AbsolutePathBuf::try_from(tool).ok()?;
+    let tool = codex_utils_absolute_path::AbsolutePathBuf::try_from(tool.to_path_buf()).ok()?;
     for path in [&source, &tool] {
         let canonical = fs.canonicalize(
             &codex_utils_path_uri::PathUri::from_abs_path(path), Some(sandbox),
@@ -512,6 +430,7 @@ pub(crate) async fn acquire_execution_resources(
     ctx: &ToolCtx,
     command: &[String],
     cwd: Option<&std::path::Path>,
+    prepared_launch: Option<(&[String], &std::collections::HashMap<String, String>)>,
 ) -> Result<Option<crate::validation_resources::ValidationResourceLease>, String> {
     let owner = reservation_owner(&ctx.session, &ctx.turn, &ctx.call_id);
     if !ctx.turn.full_suite_budget.reserved_for(&owner)
@@ -520,7 +439,7 @@ pub(crate) async fn acquire_execution_resources(
         return Ok(None);
     }
     let Some(cwd) = cwd else { return Ok(None); };
-    crate::validation_resources::acquire_python_test_resource(command, cwd).await
+    crate::validation_resources::acquire_python_test_resource(command, cwd, prepared_launch).await
 }
 
 /// Checkpoint consumption before launch. Only proven nonexecution permits retry.

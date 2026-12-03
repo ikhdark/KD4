@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::HookCompletedEvent;
@@ -13,6 +15,8 @@ use serde_json::Value;
 use super::common;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
+use crate::engine::OncePerLimit;
+use crate::engine::ScopedRuns;
 use crate::engine::ScopedRunGate;
 use crate::engine::command_runner::CommandRunResult;
 use crate::engine::dispatcher;
@@ -44,7 +48,10 @@ pub struct PostToolUseRequest {
 
 #[derive(Debug, Clone)]
 pub struct PostToolUsePlan {
-    matched: Vec<ConfiguredHandler>,
+    handlers: Arc<[ConfiguredHandler]>,
+    matched: Vec<usize>,
+    once_per: Arc<HashMap<String, OncePerLimit>>,
+    scoped_runs: Arc<ScopedRuns>,
 }
 
 impl PostToolUsePlan {
@@ -71,32 +78,31 @@ struct PostToolUseHandlerData {
 }
 
 pub(crate) fn plan(
-    handlers: &[ConfiguredHandler],
+    handlers: &Arc<[ConfiguredHandler]>,
+    once_per: &Arc<HashMap<String, OncePerLimit>>,
+    scoped_runs: &Arc<ScopedRuns>,
     tool_name: &str,
     matcher_aliases: &[String],
 ) -> PostToolUsePlan {
     let matcher_inputs = common::matcher_inputs(tool_name, matcher_aliases);
-    let matched = dispatcher::matching_handlers_for_matcher_inputs(
-        handlers,
-        HookEventName::PostToolUse,
-        &matcher_inputs,
-    )
-    .cloned()
-    .collect();
-    PostToolUsePlan { matched }
+    let matched = handlers.iter().enumerate().filter_map(|(index, handler)| {
+        dispatcher::matches_handler(handler, HookEventName::PostToolUse, &matcher_inputs)
+            .then_some(index)
+    }).collect();
+    PostToolUsePlan {
+        handlers: Arc::clone(handlers),
+        matched,
+        once_per: Arc::clone(once_per),
+        scoped_runs: Arc::clone(scoped_runs),
+    }
 }
 
-pub(crate) fn preview(
-    plan: &PostToolUsePlan,
-    tool_use_id: &str,
-    gate: &ScopedRunGate<'_>,
-) -> Vec<HookRunSummary> {
-    plan.matched
-        .iter()
+pub(crate) fn preview(plan: &PostToolUsePlan, request: &PostToolUseRequest) -> Vec<HookRunSummary> {
+    let gate = ScopedRunGate::new(&plan.once_per, &plan.scoped_runs, request.session_id, &request.turn_id);
+    plan.matched.iter()
+        .map(|index| &plan.handlers[*index])
         .filter(|handler| gate.admits(handler))
-        .map(|handler| {
-            common::hook_run_for_tool_use(dispatcher::running_summary(handler), tool_use_id)
-        })
+        .map(|handler| common::hook_run_for_tool_use(dispatcher::running_summary(handler), &request.tool_use_id))
         .collect()
 }
 
@@ -104,12 +110,10 @@ pub(crate) async fn run(
     plan: PostToolUsePlan,
     shell: &CommandShell,
     request: PostToolUseRequest,
-    gate: &ScopedRunGate<'_>,
 ) -> PostToolUseOutcome {
-    let matched: Vec<_> = plan
-        .matched
-        .iter()
-        .filter_map(|handler| gate.claim(handler))
+    let gate = ScopedRunGate::new(&plan.once_per, &plan.scoped_runs, request.session_id, &request.turn_id);
+    let matched: Vec<_> = plan.matched.iter()
+        .filter_map(|index| gate.claim(&plan.handlers[*index]))
         .collect();
     if matched.is_empty() {
         return PostToolUseOutcome {
@@ -265,27 +269,26 @@ fn parse_completed(
                             .and_then(common::trimmed_non_empty)
                             .unwrap_or(stop_text);
                         feedback_messages_for_model.push(model_feedback);
-                    } else if let Some(invalid_reason) = parsed.invalid_reason {
-                        status = HookRunStatus::Failed;
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Error,
-                            text: invalid_reason,
-                        });
-                    } else if let Some(invalid_block_reason) = parsed.invalid_block_reason {
-                        status = HookRunStatus::Failed;
-                        entries.push(HookOutputEntry {
-                            kind: HookOutputEntryKind::Error,
-                            text: invalid_block_reason,
-                        });
-                    } else if parsed.should_block {
-                        status = HookRunStatus::Blocked;
-                        should_block = true;
-                        if let Some(reason) = parsed.reason {
+                    } else {
+                        for diagnostic in [parsed.invalid_reason, parsed.invalid_block_reason].into_iter().flatten() {
+                            status = HookRunStatus::Failed;
                             entries.push(HookOutputEntry {
-                                kind: HookOutputEntryKind::Feedback,
-                                text: reason.clone(),
+                                kind: HookOutputEntryKind::Error,
+                                text: diagnostic,
                             });
-                            feedback_messages_for_model.push(reason);
+                        }
+                        // A valid independent block still takes effect. Do not
+                        // apply the unsupported output options or context.
+                        if parsed.should_block {
+                            status = HookRunStatus::Blocked;
+                            should_block = true;
+                            if let Some(reason) = parsed.reason {
+                                entries.push(HookOutputEntry {
+                                    kind: HookOutputEntryKind::Feedback,
+                                    text: reason.clone(),
+                                });
+                                feedback_messages_for_model.push(reason);
+                            }
                         }
                     }
                 }
@@ -299,19 +302,20 @@ fn parse_completed(
                 }
             },
             Some(2) => {
+                status = HookRunStatus::Blocked;
+                should_block = true;
                 if let Some(reason) = common::trimmed_non_empty(&run_result.stderr) {
-                    status = HookRunStatus::Blocked;
-                    should_block = true;
                     entries.push(HookOutputEntry {
                         kind: HookOutputEntryKind::Feedback,
                         text: reason.clone(),
                     });
                     feedback_messages_for_model.push(reason);
                 } else {
-                    status = HookRunStatus::Failed;
+                    let reason = "PostToolUse hook exited with code 2 but did not write feedback to stderr".to_string();
+                    feedback_messages_for_model.push(reason.clone());
                     entries.push(HookOutputEntry {
                         kind: HookOutputEntryKind::Error,
-                        text: "PostToolUse hook exited with code 2 but did not write feedback to stderr".to_string(),
+                        text: reason,
                     });
                 }
             }

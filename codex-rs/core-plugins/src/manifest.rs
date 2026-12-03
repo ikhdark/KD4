@@ -117,19 +117,88 @@ struct RawPluginManifestInterface {
     screenshots: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug)]
 enum RawPluginManifestDefaultPrompt {
-    String(String),
-    List(Vec<RawPluginManifestDefaultPromptEntry>),
-    Invalid(JsonValue),
+    String(Result<String, InvalidDefaultPrompt>),
+    List { prompts: Vec<String>, invalid: usize, overflow: bool },
+    Invalid(&'static str),
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum RawPluginManifestDefaultPromptEntry {
-    String(String),
-    Invalid(JsonValue),
+impl<'de> Deserialize<'de> for RawPluginManifestDefaultPrompt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(PromptVisitor { list_allowed: true })
+    }
+}
+
+struct PromptVisitor {
+    list_allowed: bool,
+}
+
+struct StarterPromptItem(RawPluginManifestDefaultPrompt);
+
+impl<'de> Deserialize<'de> for StarterPromptItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(PromptVisitor { list_allowed: false }).map(Self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for PromptVisitor {
+    type Value = RawPluginManifestDefaultPrompt;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a starter prompt or an array of starter prompts")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(RawPluginManifestDefaultPrompt::String(normalize_default_prompt(value)))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        if !self.list_allowed {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            return Ok(RawPluginManifestDefaultPrompt::Invalid("array"));
+        }
+        let mut prompts = Vec::with_capacity(MAX_DEFAULT_PROMPT_COUNT);
+        let mut invalid = 0;
+        while prompts.len() < MAX_DEFAULT_PROMPT_COUNT {
+            let Some(StarterPromptItem(item)) = seq.next_element::<StarterPromptItem>()? else {
+                return Ok(RawPluginManifestDefaultPrompt::List { prompts, invalid, overflow: false });
+            };
+            if let RawPluginManifestDefaultPrompt::String(Ok(prompt)) = item {
+                prompts.push(prompt);
+            } else {
+                invalid += 1;
+            }
+        }
+        let overflow = seq.next_element::<serde::de::IgnoredAny>()?.is_some();
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(RawPluginManifestDefaultPrompt::List { prompts, invalid, overflow })
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+        Ok(RawPluginManifestDefaultPrompt::Invalid("object"))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(RawPluginManifestDefaultPrompt::Invalid("boolean"))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(RawPluginManifestDefaultPrompt::Invalid("number"))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(RawPluginManifestDefaultPrompt::Invalid("number"))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(RawPluginManifestDefaultPrompt::Invalid("number"))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(RawPluginManifestDefaultPrompt::Invalid("null"))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,6 +227,25 @@ enum RawPluginManifestHooks {
     Invalid(JsonValue),
 }
 
+// A generous ceiling shared by plugin manifests, marketplace catalogs, and package metadata.
+pub(crate) const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// Limit the read itself, including when the file changes while open.
+pub(crate) fn read_manifest_text(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut contents = Vec::new();
+    fs::File::open(path)?
+        .take((MAX_MANIFEST_BYTES + 1) as u64)
+        .read_to_end(&mut contents)?;
+    if contents.len() > MAX_MANIFEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("metadata exceeds the {MAX_MANIFEST_BYTES}-byte limit"),
+        ));
+    }
+    String::from_utf8(contents).map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 /// Loads a plugin manifest from the local host filesystem.
 pub fn load_plugin_manifest(plugin_root: &Path) -> Option<PluginManifest> {
     let manifest_path = find_plugin_manifest_path(plugin_root)?;
@@ -169,7 +257,13 @@ pub(crate) fn load_plugin_manifest_at_path(
     plugin_root: &Path,
     manifest_path: &Path,
 ) -> Option<PluginManifest> {
-    let contents = fs::read_to_string(manifest_path).ok()?;
+    let contents = match read_manifest_text(manifest_path) {
+        Ok(contents) => contents,
+        Err(err) => {
+            tracing::warn!(path = %manifest_path.display(), "failed to read plugin manifest: {err}");
+            return None;
+        }
+    };
     match parse_plugin_manifest(plugin_root, manifest_path, &contents) {
         Ok(manifest) => Some(manifest),
         Err(err) => {
@@ -503,74 +597,68 @@ fn resolve_default_prompts(
     value: Option<&RawPluginManifestDefaultPrompt>,
 ) -> Option<Vec<String>> {
     match value? {
-        RawPluginManifestDefaultPrompt::String(prompt) => {
-            resolve_default_prompt_str(manifest_path, "interface.defaultPrompt", prompt)
-                .map(|prompt| vec![prompt])
+        RawPluginManifestDefaultPrompt::String(Ok(prompt)) => Some(vec![prompt.clone()]),
+        RawPluginManifestDefaultPrompt::String(Err(reason)) => {
+            let message = match reason {
+                InvalidDefaultPrompt::Empty => "prompt must not be empty".to_string(),
+                InvalidDefaultPrompt::TooLong => format!("prompt must be at most {MAX_DEFAULT_PROMPT_LEN} characters"),
+            };
+            warn_invalid_default_prompt(manifest_path, "interface.defaultPrompt", &message);
+            None
         }
-        RawPluginManifestDefaultPrompt::List(values) => {
-            let mut prompts = Vec::new();
-            for (index, item) in values.iter().enumerate() {
-                if prompts.len() >= MAX_DEFAULT_PROMPT_COUNT {
-                    warn_invalid_default_prompt(
-                        manifest_path,
-                        "interface.defaultPrompt",
-                        &format!("maximum of {MAX_DEFAULT_PROMPT_COUNT} prompts is supported"),
-                    );
-                    break;
-                }
-
-                match item {
-                    RawPluginManifestDefaultPromptEntry::String(prompt) => {
-                        let field = format!("interface.defaultPrompt[{index}]");
-                        if let Some(prompt) =
-                            resolve_default_prompt_str(manifest_path, &field, prompt)
-                        {
-                            prompts.push(prompt);
-                        }
-                    }
-                    RawPluginManifestDefaultPromptEntry::Invalid(value) => {
-                        let field = format!("interface.defaultPrompt[{index}]");
-                        warn_invalid_default_prompt(
-                            manifest_path,
-                            &field,
-                            &format!("expected a string, found {}", json_value_type(value)),
-                        );
-                    }
-                }
+        RawPluginManifestDefaultPrompt::List { prompts, invalid, overflow } => {
+            if *invalid != 0 {
+                tracing::warn!(path = %manifest_path, invalid, "ignoring invalid interface.defaultPrompt entries");
             }
-
-            (!prompts.is_empty()).then_some(prompts)
+            if *overflow {
+                warn_invalid_default_prompt(
+                    manifest_path,
+                    "interface.defaultPrompt",
+                    &format!("maximum of {MAX_DEFAULT_PROMPT_COUNT} prompts is supported"),
+                );
+            }
+            (!prompts.is_empty()).then(|| prompts.clone())
         }
-        RawPluginManifestDefaultPrompt::Invalid(value) => {
+        RawPluginManifestDefaultPrompt::Invalid(kind) => {
             warn_invalid_default_prompt(
                 manifest_path,
                 "interface.defaultPrompt",
-                &format!(
-                    "expected a string or array of strings, found {}",
-                    json_value_type(value)
-                ),
+                &format!("expected a string or array of strings, found {kind}"),
             );
             None
         }
     }
 }
 
-fn resolve_default_prompt_str(manifest_path: &str, field: &str, prompt: &str) -> Option<String> {
-    let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+#[derive(Debug)]
+enum InvalidDefaultPrompt {
+    Empty,
+    TooLong,
+}
+
+fn normalize_default_prompt(raw: &str) -> Result<String, InvalidDefaultPrompt> {
+    let mut prompt = String::new();
+    let mut remaining = MAX_DEFAULT_PROMPT_LEN;
+    for word in raw.split_whitespace() {
+        if !prompt.is_empty() {
+            if remaining == 0 {
+                return Err(InvalidDefaultPrompt::TooLong);
+            }
+            remaining -= 1;
+            prompt.push(' ');
+        }
+        for ch in word.chars() {
+            if remaining == 0 {
+                return Err(InvalidDefaultPrompt::TooLong);
+            }
+            remaining -= 1;
+            prompt.push(ch);
+        }
+    }
     if prompt.is_empty() {
-        warn_invalid_default_prompt(manifest_path, field, "prompt must not be empty");
-        return None;
+        return Err(InvalidDefaultPrompt::Empty);
     }
-    if prompt.len() > MAX_DEFAULT_PROMPT_LEN && prompt.chars().nth(MAX_DEFAULT_PROMPT_LEN).is_some()
-    {
-        warn_invalid_default_prompt(
-            manifest_path,
-            field,
-            &format!("prompt must be at most {MAX_DEFAULT_PROMPT_LEN} characters"),
-        );
-        return None;
-    }
-    Some(prompt)
+    Ok(prompt)
 }
 
 fn warn_invalid_default_prompt(manifest_path: &str, field: &str, message: &str) {

@@ -46,11 +46,16 @@ impl RemoteThreadConfigLoader {
         let channel = self
             .channel
             .get_or_try_init(|| async {
-                tonic::transport::Endpoint::from_shared(self.endpoint.clone())
-                    .map_err(connection_error)?
-                    .connect()
-                    .await
-                    .map_err(connection_error)
+                let endpoint = tonic::transport::Endpoint::from_shared(self.endpoint.clone())
+                    .map_err(connection_error)?;
+                let endpoint = if endpoint.uri().scheme_str() == Some("https") {
+                    endpoint
+                        .tls_config(tonic::transport::ClientTlsConfig::new().with_native_roots())
+                        .map_err(connection_error)?
+                } else {
+                    endpoint
+                };
+                endpoint.connect().await.map_err(connection_error)
             })
             .await?;
         Ok(ThreadConfigLoaderClient::new(channel.clone()))
@@ -66,7 +71,7 @@ impl RemoteThreadConfigLoader {
             let request = load_thread_config_request(
                 context,
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
-            );
+            )?;
             client.load(request).await.map_err(remote_status_to_error)
         })
         .await
@@ -99,13 +104,22 @@ impl ThreadConfigLoader for RemoteThreadConfigLoader {
 fn load_thread_config_request(
     context: ThreadConfigContext,
     timeout: Duration,
-) -> tonic::Request<proto::LoadThreadConfigRequest> {
+) -> Result<tonic::Request<proto::LoadThreadConfigRequest>, ThreadConfigLoadError> {
+    let cwd = context.cwd.as_ref().map(|cwd| {
+        cwd.as_path().to_str().map(str::to_owned).ok_or_else(|| {
+            ThreadConfigLoadError::new(
+                ThreadConfigLoadErrorCode::RequestFailed,
+                None,
+                "remote thread config requires a Unicode working-directory path",
+            )
+        })
+    }).transpose()?;
     let mut request = tonic::Request::new(proto::LoadThreadConfigRequest {
         thread_id: context.thread_id,
-        cwd: context.cwd.map(|cwd| cwd.to_string_lossy().into_owned()),
+        cwd,
     });
     request.set_timeout(timeout);
-    request
+    Ok(request)
 }
 
 fn connection_error(err: tonic::transport::Error) -> ThreadConfigLoadError {

@@ -52,6 +52,14 @@ pub enum AmendError {
     },
 }
 
+impl AmendError {
+    /// True only when the replacement may have been installed already.
+    pub fn publication_may_have_occurred(&self) -> bool {
+        matches!(self, Self::WritePolicyFile { source, .. }
+            if codex_file_system::atomic_write_error_was_published(source))
+    }
+}
+
 /// Note this thread uses advisory file locking and performs blocking I/O, so it should be used with
 /// [`tokio::task::spawn_blocking`] when called from an async context.
 pub fn blocking_append_allow_prefix_rule(
@@ -65,14 +73,70 @@ pub fn blocking_append_allow_prefix_rule(
         return Err(AmendError::EmptyPrefixToken);
     }
 
-    let tokens = prefix
-        .iter()
-        .map(serde_json::to_string)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| AmendError::SerializePrefix { source })?;
-    let pattern = format!("[{}]", tokens.join(", "));
-    let rule = format!(r#"prefix_rule(pattern={pattern}, decision="allow")"#);
-    append_rule_line(policy_path, &rule)
+    let mut rule = Vec::new();
+    let mut writer = BoundedRuleWriter::new(&mut rule);
+    let mut format_rule = || -> Result<(), serde_json::Error> {
+        writer.write_all(b"prefix_rule(pattern=[").map_err(serde_json::Error::io)?;
+        for (index, token) in prefix.iter().enumerate() {
+            if index != 0 {
+                writer.write_all(b", ").map_err(serde_json::Error::io)?;
+            }
+            serde_json::to_writer(&mut writer, token)?;
+        }
+        writer.write_all(br#"], decision="allow")"#).map_err(serde_json::Error::io)?;
+        Ok(())
+    };
+    let formatted = format_rule();
+    if writer.limit_reached {
+        return Err(policy_limit_error(policy_path));
+    }
+    formatted.map_err(|source| AmendError::SerializePrefix { source })?;
+    // The static syntax and serde_json strings both emit UTF-8.
+    let rule = str::from_utf8(&rule).map_err(|source| AmendError::WritePolicyFile {
+        path: policy_path.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, source),
+    })?;
+    append_rule_line(policy_path, rule)
+}
+
+struct BoundedRuleWriter<'a> {
+    bytes: &'a mut Vec<u8>,
+    limit_reached: bool,
+}
+
+impl BoundedRuleWriter<'_> {
+    fn new(bytes: &mut Vec<u8>) -> BoundedRuleWriter<'_> {
+        BoundedRuleWriter {
+            bytes,
+            limit_reached: false,
+        }
+    }
+}
+
+impl Write for BoundedRuleWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        // At least one final newline is required in the saved file.
+        if bytes.len() as u64 >= MAX_POLICY_FILE_BYTES - self.bytes.len() as u64 {
+            self.limit_reached = true;
+            return Err(std::io::Error::other("prefix rule exceeds the policy file limit"));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn policy_limit_error(policy_path: &Path) -> AmendError {
+    AmendError::WritePolicyFile {
+        path: policy_path.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "amendment would exceed the 64 MiB policy file limit",
+        ),
+    }
 }
 
 fn append_rule_line(policy_path: &Path, rule: &str) -> Result<(), AmendError> {
@@ -183,47 +247,16 @@ fn append_locked_line(policy_path: &Path, line: &str) -> Result<(), AmendError> 
     let needs_separator = !contents.is_empty() && !contents.ends_with('\n');
     let extra = (line.len() as u64).saturating_add(1 + u64::from(needs_separator));
     if extra > MAX_POLICY_FILE_BYTES - contents.len() as u64 {
-        return Err(AmendError::WritePolicyFile {
-            path: policy_path.to_path_buf(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "amendment would exceed the 64 MiB policy file limit",
-            ),
-        });
+        return Err(policy_limit_error(policy_path));
     }
     if needs_separator {
         contents.push('\n');
     }
     contents.push_str(line);
     contents.push('\n');
-    let permissions = file
-        .metadata()
-        .map_err(|source| AmendError::ReadPolicyFile {
-            path: policy_path.to_path_buf(),
-            source,
-        })?
-        .permissions();
-    drop(file);
-
-    // This crate is below codex-file-system in the dependency graph. Keep the
-    // same temporary-file publication discipline without introducing a cycle.
-    let publish = || -> std::io::Result<()> {
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(write_path.parent().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "canonical policy path has no parent",
-                )
-            })?)?;
-        temporary.write_all(contents.as_bytes())?;
-        temporary.as_file().set_permissions(permissions)?;
-        temporary.as_file().sync_all()?;
-        let (_file, path) = temporary.keep().map_err(|error| error.error)?;
-        let path = tempfile::TempPath::try_from_path(path)?;
-        std::fs::rename(&path, &write_path)?;
-        Ok(())
-    };
-    publish().map_err(|source| AmendError::WritePolicyFile {
+    codex_file_system::replace_bytes_preserving_security(
+        &write_path, &file, contents.as_bytes(),
+    ).map_err(|source| AmendError::WritePolicyFile {
         path: policy_path.to_path_buf(),
         source,
     })?;

@@ -333,10 +333,31 @@ impl RequestTelemetry for ModelsRequestTelemetry {
         error: Option<&TransportError>,
         duration: Duration,
     ) {
+        self.observe_request(attempt, status, error, duration, false);
+    }
+
+    fn on_request_cancelled(&self, attempt: u64, duration: Duration) {
+        self.observe_request(attempt, None, None, duration, true);
+    }
+}
+
+impl ModelsRequestTelemetry {
+    fn observe_request(
+        &self,
+        attempt: u64,
+        status: Option<http::StatusCode>,
+        error: Option<&TransportError>,
+        duration: Duration,
+        cancelled: bool,
+    ) {
         let success = status
             .is_some_and(|code| code.is_success() || code == http::StatusCode::NOT_MODIFIED)
-            && error.is_none();
-        let error_message = error.map(telemetry_transport_error_message);
+            && error.is_none() && !cancelled;
+        let error_message = if cancelled {
+            Some("request cancelled".into())
+        } else {
+            error.map(telemetry_transport_error_message)
+        };
         let response_debug = error
             .map(extract_response_debug_context)
             .unwrap_or_default();
@@ -348,6 +369,7 @@ impl RequestTelemetry for ModelsRequestTelemetry {
             duration_ms = %duration.as_millis(),
             http.response.status_code = status,
             success = success,
+            cancelled,
             error.message = error_message.as_deref(),
             attempt = attempt,
             endpoint = MODELS_ENDPOINT,
@@ -374,6 +396,7 @@ impl RequestTelemetry for ModelsRequestTelemetry {
             duration_ms = %duration.as_millis(),
             http.response.status_code = status,
             success = success,
+            cancelled,
             error.message = error_message.as_deref(),
             attempt = attempt,
             endpoint = MODELS_ENDPOINT,

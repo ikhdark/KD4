@@ -1,7 +1,6 @@
 use crate::command_safety::is_safe_command::is_exact_version_probe;
 use crate::command_safety::is_safe_command::is_safe_git_command;
 use crate::command_safety::is_safe_command::is_safe_ripgrep;
-use crate::command_safety::is_trusted_powershell_host;
 use crate::command_safety::powershell_parser::PowershellInvocation;
 use crate::command_safety::powershell_parser::PowershellParseAnalysis;
 use crate::command_safety::powershell_parser::PowershellParseOutcome;
@@ -34,9 +33,6 @@ fn try_parse_powershell_command_sequence(command: &[String]) -> Option<Vec<Vec<S
     else {
         return None;
     };
-    if !is_trusted_powershell_host(exe) {
-        return None;
-    }
     parse_powershell_script(exe, script)
 }
 

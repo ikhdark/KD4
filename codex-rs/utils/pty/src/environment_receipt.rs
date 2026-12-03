@@ -152,11 +152,11 @@ impl LaunchEnvironment {
             };
             startup
         } else if matches!(name.as_str(), "cmd" | "cmd.exe") {
-            let Some(payload_flag) = command[1..].iter().position(|arg| arg.eq_ignore_ascii_case("/c"))
-            else {
+            let args = &command[1..];
+            let Some(boundary) = cmd_startup_boundary(args) else {
                 return self;
             };
-            (command[1..payload_flag + 2].to_vec(), false)
+            (args[..=boundary].to_vec(), false)
         } else {
             return self;
         };
@@ -167,6 +167,27 @@ impl LaunchEnvironment {
         });
         self
     }
+}
+
+/// Recognize supported standalone CMD startup switches only up to the first
+/// command boundary. Unrecognized or combined forms cannot establish a safe
+/// payload boundary from an argument vector.
+pub(crate) fn cmd_startup_boundary(args: &[impl AsRef<std::ffi::OsStr>]) -> Option<usize> {
+    for (index, arg) in args.iter().enumerate() {
+        let arg = arg.as_ref();
+        if arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k") {
+            return Some(index);
+        }
+        if ![
+            "/a", "/d", "/e:on", "/e:off", "/f:on", "/f:off", "/q", "/s", "/u", "/v:on", "/v:off",
+        ]
+        .into_iter()
+        .any(|flag| arg.eq_ignore_ascii_case(flag))
+        {
+            return None;
+        }
+    }
+    None
 }
 
 fn powershell_startup(args: &[String]) -> Option<(Vec<String>, bool)> {
@@ -293,6 +314,7 @@ pub(crate) fn executable_for_pid(pid: u32) -> Option<String> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::io::FromRawHandle;
+    use winapi::shared::winerror::ERROR_INSUFFICIENT_BUFFER;
     use winapi::um::processthreadsapi::OpenProcess;
     use winapi::um::winbase::QueryFullProcessImageNameW;
     use winapi::um::winnt::PROCESS_QUERY_LIMITED_INFORMATION;
@@ -304,23 +326,33 @@ pub(crate) fn executable_for_pid(pid: u32) -> Option<String> {
     }
     // SAFETY: Ownership of the successful OpenProcess result is transferred once.
     let process = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw.cast()) };
-    let mut buffer = vec![0u16; 32768];
-    let mut length = buffer.len() as u32;
-    // SAFETY: The handle is live and buffer has the advertised writable capacity.
-    if unsafe {
-        QueryFullProcessImageNameW(
-            process.as_raw_handle().cast(),
-            0,
-            buffer.as_mut_ptr(),
-            &mut length,
-        )
-    } == 0
-    {
-        return None;
-    }
-    std::ffi::OsString::from_wide(&buffer[..length as usize])
-        .into_string()
-        .ok()
+    let query = |buffer: &mut [u16]| {
+        let mut length = buffer.len() as u32;
+        // SAFETY: The handle is live and buffer has the advertised writable capacity.
+        if unsafe {
+            QueryFullProcessImageNameW(
+                process.as_raw_handle().cast(),
+                0,
+                buffer.as_mut_ptr(),
+                &mut length,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(std::ffi::OsString::from_wide(&buffer[..length as usize]))
+    };
+
+    // Most paths need only the stack buffer. Keep long-path support without
+    // allocating the maximum-sized buffer for each pre-started root.
+    let mut buffer = [0; 512];
+    let image = match query(&mut buffer) {
+        Err(error) if error.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER as i32) => {
+            query(&mut vec![0; 32768])
+        }
+        result => result,
+    };
+    image.ok()?.into_string().ok()
 }
 
 #[cfg(not(windows))]

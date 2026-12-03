@@ -7,6 +7,7 @@ use clap::FromArgMatches;
 use clap::Parser;
 use codex_arg0::Arg0DispatchPaths;
 use codex_arg0::arg0_dispatch_or_else;
+use codex_arg0::exit_on_runtime_retirement_failure;
 use codex_exec::Cli;
 use codex_exec::run_main;
 use codex_utils_cli::CliConfigOverrides;
@@ -39,9 +40,11 @@ impl TopCli {
 }
 
 fn main() -> anyhow::Result<()> {
-    arg0_dispatch_or_else(|arg0_paths: Arg0DispatchPaths| async move {
+    let run = |arg0_paths: Arg0DispatchPaths| async move {
         run_main(TopCli::parse_exec_from(std::env::args_os()), arg0_paths).await?;
         Ok(())
-    })
+    };
+    // SAFETY: No threads have started; `run` executes after startup is complete.
+    exit_on_runtime_retirement_failure(unsafe { arg0_dispatch_or_else(run) })
 }
 

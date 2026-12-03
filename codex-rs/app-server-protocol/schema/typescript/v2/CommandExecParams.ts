@@ -19,6 +19,7 @@ export type CommandExecParams = {
 command: Array<string>,
 /**
  * Optional client-supplied, connection-scoped process id.
+ * Must be at most 8192 UTF-8 bytes.
  *
  * Required for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`,
  * and follow-up `command/exec/write`, `command/exec/resize`, and

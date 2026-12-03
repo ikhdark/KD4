@@ -650,6 +650,9 @@ impl Environment {
                     ExecServerError::Protocol(format!(
                         "local environment discovery task failed: {error}"
                     ))
+                })?
+                .map_err(|error| {
+                    ExecServerError::Protocol(format!("local environment info unavailable: {error}"))
                 }),
         }
     }
@@ -713,6 +716,20 @@ impl Environment {
 
     pub fn get_exec_backend(&self) -> Arc<dyn ExecBackend> {
         Arc::clone(&self.exec_backend)
+    }
+
+    /// Apply a caller's shorter deadline at the remote process owner, so a
+    /// dispatched start can return its incarnation-fenced cleanup ticket.
+    /// This operation never falls back to local execution.
+    pub async fn start_remote_process_before(
+        &self,
+        params: crate::ExecParams,
+        deadline: tokio::time::Instant,
+    ) -> Result<crate::StartedExecProcess, ExecServerError> {
+        let client = self.remote_client.as_ref().ok_or_else(|| {
+            ExecServerError::Protocol("deadline-bound remote start requires a remote environment".into())
+        })?;
+        RemoteProcess::new(client.clone()).start_before(params, deadline).await
     }
 
     pub fn get_http_client(&self) -> Arc<dyn HttpClient> {

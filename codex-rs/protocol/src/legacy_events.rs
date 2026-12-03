@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use crate::ThreadId;
 use crate::dynamic_tools::DynamicToolCallRequest;
 use crate::items::AgentMessageContent;
@@ -428,7 +426,7 @@ impl ImageGenerationItem {
             call_id: self.id.clone(),
             status: self.status.clone(),
             revised_prompt: self.revised_prompt.clone(),
-            result: self.result.clone().map(Arc::new),
+            result: self.result.clone(),
             error: self.error.clone(),
             saved_path: self.saved_path.clone(),
         })
@@ -481,7 +479,9 @@ impl McpToolCallItem {
     }
 
     pub fn as_legacy_end_event(&self) -> Option<EventMsg> {
-        let duration = self.duration?;
+        // Legacy events require a duration. Use zero when it wasn't recorded
+        // rather than dropping the tool outcome.
+        let duration = self.duration.unwrap_or_default();
         let result = match (&self.result, &self.error) {
             (Some(result), _) => Ok(result.clone()),
             (None, Some(error)) => Err(error.message.clone()),

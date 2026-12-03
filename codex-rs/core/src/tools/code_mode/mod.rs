@@ -348,6 +348,9 @@ const MAX_INLINE_PACKET_RECOVERY_BYTES: usize = 1024 * 1024;
 // their recovery descriptors too, before dispatch can create another effect.
 const MAX_PACKET_RECOVERY_METADATA_BYTES: usize = 8 * 1024 * 1024;
 const PACKET_RECOVERY_METADATA_BASE_BYTES: usize = 8 * 1024;
+// Each unfinished nested call is charged for both an originating artifact
+// and a selector-scoped projection until the owner knows its outcome.
+const MAX_TURN_DELIVERY_OBLIGATIONS: usize = 1024;
 
 impl CodeModeService {
     /// Names a submitted nested call until it settles, so a terminal packet
@@ -414,15 +417,45 @@ impl CodeModeService {
         &self,
         cell_id: &CellId,
         identity_bytes: usize,
-    ) -> Result<usize, &'static str> {
+        recovery_arguments: Option<&JsonValue>,
+    ) -> Result<(usize, bool), &'static str> {
         let mut admission = self
             .packet_admission
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let metrics = admission
-            .cells
-            .get_mut(cell_id.as_str())
-            .ok_or("code mode cell is closed")?;
+        let packet = admission.cells.get(cell_id.as_str()).ok_or("code mode cell is closed")?;
+        let mut recovery_only = false;
+        if let Some(turn_id) = packet.turn_id.as_deref() {
+            let same_turn = || admission.cells.values()
+                .chain(admission.terminal_cells.values())
+                .filter(|metrics| metrics.turn_id.as_deref() == Some(turn_id));
+            let closed = admission.closed_recovery.get(turn_id);
+            let charges = same_turn().map(|metrics| {
+                metrics.delivery_recovery.len()
+                    .saturating_add(metrics.pending_recovery_metadata.len().saturating_mul(2))
+            }).sum::<usize>() + closed.into_iter().flatten().map(|cell| cell.len()).sum::<usize>();
+            if charges.saturating_add(2) > MAX_TURN_DELIVERY_OBLIGATIONS {
+                recovery_only = recovery_arguments.is_some_and(|arguments| {
+                    let Some(id) = arguments["artifact_id"].as_str() else { return false };
+                    let Some(selectors) = arguments["selectors"].as_array() else { return false };
+                    let coverage = same_turn().filter_map(|metrics| metrics.delivery_recovery.get(id))
+                        .chain(closed.into_iter().flatten().filter_map(|cell| cell.get(id)));
+                    coverage.into_iter().any(|coverage| coverage.contains_byte_recovery(selectors))
+                });
+                if !recovery_only {
+                    return Err("Code Mode turn recovery capacity reached; this nested tool did not run. Use read_tool_output with the exact pending byte-recovery selectors before starting new work.");
+                }
+            }
+        }
+        let metrics = admission.cells.get_mut(cell_id.as_str()).ok_or("code mode cell is closed")?;
+        // Each in-flight callback can produce at most one owner-drained
+        // continuation, including arrivals that finish before the next yield.
+        // Reserve headroom before dispatch; a recorded receipt is never dropped.
+        if metrics.pending_recovery_metadata.len().saturating_add(
+            self.dispatch_broker.pending_continuation_count(cell_id),
+        ) >= delegate::MAX_PENDING_CONTINUATIONS_PER_CELL {
+            return Err("Code Mode continuation capacity reached; this nested tool did not run. Await started work and use yield_control() to deliver receipts before continuing unexecuted work.");
+        }
         // Worst-case JSON escaping of identities plus the bounded preview or
         // artifact descriptor. Reservations include failed calls and pending
         // retention; repeated small results cannot grow an uncharged index.
@@ -440,7 +473,7 @@ impl CodeModeService {
         metrics.next_nested_ordinal = metrics.next_nested_ordinal.saturating_add(1);
         metrics.recovery_metadata_bytes = total;
         metrics.pending_recovery_metadata.insert(ordinal, bytes);
-        Ok(ordinal)
+        Ok((ordinal, recovery_only))
     }
 
     fn try_record_inline_packet_recovery(
@@ -699,7 +732,15 @@ async fn call_nested_tool(
         "{PUBLIC_TOOL_NAME}-{}-{runtime_tool_call_id}",
         cell_id.as_str()
     );
-    let packet_ordinal = exec
+    use codex_protocol::protocol::HookEventName;
+    let no_dispatch_hooks = !exec.session.hooks().has_handler_for(HookEventName::PreToolUse)
+        && !exec.session.hooks().has_handler_for(HookEventName::PostToolUse);
+    let native_read_without_hooks =
+        no_dispatch_hooks && tool_runtime.is_native_file_read(&tool_name);
+    let recovery_arguments = (native_read_without_hooks
+        && tool_name == ToolName::plain("read_tool_output"))
+        .then(|| input.as_ref()).flatten();
+    let (packet_ordinal, recovery_only) = exec
         .session
         .services
         .code_mode_service
@@ -711,6 +752,7 @@ async fn call_nested_tool(
                 .saturating_add(parent_tool_call_id.as_ref().map_or(0, String::len))
                 .saturating_add(cell_id.as_str().len())
                 .saturating_add(runtime_tool_call_id.len()),
+            recovery_arguments,
         )
         .map_err(|message| FunctionCallError::structured(
             codex_protocol::tool_failure::ToolFailure::no_effects(
@@ -718,13 +760,6 @@ async fn call_nested_tool(
             ),
         ))?;
     let dispatch_state = Arc::new(crate::tools::context::ToolDispatchState::new());
-    // Hooks may perform effects independently of the selected handler. Only
-    // registered native file/artifact reads qualify before a result exists.
-    use codex_protocol::protocol::HookEventName;
-    let no_dispatch_hooks = !exec.session.hooks().has_handler_for(HookEventName::PreToolUse)
-        && !exec.session.hooks().has_handler_for(HookEventName::PostToolUse);
-    let native_read_without_hooks =
-        no_dispatch_hooks && tool_runtime.is_native_file_read(&tool_name);
     exec.session
         .services
         .code_mode_service
@@ -779,11 +814,11 @@ async fn call_nested_tool(
                 parent_tool_call_id.as_deref(), failure.model_message().len(),
             );
             let retention = retain_failed_dispatch_result(&exec, &cell_id, packet_ordinal, &nested_call_id,
-                &tool_name, serde_json::json!({"tool_failure":failure.failure(),
-                    "payload_authority":"requested"}), &error);
+                &tool_name, Arc::new(serde_json::json!({"tool_failure":failure.failure(),
+                    "payload_authority":"requested"})), &error);
             if let Some(previous) = operation_evidence::publish_rejection(
                 &exec, &cell_id, &nested_call_id, parent_tool_call_id.as_deref(), &runtime_tool_call_id,
-                &tool_name, tool_kind, None, &error, request_started_at.elapsed(), retention,
+                &tool_name, tool_kind, None, &error, request_started_at.elapsed(), retention.map(|retention| retention.work),
             ) {
                 tokio::select! {
                     biased;
@@ -836,6 +871,7 @@ async fn call_nested_tool(
         &tool_name,
         &payload,
         tool_runtime.has_registered_tool(&ToolName::plain("apply_patch")),
+        &exec.turn.cwd_uri(),
     ) {
         if let Some(previous) = operation_evidence::publish_rejection(
             &exec, &cell_id, &nested_call_id, parent_tool_call_id.as_deref(), &runtime_tool_call_id,
@@ -935,8 +971,13 @@ async fn call_nested_tool(
             let failure_result = serde_json::json!({
                 "tool_failure": owner_failure, "payload_authority": "requested",
             });
-            let retention = retain_failed_dispatch_result(&exec, &cell_id, packet_ordinal, &nested_call_id,
-                &tool_name, failure_result.clone(), &message);
+            let failure_result = Arc::new(failure_result);
+            let (retention, exact, transport_receipt) = retain_failed_dispatch_result(
+                &exec, &cell_id, packet_ordinal, &nested_call_id,
+                &tool_name, Arc::clone(&failure_result), &message,
+            ).map_or((None, None, None), |retention| {
+                (Some(retention.work), retention.exact, retention.transport_receipt)
+            });
             let previous = operation_evidence::publish(
                 &exec,
                 &cell_id,
@@ -945,10 +986,10 @@ async fn call_nested_tool(
                 &runtime_tool_call_id,
                 &tool_name,
                 &payload,
-                &failure_result,
+                failure_result,
                 true,
                 dispatch_started_at.elapsed(),
-                None,
+                exact,
                 retention,
             );
             if let Some(previous) = previous {
@@ -1006,6 +1047,11 @@ async fn call_nested_tool(
                     }),
                     terminal_cause.map(|cause| (cause, message)),
                 );
+            if let Some(receipt) = transport_receipt {
+                let mut failure = owner_failure;
+                failure.details = Some(receipt);
+                return Err(FunctionCallError::structured(failure));
+            }
             return Err(error);
         }
     };
@@ -1083,6 +1129,7 @@ async fn call_nested_tool(
             delivery_artifact,
             signal.as_ref(),
             &result_value,
+            recovery_only,
         );
     if let Some(recovery) = recovery {
         // Keep the native representation while exposing the retained recovery
@@ -1159,11 +1206,15 @@ async fn call_nested_tool(
             .is_some_and(|dependencies| !dependencies.is_empty())
         && result_bytes > 4_096
         && !compact_source_read;
-    let mut recovery_artifact = retained_artifact;
+    let oversized = result_bytes > nested_results::MAX_INLINE_RUNTIME_RESULT_BYTES;
+    // Oversized failures need the original structured envelope, not a
+    // producer artifact that may contain only stdout or a different view.
+    let mut recovery_artifact = retained_artifact.filter(|_| !(nested_failed && oversized));
     let inline_recovery = recovery_artifact.is_none() && !needs_source_pin
         && exec.session.services.code_mode_service.try_record_inline_packet_recovery(
             &cell_id, packet_ordinal, result_bytes, || serde_json::json!({
                 "call_id":nested_call_id, "tool_name":tool_name.to_string(),
+                "native_artifact_read":native_read_without_hooks,
                 "failed":!matches!(outcome_context.outcome, ToolOutputOutcome::Success | ToolOutputOutcome::Yielded),
                 "outcome":{"result":result_value},
             }),
@@ -1176,8 +1227,7 @@ async fn call_nested_tool(
     // with the operation archive. Producer artifacts may contain a different
     // projection or raw stdout despite being valid script recovery sources.
     let exact_operation_result: Option<operation_evidence::ExactResultArtifact> =
-        (defer_retention && !nested_failed
-            && result_bytes >= operation_evidence::MAX_INLINE_RECEIPT_BYTES)
+        (defer_retention && result_bytes >= operation_evidence::MAX_INLINE_RECEIPT_BYTES)
             .then(|| Arc::new(std::sync::OnceLock::new()));
     let retention_owner = retention_id.map(|id| {
         crate::tools::command_output_artifact::reserve_canonical_retention(
@@ -1187,7 +1237,7 @@ async fn call_nested_tool(
     // Reserve a transport-safe representation before the remote bridge tries
     // encoding. Raw result bytes remain canonical; transport never reruns the
     // producer or converts its completed success into a frame-size failure.
-    let large_result_receipt = (result_bytes > 32 * 1024 * 1024).then(|| {
+    let large_result_receipt = oversized.then(|| {
         let artifact = recovery_artifact.as_ref().map(|(id, sha256, bytes)| serde_json::json!({
             "artifact_id":id, "canonical_sha256":sha256,"canonical_bytes":bytes,
             "canonical_retention":"complete",
@@ -1214,6 +1264,7 @@ async fn call_nested_tool(
     let has_source_dependencies = source_dependencies
         .as_ref()
         .is_some_and(|dependencies| !dependencies.is_empty());
+    let result_value = Arc::new(result_value);
     let retention = (!inline_recovery || (parent_tool_call_id.is_some() && has_source_dependencies)).then(|| {
         let exec = exec.clone();
         let cell_id = cell_id.clone();
@@ -1229,7 +1280,7 @@ async fn call_nested_tool(
         );
         async move {
             if let Some(id) = retention_id {
-                let canonical = codex_tools::CanonicalToolResult::json(result_value.clone());
+                let canonical = codex_tools::CanonicalToolResult::json_bytes(&result_value);
                 let artifact =
                     crate::tools::command_output_artifact::create_canonical_output_artifact_with_id(
                         &exec.turn.config.codex_home,
@@ -1328,7 +1379,7 @@ async fn call_nested_tool(
         &runtime_tool_call_id,
         &tool_name,
         &payload,
-        &result_value,
+        Arc::clone(&result_value),
         nested_failed,
         dispatch_started_at.elapsed(),
         exact_operation_result,
@@ -1344,7 +1395,7 @@ async fn call_nested_tool(
     let script_result = large_result_receipt.unwrap_or_else(|| {
         script_visible_nested_result(
             &tool_name,
-            result_value.clone(),
+            result_value.as_ref().clone(),
             &nested_call_id,
             packet_ordinal,
         )
@@ -1459,9 +1510,28 @@ async fn call_nested_tool(
             ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut
         )
     {
-        let failure = result_value.get("tool_failure")
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-            .unwrap_or_else(|| {
+        let failure = result_value.get("tool_failure").and_then(|value| {
+            use serde::Deserialize;
+            if oversized {
+                // Avoid decoding and allocating the original bulky details
+                // only to discard them. Preserve the owner's control fields.
+                let controls = value.as_object()?.iter()
+                    .filter(|(key, _)| key.as_str() != "details")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                codex_protocol::tool_failure::ToolFailure::deserialize(JsonValue::Object(controls)).ok()
+            } else {
+                codex_protocol::tool_failure::ToolFailure::deserialize(value).ok()
+            }
+        });
+        let failure = match failure {
+            Some(mut failure) => {
+                if oversized {
+                    failure.details = Some(script_result);
+                }
+                failure
+            }
+            None => {
                 let mut failure = codex_protocol::tool_failure::ToolFailure::new(
                     codex_protocol::tool_failure::ToolFailureCode::Failed,
                     format!("tool `{tool_name}` returned a failed result"),
@@ -1469,7 +1539,8 @@ async fn call_nested_tool(
                 failure.execution_state = codex_protocol::tool_failure::ToolExecutionState::Completed;
                 failure.details = Some(script_result);
                 failure
-            });
+            }
+        };
         return Err(FunctionCallError::structured(failure));
     }
     // This value is consumed by JavaScript, not rendered directly to the model.

@@ -13,6 +13,7 @@ use crate::catalog::SkillCatalog;
 use crate::catalog::SkillCatalogEntry;
 use crate::catalog::SkillPackageId;
 use crate::catalog::SkillProviderError;
+use crate::catalog::SkillProviderErrorKind;
 use crate::catalog::SkillReadResult;
 use crate::catalog::SkillResourceId;
 use crate::catalog::SkillSourceKind;
@@ -99,6 +100,7 @@ impl SkillProvider for ExecutorSkillProvider {
                         &selected_root_id,
                         &environment_id,
                         binding.clone(),
+                        Arc::clone(&environment),
                     )
                 }));
             }
@@ -109,11 +111,13 @@ impl SkillProvider for ExecutorSkillProvider {
 
     fn read(&self, request: SkillReadRequest) -> SkillProviderFuture<'_, SkillReadResult> {
         Box::pin(async move {
-            if request.authority.kind != SkillSourceKind::Executor {
-                return Err(SkillProviderError::new(format!(
-                    "executor skill provider cannot read {} resources",
-                    request.authority.kind
-                )));
+            if request.authority.kind != SkillSourceKind::Executor
+                || request.resource.executor_authority_id() != Some(request.authority.id.as_str())
+            {
+                return Err(SkillProviderError::new(
+                    "executor skill resource does not belong to the requested authority",
+                )
+                .with_kind(SkillProviderErrorKind::InvalidResource));
             }
             if request.package.0 != request.resource.as_str() {
                 return Err(SkillProviderError::new(
@@ -127,9 +131,7 @@ impl SkillProvider for ExecutorSkillProvider {
             };
             let Some(environment) = request
                 .resource
-                .bound_root()
-                .map(|root| Arc::clone(root.environment()))
-                .or_else(|| self.environment_manager.get_environment(environment_id))
+                .executor_environment()
             else {
                 return Err(SkillProviderError::new(format!(
                     "executor skill resource references unavailable environment `{environment_id}`"
@@ -176,6 +178,7 @@ fn catalog_entry_from_skill(
     selected_root_id: &str,
     environment_id: &str,
     binding: Option<codex_exec_server::ResolvedSelectedCapabilityRoot>,
+    environment: Arc<codex_exec_server::Environment>,
 ) -> SkillCatalogEntry {
     let skill_path = skill.path_to_skills_md.inferred_native_path_string();
     let normalized_path = match skill.path_to_skills_md.infer_path_convention() {
@@ -196,7 +199,7 @@ fn catalog_entry_from_skill(
             environment_id,
             skill.path_to_skills_md.clone(),
         )
-        .with_bound_root(binding),
+        .with_executor_owner(selected_root_id.to_owned(), binding, environment),
     )
     .with_short_description(skill.short_description.clone())
     .with_display_path(display_path)

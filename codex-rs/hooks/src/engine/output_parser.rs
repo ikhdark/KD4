@@ -302,11 +302,10 @@ pub(crate) fn parse_permission_request(
             unsupported_permission_request_hook_specific_output(output.decision.as_ref())
         })
     });
-    let decision = if invalid_reason.is_none() {
-        decision.map(permission_request_decision)
-    } else {
-        None
-    };
+    let decision = decision
+        .filter(|decision| invalid_reason.is_none()
+            || matches!(decision.behavior, PermissionRequestBehaviorWire::Deny))
+        .map(permission_request_decision);
 
     Ok(PermissionRequestOutput {
         universal,
@@ -347,7 +346,7 @@ pub(crate) fn parse_post_tool_use(stdout: &str) -> Result<PostToolUseOutput, Out
 
     Ok(PostToolUseOutput {
         universal,
-        should_block: should_block && invalid_reason.is_none() && invalid_block_reason.is_none(),
+        should_block: should_block && invalid_block_reason.is_none(),
         reason: wire.reason,
         invalid_block_reason,
         additional_context,

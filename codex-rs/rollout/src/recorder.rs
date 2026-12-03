@@ -68,6 +68,8 @@ use codex_protocol::protocol::ThreadSource;
 
 const RECONSTRUCTION_NOTICE_ID_BASE: &str = "msg_rollout_gap";
 
+#[cfg(windows)]
+mod direct_append;
 mod listing;
 
 /// Reserved loader-owned identity; provider output must not claim this namespace.
@@ -349,6 +351,40 @@ fn serialized_admission_bytes(
         ));
     serde_json::to_writer(&mut counter, items).map_err(IoError::other)?;
     Ok(counter.0 as u32)
+}
+
+struct OrderedAdmission {
+    charges: Vec<u32>,
+    batch_bytes: usize,
+    needs_spool: bool,
+}
+
+impl OrderedAdmission {
+    fn new(count: usize) -> Self {
+        Self {
+            charges: Vec::new(),
+            batch_bytes: if count == 0 { 8 } else { 4 },
+            needs_spool: false,
+        }
+    }
+
+    fn add(&mut self, count: usize, charge: u32) {
+        self.needs_spool |= charge == 0;
+        if count > 1 || charge == 0 {
+            self.charges.push(charge);
+        }
+        // A singleton contains two brackets; a batch has two total and one
+        // comma between items. The encoded-byte charge is multiplied by four.
+        self.batch_bytes = self.batch_bytes.saturating_add((charge as usize).saturating_sub(4));
+    }
+
+    fn measure(items: &[RolloutItem]) -> std::io::Result<Self> {
+        let mut result = Self::new(items.len());
+        for item in items {
+            result.add(items.len(), ordered_item_admission_bytes(item)?);
+        }
+        Ok(result)
+    }
 }
 
 const WRITER_ACTIVE: u8 = 0;
@@ -845,7 +881,7 @@ impl RolloutRecorder {
         let mut items = Vec::new();
         let mut manifests = crate::ToolManifestDictionary::default();
         let (path, writer, integrity) =
-            open_rollout_for_append_with_replay(&path, |item, _| {
+            open_rollout_for_append_with_replay(&path, Some(expected_thread), |item, _| {
                 if let RolloutItem::ToolManifest(manifest) = &item
                     && let Err(error) = manifests.apply(manifest)
                 {
@@ -858,13 +894,8 @@ impl RolloutRecorder {
                 }
             })
             .await?;
-        let (thread_id, errors, partial_tail, unresolved_payloads) = integrity
+        let (_, errors, partial_tail, unresolved_payloads) = integrity
             .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "empty session file"))?;
-        if thread_id != Some(expected_thread) {
-            return Err(IoError::other(
-                "resume rollout belongs to a different thread",
-            ));
-        }
         Self::append_reconstruction_notice(&mut items, errors, partial_tail, unresolved_payloads);
         let recorder = Self::new_with_resume_state(
             config,
@@ -962,7 +993,7 @@ impl RolloutRecorder {
                 } else {
                     let mut tool_manifests = crate::ToolManifestDictionary::default();
                     let (path, writer, integrity) = open_rollout_for_append_with_replay(
-                        path.as_path(), |item, _| {
+                        path.as_path(), None, |item, _| {
                             if let RolloutItem::ToolManifest(manifest) = item
                                 && let Err(err) = tool_manifests.apply(&manifest)
                             {
@@ -1038,9 +1069,29 @@ impl RolloutRecorder {
         self.rollout_path.as_path()
     }
 
-    pub async fn record_canonical_items(&self, items: &[RolloutItem]) -> std::io::Result<()> {
-        self.record_canonical_items_with_admission(items, None, &DiagnosticOriginSource::Unknown, 0)
-            .await
+    /// Submit one owned batch without splitting or spilling it. A batch
+    /// over the byte limit is rejected before any record is admitted.
+    pub async fn record_canonical_items(&self, items: Vec<RolloutItem>) -> std::io::Result<()> {
+        // Keep reservation order across sizing: a later submission may not
+        // pass this one just because its batch is cheaper to serialize.
+        let enqueue_guard = self.acquire_record_enqueue_guard().await?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        let (items, admission_bytes, enqueue_guard) = tokio::task::spawn_blocking(move || {
+            let admission_bytes = rollout_admission_bytes(&items)?;
+            Ok::<_, IoError>((items, admission_bytes, enqueue_guard))
+        })
+        .await
+        .map_err(IoError::other)??;
+        self.enqueue_sized_items(
+            items.into_iter(),
+            admission_bytes,
+            &DiagnosticOriginSource::Unknown,
+            0,
+            enqueue_guard,
+        )
+        .await
     }
 
     /// Queue canonical items in writer order and return once the bounded queue owns them.
@@ -1050,7 +1101,7 @@ impl RolloutRecorder {
     /// prefix; an unmaterialized rollout keeps waiting for that barrier.
     pub async fn record_canonical_items_ordered(
         &self,
-        items: &[RolloutItem],
+        items: Vec<RolloutItem>,
     ) -> std::io::Result<()> {
         self.record_canonical_items_ordered_with_origins(items, &DiagnosticOriginSource::Unknown)
             .await
@@ -1060,64 +1111,55 @@ impl RolloutRecorder {
     /// I/O error. Do not resubmit records already handed to the writer.
     pub async fn record_canonical_items_ordered_with_origins(
         &self,
-        items: &[RolloutItem],
+        items: Vec<RolloutItem>,
         origins: &DiagnosticOriginSource,
     ) -> std::io::Result<()> {
-        let mut accepted = 0;
-        self.submit_ordered_batch(items, origins, &mut accepted).await.map_err(|source| {
-            if accepted == 0 {
-                source
-            } else {
-                IoError::new(source.kind(), RolloutBatchAdmissionError {
-                    accepted,
-                    total: items.len(),
-                    source,
-                })
-            }
-        })
+        self.record_owned_canonical_items_ordered(items, origins)
+            .await
+            .map(drop)
     }
 
-    async fn submit_ordered_batch(
+    /// Admit a batch whose producer already owns the items. Return that same
+    /// allocation for the caller's ordered projection after successful handoff.
+    pub async fn record_owned_canonical_items_ordered(
         &self,
-        items: &[RolloutItem],
+        items: Vec<RolloutItem>,
         origins: &DiagnosticOriginSource,
+    ) -> std::io::Result<Vec<RolloutItem>> {
+        let count = items.len();
+        let (items, admission) = tokio::task::spawn_blocking(move || {
+            let admission = OrderedAdmission::measure(&items)?;
+            Ok::<_, IoError>((Arc::new(items), admission))
+        })
+        .await
+        .map_err(IoError::other)??;
+        let mut accepted = 0;
+        self.submit_measured_ordered_batch(&items, origins, admission, &mut accepted)
+            .await
+            .map_err(|source| {
+                if accepted == 0 {
+                    source
+                } else {
+                    IoError::new(source.kind(), RolloutBatchAdmissionError {
+                        accepted,
+                        total: count,
+                        source,
+                    })
+                }
+            })?;
+        Ok(Arc::unwrap_or_clone(items))
+    }
+
+    async fn submit_measured_ordered_batch(
+        &self,
+        items: &Arc<Vec<RolloutItem>>,
+        origins: &DiagnosticOriginSource,
+        OrderedAdmission { charges, batch_bytes, needs_spool }: OrderedAdmission,
         accepted: &mut usize,
     ) -> std::io::Result<()> {
-        // Size each body only once even when the total exceeds admission.
-        // Complete preflight before handing off any part of a bulk batch.
-        let mut charges = Vec::new();
-        let mut batch_bytes = if items.is_empty() { 8usize } else { 4usize };
-        let mut since_yield = 0usize;
-        let mut needs_spool = false;
-        for (index, item) in items.iter().enumerate() {
-            let charge = if matches!(item, RolloutItem::ContextReplay { .. }) {
-                // The capture tree is immutable and Arc-backed; offload its
-                // sizing without copying an unadmitted body.
-                let item = item.clone();
-                tokio::task::spawn_blocking(move || ordered_item_admission_bytes(&item))
-                    .await
-                    .map_err(IoError::other)??
-            } else {
-                ordered_item_admission_bytes(item)?
-            };
-            needs_spool |= charge == 0;
-            if items.len() > 1 || charge == 0 {
-                charges.push(charge);
-            }
-            // Each singleton contains two brackets; a batch contains two
-            // brackets total and one comma between items. Bytes charge 4x.
-            batch_bytes = batch_bytes.saturating_add((charge as usize).saturating_sub(4));
-            since_yield = since_yield.saturating_add(charge as usize);
-            if index + 1 < items.len()
-                && (charge == 0 || since_yield >= 1024 * 1024 || index % 256 == 255)
-            {
-                tokio::task::yield_now().await;
-                since_yield = 0;
-            }
-        }
         if !needs_spool && batch_bytes <= MAX_PENDING_ROLLOUT_BYTES {
             return self
-                .record_canonical_items_with_admission(items, Some(batch_bytes as u32), origins, 0)
+                .record_canonical_items_with_admission(items, batch_bytes as u32, origins, 0)
                 .await;
         }
 
@@ -1128,7 +1170,7 @@ impl RolloutRecorder {
                 if index > start {
                     self.record_canonical_items_with_admission(
                         &items[start..index],
-                        Some(charge as u32),
+                        charge as u32,
                         origins,
                         start,
                     )
@@ -1137,7 +1179,7 @@ impl RolloutRecorder {
                 }
                 // Release preceding lazy/failed-write admission before staging.
                 self.persist().await?;
-                self.record_replay_artifact(&items[index]).await?;
+                self.record_replay_artifact(Arc::clone(items), index).await?;
                 *accepted = index + 1;
                 self.persist().await?;
                 start = index + 1;
@@ -1148,7 +1190,7 @@ impl RolloutRecorder {
             if index > start && charge.saturating_add(next) > MAX_PENDING_ROLLOUT_BYTES / 2 {
                 self.record_canonical_items_with_admission(
                     &items[start..index],
-                    Some(charge as u32),
+                    charge as u32,
                     origins,
                     start,
                 )
@@ -1163,14 +1205,18 @@ impl RolloutRecorder {
             charge = charge.saturating_add(next);
         }
         if start < items.len() {
-            self.record_canonical_items_with_admission(&items[start..], Some(charge as u32), origins, start)
+            self.record_canonical_items_with_admission(&items[start..], charge as u32, origins, start)
                 .await?;
             *accepted = items.len();
         }
         self.persist().await
     }
 
-    async fn record_replay_artifact(&self, item: &RolloutItem) -> std::io::Result<()> {
+    async fn record_replay_artifact(
+        &self,
+        items: Arc<Vec<RolloutItem>>,
+        index: usize,
+    ) -> std::io::Result<()> {
         let enqueue_guard = Arc::clone(&self.writer_task.enqueue_gate)
             .acquire_owned()
             .await
@@ -1190,18 +1236,16 @@ impl RolloutRecorder {
                 })?,
         );
         let path = self.rollout_path.clone();
-        // ContextReplay shares its immutable capture; this clone does not copy
-        // the large snapshot while moving filesystem work off the async runtime.
-        let item = item.clone();
         let captured_at = OffsetDateTime::now_utc();
         let tx = self.tx.clone();
         let (captured, enqueue_guard, tx) = tokio::task::spawn_blocking(move || {
             let retention = crate::payload_artifact::lock_publication(&path)?;
             let sync_owner = crate::payload_artifact::PayloadSyncOwner::new(&path);
-            let line = RolloutLineRef::new(&item, captured_at)?;
+            let item = &items[index];
+            let line = RolloutLineRef::new(item, captured_at)?;
             let reference = crate::payload_artifact::store_replay(
                 &path,
-                &item,
+                item,
                 line.timestamp,
                 line.format_version,
             )?;
@@ -1234,29 +1278,42 @@ impl RolloutRecorder {
         result
     }
 
-    async fn record_canonical_items_with_admission(
+    async fn acquire_record_enqueue_guard(
         &self,
-        items: &[RolloutItem],
-        admission_bytes: Option<u32>,
-        origins: &DiagnosticOriginSource,
-        offset: usize,
-    ) -> std::io::Result<()> {
-        let enqueue_guard = self
-            .writer_task
-            .enqueue_gate
-            .acquire()
+    ) -> std::io::Result<tokio::sync::OwnedSemaphorePermit> {
+        let enqueue_guard = Arc::clone(&self.writer_task.enqueue_gate)
+            .acquire_owned()
             .await
             .map_err(|_| IoError::other("rollout enqueue gate is closed"))?;
         self.writer_task.ensure_active("record rollout items")?;
-        if items.is_empty() {
+        Ok(enqueue_guard)
+    }
+
+    async fn record_canonical_items_with_admission(
+        &self,
+        items: &[RolloutItem],
+        admission_bytes: u32,
+        origins: &DiagnosticOriginSource,
+        offset: usize,
+    ) -> std::io::Result<()> {
+        let enqueue_guard = self.acquire_record_enqueue_guard().await?;
+        self.enqueue_sized_items(items.iter().cloned(), admission_bytes, origins, offset, enqueue_guard)
+            .await
+    }
+
+    async fn enqueue_sized_items(
+        &self,
+        items: impl ExactSizeIterator<Item = RolloutItem> + Send,
+        admission_bytes: u32,
+        origins: &DiagnosticOriginSource,
+        offset: usize,
+        enqueue_guard: tokio::sync::OwnedSemaphorePermit,
+    ) -> std::io::Result<()> {
+        if items.len() == 0 {
             return Ok(());
         }
-        // Ordered admission already sized this exact immutable slice. Other
-        // callers still count here, before cloning or accepting any records.
-        let admission_bytes = match admission_bytes {
-            Some(bytes) => bytes,
-            None => rollout_admission_bytes(items)?,
-        };
+        // Callers measured these exact items before admission. The iterator
+        // materializes records only after the byte permit has been acquired.
         let admission = Arc::new(Arc::clone(&self.writer_task.pending_bytes)
             .try_acquire_many_owned(admission_bytes)
             .map_err(|_| IoError::other("rollout pending byte budget exhausted; no items accepted; use an explicit persistence barrier to retry retained records"))?);
@@ -1271,13 +1328,13 @@ impl RolloutRecorder {
                         captured_at.unix_timestamp() * 1_000 + i64::from(captured_at.millisecond()),
                     );
                     items
-                        .iter()
                         .enumerate()
                         .map(|(index, item)| {
-                            let mut captured = CapturedRolloutItem::new(item.clone(), captured_at);
-                            captured.diagnostic_origin = origin_timestamp
-                                .and_then(|timestamp| origins.origin_for(offset + index, item, timestamp))
+                            let diagnostic_origin = origin_timestamp
+                                .and_then(|timestamp| origins.origin_for(offset + index, &item, timestamp))
                                 .map(Box::new);
+                            let mut captured = CapturedRolloutItem::new(item, captured_at);
+                            captured.diagnostic_origin = diagnostic_origin;
                             captured.admission = Some(Arc::clone(&admission));
                             captured
                         })
@@ -1506,6 +1563,41 @@ impl RolloutRecorder {
         }
     }
 
+    /// Stream reconstructable history records with the same zero-based item
+    /// indices and skipped-record count as the in-memory loader.
+    pub async fn visit_rollout_history(
+        path: &Path,
+        visit: impl FnMut(usize, RolloutItem),
+    ) -> std::io::Result<usize> {
+        Self::visit_projectable_rollout_history(path, false, visit).await.map(|(errors, _)| errors)
+    }
+
+    /// Return the versions sampled at hydration for an optional warm projection.
+    pub async fn visit_rollout_history_with_dependencies(
+        path: &Path,
+        visit: impl FnMut(usize, RolloutItem),
+    ) -> std::io::Result<(usize, Vec<crate::PayloadDependencyVersion>)> {
+        Self::visit_projectable_rollout_history(path, true, visit).await
+    }
+
+    async fn visit_projectable_rollout_history(
+        path: &Path,
+        capture_dependencies: bool,
+        mut visit: impl FnMut(usize, RolloutItem),
+    ) -> std::io::Result<(usize, Vec<crate::PayloadDependencyVersion>)> {
+        let mut index = 0usize;
+        let (_, errors, _, _, dependencies) = Self::for_each_rollout_item_with_versions_inner(
+            path, false, capture_dependencies, true,
+            |item, _| {
+                if !matches!(item, RolloutItem::ContextReplay { .. }) {
+                    visit(index, item);
+                    index += 1;
+                }
+            },
+        ).await?;
+        Ok((errors, dependencies))
+    }
+
     /// Visit each valid typed rollout item without retaining the full rollout in memory.
     /// Retired diagnostics remain in the source but have no typed item to visit.
     pub async fn for_each_rollout_item<F>(
@@ -1517,6 +1609,23 @@ impl RolloutRecorder {
     {
         Self::for_each_rollout_item_with_record_number(path, |item, _record_number| visit(item))
             .await
+    }
+
+    /// Visit each typed item with async backpressure rather than building a
+    /// second in-memory history. The consumer must establish source identity
+    /// before making any durable effects from the stream.
+    pub async fn try_for_each_rollout_item<F, Fut>(
+        path: &Path,
+        mut visit: F,
+    ) -> std::io::Result<(Option<ThreadId>, usize)>
+    where
+        F: FnMut(RolloutItem) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<()>>,
+    {
+        let (thread_id, errors, _, _, _) = Self::try_visit_rollout_with_origins(
+            path, false, false, true, false, None, |item, _, _| visit(item),
+        ).await?;
+        Ok((thread_id, errors))
     }
 
     /// Visit each valid rollout item together with its one-based non-empty record number.
@@ -1589,7 +1698,7 @@ impl RolloutRecorder {
         capture_payload_versions: bool,
         exclude_context_replay: bool,
         capture_origins: bool,
-        mut timing: Option<&mut AppendWriterTiming>,
+        timing: Option<&mut AppendWriterTiming>,
         mut visit: F,
     ) -> std::io::Result<(
         Option<ThreadId>,
@@ -1600,6 +1709,34 @@ impl RolloutRecorder {
     )>
     where
         F: FnMut(RolloutItem, usize, Option<DiagnosticOrigin>),
+    {
+        Self::try_visit_rollout_with_origins(
+            path, enroll_dependencies, capture_payload_versions, exclude_context_replay,
+            capture_origins, timing, |item, record, origin| {
+                visit(item, record, origin);
+                std::future::ready(Ok(()))
+            },
+        ).await
+    }
+
+    async fn try_visit_rollout_with_origins<F, Fut>(
+        path: &Path,
+        enroll_dependencies: bool,
+        capture_payload_versions: bool,
+        exclude_context_replay: bool,
+        capture_origins: bool,
+        mut timing: Option<&mut AppendWriterTiming>,
+        mut visit: F,
+    ) -> std::io::Result<(
+        Option<ThreadId>,
+        usize,
+        usize,
+        usize,
+        Vec<crate::PayloadDependencyVersion>,
+    )>
+    where
+        F: FnMut(RolloutItem, usize, Option<DiagnosticOrigin>) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<()>>,
     {
         trace!("Resuming rollout from {path:?}");
         let mut decoder = RolloutRecordDecoder { capture_origins, ..Default::default() };
@@ -1681,7 +1818,7 @@ impl RolloutRecorder {
                 result
             };
             if let Some(item) = decoded? {
-                visit(item, decoder.record_number, decoder.diagnostic_origin.take());
+                visit(item, decoder.record_number, decoder.diagnostic_origin.take()).await?;
             }
         }
         let thread_id = decoder.finish(path)?;
@@ -2003,6 +2140,15 @@ fn is_plain_replay_json(value: &Value) -> bool {
     }
 }
 
+fn typed_rollout_error(record: usize, error: serde_json::Error) -> IoError {
+    let kind = if error.to_string().starts_with("unknown variant `") {
+        ErrorKind::Unsupported
+    } else {
+        ErrorKind::InvalidData
+    };
+    IoError::new(kind, format!("cannot decode typed rollout record {record}: {error}"))
+}
+
 impl RolloutRecordDecoder {
     fn begin_record(&mut self) {
         self.saw_non_empty_line = true;
@@ -2031,6 +2177,17 @@ impl RolloutRecordDecoder {
         terminated: bool,
     ) -> std::io::Result<Option<RolloutItem>> {
         self.begin_record();
+        if let Some(typed) = RolloutLine::try_decode_typed_json(line) {
+            return match typed {
+                Ok(line) => Ok(Some(line.item)),
+                Err(error) if error.is_eof() && !terminated => {
+                    self.parse_errors = self.parse_errors.saturating_add(1);
+                    self.last_record_partial = true;
+                    Ok(None)
+                }
+                Err(error) => Err(typed_rollout_error(self.record_number, error)),
+            };
+        }
         let v: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(e) => {
@@ -2054,7 +2211,10 @@ impl RolloutRecordDecoder {
             Some(Value::Number(version)) => version.as_u64() == Some(0),
             Some(_) => false,
         };
+        let typed_version = v.get("format_version").and_then(Value::as_u64)
+            == Some(u64::from(codex_protocol::protocol::TYPED_ROLLOUT_FORMAT_VERSION));
         if let Some(version) = v.get("format_version")
+            && !typed_version
             && version.as_u64() != Some(0)
             && version.as_u64()
                 != Some(u64::from(
@@ -2066,7 +2226,7 @@ impl RolloutRecordDecoder {
                 format!("unsupported rollout format version {version} at record {record_number}"),
             ));
         }
-        if is_retired_terminalization_receipt(&v) {
+        if !typed_version && is_retired_terminalization_receipt(&v) {
             // Keep the physical ordinal; only the typed projection omits this
             // diagnostic. It is not a missing turn boundary or a history gap.
             return Ok(None);
@@ -2089,12 +2249,12 @@ impl RolloutRecordDecoder {
             self.thread_id.is_some() && v.get("type").and_then(Value::as_str) == Some("session_meta");
         // This metadata is optional and never participates in canonical payload
         // decoding or legacy migration. Malformed provenance isn't a history gap.
-        let origin = if self.capture_origins && !is_v0 {
+        let origin = if self.capture_origins && !is_v0 && !typed_version {
             v.as_object_mut().and_then(|fields| fields.remove("diagnostic_origin"))
         } else {
             None
         };
-        match serde_json::from_value::<RolloutLine>(v) {
+        match RolloutLine::from_json_value(v) {
             Ok(rollout_line) => {
                 let item = rollout_line.item;
                 // Use the FIRST SessionMeta encountered in the file as the canonical
@@ -2112,6 +2272,9 @@ impl RolloutRecordDecoder {
                 Ok(Some(item))
             }
             Err(e) => {
+                if typed_version {
+                    return Err(typed_rollout_error(record_number, e));
+                }
                 // Match the Serde diagnostic itself, not quoted record data inside it.
                 if !secondary_metadata && e.to_string().starts_with("unknown variant `") {
                     return Err(IoError::new(
@@ -2199,9 +2362,10 @@ fn precompute_log_file_info(
     config: &impl RolloutConfigView,
     conversation_id: ThreadId,
 ) -> std::io::Result<LogFileInfo> {
-    // Resolve ~/.codex/sessions/YYYY/MM/DD path.
-    let timestamp = OffsetDateTime::now_local()
-        .map_err(|e| IoError::other(format!("failed to get local time: {e}")))?;
+    // Use the same UTC instant for the directory, filename, and SessionMeta.
+    // A local wall clock can repeat (or move backwards) without leaving
+    // enough information in a legacy filename to recover the true instant.
+    let timestamp = OffsetDateTime::now_utc();
     let mut dir = config.codex_home().to_path_buf();
     dir.push(SESSIONS_SUBDIR);
     dir.push(timestamp.year().to_string());
@@ -2617,7 +2781,7 @@ impl RolloutWriterState {
                 let Some(RolloutItem::ToolManifest(manifest)) = captured.canonical_item() else {
                     continue;
                 };
-                let Some(full) = known_manifests.manifest(&manifest.hash).cloned() else {
+                let Some(full) = known_manifests.owned_manifest(&manifest.hash) else {
                     continue;
                 };
                 let rebased = persisted_tool_manifests
@@ -2930,6 +3094,24 @@ pub async fn append_rollout_item_to_path(
     // The task, not the cancellable caller, owns the append locks and any
     // partial-write reconciliation until all filesystem work has settled.
     tokio::spawn(async move {
+        #[cfg(windows)]
+        let item = if direct_append::may_attempt(&rollout_path, &item) {
+            let result = tokio::task::spawn_blocking({
+                let rollout_path = rollout_path.clone();
+                move || {
+                    let result = direct_append::try_append(&rollout_path, &item);
+                    (result, item)
+                }
+            })
+            .await
+            .map_err(IoError::other)?;
+            if result.0? == direct_append::AppendDisposition::Appended {
+                return Ok(());
+            }
+            result.1
+        } else {
+            item
+        };
         let (_rollout_path, mut writer) = open_rollout_for_append(&rollout_path).await?;
         writer.write_rollout_item(&item).await
     })
@@ -3034,7 +3216,7 @@ async fn open_checkpointed_rollout(
     recipient: (ThreadId, SessionId),
 ) -> std::io::Result<(JsonlWriter, compression::RolloutWriteLock)> {
     let (_, writer, _, write_lock) =
-        open_rollout_for_append_with_replay_inner(path, |_, _| {}, None, Some(recipient)).await?;
+        open_rollout_for_append_with_replay_inner(path, |_, _| {}, None, None, Some(recipient)).await?;
     let write_lock = write_lock.ok_or_else(|| IoError::other("missing checkpoint byte lock"))?;
     Ok((writer, write_lock))
 }
@@ -3280,7 +3462,7 @@ async fn sync_checkpointed_rollout(
 }
 
 async fn open_rollout_for_append(path: &Path) -> std::io::Result<(PathBuf, JsonlWriter)> {
-    let (path, writer, _) = open_rollout_for_append_with_replay(path, |_, _| {}).await?;
+    let (path, writer, _) = open_rollout_for_append_with_replay(path, None, |_, _| {}).await?;
     Ok((path, writer))
 }
 
@@ -3298,6 +3480,7 @@ struct AppendWriterTiming {
 
 async fn open_rollout_for_append_with_replay<F>(
     path: &Path,
+    expected_thread: Option<ThreadId>,
     visit: F,
 ) -> std::io::Result<(PathBuf, JsonlWriter, Option<AppendReplayIntegrity>)>
 where
@@ -3307,7 +3490,7 @@ where
 
     let started = observations::prepare_runtime_async_lane().then(Instant::now);
     let mut timing = started.map(|_| AppendWriterTiming::default());
-    let result = open_rollout_for_append_with_replay_inner(path, visit, timing.as_mut(), None)
+    let result = open_rollout_for_append_with_replay_inner(path, visit, timing.as_mut(), expected_thread, None)
         .await
         .map(|(path, writer, integrity, _)| (path, writer, integrity));
     if let (Some(started), Some(timing)) = (started, timing) {
@@ -3348,6 +3531,7 @@ async fn open_rollout_for_append_with_replay_inner<F>(
     path: &Path,
     mut visit: F,
     mut timing: Option<&mut AppendWriterTiming>,
+    expected_thread: Option<ThreadId>,
     checkpoint_recipient: Option<(ThreadId, SessionId)>,
 ) -> std::io::Result<(
     PathBuf,
@@ -3418,7 +3602,15 @@ where
             Some((id, errors, partial, unresolved))
         }
     };
-    // Do not use the decoder's filename fallback as recipient proof.
+    if let Some(expected) = expected_thread {
+        let (actual, ..) = integrity
+            .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "empty session file"))?;
+        if actual != Some(expected) {
+            return Err(IoError::other("resume rollout belongs to a different thread"));
+        }
+    }
+    // A checkpoint additionally requires canonical session metadata; the
+    // decoder's filename fallback is not sufficient proof of its recipient.
     if checkpoint_recipient.is_some() && checkpoint_recipient != actual_recipient {
         return Err(IoError::new(ErrorKind::InvalidData, "rollout recipient mismatch"));
     }
@@ -3552,17 +3744,50 @@ impl<'a> RolloutLineRef<'a> {
         use codex_protocol::protocol::EventMsg;
         use codex_protocol::protocol::ItemCompletedEvent;
 
+        if self.format_version == codex_protocol::protocol::TYPED_ROLLOUT_FORMAT_VERSION
+            && let RolloutItem::ResponseItem(item) = self.item
+            && RolloutLine::write_typed_response_json(&mut writer, &self.timestamp, item)?
+        {
+            return writer.write_all(b"\n");
+        }
         if let RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
             thread_id,
             turn_id,
             item: TurnItem::CommandExecution(command),
             completed_at_ms,
-        })) = self.item
-            && command.stdout.as_deref().is_some_and(|stdout| {
+        })) = self.item {
+            let alias = command.stdout.as_deref().is_some_and(|stdout| {
                 Some(stdout) == command.aggregated_output.as_deref()
                     && stdout_alias_saves_bytes(stdout)
-            })
-        {
+            });
+            if self.format_version == codex_protocol::protocol::TYPED_ROLLOUT_FORMAT_VERSION {
+                let item = if alias {
+                    TypedCommandItem::Aliased(CommandWithStdoutAlias {
+                        command,
+                        legacy_tag: false,
+                    })
+                } else {
+                    TypedCommandItem::Plain(command)
+                };
+                let line = TypedCommandLine {
+                    format_version: self.format_version,
+                    kind: "event_msg",
+                    typed: TypedCommandBody::CommandCompleted {
+                        thread_id,
+                        turn_id,
+                        completed_at_ms: *completed_at_ms,
+                        stdout_from_aggregate: alias,
+                        item,
+                    },
+                    timestamp: &self.timestamp,
+                };
+                serde_json::to_writer(&mut writer, &line)?;
+                return writer.write_all(b"\n");
+            }
+            if !alias {
+                serde_json::to_writer(&mut writer, self)?;
+                return writer.write_all(b"\n");
+            }
             let line = AliasedCommandLine {
                 timestamp: &self.timestamp,
                 format_version: self.format_version,
@@ -3572,7 +3797,7 @@ impl<'a> RolloutLineRef<'a> {
                     kind: "item_completed",
                     thread_id,
                     turn_id,
-                    item: CommandWithStdoutAlias(command),
+                    item: CommandWithStdoutAlias { command, legacy_tag: true },
                     completed_at_ms: *completed_at_ms,
                 },
             };
@@ -3626,7 +3851,38 @@ struct AliasedCommandCompletion<'a> {
     completed_at_ms: i64,
 }
 
-struct CommandWithStdoutAlias<'a>(&'a codex_protocol::items::CommandExecutionItem);
+#[derive(serde::Serialize)]
+struct TypedCommandLine<'a> {
+    format_version: u32,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    typed: TypedCommandBody<'a>,
+    timestamp: &'a str,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TypedCommandBody<'a> {
+    CommandCompleted {
+        thread_id: &'a ThreadId,
+        turn_id: &'a str,
+        completed_at_ms: i64,
+        stdout_from_aggregate: bool,
+        item: TypedCommandItem<'a>,
+    },
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum TypedCommandItem<'a> {
+    Plain(&'a codex_protocol::items::CommandExecutionItem),
+    Aliased(CommandWithStdoutAlias<'a>),
+}
+
+struct CommandWithStdoutAlias<'a> {
+    command: &'a codex_protocol::items::CommandExecutionItem,
+    legacy_tag: bool,
+}
 
 impl serde::Serialize for CommandWithStdoutAlias<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -3659,10 +3915,12 @@ impl serde::Serialize for CommandWithStdoutAlias<'_> {
             exit_code,
             duration,
             formatted_output,
-        } = self.0;
+        } = self.command;
         let mut item = serializer.serialize_map(None)?;
-        item.serialize_entry("type", "CommandExecution")?;
-        item.serialize_entry(STDOUT_ALIAS_KEY, &true)?;
+        if self.legacy_tag {
+            item.serialize_entry("type", "CommandExecution")?;
+            item.serialize_entry(STDOUT_ALIAS_KEY, &true)?;
+        }
 
         macro_rules! fields {
             ($($required:ident),*; $($optional:ident),* $(,)?) => {
@@ -3711,21 +3969,15 @@ impl JsonlWriter {
     async fn write_rollout_item(&mut self, rollout_item: &RolloutItem) -> std::io::Result<()> {
         // A direct append has no queue between capture and write.
         let captured = CapturedRolloutItem::new(rollout_item.clone(), OffsetDateTime::now_utc());
-        self.write_rollout_items(&[&captured]).await
-    }
-
-    async fn write_rollout_items(
-        &mut self,
-        rollout_items: &[&CapturedRolloutItem],
-    ) -> std::io::Result<()> {
         let path = self.path.clone();
         let write_lock = tokio::task::spawn_blocking(move || {
             compression::lock_rollout_for_write_blocking(&path)
         })
         .await
         .map_err(IoError::other)??;
-        self.write_rollout_items_locked(rollout_items, &write_lock, None)
-            .await.map(|_| ())
+        self.write_rollout_items_locked(&[&captured], &write_lock, None)
+            .await
+            .map(|_| ())
     }
 
     async fn write_rollout_items_locked(
@@ -3749,6 +4001,28 @@ impl JsonlWriter {
         &self,
         rollout_items: &[&CapturedRolloutItem],
     ) -> std::io::Result<Vec<u8>> {
+        // Cloning the descriptors shares admitted bodies and their permits.
+        // Keep one blocking job per batch, including normal inline records;
+        // their JSON encoding can be as expensive as a detached payload.
+        let items = rollout_items.iter().map(|item| (**item).clone()).collect::<Vec<_>>();
+        let path = self.path.clone();
+        let custody = (
+            Arc::clone(&self._payload_sync_owner),
+            Arc::clone(&self._append_lock),
+            Arc::clone(&self._payload_retention),
+        );
+        tokio::task::spawn_blocking(move || {
+            let _custody = custody;
+            Self::encode_rollout_items_blocking(&path, &items)
+        })
+        .await
+        .map_err(IoError::other)?
+    }
+
+    fn encode_rollout_items_blocking(
+        path: &Path,
+        rollout_items: &[CapturedRolloutItem],
+    ) -> std::io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         for captured in rollout_items {
             let item = match &captured.item {
@@ -3760,6 +4034,8 @@ impl JsonlWriter {
             };
             let mut line = RolloutLineRef::new(item, captured.captured_at)?;
             line.diagnostic_origin = captured.diagnostic_origin.as_deref();
+            let known_large_body = crate::payload_artifact::is_large_turn_diff(item)
+                || crate::payload_artifact::is_large_validation_context(item);
             let has_large_command_stdout = matches!(
                 item.as_ref(),
                 RolloutItem::EventMsg(codex_protocol::protocol::EventMsg::ItemCompleted(event))
@@ -3769,25 +4045,7 @@ impl JsonlWriter {
                             if command.stdout.as_ref().is_some_and(|stdout| stdout.len() >= crate::payload_artifact::INLINE_BYTES)
                     )
             );
-            if has_large_command_stdout {
-                // The equality check and the JSON projection can both visit
-                // large buffers. Transfer the existing admitted item by Arc.
-                let item = Arc::clone(item);
-                let origin = captured.diagnostic_origin.clone();
-                let captured_at = captured.captured_at;
-                bytes = tokio::task::spawn_blocking(move || {
-                    let mut line = RolloutLineRef::new(&item, captured_at)?;
-                    line.diagnostic_origin = origin.as_deref();
-                    line.write_jsonl(&mut bytes)?;
-                    Ok::<_, IoError>(bytes)
-                })
-                .await
-                .map_err(IoError::other)??;
-                continue;
-            }
-            let known_large_body = crate::payload_artifact::is_large_turn_diff(item)
-                || crate::payload_artifact::is_large_validation_context(item);
-            if !crate::payload_artifact::is_artifact_candidate(item) {
+            if has_large_command_stdout || !crate::payload_artifact::is_artifact_candidate(item) {
                 line.write_jsonl(&mut bytes)?;
                 continue;
             }
@@ -3818,46 +4076,29 @@ impl JsonlWriter {
                     continue;
                 }
             }
-            let path = self.path.clone();
-            let item = Arc::clone(item);
-            let origin = captured.diagnostic_origin.clone();
-            let captured_at = captured.captured_at;
-            let custody = (
-                Arc::clone(&self._payload_sync_owner),
-                Arc::clone(&self._append_lock),
-                Arc::clone(&self._payload_retention),
-            );
-            bytes = tokio::task::spawn_blocking(move || {
-                let _custody = custody;
-                let mut line = RolloutLineRef::new(&item, captured_at)?;
-                line.diagnostic_origin = origin.as_deref();
-                // Stream the canonical body rather than materializing a JSON
-                // tree. Keep the envelope path for diagnostic origins.
-                let stored = if stream_body {
-                    crate::payload_artifact::store_replay(
-                        &path,
-                        &item,
-                        line.timestamp.clone(),
-                        line.format_version,
-                    )
-                    .map(Some)
-                } else {
-                    serde_json::to_value(&line)
-                        .map_err(IoError::other)
-                        .and_then(|value| crate::payload_artifact::store_value(&path, value))
-                };
-                match stored {
-                    Ok(Some(stored)) => bytes.extend_from_slice(&stored),
-                    Ok(None) => line.write_jsonl(&mut bytes)?,
-                    Err(error) => {
-                        tracing::warn!(%error, "retaining rollout payload inline because artifact storage failed");
-                        line.write_jsonl(&mut bytes)?;
-                    }
+            // Stream the canonical body rather than materializing a JSON
+            // tree. Keep the envelope path for diagnostic origins.
+            let stored = if stream_body {
+                crate::payload_artifact::store_replay(
+                    path,
+                    item,
+                    line.timestamp.clone(),
+                    line.format_version,
+                )
+                .map(Some)
+            } else {
+                serde_json::to_value(&line)
+                    .map_err(IoError::other)
+                    .and_then(|value| crate::payload_artifact::store_value(path, value))
+            };
+            match stored {
+                Ok(Some(stored)) => bytes.extend_from_slice(&stored),
+                Ok(None) => line.write_jsonl(&mut bytes)?,
+                Err(error) => {
+                    tracing::warn!(%error, "retaining rollout payload inline because artifact storage failed");
+                    line.write_jsonl(&mut bytes)?;
                 }
-                Ok::<_, IoError>(bytes)
-            })
-            .await
-            .map_err(IoError::other)??;
+            }
         }
         Ok(bytes)
     }

@@ -1,22 +1,25 @@
+import codecs
+import io
 import json
 import logging
+import math
 import os
 import queue
-import re
+import selectors
 import subprocess
 import threading
 import time
 import uuid
-from _thread import LockType
-from contextlib import contextmanager, nullcontext
+from _thread import LockType, RLock
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterator, TypeVar
+from typing import BinaryIO, Callable, Iterator, TypeVar
 
 from pydantic import BaseModel
 
 from ._goal import _GoalOperationState
-from ._message_router import MessageRouter
+from ._message_router import MessageRouter, ResponseQueueItem
 from ._run import _raise_for_failed_turn
 from ._version import __version__ as SDK_VERSION
 from .errors import CodexError, InvalidRequestError, MethodNotFoundError, TransportClosedError
@@ -69,11 +72,24 @@ ModelT = TypeVar("ModelT", bound=BaseModel)
 ApprovalHandler = Callable[[str, JsonObject | None], JsonObject]
 RUNTIME_PKG_NAME = "openai-codex-cli-bin"
 _GOAL_START_TIMEOUT_S = 30.0
+_LATE_TURN_ACK_GRACE_S = 30.0
 _STDERR_TAIL_MAX_BYTES = 64 * 1024
-_STDERR_READ_CHARS = 8 * 1024
+_PIPE_READ_BYTES = 8 * 1024
+_PIPE_POLL_INTERVAL_S = 0.02
+_INVALID_FRAME_PREVIEW_BYTES = 128
 _STDERR_DRAIN_JOIN_TIMEOUT_S = 1.0
 _STDERR_TRUNCATION_MARKER = f"[stderr truncated; showing last {_STDERR_TAIL_MAX_BYTES} bytes]\n"
 _CONTROL_METHODS = frozenset({"turn/interrupt", "turn/steer"})
+
+
+def _is_control_request(method: str, params: JsonObject | None) -> bool:
+    return method in _CONTROL_METHODS or (
+        method == "thread/goal/set"
+        and params is not None
+        and params.get("status") == ThreadGoalStatus.paused.value
+        and "objective" not in params
+    )
+
 _LOGGER = logging.getLogger(__name__)
 # Display-only mirrors/progress. Never relax item, delta, usage, account,
 # lifecycle, terminal or error validation: those carry authoritative evidence.
@@ -87,7 +103,7 @@ _RECOVERABLE_NOTIFICATION_METHODS = frozenset({
 class _Operation:
     deadline: float
     cancelled: threading.Event
-    proc: subprocess.Popen[str] | None
+    proc: subprocess.Popen[bytes] | None
     router: MessageRouter
     epoch: int = 0
     generation_bound: bool = False
@@ -107,13 +123,8 @@ class _Write:
 
 @dataclass(slots=True)
 class _ThreadStartLock:
-    lock: LockType = field(default_factory=threading.Lock)
+    lock: RLock = field(default_factory=RLock)
     users: int = 0
-
-
-def _active_turn_id_from_error(exc: InvalidRequestError) -> str | None:
-    match = re.search(r" but found `?([^`]+)`?$", exc.message)
-    return match.group(1) if match is not None else None
 
 
 def _params_dict(
@@ -181,25 +192,125 @@ def _installed_codex_path_dirs() -> tuple[Path, ...]:
     return (path_dir,) if path_dir is not None else ()
 
 
+def _pipe_chunks(
+    pipe: BinaryIO, proc: subprocess.Popen[bytes], stopped: threading.Event,
+) -> Iterator[bytes]:
+    """Read raw bytes; yield an empty chunk only on actual pipe EOF."""
+    if os.name == "nt":
+        from ._windows_pipes import NativeStopEvent, read_chunks
+
+        assert isinstance(stopped, NativeStopEvent)
+        yield from read_chunks(pipe, proc, stopped, _PIPE_READ_BYTES)
+        return
+    fd = pipe.fileno()
+    with ExitStack() as stack:
+        import array
+        import fcntl
+        import termios
+
+        selector = stack.enter_context(selectors.DefaultSelector())
+        selector.register(fd, selectors.EVENT_READ)
+        count_buf = array.array("i", [0])
+
+        def available() -> int | None:
+            if not selector.select(0):
+                return 0
+            fcntl.ioctl(fd, termios.FIONREAD, count_buf)
+            # This worker is the sole reader. Readiness with zero bytes is EOF.
+            return count_buf[0] or None
+
+        def wait_readable() -> bool:
+            return bool(selector.select(_PIPE_POLL_INTERVAL_S))
+
+        while not stopped.is_set():
+            if proc.poll() is not None:
+                # The root cannot write again. Snapshot the kernel backlog and
+                # consume exactly those bytes before reporting exit; descendants
+                # can neither keep an idle reader open nor extend this drain.
+                remaining = available()
+                while remaining and not stopped.is_set():
+                    chunk = os.read(fd, min(remaining, _PIPE_READ_BYTES))
+                    if not chunk:
+                        yield b""
+                        return
+                    remaining -= len(chunk)
+                    yield chunk
+                if not stopped.is_set() and (remaining is None or available() is None):
+                    yield b""
+                return
+
+            if wait_readable() and not stopped.is_set():
+                chunk = os.read(fd, _PIPE_READ_BYTES)
+                yield chunk
+                if not chunk:
+                    return
+
+
+def _stdout_frames(
+    chunks: Iterator[bytes], limit: int,
+) -> Iterator[bytes | bytearray | CodexError]:
+    pending = bytearray()
+    for chunk in chunks:
+        if not chunk:
+            if pending:
+                yield pending  # Preserve a final unterminated frame on actual EOF.
+            yield b""
+            return
+        start = 0
+        while start < len(chunk):
+            newline = chunk.find(b"\n", start)
+            stop = len(chunk) if newline == -1 else newline + 1
+            if len(pending) + stop - start > limit:
+                yield CodexError("inbound message size limit exceeded")
+                return
+            if newline == -1:
+                pending.extend(chunk[start:stop])
+                break
+            if pending:
+                pending.extend(chunk[start:stop])
+                yield pending
+                pending = bytearray()
+            else:
+                yield chunk[start:stop]
+            start = stop
+
+
+def _reject_json_constant(token: str) -> JsonValue:
+    raise ValueError(f"nonfinite numeric token {token!r}")
+
+
+def _parse_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("JSON number exceeds the finite float range")
+    return value
+
+
 def _prepend_path_dirs(env: dict[str, str], path_dirs: tuple[Path, ...]) -> None:
     if not path_dirs:
         return
 
     path_key = _path_env_key(env)
-    for key in list(env):
-        if key.upper() == "PATH" and key != path_key:
-            env.pop(key)
+    windows = os.name == "nt"
+    if windows:
+        for key in list(env):
+            if key.upper() == "PATH" and key != path_key:
+                env.pop(key)
 
     path_sep = os.pathsep
-    existing_path = env.get(path_key, "")
+    existing_path = env.get(path_key, "" if windows else os.defpath)
     path_dir_values = [str(path_dir) for path_dir in path_dirs]
     existing_entries = [
-        entry for entry in existing_path.split(path_sep) if entry and entry not in path_dir_values
+        entry
+        for entry in existing_path.split(path_sep)
+        if (entry or not windows) and entry not in path_dir_values
     ]
     env[path_key] = path_sep.join([*path_dir_values, *existing_entries])
 
 
 def _path_env_key(env: dict[str, str]) -> str:
+    if os.name != "nt":
+        return "PATH"
     matching_keys = [key for key in env if key.upper() == "PATH"]
     if "Path" in matching_keys:
         return "Path"
@@ -221,7 +332,10 @@ def _default_codex_bin_resolver_ops() -> CodexBinResolverOps:
 
 def resolve_codex_bin(config: "CodexConfig", ops: CodexBinResolverOps) -> Path:
     if config.codex_bin is not None:
-        codex_bin = Path(config.codex_bin)
+        codex_bin = Path(config.codex_bin).absolute()
+        if not codex_bin.is_absolute():
+            # A Windows drive-relative path (e.g. D:bin) uses that drive's cwd.
+            codex_bin = Path(os.path.abspath(config.codex_bin))
         if not ops.path_exists(codex_bin):
             raise FileNotFoundError(
                 f"Codex binary not found at {codex_bin}. Set CodexConfig.codex_bin "
@@ -241,7 +355,9 @@ class CodexConfig:
     """Configuration for launching and identifying the local Codex runtime.
 
     Most callers can use ``Codex()`` without configuration. Set ``codex_bin``
-    only when intentionally using a specific local Codex executable.
+    only when intentionally using a specific local Codex executable. Relative
+    executable paths are interpreted from the caller's working directory, not
+    the runtime ``cwd`` or ``PATH``.
     """
 
     codex_bin: str | None = None
@@ -303,7 +419,8 @@ class CodexClient:
         # Permits survive transport restart and are released only when the real
         # callback returns. A blocked old callback cannot mint replacement workers.
         self._server_request_slots = threading.BoundedSemaphore(4)
-        self._proc: subprocess.Popen[str] | None = None
+        self._late_start_slots = threading.BoundedSemaphore(self.config.max_in_flight_requests)
+        self._proc: subprocess.Popen[bytes] | None = None
         self._process_epoch = 0
         self._lifecycle_lock = threading.Lock()
         self._thread_start_locks_guard = threading.Lock()
@@ -323,7 +440,6 @@ class CodexClient:
         self._stderr_truncated = False
         self._stderr_thread: threading.Thread | None = None
         self._reader_thread: threading.Thread | None = None
-        self._exit_thread: threading.Thread | None = None
 
     def _new_router(self) -> MessageRouter:
         return MessageRouter(
@@ -378,6 +494,7 @@ class CodexClient:
     @contextmanager
     def _cleanup_operation(self, origin: _Operation) -> Iterator[None]:
         # Cleanup gets a fresh deadline, but never a replacement transport.
+        previous = getattr(self._operation_local, "current", None)
         self._operation_local.current = _Operation(
             time.monotonic() + self.config.operation_timeout_s,
             threading.Event(),
@@ -389,7 +506,10 @@ class CodexClient:
         try:
             yield
         finally:
-            del self._operation_local.current
+            if previous is None:
+                del self._operation_local.current
+            else:
+                self._operation_local.current = previous
 
     def _check_operation(self, operation: _Operation) -> float:
         remaining = operation.deadline - time.monotonic()
@@ -403,7 +523,7 @@ class CodexClient:
         return min(remaining, 0.05)
 
     def _abort_transport(
-        self, proc: subprocess.Popen[str], router: MessageRouter, error: BaseException
+        self, proc: subprocess.Popen[bytes], router: MessageRouter, error: BaseException
     ) -> None:
         # Never wait for a pipe owner or acquire its I/O lock here.
         router.fail_all(error)
@@ -427,85 +547,106 @@ class CodexClient:
 
     def _start_process(self) -> bool:
         """Start the process and indicate whether this caller created it."""
-        with self._lifecycle_lock:
-            operation = getattr(self._operation_local, "current", None)
-            if operation is not None:
-                self._check_operation(operation)
-                if operation.generation_bound and operation.proc is not self._proc:
-                    raise TransportClosedError("operation belongs to a previous transport")
-            if self._closing:
-                raise TransportClosedError("Codex process is closing")
-            if self._proc is not None:
-                if self._stopped.is_set():
-                    raise TransportClosedError("failed transport must be closed before restart")
-                return False
-            if any(
-                thread is not None and thread.is_alive()
-                for thread in (
-                    self._reader_thread,
-                    self._stderr_thread,
-                    self._writer_thread,
-                    self._exit_thread,
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            with self._lifecycle_lock:
+                operation = getattr(self._operation_local, "current", None)
+                if operation is not None:
+                    self._check_operation(operation)
+                    if operation.generation_bound and operation.proc is not self._proc:
+                        raise TransportClosedError("operation belongs to a previous transport")
+                if self._closing:
+                    raise TransportClosedError("Codex process is closing")
+                if self._proc is not None:
+                    if self._stopped.is_set():
+                        raise TransportClosedError("failed transport must be closed before restart")
+                    return False
+                if any(
+                    thread is not None and thread.is_alive()
+                    for thread in (
+                        self._reader_thread,
+                        self._stderr_thread,
+                        self._writer_thread,
+                    )
+                ):
+                    raise TransportClosedError("previous transport workers have not stopped")
+
+                path_dirs: tuple[Path, ...] = ()
+                if self.config.launch_args_override is not None:
+                    args = list(self.config.launch_args_override)
+                else:
+                    codex_bin = _resolve_codex_bin(self.config)
+                    if self.config.codex_bin is None:
+                        path_dirs = _installed_codex_path_dirs()
+                    args = [str(codex_bin)]
+                    for kv in self.config.config_overrides:
+                        args.extend(["--config", kv])
+                    args.extend(["app-server", "--listen", "stdio://"])
+
+                env = os.environ.copy()
+                if self.config.env:
+                    env.update(self.config.env)
+                _prepend_path_dirs(env, path_dirs)
+
+                # Prepare state before Popen so rollback owns every new pipe
+                # even if the first worker could not start.
+                router = self._new_router()
+                if os.name == "nt":
+                    from ._windows_pipes import NativeStopEvent, Popen
+                    stopped: threading.Event = NativeStopEvent()
+                    launch = Popen
+                else:
+                    stopped = threading.Event()
+                    launch = subprocess.Popen
+                writes: queue.Queue[_Write | None] = queue.Queue(
+                    self.config.max_in_flight_requests + self.config.max_control_requests + 5
                 )
-            ):
-                raise TransportClosedError("previous transport workers have not stopped")
-
-            path_dirs: tuple[Path, ...] = ()
-            if self.config.launch_args_override is not None:
-                args = list(self.config.launch_args_override)
-            else:
-                codex_bin = _resolve_codex_bin(self.config)
-                if self.config.codex_bin is None:
-                    path_dirs = _installed_codex_path_dirs()
-                args = [str(codex_bin)]
-                for kv in self.config.config_overrides:
-                    args.extend(["--config", kv])
-                args.extend(["app-server", "--listen", "stdio://"])
-
-            env = os.environ.copy()
-            if self.config.env:
-                env.update(self.config.env)
-            _prepend_path_dirs(env, path_dirs)
-
-            proc = subprocess.Popen(
-                args,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                cwd=self.config.cwd,
-                env=env,
-                bufsize=1,
-            )
-            router = self._new_router()
-            self._router = router
-            with self._stderr_lock:
-                self._stderr_tail_bytes.clear()
-                self._stderr_truncated = False
-            self._proc = proc
-            self._process_epoch += 1
-            self._stopped = threading.Event()
-            # Ordinary RPCs, reserved controls, four callbacks and a reader reply.
-            self._writes = queue.Queue(
-                self.config.max_in_flight_requests + self.config.max_control_requests + 5
-            )
-            self._writer_thread = threading.Thread(
-                target=self._writer_loop,
-                args=(proc, router, self._writes, self._stopped),
-                name="codex-stdin",
-                daemon=True,
-            )
-            self._writer_thread.start()
-            if operation is not None:
-                operation.proc, operation.router = proc, router
-                operation.epoch = self._process_epoch
-            self._start_stderr_drain_thread(proc)
-            delivery_lock = threading.Lock()
-            self._start_reader_thread(proc, router, delivery_lock)
-            self._start_exit_observer(proc, router, self._reader_thread, delivery_lock)
-            return True
+                proc = launch(
+                    args,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=self.config.cwd,
+                    env=env,
+                )
+                self._proc, self._router = proc, router
+                self._stopped, self._writes = stopped, writes
+                self._writer_thread = self._stderr_thread = self._reader_thread = None
+                try:
+                    with self._stderr_lock:
+                        self._stderr_tail_bytes.clear()
+                        self._stderr_truncated = False
+                    self._writer_thread = threading.Thread(
+                        target=self._writer_loop,
+                        args=(proc, router, writes, stopped),
+                        name="codex-stdin",
+                        daemon=True,
+                    )
+                    self._writer_thread.start()
+                    self._start_stderr_drain_thread(proc, stopped)
+                    self._start_reader_thread(proc, router, stopped)
+                    self._process_epoch += 1
+                    if operation is not None:
+                        operation.proc, operation.router = proc, router
+                        operation.epoch = self._process_epoch
+                except BaseException:
+                    # Keep concurrent start/close from touching this provisional
+                    # generation while the startup caller rolls it back.
+                    self._closing = True
+                    raise
+                return True
+        except BaseException:
+            if proc is not None:
+                try:
+                    self._close_process(proc)
+                except BaseException as cleanup_error:
+                    try:
+                        _LOGGER.error(
+                            "Codex startup rollback failed (%s)", type(cleanup_error).__name__
+                        )
+                    except BaseException:
+                        pass  # The original startup exception must win.
+            raise
 
     def close(self) -> None:
         with self._lifecycle_lock:
@@ -519,14 +660,17 @@ class CodexClient:
             if self._proc is None or self._closing:
                 return
             self._closing = True
-            proc, router = self._proc, self._router
-            stopped, writes = self._stopped, self._writes
-            threads = (
-                self._writer_thread,
-                self._stderr_thread,
-                self._reader_thread,
-                self._exit_thread,
-            )
+            proc = self._proc
+        self._close_process(proc)
+
+    def _close_process(self, proc: subprocess.Popen[bytes]) -> None:
+        # The caller owns _closing. Never wait for a worker under the lifecycle lock.
+        router, stopped, writes = self._router, self._stopped, self._writes
+        pipe_owners = (
+            (proc.stdin, self._writer_thread),
+            (proc.stderr, self._stderr_thread),
+            (proc.stdout, self._reader_thread),
+        )
         deadline = time.monotonic() + self.config.shutdown_timeout_s
         try:
             # Signal before waking a writer that will close/flush stdin on exit.
@@ -560,15 +704,21 @@ class CodexClient:
                     pass
                 try:
                     proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-                except subprocess.TimeoutExpired:
+                except (OSError, subprocess.TimeoutExpired):
                     pass
-            for thread in threads:
-                if thread is not None and thread is not threading.current_thread():
+            for pipe, thread in pipe_owners:
+                if thread is None or thread.ident is None:
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                elif thread is not threading.current_thread():
                     thread.join(timeout=max(0.0, deadline - time.monotonic()))
         finally:
             with self._lifecycle_lock:
-                # Keep an unreaped process reachable, and prohibit restart while
-                # old pipe owners remain alive (including inherited pipe handles).
+                # Keep an unreaped process reachable, and prohibit restart
+                # while any old pipe owner remains alive.
                 if proc.poll() is not None:
                     self._proc = None
                 self._closing = False
@@ -621,9 +771,13 @@ class CodexClient:
             raise CodexError(f"{method} response must be a JSON object")
         return response_model.model_validate(result)
 
-    def _request_raw(self, method: str, params: JsonObject | None = None) -> JsonValue:
+    def _request_raw(
+        self, method: str, params: JsonObject | None = None, *,
+        on_late_start: Callable[[str, queue.Queue[ResponseQueueItem]], bool] | None = None,
+    ) -> JsonValue:
         """Send one bounded JSON-RPC operation through this transport generation."""
-        with self._operation(rpc_control=method in _CONTROL_METHODS) as operation:
+        control = _is_control_request(method, params)
+        with self._operation(rpc_control=control) as operation:
             with self._lifecycle_lock:
                 proc, router = self._proc, self._router
                 if proc is None or self._closing:
@@ -634,14 +788,14 @@ class CodexClient:
                     raise TransportClosedError("operation belongs to a previous transport")
                 operation.proc, operation.router = proc, router
                 request_id = str(uuid.uuid4())
-                waiter = router.create_response_waiter(
-                    request_id, control=method in _CONTROL_METHODS
-                )
+                waiter = router.create_response_waiter(request_id, control=control)
+            sent = received = transferred = False
             try:
                 message: JsonObject = {"id": request_id, "method": method}
                 if params is not None:
                     message["params"] = params
-                self._write_message(message, proc=proc)
+                self._write_message(message, proc=proc, control=control)
+                sent = True
                 while True:
                     if method == "turn/start" and operation.cancelled.is_set():
                         # The bounded async worker retains ownership until the
@@ -654,14 +808,25 @@ class CodexClient:
                         timeout = self._check_operation(operation)
                     try:
                         item = waiter.get(timeout=timeout)
+                        received = True
                         break
                     except queue.Empty:
                         continue
                 if isinstance(item, BaseException):
                     raise item
                 return item
+            except TimeoutError as exc:
+                if not sent or received or on_late_start is None:
+                    raise
+                transferred = on_late_start(request_id, waiter)
+                detail = (
+                    "waiting a bounded time for an exact turn ID to interrupt"
+                    if transferred else "late acknowledgment could not be retained"
+                )
+                raise TimeoutError(f"turn/start acceptance is indeterminate; {detail}") from exc
             finally:
-                router.discard_response_waiter(request_id)
+                if not transferred:
+                    router.discard_response_waiter(request_id)
 
     def notify(self, method: str, params: JsonObject | None = None) -> None:
         """Send a JSON-RPC notification without waiting for a response."""
@@ -880,30 +1045,50 @@ class CodexClient:
 
     def cancel_goal_operation(self, state: _GoalOperationState) -> None:
         """Best-effort cleanup after a logical goal operation is cancelled."""
-        try:
-            self.pause_goal(state.thread_id)
-        except Exception:
-            pass
-        self._interrupt_goal_operation(state)
+        with self._operation(rpc_control=True) as operation:
+            with self._thread_start_lock_inner(state.thread_id, operation):
+                router = operation.router
+                if not router.owns_goal(state) or state.is_finished():
+                    return
+                try:
+                    self._bind_start_transport(operation)
+                except TransportClosedError:
+                    return  # The transport retired while waiting for ownership.
+                try:
+                    self.pause_goal(state.thread_id)
+                except Exception as exc:
+                    _LOGGER.warning("Could not confirm goal pause (%s)", type(exc).__name__)
+                if router.owns_goal(state) and not state.is_finished():
+                    self._interrupt_goal_operation(state, router)
 
-    def _interrupt_goal_operation(self, state: _GoalOperationState) -> None:
+    def _interrupt_goal_operation(self, state: _GoalOperationState, router: MessageRouter) -> None:
         turn_id = state.turn_for_interrupt()
         if turn_id is None:
             return
         try:
             self.turn_interrupt(state.thread_id, turn_id)
         except InvalidRequestError as exc:
-            if not exc.message.startswith("expected active turn id"):
-                return
-            next_turn_id = _active_turn_id_from_error(exc) or state.current_turn()
-            if next_turn_id is None or next_turn_id == turn_id:
+            # An error string can name a turn belonging to someone else.
+            # Use the current physical turn only when our own route observed it.
+            next_turn_id = state.current_turn() if exc.message.startswith(
+                "expected active turn id"
+            ) else None
+            if (
+                not router.owns_goal(state)
+                or state.is_finished()
+                or next_turn_id is None
+                or next_turn_id == turn_id
+            ):
+                _LOGGER.warning("Could not confirm goal turn interrupt (%s)", type(exc).__name__)
                 return
             try:
                 self.turn_interrupt(state.thread_id, next_turn_id)
-            except Exception:
-                pass
-        except Exception:
-            pass
+            except Exception as retry_error:
+                _LOGGER.warning(
+                    "Could not confirm goal turn interrupt (%s)", type(retry_error).__name__
+                )
+        except Exception as exc:
+            _LOGGER.warning("Could not confirm goal turn interrupt (%s)", type(exc).__name__)
 
     def start_goal_operation(
         self,
@@ -919,6 +1104,8 @@ class CodexClient:
         thread_id: str,
         objective: str,
     ) -> tuple[_GoalOperationState, str]:
+        operation = self._operation_local.current
+        self._bind_start_transport(operation)
         thread = self.thread_read(thread_id).thread
         if not isinstance(thread.status.root, IdleThreadStatus):
             raise InvalidRequestError(
@@ -932,10 +1119,11 @@ class CodexClient:
             )
 
         state = self.reserve_goal_operation(thread_id)
-        activated = False
+        activation_attempted = activated = False
         try:
             self.thread_goal_clear(thread_id)
             state.activate_turn_routing()
+            activation_attempted = True
             self.thread_goal_set(
                 thread_id,
                 objective=objective,
@@ -943,7 +1131,6 @@ class CodexClient:
             )
             activated = True
             deadline = time.monotonic() + _GOAL_START_TIMEOUT_S
-            operation = self._operation_local.current
             turn_id = None
             while turn_id is None and time.monotonic() < deadline:
                 timeout = min(self._check_operation(operation), deadline - time.monotonic())
@@ -953,12 +1140,26 @@ class CodexClient:
                     "timed out waiting for goal turn to start after "
                     f"{int(_GOAL_START_TIMEOUT_S)} seconds"
                 )
+            self._check_operation(operation)
             return state, turn_id
         except BaseException as exc:
-            if activated or not isinstance(exc, (InvalidRequestError, MethodNotFoundError)):
-                self.cancel_goal_operation(state)
-            state.finish()
-            self.unregister_goal_operation(state)
+            try:
+                if activation_attempted and (
+                    activated or not isinstance(exc, (InvalidRequestError, MethodNotFoundError))
+                ):
+                    with self._cleanup_operation(operation):
+                        cleanup = self._operation_local.current
+                        remaining = max(0.0, cleanup.deadline - time.monotonic())
+                        if self._control_slots.acquire(timeout=remaining):
+                            try:
+                                self.cancel_goal_operation(state)
+                            finally:
+                                self._control_slots.release()
+                        else:
+                            _LOGGER.warning("Could not cancel goal: control admission timed out")
+            finally:
+                state.finish()
+                operation.router.unregister_goal(state)
             raise
 
     def turn_start(
@@ -1000,12 +1201,80 @@ class CodexClient:
                 "input": self._normalize_input_items(input_items),
             }
             reservation = router.reserve_start("turn")
+            detached = False
+
+            def retain_late_start(request_id: str, waiter: queue.Queue[ResponseQueueItem]) -> bool:
+                nonlocal detached
+                detached = self._retain_late_turn_start(
+                    operation, reservation, thread_id, request_id, waiter,
+                )
+                return detached
+
             try:
-                started = self.request("turn/start", payload, response_model=TurnStartResponse)
+                result = self._request_raw("turn/start", payload, on_late_start=retain_late_start)
+                if not isinstance(result, dict):
+                    raise CodexError("turn/start response must be a JSON object")
+                started = TurnStartResponse.model_validate(result)
                 router.register_turn(started.turn.id, reservation=reservation)
                 return started, operation
             finally:
+                if not detached:
+                    router.release_start(reservation)
+
+    def _retain_late_turn_start(
+        self, origin: _Operation, reservation: object, thread_id: str, request_id: str,
+        waiter: queue.Queue[ResponseQueueItem],
+    ) -> bool:
+        if not self._late_start_slots.acquire(blocking=False):
+            return False
+
+        def finish() -> None:
+            router = origin.router
+            try:
+                result = waiter.get(timeout=_LATE_TURN_ACK_GRACE_S)
+                if isinstance(result, BaseException):
+                    raise result
+                if not isinstance(result, dict):
+                    raise CodexError("late turn/start response must be a JSON object")
+                turn_id = TurnStartResponse.model_validate(result).turn.id
+                if not turn_id:
+                    raise CodexError("late turn/start response has no turn ID")
+                try:
+                    # Claim and retire early events for this original ID only.
+                    router.register_turn(turn_id, reservation=reservation)
+                except (CodexError, RuntimeError):
+                    # Pressure may fail a notification route while the accepted
+                    # turn is still running. The exact interrupt remains valid.
+                    pass
+                try:
+                    with self._cleanup_operation(origin):
+                        cleanup = self._operation_local.current
+                        if not self._control_slots.acquire(
+                            timeout=max(0.0, cleanup.deadline - time.monotonic())
+                        ):
+                            raise TimeoutError("late turn interrupt admission deadline exceeded")
+                        try:
+                            self.turn_interrupt(thread_id, turn_id)
+                        finally:
+                            self._control_slots.release()
+                finally:
+                    router.unregister_turn(turn_id)
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Late turn/start could not confirm cleanup; outcome indeterminate (%s)",
+                    type(exc).__name__,
+                )
+            finally:
+                router.discard_response_waiter(request_id)
                 router.release_start(reservation)
+                self._late_start_slots.release()
+
+        try:
+            threading.Thread(target=finish, name="codex-late-turn-start", daemon=True).start()
+        except RuntimeError:
+            self._late_start_slots.release()
+            return False
+        return True
 
     @contextmanager
     def _thread_start_lock(self, thread_id: str) -> Iterator[None]:
@@ -1092,7 +1361,7 @@ class CodexClient:
         initial_delay_s: float = 0.25,
         max_delay_s: float = 2.0,
     ) -> ModelT:
-        with self._operation(rpc_control=method in _CONTROL_METHODS) as operation:
+        with self._operation(rpc_control=_is_control_request(method, params)) as operation:
             return retry_on_overload(
                 lambda: self.request(method, params, response_model=response_model),
                 max_attempts=max_attempts,
@@ -1217,112 +1486,86 @@ class CodexClient:
             return {"permissions": {}, "scope": "turn"}
         raise CodexError(f"Unsupported server request: {method}")
 
-    def _start_stderr_drain_thread(self, proc: subprocess.Popen[str]) -> None:
+    def _start_stderr_drain_thread(
+        self, proc: subprocess.Popen[bytes], stopped: threading.Event,
+    ) -> None:
         if proc.stderr is None:
             return
         stderr = proc.stderr
 
-        def _drain() -> None:
+        def drain() -> None:
+            decoder = io.IncrementalNewlineDecoder(
+                codecs.getincrementaldecoder("utf-8")("replace"), True
+            )
             try:
-                while chunk := stderr.read(_STDERR_READ_CHARS):
-                    self._append_stderr(chunk)
+                for chunk in _pipe_chunks(stderr, proc, stopped):
+                    self._append_stderr(decoder.decode(chunk))
+                self._append_stderr(decoder.decode(b"", final=True))
             finally:
                 stderr.close()
 
-        self._stderr_thread = threading.Thread(target=_drain, daemon=True)
+        self._stderr_thread = threading.Thread(target=drain, name="codex-stderr", daemon=True)
         self._stderr_thread.start()
 
     def _start_reader_thread(
-        self, proc: subprocess.Popen[str], router: MessageRouter, delivery_lock: LockType
+        self, proc: subprocess.Popen[bytes], router: MessageRouter, stopped: threading.Event,
     ) -> None:
         """Start the sole stdout reader that fans messages into router queues."""
         if proc.stdout is None:
             return
 
         self._reader_thread = threading.Thread(
-            target=self._reader_loop, args=(proc, router, delivery_lock), daemon=True
+            target=self._reader_loop, args=(proc, router, stopped), name="codex-stdout", daemon=True
         )
         self._reader_thread.start()
 
-    def _start_exit_observer(
-        self,
-        proc: subprocess.Popen[str],
-        router: MessageRouter,
-        reader: threading.Thread | None,
-        delivery_lock: LockType,
-    ) -> None:
-        """Observe root exit independently of descendant-held buffered pipes.
-
-        Old I/O workers remain owned and prevent restart until they settle. Never
-        close a buffered pipe concurrently with its reader under the lifecycle lock.
-        """
-
-        def observe() -> None:
-            try:
-                code = proc.wait()
-                if reader is not None:
-                    reader.join(timeout=0.1)
-                # A slow decode/coercion is not a descendant-held pipe. Let the
-                # frame currently being delivered reach terminal retention
-                # before publishing sticky transport failure. Blocking readline
-                # never owns this lock; explicit close also remains independent.
-                with delivery_lock:
-                    with self._lifecycle_lock:
-                        if proc is not self._proc or router is not self._router or self._closing:
-                            return
-                        self._stopped.set()
-                    incomplete = reader is not None and reader.is_alive()
-                    suffix = (
-                        "; trailing output capture is incomplete; reader cleanup remains owned"
-                        if incomplete
-                        else ""
-                    )
-                    router.fail_all(
-                        TransportClosedError(f"Codex process exited with code {code}{suffix}")
-                    )
-            except OSError as error:
-                with delivery_lock:
-                    router.fail_all(
-                        TransportClosedError(f"Codex process exit observation failed: {error}")
-                    )
-
-        self._exit_thread = threading.Thread(target=observe, name="codex-exit", daemon=True)
-        self._exit_thread.start()
-
     def _reader_loop(
-        self,
-        proc: subprocess.Popen[str] | None = None,
-        router: MessageRouter | None = None,
-        delivery_lock: LockType | None = None,
+        self, proc: subprocess.Popen[bytes], router: MessageRouter, stopped: threading.Event,
     ) -> None:
-        """Continuously classify transport messages into requests, responses, and events."""
-        active_router = router or self._router
-
-        def dispatch(msg: dict[str, JsonValue]) -> None:
-            if "method" in msg:
-                if "id" not in msg:
+        """Deliver complete frames before publishing EOF or root-exit failure."""
+        stdout = proc.stdout
+        assert stdout is not None
+        try:
+            chunks = _pipe_chunks(stdout, proc, stopped)
+            for line in _stdout_frames(chunks, self.config.max_message_bytes):
+                if stopped.is_set():
+                    return
+                if isinstance(line, CodexError):
+                    self._abort_transport(proc, router, line)
+                    return
+                if not line:
+                    error = "Codex process closed stdout"
+                    break
+                msg = self._decode_message(line)
+                if isinstance(msg, CodexError):
+                    self._abort_transport(proc, router, msg)
+                    return
+                if "method" not in msg:
+                    router.route_response(msg)
+                elif "id" in msg:
+                    # After root exit there is nobody left to receive a reply.
+                    # Keep draining responses and notifications without callbacks.
+                    if proc.poll() is None:
+                        self._dispatch_server_request(msg, proc, router)
+                else:
                     method = msg["method"]
                     if isinstance(method, str):
-                        active_router.route_notification(
-                            self._coerce_notification(method, msg.get("params"))
-                        )
+                        notification = self._coerce_notification(method, msg.get("params"))
+                        router.route_notification(notification)
             else:
-                active_router.route_response(msg)
-
-        try:
-            while True:
-                msg = self._read_message(proc, dispatch=dispatch, delivery_lock=delivery_lock)
-                if "method" in msg and "id" in msg:
-                    # Capacity-exhaustion replies can wait on stdin. Neither
-                    # those writes nor application callbacks own the frame fence.
-                    self._dispatch_server_request(msg, proc, active_router)
+                if stopped.is_set():
+                    return
+                error = f"Codex process exited with code {proc.returncode}; stdout remained open"
+            stderr_thread = self._stderr_thread
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=_STDERR_DRAIN_JOIN_TIMEOUT_S)
+            self._abort_transport(
+                proc, router, TransportClosedError(f"{error}. stderr_tail={self._stderr_tail()}")
+            )
         except BaseException as exc:
-            active_router.fail_all(exc)
-            if proc is not None:
-                self._abort_transport(proc, active_router, exc)
+            self._abort_transport(proc, router, exc)
         finally:
-            if proc is not None and proc.stdout is not None:
-                proc.stdout.close()
+            stdout.close()
 
     def _append_stderr(self, chunk: str) -> None:
         encoded = chunk.encode("utf-8")
@@ -1360,7 +1603,7 @@ class CodexClient:
     def _dispatch_server_request(
         self,
         msg: dict[str, JsonValue],
-        proc: subprocess.Popen[str] | None,
+        proc: subprocess.Popen[bytes] | None,
         router: MessageRouter,
     ) -> None:
         with self._lifecycle_lock:
@@ -1429,14 +1672,11 @@ class CodexClient:
                         # Validate the whole reply, including its echoed ID,
                         # before admission so a per-request error remains safe.
                         payload: JsonObject = {"id": msg["id"], "result": response}
-                        line = self._encode_message(payload, allow_nan=False)
-                        if len(line) > self.config.max_message_bytes:
-                            raise ValueError(
-                                "server-request callback response exceeds message limit"
-                            )
+                        line = self._encode_message(payload, self.config.max_message_bytes)
                     except BaseException as error:
                         try:
                             description = f"server-request callback failed: {error}"[:1024]
+                            description = description.encode("utf-8", "replace").decode("utf-8")
                         except BaseException:
                             description = "server-request callback failed"
                         payload, line = error_reply(description)
@@ -1465,12 +1705,19 @@ class CodexClient:
 
     def _writer_loop(
         self,
-        proc: subprocess.Popen[str],
+        proc: subprocess.Popen[bytes],
         router: MessageRouter,
         writes: queue.Queue[_Write | None],
         stopped: threading.Event,
     ) -> None:
         try:
+            fd = proc.stdin.fileno() if proc.stdin is not None else None
+            if os.name != "nt" and fd is not None:
+                try:
+                    os.set_blocking(fd, False)
+                except OSError as exc:
+                    self._abort_transport(proc, router, exc)
+                    return
             while not stopped.is_set():
                 try:
                     pending = writes.get(timeout=0.05)
@@ -1490,8 +1737,23 @@ class CodexClient:
                 try:
                     if stopped.is_set() or proc.stdin is None:
                         raise TransportClosedError("Codex process was closed")
-                    proc.stdin.buffer.write(pending.line)
-                    proc.stdin.buffer.flush()
+                    if os.name == "nt":
+                        from ._windows_pipes import NativeStopEvent, write_frame
+
+                        assert isinstance(stopped, NativeStopEvent)
+                        write_frame(proc.stdin, proc, stopped, pending.line)
+                    else:
+                        assert fd is not None
+                        view = memoryview(pending.line)
+                        with selectors.DefaultSelector() as ready:
+                            ready.register(fd, selectors.EVENT_WRITE)
+                            while view:
+                                if stopped.is_set():
+                                    raise TransportClosedError("Codex process was closed")
+                                try:
+                                    view = view[os.write(fd, view):]
+                                except BlockingIOError:
+                                    ready.select(_PIPE_POLL_INTERVAL_S)
                 except BaseException as exc:
                     pending.error = exc
                     self._abort_transport(proc, router, exc)
@@ -1507,16 +1769,67 @@ class CodexClient:
                     pass
 
     @staticmethod
-    def _encode_message(payload: JsonObject, *, allow_nan: bool = True) -> bytes:
-        return json.dumps(payload, allow_nan=allow_nan).encode("utf-8") + b"\n"
+    def _encode_message(payload: JsonObject, max_bytes: int | None = None) -> bytes:
+        encoder = json.JSONEncoder(allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+        if max_bytes is None:
+            return encoder.encode(payload).encode("utf-8") + b"\n"
+
+        def too_large() -> CodexError:
+            return CodexError("outbound message size limit exceeded")
+
+        # iterencode may materialize an entire escaped string token. First
+        # bound every token, including keys, by a lower bound on the frame.
+        # Traverse lazily so a huge rejected list needs only its nesting stack.
+        remaining = max_bytes - 1  # trailing newline
+        active: set[int] = set()
+
+        def charge(size: int) -> None:
+            nonlocal remaining
+            remaining -= size
+            if remaining < 0:
+                raise too_large()
+
+        def check(value: JsonValue) -> None:
+            if isinstance(value, str):
+                charge(len(value) + 2)
+            elif isinstance(value, (dict, list, tuple)):
+                owner = id(value)
+                if owner in active:
+                    raise ValueError("Circular reference detected")
+                charge(2 + max(0, len(value) - 1))
+                active.add(owner)
+                try:
+                    if isinstance(value, dict):
+                        for key, member in value.items():
+                            check(key)
+                            charge(1)
+                            check(member)
+                    else:
+                        for member in value:
+                            check(member)
+                finally:
+                    active.remove(owner)
+            else:
+                charge(1)
+
+        check(payload)
+        frame = bytearray()
+        for part in encoder.iterencode(payload):
+            chunk = part.encode("utf-8")
+            if len(chunk) >= max_bytes - len(frame):
+                raise too_large()
+            frame.extend(chunk)
+        frame.append(10)
+        return bytes(frame)
 
     def _write_message(
-        self, payload: JsonObject, *, proc: subprocess.Popen[str] | None = None,
-        wait_for_write: bool = True,
+        self, payload: JsonObject, *, proc: subprocess.Popen[bytes] | None = None,
+        wait_for_write: bool = True, control: bool = False,
         serialized_line: bytes | None = None,
     ) -> None:
         with self._operation() as operation:
-            line = self._encode_message(payload) if serialized_line is None else serialized_line
+            line = (self._encode_message(payload, self.config.max_message_bytes)
+                    if serialized_line is None else serialized_line)
             if len(line) > self.config.max_message_bytes:
                 raise CodexError("outbound message size limit exceeded")
             pending = _Write(
@@ -1539,6 +1852,7 @@ class CodexClient:
                 self._check_operation_before_write(operation)
                 if (
                     "method" in payload
+                    and not control
                     and payload["method"] not in _CONTROL_METHODS
                     and self._writes.qsize() >= self.config.max_in_flight_requests
                 ):
@@ -1587,40 +1901,31 @@ class CodexClient:
         if time.monotonic() >= operation.deadline:
             raise TimeoutError("operation deadline exceeded before write")
 
-    def _read_message(
-        self,
-        proc: subprocess.Popen[str] | None = None,
-        *,
-        dispatch: Callable[[dict[str, JsonValue]], None] | None = None,
-        delivery_lock: LockType | None = None,
-    ) -> dict[str, JsonValue]:
-        target = proc or self._proc
-        if target is None or target.stdout is None:
-            raise TransportClosedError("Codex process is not running")
+    @staticmethod
+    def _decode_message(line: bytes | bytearray) -> JsonObject | CodexError:
+        try:
+            message = json.loads(
+                line.decode("utf-8"),
+                parse_constant=_reject_json_constant,
+                parse_float=_parse_json_float,
+            )
+        except UnicodeDecodeError as exc:
+            reason = f"UTF-8 decode error at byte {exc.start}: {exc.reason}"
+        except json.JSONDecodeError as exc:
+            reason = f"JSON decode error at character {exc.pos}: {exc.msg}"
+        except (ValueError, RecursionError) as exc:
+            reason = f"{type(exc).__name__}: {str(exc)[:128]}"
+        else:
+            if isinstance(message, dict):
+                return message
+            reason = f"expected a JSON object, got {type(message).__name__}"
 
-        # Measure the wire bytes before UTF-8 decoding or newline translation.
-        line = target.stdout.buffer.readline(self.config.max_message_bytes + 1)
-        with delivery_lock if delivery_lock is not None else nullcontext():
-            if len(line) > self.config.max_message_bytes:
-                raise CodexError("inbound message size limit exceeded")
-            if not line:
-                stderr_thread = self._stderr_thread
-                if stderr_thread is not None and stderr_thread is not threading.current_thread():
-                    stderr_thread.join(timeout=_STDERR_DRAIN_JOIN_TIMEOUT_S)
-                raise TransportClosedError(
-                    f"Codex process closed stdout. stderr_tail={self._stderr_tail()}"
-                )
-
-            try:
-                message = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise CodexError(f"Invalid JSON-RPC line: {line!r}") from exc
-
-            if not isinstance(message, dict):
-                raise CodexError(f"Invalid JSON-RPC payload: {message!r}")
-            if dispatch is not None:
-                dispatch(message)
-            return message
+        # Construct a fresh error without the decoder's exception or traceback,
+        # which could otherwise keep the entire input and parsed objects alive.
+        return CodexError(
+            f"Invalid JSON-RPC frame ({len(line)} bytes): {reason}; "
+            f"preview={line[:_INVALID_FRAME_PREVIEW_BYTES]!r}"
+        )
 
 
 def default_codex_home() -> str:

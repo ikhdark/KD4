@@ -3,9 +3,12 @@
 Quick validation script for skills - minimal version
 """
 
+import os
 import re
 import sys
 from pathlib import Path
+
+from skill_frontmatter import read_frontmatter
 
 
 MAX_SKILL_NAME_LENGTH = 64
@@ -13,37 +16,11 @@ MAX_SKILL_NAME_LENGTH = 64
 
 def validate_skill(skill_path):
     """Basic validation of a skill"""
-    try:
-        import yaml
-    except ModuleNotFoundError as exc:
-        if exc.name != "yaml":
-            raise
-        return False, "PyYAML is required; run quick_validate.py with a Python environment that has PyYAML installed."
-
     skill_path = Path(skill_path)
-
-    skill_md = skill_path / "SKILL.md"
-    if not skill_md.exists():
-        return False, "SKILL.md not found"
-
     try:
-        lines = skill_md.read_text(encoding="utf-8-sig").split("\n")
-    except (OSError, UnicodeDecodeError) as e:
-        return False, f"Unable to read SKILL.md: {e}"
-    if lines[0].strip() != "---":
-        return False, "No YAML frontmatter found"
-
-    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), 0)
-    if end < 2:
-        return False, "Invalid frontmatter format"
-    frontmatter_text = "\n".join(lines[1:end])
-
-    try:
-        frontmatter = yaml.safe_load(frontmatter_text)
-        if not isinstance(frontmatter, dict):
-            return False, "Frontmatter must be a YAML dictionary"
-    except yaml.YAMLError as e:
-        return False, f"Invalid YAML in frontmatter: {e}"
+        frontmatter = read_frontmatter(skill_path / "SKILL.md")
+    except ValueError as exc:
+        return False, str(exc)
 
     allowed_properties = {"name", "description", "license", "allowed-tools", "metadata"}
 
@@ -83,6 +60,10 @@ def validate_skill(skill_path):
             f"Name is too long ({len(name)} characters). "
             f"Maximum is {MAX_SKILL_NAME_LENGTH} characters.",
         )
+
+    folder_name = Path(os.path.abspath(skill_path)).name
+    if name != folder_name:
+        return False, f"Skill name '{name}' must match folder name '{folder_name}'"
 
     description = frontmatter.get("description", "")
     if not isinstance(description, str):

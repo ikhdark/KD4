@@ -6,7 +6,7 @@ use super::ToolOutputSelector;
 use super::ToolOutputSelectorResult;
 use super::capture;
 use super::SnapshotReadLimit;
-use super::load_tool_output_snapshot_with_limit;
+use super::load_authenticated_comparison_prefix;
 use base64::Engine as _;
 use serde::Deserialize;
 use serde::Serialize;
@@ -42,13 +42,41 @@ struct RawCommandComparisonInput {
     results: Vec<ToolOutputSelectorResult>,
 }
 
-struct Input {
+pub(super) struct Input {
     source: ComparisonSource,
     prefix: Vec<u8>,
     // Every compared prefix byte is producer output. An incomplete capture with
     // no located gap (for example head/tail command output with an inline
     // omission marker) can differ from a full capture of identical output.
     exact_prefix: bool,
+}
+
+impl Input {
+    pub(super) fn from_logical(metadata: &super::LogicalArtifactMetadata, mut prefix: Vec<u8>) -> Self {
+        // Only the exact contiguous canonical prefix before the first gap is
+        // comparable; never treat a missing span as a deletion.
+        let available = metadata.unavailable_ranges.first().map_or(
+            metadata.retained_bytes, |range| range.start.min(metadata.retained_bytes),
+        );
+        prefix.truncate(available as usize);
+        Self {
+            exact_prefix: metadata.version != 0 && metadata.capture_complete,
+            source: ComparisonSource {
+                artifact_id: metadata.artifact_id.clone(),
+                canonical_sha256: Some(metadata.canonical_sha256.clone()),
+                canonical_bytes: metadata.canonical_bytes,
+                retained_bytes: metadata.retained_bytes,
+                capture_complete: metadata.version != 0
+                    && metadata.capture_complete
+                    && metadata.complete
+                    && metadata.unavailable_ranges.is_empty()
+                    && metadata.canonical_bytes == metadata.retained_bytes,
+                historical_authenticity: if metadata.version == 0 { "unverified" } else { "authenticated" },
+                available_prefix_bytes: available,
+            },
+            prefix,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -143,43 +171,14 @@ async fn load_input(
             prefix,
         });
     }
-    let snapshot = load_tool_output_snapshot_with_limit(
-        home, thread, artifact_id, Some(SnapshotReadLimit {
+    load_authenticated_comparison_prefix(
+        home, thread, artifact_id, max_bytes, SnapshotReadLimit {
             max_bytes: usize::MAX,
             cancellation: cancellation.clone(),
             cancelled_message: CANCELLED_COMPARISON,
             oversized_message: "comparison source exceeds addressable memory",
-        }),
-    ).await?;
-    let metadata = &snapshot.metadata;
-    // Never compare a missing span or treat it as a deletion. Only the exact
-    // contiguous canonical prefix before the first gap is comparable here.
-    let available = metadata
-        .unavailable_ranges
-        .iter()
-        .map(|range| range.start)
-        .min()
-        .unwrap_or(snapshot.bytes.len() as u64)
-        .min(snapshot.bytes.len() as u64);
-    Ok(Input {
-        // The producer reported a complete capture, so retained bytes before
-        // the first located gap (retention or recorded loss) are its output.
-        exact_prefix: metadata.version != 0 && metadata.capture_complete,
-        source: ComparisonSource {
-            artifact_id: metadata.artifact_id.clone(),
-            canonical_sha256: Some(metadata.canonical_sha256.clone()),
-            canonical_bytes: metadata.canonical_bytes,
-            retained_bytes: metadata.retained_bytes,
-            capture_complete: metadata.version != 0
-                && metadata.capture_complete
-                && metadata.complete
-                && metadata.unavailable_ranges.is_empty()
-                && metadata.canonical_bytes == metadata.retained_bytes,
-            historical_authenticity: snapshot.historical_authenticity(),
-            available_prefix_bytes: available,
         },
-        prefix: snapshot.bytes[..available.min(max_bytes as u64) as usize].to_vec(),
-    })
+    ).await
 }
 
 pub async fn compare_artifacts(

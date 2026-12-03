@@ -7,7 +7,6 @@ use codex_config::config_toml::ConfigToml;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use similar::TextDiff;
 
 pub(crate) const CONFIG_LOCK_VERSION: u32 = 1;
 
@@ -60,15 +59,19 @@ pub fn validate_config_lock_replay(
         )));
     }
 
-    let expected_lock = config_lock_for_comparison(expected_lock, options);
-    let actual_lock = config_lock_for_comparison(actual_lock, options);
-    if toml_value(&expected_lock, "expected config lock")?
-        != toml_value(&actual_lock, "resolved config lock")?
-    {
-        let diff = compact_diff("config", &expected_lock, &actual_lock)
-            .unwrap_or_else(|err| format!("failed to build config lock diff: {err}"));
+    let expected = toml_value(
+        &config_lock_for_comparison(expected_lock, options),
+        "expected config lock",
+    )?;
+    let actual = toml_value(
+        &config_lock_for_comparison(actual_lock, options),
+        "resolved config lock",
+    )?;
+    if expected != actual {
+        let mut changed = String::new();
+        append_changed_fields(&expected, &actual, "", 0, &mut changed);
         return Err(config_lock_error(format!(
-            "replayed effective config does not match config lock: {diff}"
+            "replayed effective config does not match config lock (changed fields; values omitted): {changed}"
         )));
     }
 
@@ -105,7 +108,7 @@ pub fn clear_config_lock_debug_controls(config: &mut ConfigToml) {
     if config
         .debug
         .as_ref()
-        .is_some_and(|debug| debug.config_lockfile.is_none())
+        .is_some_and(|debug| *debug == Default::default())
     {
         config.debug = None;
     }
@@ -150,22 +153,54 @@ fn config_lock_error(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
 
-fn compact_diff<T: Serialize>(root: &str, expected: &T, actual: &T) -> io::Result<String> {
-    let expected = toml::to_string_pretty(expected).map_err(|err| {
-        config_lock_error(format!(
-            "failed to serialize expected {root} lock TOML: {err}"
-        ))
-    })?;
-    let actual = toml::to_string_pretty(actual).map_err(|err| {
-        config_lock_error(format!(
-            "failed to serialize actual {root} lock TOML: {err}"
-        ))
-    })?;
-    Ok(TextDiff::from_lines(&expected, &actual)
-        .unified_diff()
-        .context_radius(2)
-        .header("expected", "actual")
-        .to_string())
+// Report only field paths. Never serialize an unbounded value to explain a mismatch.
+fn append_changed_fields(
+    expected: &toml::Value,
+    actual: &toml::Value,
+    path: &str,
+    depth: usize,
+    output: &mut String,
+) {
+    const FIELD_BUDGET: usize = 2_048;
+    const MARKER: &str = " (additional changes omitted)";
+    if output.ends_with(MARKER) || expected == actual {
+        return;
+    }
+    if depth < 8
+        && let (Some(expected), Some(actual)) = (expected.as_table(), actual.as_table())
+    {
+        for key in expected.keys().chain(actual.keys().filter(|key| !expected.contains_key(*key))) {
+            if output.ends_with(MARKER) {
+                break;
+            }
+            let key_display = if key.len() <= 64
+                && key.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-'))
+            {
+                key.as_str()
+            } else {
+                "<key>"
+            };
+            let child = if path.is_empty() { key_display.to_owned() } else { format!("{path}.{key_display}") };
+            match (expected.get(key), actual.get(key)) {
+                (Some(expected), Some(actual)) => append_changed_fields(expected, actual, &child, depth + 1, output),
+                _ => push_changed_path(output, &child, FIELD_BUDGET, MARKER),
+            }
+        }
+        return;
+    }
+    push_changed_path(output, path, FIELD_BUDGET, MARKER);
+}
+
+fn push_changed_path(output: &mut String, path: &str, budget: usize, marker: &str) {
+    let path = if path.is_empty() { "<root>" } else { path };
+    if output.len() + path.len() + marker.len() + 2 > budget {
+        output.push_str(marker);
+    } else {
+        if !output.is_empty() {
+            output.push_str(", ");
+        }
+        output.push_str(path);
+    }
 }
 
 fn toml_value<T: Serialize>(value: &T, label: &str) -> io::Result<toml::Value> {

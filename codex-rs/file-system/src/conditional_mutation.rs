@@ -8,7 +8,6 @@ use std::io::{self};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::FileExt;
 use std::os::windows::fs::MetadataExt;
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::path::PathBuf;
@@ -24,10 +23,14 @@ use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
 use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO;
+use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
 use windows_sys::Win32::Storage::FileSystem::FILE_RENAME_INFO;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FileDispositionInfo;
+use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
 use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
+use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
 use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
 
 use crate::directory_guard::create_pinned_new;
@@ -66,8 +69,14 @@ pub enum FileMutationOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct RetainedFile {
     pub path: PathBuf,
-    pub volume: u32,
-    pub index: u64,
+    identity: RetainedFileIdentity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "format", rename_all = "camelCase")]
+enum RetainedFileIdentity {
+    FileIdInfoV2 { volume: u64, id: [u8; 16] },
+    FatIndexV2 { volume: u32, index: u64 },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -134,16 +143,15 @@ fn patch_capture_lock_path(path: &Path) -> io::Result<PathBuf> {
         path.parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent"))?,
     )?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;
-    Ok(patch_capture_lock_path_for(&parent, name))
+    Ok(patch_capture_lock_path_for(&parent))
 }
 
-fn patch_capture_lock_path_for(parent: &Path, name: &OsStr) -> PathBuf {
+fn patch_capture_lock_path_for(parent: &Path) -> PathBuf {
     use std::hash::Hash;
     use std::hash::Hasher;
-    let identity = parent.join(name).to_string_lossy().to_lowercase();
+    // A short leaf alias can disappear with its long name during capture.
+    // Guard the directory namespace so either spelling still finds the lock.
+    let identity = parent.to_string_lossy().to_lowercase();
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     identity.hash(&mut hash);
     // Bound the shared namespace without ever unlinking a live lock.
@@ -154,7 +162,7 @@ fn patch_capture_lock_path_for(parent: &Path, name: &OsStr) -> PathBuf {
 const PATCH_CAPTURE_BUCKETS: u64 = 0x1000;
 
 fn patch_capture_directory() -> PathBuf {
-    std::env::temp_dir().join("codex-patch-capture-v1")
+    std::env::temp_dir().join("codex-patch-capture-v2")
 }
 
 fn patch_capture_bucket(bucket: u64) -> String {
@@ -429,19 +437,11 @@ impl PinnedMutationTarget {
         Ok(captured.into_temp_path().to_path_buf())
     }
 
-    fn capture_retained(&self, file: &File, parent: &Path) -> io::Result<RetainedFile> {
-        // Read identity before modifying the name, so an identity query
-        // failure cannot leave an unreported displaced file.
-        let mut retained = retained_identity(file, PathBuf::new())?;
-        retained.path = self.capture(file, parent)?;
-        Ok(retained)
-    }
-
-    fn acquire_capture(&self, path: &Path) -> io::Result<File> {
+    fn acquire_capture(&self) -> io::Result<File> {
         // Match the advisory reader's canonical-parent bucket using the
         // parent object we will actually mutate, not another traversal of it.
         let parent = crate::confined_file::resolved_file_path(&self.directory)?;
-        let lock_path = patch_capture_lock_path_for(&parent, mutation_file_name(path)?);
+        let lock_path = patch_capture_lock_path_for(&parent);
         acquire_patch_capture(open_patch_capture_lock(&lock_path)?)
     }
 }
@@ -454,7 +454,7 @@ fn mutate_file_if_matches_impl(
     mut on_access_denied: Option<&mut dyn FnMut()>,
 ) -> io::Result<FileMutationOutcome> {
     let target = PinnedMutationTarget::new(path)?;
-    let _capture = target.acquire_capture(path)?;
+    let _capture = target.acquire_capture()?;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent"))?;
@@ -552,8 +552,13 @@ fn mutate_file_if_matches_impl(
     let Some(replacement) = replacement else {
         if let Some(file) = &old {
             if retention == FileMutationRetention::RetainDeleted {
-                let retained = target.capture_retained(file, parent)?;
-                return Ok(FileMutationOutcome::CommittedRetained { file: retained });
+                let retained_path = target.capture(file, parent)?;
+                return Ok(match retained_identity(file) {
+                    Ok(identity) => FileMutationOutcome::CommittedRetained {
+                        file: RetainedFile { path: retained_path, identity },
+                    },
+                    Err(error) => unidentified_capture(retained_path, error),
+                });
             }
             delete_handle(file)?;
         }
@@ -585,17 +590,23 @@ fn mutate_file_if_matches_impl(
     if let Some(file) = &old {
         staged.file.set_permissions(file.metadata()?.permissions())?;
     }
-    let retained = if let Some(file) = &old {
-        Some(target.capture_retained(file, parent)?)
+    let retained_path = old.as_ref().map(|file| target.capture(file, parent)).transpose()?;
+    let retained_identity = if retention == FileMutationRetention::RetainReplaced
+        && let (Some(file), Some(path)) = (&old, &retained_path)
+    {
+        match retained_identity(file) {
+            Ok(identity) => Some(identity),
+            Err(error) => return Ok(unidentified_capture(path.clone(), error)),
+        }
     } else {
         None
     };
     let published = retry_transient_denial(|| target.publish(&staged.file));
     staged.published = published.is_ok();
     if let Err(error) = published {
-        return match retained {
+        return match retained_path {
             Some(retained_path) => Ok(FileMutationOutcome::RecoveryRequired {
-                retained_path: retained_path.path,
+                retained_path,
                 message: error.to_string(),
             }),
             None => Err(error),
@@ -603,12 +614,12 @@ fn mutate_file_if_matches_impl(
     }
     // Do not hold write/delete access on the published name during cleanup.
     drop(staged);
-    if retention == FileMutationRetention::RetainReplaced
-        && let Some(file) = retained.clone()
-    {
-        return Ok(FileMutationOutcome::CommittedRetained { file });
+    if let (Some(identity), Some(path)) = (retained_identity, &retained_path) {
+        return Ok(FileMutationOutcome::CommittedRetained {
+            file: RetainedFile { path: path.clone(), identity },
+        });
     }
-    if let (Some(file), Some(retained_path)) = (&old, retained)
+    if let (Some(file), Some(retained_path)) = (&old, retained_path)
         && let Err(error) = retry_transient_denial(|| {
             let result = delete_handle(file);
             if let Some(observer) = on_access_denied.as_deref_mut()
@@ -622,25 +633,77 @@ fn mutate_file_if_matches_impl(
         })
     {
         return Ok(FileMutationOutcome::CommittedCleanupRequired {
-            retained_path: retained_path.path,
+            retained_path,
             message: error.to_string(),
         });
     }
     Ok(FileMutationOutcome::Committed)
 }
 
-fn retained_identity(file: &File, path: PathBuf) -> io::Result<RetainedFile> {
-    let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the owned handle stays live and the output has the native layout.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) } == 0
+fn unidentified_capture(retained_path: PathBuf, error: io::Error) -> FileMutationOutcome {
+    FileMutationOutcome::RecoveryRequired {
+        retained_path,
+        message: format!("could not identify the captured file after rename: {error}"),
+    }
+}
+
+fn retained_identity(file: &File) -> io::Result<RetainedFileIdentity> {
+    let handle = file.as_raw_handle() as HANDLE;
+    let mut full = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    // SAFETY: The file owns the live handle and FileIdInfo writes this layout.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            full.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0
+    {
+        // SAFETY: FileIdInfo succeeded.
+        let info = unsafe { full.assume_init() };
+        if info.FileId.Identifier != [0; 16] {
+            return Ok(RetainedFileIdentity::FileIdInfoV2 {
+                volume: info.VolumeSerialNumber,
+                id: info.FileId.Identifier,
+            });
+        }
+    }
+
+    // Only fall back where the legacy index identifies the file on this volume.
+    // In particular, ReFS cannot safely use the legacy 64-bit field.
+    let mut filesystem = [0u16; 32];
+    // SAFETY: The filesystem-name output is writable; all other outputs are optional.
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            filesystem.as_mut_ptr(),
+            filesystem.len() as u32,
+        )
+    } == 0
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(RetainedFile {
-        path,
-        volume: information.dwVolumeSerialNumber,
-        index: (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
-    })
+    let end = filesystem.iter().position(|unit| *unit == 0).unwrap_or(filesystem.len());
+    if !matches!(String::from_utf16_lossy(&filesystem[..end]).as_str(), "FAT" | "FAT32" | "exFAT") {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "filesystem did not provide a full file ID"));
+    }
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The file owns the live handle and info is writable.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if index == 0 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "filesystem did not provide a file index"));
+    }
+    Ok(RetainedFileIdentity::FatIndexV2 { volume: info.dwVolumeSerialNumber, index })
 }
 
 fn settle_retained(
@@ -675,7 +738,7 @@ fn settle_retained(
             FILE_SHARE_READ,
             false,
         )?;
-        if retained_identity(&file, retained.path.clone())? != *retained
+        if retained_identity(&file)? != retained.identity
             || !preimage_matches(&file, bytes)?
         {
             return Err(io::Error::other(

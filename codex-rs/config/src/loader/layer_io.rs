@@ -1,8 +1,7 @@
-use crate::config_toml::ConfigToml;
 use crate::diagnostics::config_error_from_toml;
 use crate::diagnostics::io_error_from_config_error;
 use crate::state::LoaderOverrides;
-use crate::strict_config::config_error_from_ignored_toml_value_fields;
+use crate::strict_config::config_error_from_ignored_config_layer_toml_value_fields;
 use codex_file_system::ExecutorFileSystem;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
@@ -107,7 +106,7 @@ fn validate_config_toml_strictly(
         ));
     };
     let _guard = AbsolutePathBufGuard::new(base_dir);
-    if let Some(config_error) = config_error_from_ignored_toml_value_fields::<ConfigToml>(
+    if let Some(config_error) = config_error_from_ignored_config_layer_toml_value_fields(
         path.as_path(),
         contents,
         value.clone(),

@@ -105,8 +105,11 @@ pub fn curated_plugins_api_marketplace_path(codex_home: &Path) -> PathBuf {
     curated_plugins_repo_path(codex_home).join(".agents/plugins/api_marketplace.json")
 }
 
+const CURATED_TREE_REVISION: &str = ".codex-curated-revision";
+const CURATED_PREVIOUS_TREE: &str = ".tmp/plugins.previous";
+
 pub fn read_curated_plugins_sha(codex_home: &Path) -> Option<String> {
-    read_sha_file(curated_plugins_sha_path(codex_home).as_path())
+    read_tree_revision(codex_home).ok().flatten()
 }
 
 fn curated_plugins_sha_path(codex_home: &Path) -> PathBuf {
@@ -214,10 +217,7 @@ fn sync_curated_plugins(
         return consume_in_flight_refresh(codex_home, &gate, bootstrap_deadline);
     }
 
-    let starting_sha = {
-        let _publication = lock_publication_until(codex_home, false, refresh_deadline)?;
-        committed_revision(codex_home)?
-    };
+    let starting_sha = recover_and_read_committed_revision(codex_home, refresh_deadline)?;
     let refresh = Refresh {
         home: codex_home,
         deadline: if starting_sha.is_some() { refresh_deadline } else { bootstrap_deadline },
@@ -251,8 +251,7 @@ fn consume_in_flight_refresh(
 
         if try_lock(gate, true, "refresh")? {
             // The owner may have published and released the gate since our last read.
-            let _publication = wait_for_lock(publication, false, "publication", deadline)?;
-            return committed_revision(codex_home)?.ok_or_else(|| {
+            return recover_and_read_committed_revision(codex_home, deadline)?.ok_or_else(|| {
                 SyncError::Local("in-flight curated plugins bootstrap did not publish a snapshot".to_string())
             });
         }
@@ -356,6 +355,11 @@ pub(crate) fn lock_curated_plugins_startup_sync(codex_home: &Path) -> Result<Fil
     let file = open_curated_lock(codex_home, CURATED_PLUGINS_SYNC_LOCK_FILE, "sync")?;
     file.lock()
         .map_err(|err| format!("failed to lock curated plugins sync: {err}"))?;
+    if curated_checkout_needs_restore(codex_home)? {
+        let publication = open_curated_lock(codex_home, CURATED_PLUGINS_PUBLICATION_LOCK_FILE, "publication")?;
+        publication.lock().map_err(|err| format!("failed to lock curated plugins publication: {err}"))?;
+        restore_curated_checkout(codex_home)?;
+    }
     Ok(file)
 }
 
@@ -363,6 +367,14 @@ pub(crate) fn lock_curated_plugins_startup_sync(codex_home: &Path) -> Result<Fil
 /// Acquire only on a blocking thread. Readers never acquire the snapshot lock
 /// while holding this lease; publishers always take the snapshot lock first.
 pub(crate) fn lock_curated_plugins_catalog(codex_home: &Path) -> Result<File, String> {
+    let file = open_curated_lock(codex_home, CURATED_PLUGINS_PUBLICATION_LOCK_FILE, "publication")?;
+    file.lock_shared()
+        .map_err(|err| format!("failed to lock curated plugins publication: {err}"))?;
+    if !curated_checkout_needs_restore(codex_home)? {
+        return Ok(file);
+    }
+    drop(file);
+    let _snapshot = lock_curated_plugins_startup_sync(codex_home)?;
     let file = open_curated_lock(codex_home, CURATED_PLUGINS_PUBLICATION_LOCK_FILE, "publication")?;
     file.lock_shared()
         .map_err(|err| format!("failed to lock curated plugins publication: {err}"))?;
@@ -441,8 +453,11 @@ fn sync_openai_plugins_repo_via_git(
                     if current_sha.as_deref() == Some(remote_sha.as_str()) {
                         return Ok(remote_sha);
                     }
-                    drop(_publication);
-                    return repair_curated_git_revision(refresh, &sha_path, remote_sha);
+                    if !repo_path.join(CURATED_TREE_REVISION).exists() {
+                        drop(_publication);
+                        return repair_curated_git_revision(refresh, &sha_path, remote_sha);
+                    }
+                    Some(head)
                 }
                 Ok(head) => Some(head),
                 Err(SyncError::Transport(_)) => None,
@@ -849,7 +864,9 @@ fn emit_curated_plugins_startup_sync_counter(
 fn marketplace_manifest_present(repo_path: &Path) -> Result<bool, SyncError> {
     let manifest_path = repo_path.join(".agents/plugins/marketplace.json");
     match std::fs::metadata(&manifest_path) {
-        Ok(metadata) => Ok(metadata.is_file()),
+        Ok(metadata) => Ok(metadata.is_file()
+            && crate::marketplace::validate_marketplace_root(repo_path)
+                .is_ok_and(|name| name == crate::OPENAI_CURATED_MARKETPLACE_NAME)),
         Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
             Ok(false)
         }
@@ -865,7 +882,16 @@ fn committed_revision(codex_home: &Path) -> Result<Option<String>, SyncError> {
     if !marketplace_manifest_present(&curated_plugins_repo_path(codex_home))? {
         return Ok(None);
     }
-    let sha_path = curated_plugins_sha_path(codex_home);
+    read_tree_revision(codex_home)
+}
+
+fn read_tree_revision(codex_home: &Path) -> Result<Option<String>, SyncError> {
+    let embedded = curated_plugins_repo_path(codex_home).join(CURATED_TREE_REVISION);
+    let sha_path = match std::fs::symlink_metadata(&embedded) {
+        Ok(_) => embedded,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => curated_plugins_sha_path(codex_home),
+        Err(error) => return Err(SyncError::Local(format!("failed to inspect curated revision: {error}"))),
+    };
     match std::fs::read_to_string(&sha_path) {
         Ok(sha) => {
             let sha = sha.trim();
@@ -886,7 +912,7 @@ fn ensure_marketplace_manifest_exists(repo_path: &Path) -> Result<(), SyncError>
         return Ok(());
     }
     Err(SyncError::Archive(format!(
-        "curated plugins archive missing marketplace manifest at {}",
+        "curated plugins archive missing or has an invalid marketplace manifest at {}",
         repo_path.join(".agents/plugins/marketplace.json").display()
     )))
 }
@@ -899,6 +925,11 @@ fn activate_curated_repo(
     let repo_path = curated_plugins_repo_path(refresh.home);
     let sha_path = curated_plugins_sha_path(refresh.home);
     refresh.deadline.remaining("preparing curated plugins publication")?;
+    // The revision moves with the tree. A crash between checkout activation
+    // and the compatibility sidecar update cannot associate it with an old SHA.
+    let tree_sha = staged_repo_dir.path().join(CURATED_TREE_REVISION);
+    let embedded = stage_curated_plugins_sha(&tree_sha, revision).map_err(SyncError::Local)?;
+    publish_curated_plugins_sha(embedded, &tree_sha).map_err(SyncError::Local)?;
     let staged_sha = stage_curated_plugins_sha(&sha_path, revision).map_err(SyncError::Local)?;
     let parent = repo_path.parent().ok_or_else(|| {
         SyncError::Local(format!(
@@ -906,120 +937,75 @@ fn activate_curated_repo(
             repo_path.display()
         ))
     })?;
-    let mut backup_dir = None;
+    let previous = refresh.home.join(CURATED_PREVIOUS_TREE);
+    let retired = tempfile::Builder::new().prefix("plugins-backup-").tempdir_in(parent)
+        .map_err(|err| SyncError::Local(format!("failed to stage retired curated checkout: {err}")))?;
     {
         let _snapshot = lock_snapshot_until(refresh.home, refresh.deadline)?;
-        if repo_path.exists() {
-            backup_dir = Some(
-                tempfile::Builder::new()
-                    .prefix("plugins-backup-")
-                    .tempdir_in(parent)
-                    .map_err(|err| {
-                        SyncError::Local(format!(
-                            "failed to create curated plugins backup directory in {}: {err}",
-                            parent.display()
-                        ))
-                    })?,
-            );
-        }
-
         let _publication = lock_publication_until(refresh.home, true, refresh.deadline)?;
+        restore_curated_checkout(refresh.home).map_err(SyncError::Local)?;
         if let Some(sha) = refresh.superseding_revision()? {
             return Ok(sha);
         }
         refresh.deadline.remaining("publishing curated plugins")?;
-        // After the first rename, finish publication or rollback even if the budget expires.
-        replace_curated_repo(
-            &repo_path,
-            staged_repo_dir.path(),
-            &mut backup_dir,
-            || publish_curated_plugins_sha(staged_sha, &sha_path),
-        )
-        .map_err(SyncError::Local)?;
+        let local = |err: io::Error| SyncError::Local(format!("curated checkout publication failed: {err}"));
+        if previous.try_exists().map_err(local)? {
+            std::fs::rename(&previous, retired.path().join("earlier")).map_err(local)?;
+        }
+        let had_previous = repo_path.try_exists().map_err(local)?;
+        if had_previous {
+            std::fs::rename(&repo_path, &previous).map_err(local)?;
+        }
+        if let Err(error) = std::fs::rename(staged_repo_dir.path(), &repo_path) {
+            restore_curated_checkout(refresh.home).map_err(SyncError::Local)?;
+            return Err(local(error));
+        }
+        if let Err(error) = publish_curated_plugins_sha(staged_sha, &sha_path) {
+            std::fs::rename(&repo_path, staged_repo_dir.path()).map_err(|rollback| {
+                SyncError::Local(format!("{error}; failed to retire replacement: {rollback}"))
+            })?;
+            restore_curated_checkout(refresh.home).map_err(SyncError::Local)?;
+            return Err(SyncError::Local(error));
+        }
+        if had_previous && let Err(err) = std::fs::rename(&previous, retired.path().join("repo")) {
+            warn!("could not retire previous curated checkout; retained for next refresh: {err}");
+        }
     }
-
-    // Contenders and readers can use the committed snapshot during recursive cleanup.
-    drop(backup_dir);
+    // Release both snapshot locks before recursively deleting retired trees.
+    drop(retired);
     Ok(revision.to_string())
 }
 
-fn replace_curated_repo(
-    repo_path: &Path,
-    staged_repo_path: &Path,
-    backup_dir: &mut Option<TempDir>,
-    publish_revision: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    if let Some(backup) = backup_dir.as_ref() {
-        let backup_repo_path = backup.path().join("repo");
+fn curated_checkout_needs_restore(codex_home: &Path) -> Result<bool, String> {
+    let inspect = |path: &Path| path.try_exists().map_err(|err| format!(
+        "failed to inspect curated checkout state at {}: {err}", path.display()
+    ));
+    Ok(!inspect(&curated_plugins_repo_path(codex_home))?
+        && inspect(&codex_home.join(CURATED_PREVIOUS_TREE))?)
+}
 
-        std::fs::rename(repo_path, &backup_repo_path).map_err(|err| {
-            format!(
-                "failed to move previous curated plugins repo out of the way at {}: {err}",
-                repo_path.display()
-            )
-        })?;
-
-        if let Err(err) = std::fs::rename(staged_repo_path, repo_path) {
-            let rollback_result = std::fs::rename(&backup_repo_path, repo_path);
-            return match rollback_result {
-                Ok(()) => Err(format!(
-                    "failed to activate new curated plugins repo at {}: {err}",
-                    repo_path.display()
-                )),
-                Err(rollback_err) => {
-                    let backup_path = backup_dir
-                        .take()
-                        .expect("previous checkout has a backup directory")
-                        .keep()
-                        .join("repo");
-                    Err(format!(
-                        "failed to activate new curated plugins repo at {}: {err}; failed to restore previous repo (left at {}): {rollback_err}",
-                        repo_path.display(),
-                        backup_path.display()
-                    ))
-                }
-            };
-        }
-
-        // Retain the previous checkout until its replacement revision is also
-        // published. Failed publication must not leave new files under an old SHA.
-        if let Err(err) = publish_revision() {
-            let rollback_result = std::fs::rename(repo_path, staged_repo_path)
-                .and_then(|()| std::fs::rename(&backup_repo_path, repo_path));
-            return match rollback_result {
-                Ok(()) => Err(err),
-                Err(rollback_err) => {
-                    let backup_path = backup_dir
-                        .take()
-                        .expect("previous checkout has a backup directory")
-                        .keep()
-                        .join("repo");
-                    Err(format!(
-                        "{err}; failed to restore previous curated plugins repo at {} (left at {}): {rollback_err}",
-                        repo_path.display(),
-                        backup_path.display()
-                    ))
-                }
-            };
-        }
-    } else {
-        std::fs::rename(staged_repo_path, repo_path).map_err(|err| {
-            format!(
-                "failed to activate curated plugins repo at {}: {err}",
-                repo_path.display()
-            )
-        })?;
-        if let Err(err) = publish_revision() {
-            return match std::fs::rename(repo_path, staged_repo_path) {
-                Ok(()) => Err(err),
-                Err(rollback_err) => Err(format!(
-                    "{err}; failed to remove unpublished curated plugins repo at {}: {rollback_err}",
-                    repo_path.display()
-                )),
-            };
-        }
+// Restore a tree retired before activation. If the new tree is already live,
+// its embedded revision is authoritative even if the sidecar write was interrupted.
+fn recover_and_read_committed_revision(
+    codex_home: &Path,
+    deadline: Deadline,
+) -> Result<Option<String>, SyncError> {
+    let publication = lock_publication_until(codex_home, false, deadline)?;
+    if !curated_checkout_needs_restore(codex_home).map_err(SyncError::Local)? {
+        return committed_revision(codex_home);
     }
+    drop(publication);
+    let _snapshot = lock_snapshot_until(codex_home, deadline)?;
+    let _publication = lock_publication_until(codex_home, true, deadline)?;
+    restore_curated_checkout(codex_home).map_err(SyncError::Local)?;
+    committed_revision(codex_home)
+}
 
+fn restore_curated_checkout(codex_home: &Path) -> Result<(), String> {
+    if curated_checkout_needs_restore(codex_home)? {
+        std::fs::rename(codex_home.join(CURATED_PREVIOUS_TREE), curated_plugins_repo_path(codex_home))
+            .map_err(|err| format!("failed to restore interrupted curated checkout: {err}"))?;
+    }
     Ok(())
 }
 
@@ -1115,10 +1101,8 @@ fn git_command(git_binary: &Path) -> Command {
     command
 }
 
-// Retain process-tree ownership until every error path has terminated and reaped
-// the root. Unix polling must leave the exited root unreaped: its identity pins
-// the process-group ID through output handling and failure cleanup. Successful
-// commands may intentionally leave a Git daemon running.
+// Retain the Windows Job until every error path has terminated and reaped
+// the root. Successful commands may intentionally leave a Git daemon running.
 struct GitChild {
     child: std::process::Child,
     #[cfg(windows)]
@@ -1128,70 +1112,8 @@ struct GitChild {
 
 impl GitChild {
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        #[cfg(unix)]
-        {
-            let result = poll_git_exit_without_reaping(self.child.id());
-            if result
-                .as_ref()
-                .is_err_and(|error| error.raw_os_error() == Some(libc::ECHILD))
-            {
-                // Another reaper has already removed our child. Its numeric ID
-                // no longer establishes ownership of a process group.
-                self.completed = true;
-            }
-            result
-        }
-        #[cfg(not(unix))]
         self.child.try_wait()
     }
-}
-
-#[cfg(unix)]
-fn poll_git_exit_without_reaping(pid: u32) -> std::io::Result<Option<std::process::ExitStatus>> {
-    use std::os::unix::process::ExitStatusExt;
-
-    // SAFETY: zero initialization is valid for siginfo_t; waitid receives a
-    // writable buffer and the PID of our owned child. WNOWAIT retains it for
-    // the eventual std::process::Child::wait, rather than consuming ownership.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: info is writable and pid names this owner's child. WNOWAIT
-    // observes termination without releasing the root's process identity.
-    let result = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            &mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if result == -1 {
-        let error = std::io::Error::last_os_error();
-        return if error.kind() == std::io::ErrorKind::Interrupted {
-            Ok(None)
-        } else {
-            Err(error)
-        };
-    }
-    // SAFETY: successful waitid initializes these SIGCHLD fields, and the
-    // zero PID denotes that WNOHANG found no exited child.
-    if unsafe { info.si_pid() } == 0 {
-        return Ok(None);
-    }
-    // SAFETY: a nonzero SIGCHLD PID from successful waitid makes si_status valid.
-    let status = unsafe { info.si_status() };
-    // ExitStatusExt uses the platform's waitpid encoding: normal exit occupies
-    // the high byte, signal termination the low byte, and bit 7 marks a core dump.
-    let raw = match info.si_code {
-        libc::CLD_EXITED => status << 8,
-        libc::CLD_KILLED => status,
-        libc::CLD_DUMPED => status | 0x80,
-        code => {
-            return Err(std::io::Error::other(format!(
-                "unexpected child exit code {code}"
-            )));
-        }
-    };
-    Ok(Some(std::process::ExitStatus::from_raw(raw)))
 }
 
 impl Drop for GitChild {
@@ -1199,8 +1121,6 @@ impl Drop for GitChild {
         if !self.completed {
             #[cfg(windows)]
             let _ = self.managed.terminate();
-            #[cfg(unix)]
-            let _ = codex_utils_pty::process_group::kill_process_group(self.child.id());
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -1285,11 +1205,6 @@ fn run_git_command(
         command.creation_flags(codex_utils_pty::WINDOWS_CREATE_SUSPENDED | 0x08000000);
         managed
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
     if let Some(deadline) = deadline {
         deadline.remaining(context)?;
     }
@@ -1369,13 +1284,6 @@ fn run_git_command(
             .preserve_descendants()
             .map_err(|err| SyncError::Local(format!("failed to release {context}: {err}")))?;
         child.completed = true;
-        // Successful output handling transfers descendant ownership. Disarm
-        // numeric group cleanup before the operation that releases the root ID.
-        #[cfg(unix)]
-        child
-            .child
-            .wait()
-            .map_err(|err| SyncError::Local(format!("failed to reap {context}: {err}")))?;
     }
     Ok(output)
 }
@@ -1392,7 +1300,7 @@ fn read_captured_output(
             "command output is {extent} bytes, exceeding the {COMMAND_MAX_OUTPUT_BYTES}-byte limit"
         )));
     }
-    // Reopening provides an independent cursor on both Windows and Unix.
+    // Reopening provides an independent cursor.
     // Read only this extent even if a successful helper continues writing.
     let extent = extent.min(COMMAND_MAX_OUTPUT_BYTES);
     let mut bytes = Vec::with_capacity(extent as usize);
@@ -1699,13 +1607,6 @@ fn github_request(http_clients: &RouteAwareClientPool, url: &str) -> RouteAwareR
         .header("x-github-api-version", GITHUB_API_VERSION_HEADER)
 }
 
-fn read_sha_file(sha_path: &Path) -> Option<String> {
-    std::fs::read_to_string(sha_path)
-        .ok()
-        .map(|sha| sha.trim().to_string())
-        .filter(|sha| !sha.is_empty())
-}
-
 fn extract_zipball_to_dir(
     bytes: &[u8],
     destination: &Path,
@@ -1739,6 +1640,19 @@ fn extract_zipball_to_dir(
         let mut entry = archive.by_index(index).map_err(|err| {
             SyncError::Archive(format!("failed to read curated plugins zip entry: {err}"))
         })?;
+        // Some ZIP producers set permission bits without an explicit file
+        // kind. Accept that encoding, but reject declared Unix special files.
+        let unix_kind = entry.unix_mode().unwrap_or_default() & 0o170000;
+        let regular_kind = if entry.is_dir() { 0o040000 } else { 0o100000 };
+        if entry.is_symlink()
+            || (!entry.is_dir() && !entry.is_file())
+            || (unix_kind != 0 && unix_kind != regular_kind)
+        {
+            return Err(SyncError::Archive(format!(
+                "unsupported curated plugins zip entry type for `{}`",
+                String::from_utf8_lossy(entry.name_raw())
+            )));
+        }
         let Some(relative_path) = entry.enclosed_name() else {
             return Err(SyncError::Archive(format!(
                 "curated plugins zip entry `{}` escapes extraction root",

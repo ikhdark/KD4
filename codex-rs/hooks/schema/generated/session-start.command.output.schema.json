@@ -6,7 +6,6 @@
       "additionalProperties": false,
       "properties": {
         "additionalContext": {
-          "default": null,
           "type": "string"
         },
         "hookEventName": {
@@ -30,11 +29,9 @@
         {
           "$ref": "#/definitions/SessionStartHookSpecificOutputWire"
         }
-      ],
-      "default": null
+      ]
     },
     "stopReason": {
-      "default": null,
       "type": "string"
     },
     "suppressOutput": {
@@ -42,7 +39,6 @@
       "type": "boolean"
     },
     "systemMessage": {
-      "default": null,
       "type": "string"
     }
   },

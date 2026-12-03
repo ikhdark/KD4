@@ -90,8 +90,8 @@ pub struct WorldStateSectionContribution {
     id: &'static str,
     unavailable: bool,
     snapshot: Value,
-    render_diff: Arc<RenderDiff>,
-    matches_legacy_fragment: Arc<LegacyFragmentMatcher>,
+    render_diff: Option<Arc<RenderDiff>>,
+    matches_legacy_fragment: Option<Arc<LegacyFragmentMatcher>>,
     matches_retained_fragment: Option<Arc<LegacyFragmentMatcher>>,
     budget_fallback: Option<(Value, RenderedWorldStateFragment)>,
 }
@@ -116,8 +116,8 @@ impl WorldStateSectionContribution {
             id,
             unavailable: false,
             snapshot,
-            render_diff: Arc::new(render_diff),
-            matches_legacy_fragment: Arc::new(|_, _| false),
+            render_diff: Some(Arc::new(render_diff)),
+            matches_legacy_fragment: None,
             matches_retained_fragment: None,
             budget_fallback: None,
         }
@@ -128,9 +128,15 @@ impl WorldStateSectionContribution {
     /// successful omission or an empty catalog. Contribute a separate status section when
     /// the model needs an explanation of the unavailable observation.
     pub fn unavailable(id: &'static str) -> Self {
-        let mut contribution = Self::new(id, Value::Null, |_| None);
-        contribution.unavailable = true;
-        contribution
+        Self {
+            id,
+            unavailable: true,
+            snapshot: Value::Null,
+            render_diff: None,
+            matches_legacy_fragment: None,
+            matches_retained_fragment: None,
+            budget_fallback: None,
+        }
     }
 
     pub fn is_unavailable(&self) -> bool {
@@ -141,7 +147,7 @@ impl WorldStateSectionContribution {
         mut self,
         matcher: impl Fn(&str, &str) -> bool + Send + Sync + 'static,
     ) -> Self {
-        self.matches_legacy_fragment = Arc::new(matcher);
+        self.matches_legacy_fragment = Some(Arc::new(matcher));
         self
     }
 
@@ -194,11 +200,13 @@ impl WorldStateSectionContribution {
         &self,
         previous: PreviousWorldStateSection<'_>,
     ) -> Option<RenderedWorldStateFragment> {
-        (self.render_diff)(previous)
+        self.render_diff.as_ref().and_then(|render| render(previous))
     }
 
     pub fn matches_legacy_fragment(&self, role: &str, text: &str) -> bool {
-        (self.matches_legacy_fragment)(role, text)
+        self.matches_legacy_fragment
+            .as_ref()
+            .is_some_and(|matcher| matcher(role, text))
     }
 
     pub fn has_retained_fragment_matcher(&self) -> bool {

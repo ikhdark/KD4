@@ -400,16 +400,38 @@ impl ProcessStore {
             head_tail_buffer::RetainedStream::frozen(&snapshot.stdout, &snapshot.stdout_layout).total() as u64,
             head_tail_buffer::RetainedStream::frozen(&snapshot.stderr, &snapshot.stderr_layout).total() as u64,
         ]).or_else(|| response.stream_ranges.as_ref().map(|ranges| [ranges[0].end, ranges[1].end]));
-        let mut response = response.clone();
-        // A replay observes completion; it must not run PostToolUse twice.
-        response.hook_command = None;
-        // The original receipt consumed these ranges. Keep completion and the
-        // full artifact reference, not another delivery of its body or streams.
-        response.raw_output.clear();
-        response.output_ranges = None;
-        response.stream_ranges = None;
-        response.stream_chunks = None;
-        response.original_token_count = Some(0);
+        // Replays retain the terminal facts and immutable snapshot, not any
+        // consumed ranges or payload, and must not run PostToolUse again.
+        let response = crate::tools::context::ExecCommandToolOutput {
+            environment_receipt: response.environment_receipt.clone(),
+            process_output: response.process_output.clone(),
+            sandbox_denied: response.sandbox_denied,
+            error: response.error.clone(),
+            validation: response.validation.clone(),
+            event_call_id: response.event_call_id.clone(),
+            chunk_id: response.chunk_id.clone(),
+            wall_time: response.wall_time,
+            raw_output: Vec::new(),
+            output_ranges: None,
+            stream_ranges: None,
+            stream_chunks: None,
+            truncation_policy: response.truncation_policy,
+            max_output_tokens: response.max_output_tokens,
+            quiet_on_success: response.quiet_on_success,
+            process_id: response.process_id,
+            session_capabilities: response.session_capabilities.clone(),
+            exit_code: response.exit_code,
+            process_exited: response.process_exited,
+            search_no_match: response.search_no_match,
+            original_token_count: Some(0),
+            hook_command: None,
+            tool_cwd: response.tool_cwd.clone(),
+            raw_output_artifact: response.raw_output_artifact.clone(),
+            repair_notice: response.repair_notice.clone(),
+            validation_receipt_id: response.validation_receipt_id.clone(),
+            criterion_evidence: response.criterion_evidence.clone(),
+            pending_deferred_completions: response.pending_deferred_completions.clone(),
+        };
         self.finished.push_back((id, response, stream_totals));
         // Bound retained output as well as record count; never retain process
         // handles/tasks just to support an idempotent terminal poll.

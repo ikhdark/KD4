@@ -667,13 +667,6 @@ pub async fn analyze_validation_policy_with_shell(
     .await
 }
 
-/// Full .5 command admission. An admitted classification is not permission
-/// to run an uninspected workload.
-pub fn validation_policy_allows(classification: ValidationPolicyClassification) -> bool {
-    use ValidationPolicyClassification as Class;
-    !matches!(classification, Class::Tests | Class::Checks)
-}
-
 pub fn classify_validation_policy(
     invocation: &CommandInvocation,
 ) -> ValidationPolicyClassification {
@@ -861,6 +854,14 @@ pub fn compilation_cargo_cwd(command: &[String], cwd: &std::path::Path) -> Optio
     let command = literal_compilation_launch(command, 0, &mut Vec::new())?;
     let (program, args) = command.split_first()?;
     let binary = literal_program_name(program)?.to_ascii_lowercase();
+    // A Cargo directory override changes both project identity and the meaning
+    // of relative flags. This proof covers the launch cwd only; decline reuse
+    // if the direct or managed invocation might override it.
+    if args.iter().any(|argument| argument.starts_with("-C") || argument == "--directory"
+        || argument.starts_with("--directory="))
+    {
+        return None;
+    }
     if binary == "cargo" { return Some(cwd.to_path_buf()); }
     let runners = repository_runners(cwd);
     let owner = runners.iter().find(|runner| runner.admission_runner.as_deref() == Some("rust_build_status")

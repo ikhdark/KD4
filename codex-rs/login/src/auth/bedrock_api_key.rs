@@ -10,10 +10,18 @@ use super::storage::AuthKeyringBackendKind;
 use codex_protocol::auth::AuthMode;
 
 /// Managed Amazon Bedrock API key persisted in `auth.json`.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct BedrockApiKeyAuth {
     pub api_key: String,
     pub region: String,
+}
+
+impl std::fmt::Debug for BedrockApiKeyAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BedrockApiKeyAuth")
+            .field("region", &self.region)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Writes an `auth.json` that contains only the Amazon Bedrock API key auth.

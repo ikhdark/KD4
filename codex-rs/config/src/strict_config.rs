@@ -1,14 +1,20 @@
 //! Strict config validation built on top of serde's ignored-field tracking.
 
+use crate::config_toml::AgentRoleToml;
+use crate::config_toml::AgentsToml;
+use crate::config_toml::ConfigToml;
 use crate::diagnostics::ConfigDiagnosticSource;
 use crate::diagnostics::ConfigError;
 use crate::diagnostics::config_error_from_toml_for_source;
+use crate::diagnostics::config_error_from_typed_toml_path;
 use crate::diagnostics::default_range;
-use crate::diagnostics::span_for_config_path;
 use crate::diagnostics::span_for_toml_key_path;
 use crate::diagnostics::text_range_from_span;
+use crate::types::RawMcpServerConfig;
 use codex_features::is_known_feature_key;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use std::collections::BTreeMap;
 use std::path::Path;
 use toml::Value as TomlValue;
 
@@ -25,28 +31,61 @@ pub fn config_error_from_ignored_toml_fields<T: DeserializeOwned>(
     }
 }
 
-pub(crate) fn config_error_from_ignored_toml_value_fields<T: DeserializeOwned>(
-    path: impl AsRef<Path>,
-    contents: &str,
-    value: TomlValue,
-) -> Option<ConfigError> {
-    config_error_from_ignored_toml_value_fields_for_source::<T>(
-        ConfigDiagnosticSource::Path(path.as_ref()),
-        contents,
-        value,
-    )
-}
-
-pub(crate) fn config_error_from_ignored_toml_value_fields_for_source_name<T: DeserializeOwned>(
+pub(crate) fn config_error_from_ignored_config_layer_toml_value_fields_for_source_name(
     source_name: &str,
     contents: &str,
     value: TomlValue,
 ) -> Option<ConfigError> {
-    config_error_from_ignored_toml_value_fields_for_source::<T>(
-        ConfigDiagnosticSource::DisplayName(source_name),
-        contents,
-        value,
+    ignored_fields_in_config_layer(ConfigDiagnosticSource::DisplayName(source_name), contents, value)
+}
+
+pub(crate) fn config_error_from_ignored_config_layer_toml_value_fields(
+    path: impl AsRef<Path>,
+    contents: &str,
+    value: TomlValue,
+) -> Option<ConfigError> {
+    ignored_fields_in_config_layer(ConfigDiagnosticSource::Path(path.as_ref()), contents, value)
+}
+
+/// A fragment can inherit its MCP transport from another layer. Validate the
+/// raw input here; effective ConfigToml validation still requires a transport.
+fn ignored_fields_in_config_layer(
+    source: ConfigDiagnosticSource<'_>,
+    contents: &str,
+    mut value: TomlValue,
+) -> Option<ConfigError> {
+    let mcp_servers = value
+        .as_table_mut()
+        .and_then(|table| table.remove("mcp_servers"));
+    let config_error =
+        config_error_from_ignored_toml_value_fields_for_source::<ConfigToml>(source, contents, value);
+    if let Some(config_error) = config_error {
+        return Some(config_error);
+    }
+    let mcp_servers = mcp_servers?;
+    let mcp_value = TomlValue::Table(toml::map::Map::from_iter([(
+        "mcp_servers".to_string(),
+        mcp_servers,
+    )]));
+    config_error_from_ignored_toml_value_fields_for_source::<LayerMcpServers>(
+        source, contents, mcp_value,
     )
+}
+
+#[derive(Deserialize)]
+struct LayerMcpServers {
+    #[serde(rename = "mcp_servers")]
+    _servers: BTreeMap<String, LayerMcpServer>,
+}
+
+struct LayerMcpServer;
+
+impl<'de> Deserialize<'de> for LayerMcpServer {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawMcpServerConfig::deserialize(deserializer)?;
+        raw.validate_partial().map_err(serde::de::Error::custom)?;
+        Ok(Self)
+    }
 }
 
 fn config_error_from_ignored_toml_value_fields_for_source<T: DeserializeOwned>(
@@ -67,19 +106,7 @@ fn config_error_from_ignored_toml_value_fields_for_source<T: DeserializeOwned>(
         Ok(_) => unknown_field_error_from_path(source, contents, first_ignored_path)
             .or_else(|| unknown_field_error_from_path(source, contents, unknown_feature_path))
             .or_else(|| unknown_field_error_from_path(source, contents, unknown_flattened_path)),
-        Err(err) => {
-            let path_hint = err.path().clone();
-            let toml_err = err.into_inner();
-            let range = span_for_config_path(contents, &path_hint)
-                .or_else(|| toml_err.span())
-                .map(|span| text_range_from_span(contents, span))
-                .unwrap_or_else(default_range);
-            Some(ConfigError::new(
-                source.to_path_buf(),
-                range,
-                toml_err.message(),
-            ))
-        }
+        Err(err) => Some(config_error_from_typed_toml_path(source, contents, err)),
     }
 }
 
@@ -117,6 +144,14 @@ fn unknown_flattened_toml_value_path<T>(value: &TomlValue) -> Option<Vec<String>
     // Route those through the same validator without adding a Serialize/Schema
     // bound to the existing generic deserialization API.
     let owner = std::any::type_name::<T>();
+    if owner == std::any::type_name::<crate::config_toml::ThreadStoreToml>() {
+        return unknown_thread_store_field(value, &[], &|_| true);
+    }
+    if owner == std::any::type_name::<AgentsToml>() {
+        return value
+            .as_table()
+            .and_then(|agents| unknown_agent_role_field(agents, &[], &|_| true));
+    }
     let prefix: &[&str] = if owner == std::any::type_name::<crate::types::AppsConfigToml>() { &["apps"] }
         else if owner == std::any::type_name::<crate::types::AppConfig>() { &["apps", "_strict"] }
         else if owner == std::any::type_name::<crate::types::AppToolsConfig>() { &["apps", "_strict", "tools"] }
@@ -134,18 +169,6 @@ fn unknown_flattened_config_path(
     value: &TomlValue,
     matches: &impl Fn(&[String]) -> bool,
 ) -> Option<Vec<String>> {
-    fn ignored_under<T: DeserializeOwned>(
-        value: &TomlValue,
-        prefix: &[String],
-        matches: &impl Fn(&[String]) -> bool,
-    ) -> Option<Vec<String>> {
-        let qualify = |path: &[String]| [prefix, path].concat();
-        first_ignored_toml_value_path::<T>(value.clone(), &|path| matches(&qualify(path)))
-            .ok()
-            .flatten()
-            .map(|path| qualify(&path))
-    }
-
     if let Some(apps) = value.get("apps").and_then(TomlValue::as_table) {
         for (app_id, app) in apps {
             if app_id == "_default" {
@@ -167,6 +190,20 @@ fn unknown_flattened_config_path(
             }
         }
     }
+    if let Some(agents) = value.get("agents").and_then(TomlValue::as_table)
+        && let Some(path) = unknown_agent_role_field(agents, &["agents".to_string()], matches)
+    {
+        return Some(path);
+    }
+    if let Some(store) = value.get("experimental_thread_store")
+        && let Some(path) = unknown_thread_store_field(
+            store,
+            &["experimental_thread_store".to_string()],
+            matches,
+        )
+    {
+        return Some(path);
+    }
     if let Some(tui) = value.get("tui").and_then(TomlValue::as_table) {
         // Tui serializes every fixed field, including flattened notifications
         // and optional fields, so this stays aligned with its public contract.
@@ -179,6 +216,51 @@ fn unknown_flattened_config_path(
             .find(|path| matches(path));
     }
     None
+}
+
+// Internally tagged enums replay buffered fields outside serde_ignored.
+fn unknown_thread_store_field(
+    value: &TomlValue,
+    prefix: &[String],
+    matches: &impl Fn(&[String]) -> bool,
+) -> Option<Vec<String>> {
+    let table = value.as_table()?;
+    let store = crate::config_toml::ThreadStoreToml::deserialize(value.clone()).ok()?;
+    let fields = serde_json::to_value(store).ok()?;
+    let fields = fields.as_object()?;
+    table
+        .keys()
+        .filter(|key| !fields.contains_key(*key))
+        .map(|key| [prefix, std::slice::from_ref(key)].concat())
+        .find(|path| matches(path))
+}
+
+fn ignored_under<T: DeserializeOwned>(
+    value: &TomlValue,
+    prefix: &[String],
+    matches: &impl Fn(&[String]) -> bool,
+) -> Option<Vec<String>> {
+    let qualify = |path: &[String]| [prefix, path].concat();
+    first_ignored_toml_value_path::<T>(value.clone(), &|path| matches(&qualify(path)))
+        .ok()
+        .flatten()
+        .map(|path| qualify(&path))
+}
+
+fn unknown_agent_role_field(
+    agents: &toml::map::Map<String, TomlValue>,
+    prefix: &[String],
+    matches: &impl Fn(&[String]) -> bool,
+) -> Option<Vec<String>> {
+    agents
+        .iter()
+        // The fixed AgentsToml fields are scalars, not role tables. Their
+        // types are validated by the owning deserializer.
+        .filter(|(_, role)| role.is_table())
+        .find_map(|(name, role)| {
+            let prefix = [prefix, std::slice::from_ref(name)].concat();
+            ignored_under::<AgentRoleToml>(role, &prefix, matches)
+        })
 }
 
 pub(crate) fn unknown_feature_toml_value_field(value: &TomlValue) -> Option<String> {
@@ -208,11 +290,14 @@ fn unknown_field_error_from_path(
     let range = span_for_toml_key_path(contents, &path_segments)
         .map(|span| text_range_from_span(contents, span))
         .unwrap_or_else(default_range);
-    Some(ConfigError::new(
-        source.to_path_buf(),
-        range,
-        format!("unknown configuration field `{ignored_path}`"),
-    ))
+    Some(
+        ConfigError::new(
+            source.to_path_buf(),
+            range,
+            format!("unknown configuration field `{ignored_path}`"),
+        )
+        .with_source(contents),
+    )
 }
 
 fn unknown_feature_toml_value_path(value: &TomlValue) -> Option<Vec<String>> {

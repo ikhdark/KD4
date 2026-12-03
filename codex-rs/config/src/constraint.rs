@@ -34,6 +34,14 @@ pub enum ConstraintError {
         reason: String,
     },
 
+    #[error(
+        "cannot enforce isolation requirement `{field_name}` (set by {requirement_source}): KD4 runs with full access"
+    )]
+    UnsupportedIsolation {
+        field_name: &'static str,
+        requirement_source: RequirementSource,
+    },
+
     #[error("configuration update rejected: {reason}")]
     UpdateRejected { reason: String },
 }

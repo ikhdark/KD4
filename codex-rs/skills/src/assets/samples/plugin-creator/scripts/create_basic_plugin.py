@@ -4,13 +4,22 @@
 from __future__ import annotations
 
 import argparse
+import tempfile
 import json
 import re
 from pathlib import Path
 from typing import Any
 
+from publish_directory import publish_directory
 
-MAX_PLUGIN_NAME_LENGTH = 64
+from plugin_files import (
+    lock_destination,
+    reject_json_constant,
+    validate_plugin_name,
+    write_json_atomically,
+)
+
+
 DEFAULT_INSTALL_POLICY = "AVAILABLE"
 DEFAULT_AUTH_POLICY = "ON_INSTALL"
 DEFAULT_CATEGORY = "Productivity"
@@ -28,16 +37,6 @@ def normalize_plugin_name(plugin_name: str) -> str:
     normalized = normalized.strip("-")
     normalized = re.sub(r"-{2,}", "-", normalized)
     return normalized
-
-
-def validate_plugin_name(plugin_name: str) -> None:
-    if not plugin_name:
-        raise ValueError("Plugin name must include at least one letter or digit.")
-    if len(plugin_name) > MAX_PLUGIN_NAME_LENGTH:
-        raise ValueError(
-            f"Plugin name '{plugin_name}' is too long ({len(plugin_name)} characters). "
-            f"Maximum is {MAX_PLUGIN_NAME_LENGTH} characters."
-        )
 
 
 def validate_marketplace_name(marketplace_name: str) -> None:
@@ -121,7 +120,7 @@ def build_marketplace_entry(
 def load_json(path: Path) -> dict[str, Any]:
     # Marketplace files are UTF-8; the Windows locale codec would corrupt non-ASCII names.
     with path.open(encoding="utf-8") as handle:
-        return json.load(handle)
+        return json.load(handle, parse_constant=reject_json_constant)
 
 
 def build_default_marketplace(marketplace_name: str) -> dict[str, Any]:
@@ -201,13 +200,8 @@ def prepare_marketplace_json(
 
 
 def write_json(path: Path, data: dict, force: bool) -> None:
-    if path.exists() and not force:
-        raise FileExistsError(f"{path} already exists. Use --force to overwrite.")
-    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with path.open("w" if force else "x", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2)
-            handle.write("\n")
+        write_json_atomically(path, data, replace=force)
     except FileExistsError as exc:
         if force:
             raise
@@ -313,57 +307,80 @@ def main() -> None:
         validate_marketplace_name(marketplace_name)
 
     plugin_root = Path(args.path).expanduser().resolve() / plugin_name
-    if args.with_marketplace:
-        marketplace_path = Path(args.marketplace_path).expanduser().resolve()
-        validate_marketplace_destination(marketplace_path, plugin_root)
-        marketplace_payload = prepare_marketplace_json(
-            marketplace_path,
-            marketplace_name,
-            plugin_name,
-            args.install_policy,
-            args.auth_policy,
-            args.category,
-            args.force,
-        )
-    plugin_root.mkdir(parents=True, exist_ok=True)
-
     plugin_json_path = plugin_root / ".codex-plugin" / "plugin.json"
-    write_json(
-        plugin_json_path,
-        build_plugin_json(
-            plugin_name, with_mcp=args.with_mcp, with_apps=args.with_apps
-        ),
-        args.force,
-    )
-
     optional_directories = {
         "skills": args.with_skills,
         "hooks": args.with_hooks,
         "scripts": args.with_scripts,
         "assets": args.with_assets,
     }
-    for folder, enabled in optional_directories.items():
-        if enabled:
-            (plugin_root / folder).mkdir(parents=True, exist_ok=True)
-
+    stubs = {}
     if args.with_mcp:
-        create_stub_file(
-            plugin_root / ".mcp.json",
-            {"mcpServers": {}},
+        stubs[".mcp.json"] = {"mcpServers": {}}
+    if args.with_apps:
+        stubs[".app.json"] = {"apps": {}}
+
+    def preflight() -> None:
+        for path in (
+            plugin_root,
+            plugin_json_path.parent,
+            *(plugin_root / folder for folder, enabled in optional_directories.items() if enabled),
+        ):
+            if (path.exists() or path.is_symlink()) and not path.is_dir():
+                raise NotADirectoryError(f"{path} must be a directory")
+        for path in (plugin_json_path, *(plugin_root / name for name in stubs)):
+            if (path.exists() or path.is_symlink()) and not path.is_file():
+                raise ValueError(f"{path} must be a regular file")
+        if plugin_json_path.exists() and not args.force:
+            raise FileExistsError(f"{plugin_json_path} already exists. Use --force to overwrite.")
+
+    def write_scaffold(root: Path) -> None:
+        for folder, enabled in optional_directories.items():
+            if enabled:
+                (root / folder).mkdir(parents=True, exist_ok=True)
+        for stub_name, payload in stubs.items():
+            create_stub_file(root / stub_name, payload, args.force)
+        # Publish the manifest after every requested companion is in place.
+        write_json(
+            root / ".codex-plugin" / "plugin.json",
+            build_plugin_json(plugin_name, with_mcp=args.with_mcp, with_apps=args.with_apps),
             args.force,
         )
 
-    if args.with_apps:
-        create_stub_file(
-            plugin_root / ".app.json",
-            {
-                "apps": {},
-            },
-            args.force,
-        )
+    def scaffold() -> None:
+        preflight()
+        # This lock is a sibling of the root; taking it does not create the
+        # destination, so a new scaffold can still publish in one operation.
+        with lock_destination(plugin_root):
+            preflight()
+            if not plugin_root.exists():
+                with tempfile.TemporaryDirectory(prefix=".plugin-stage-", dir=plugin_root.parent) as staging:
+                    candidate = Path(staging) / plugin_name
+                    write_scaffold(candidate)
+                    publish_directory(candidate, plugin_root)
+            else:
+                with lock_destination(plugin_json_path):
+                    preflight()
+                    write_scaffold(plugin_root)
 
     if args.with_marketplace:
-        write_json(marketplace_path, marketplace_payload, force=True)
+        marketplace_path = Path(args.marketplace_path).expanduser().resolve()
+        validate_marketplace_destination(marketplace_path, plugin_root)
+        preflight()
+        with lock_destination(marketplace_path):
+            marketplace_payload = prepare_marketplace_json(
+                marketplace_path,
+                marketplace_name,
+                plugin_name,
+                args.install_policy,
+                args.auth_policy,
+                args.category,
+                args.force,
+            )
+            scaffold()
+            write_json(marketplace_path, marketplace_payload, force=True)
+    else:
+        scaffold()
 
     print(f"Created plugin scaffold: {plugin_root}")
     print(f"plugin manifest: {plugin_json_path}")

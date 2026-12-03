@@ -543,13 +543,7 @@ impl AccountRequestProcessor {
         }
     }
 
-    // Build options for a ChatGPT login attempt; performs validation.
-    fn login_chatgpt_common(
-        &self,
-        config: &Config,
-        codex_streamlined_login: bool,
-        login_success_page: LoginSuccessPage,
-    ) -> std::result::Result<LoginServerOptions, JSONRPCErrorError> {
+    fn validate_chatgpt_login(&self) -> Result<(), JSONRPCErrorError> {
         if self.auth_manager.is_external_chatgpt_auth_active() {
             return Err(self.external_auth_active_error());
         }
@@ -559,6 +553,17 @@ impl AccountRequestProcessor {
                 "ChatGPT login is disabled. Use API key login instead.",
             ));
         }
+        Ok(())
+    }
+
+    // Build options for a ChatGPT login attempt; performs validation.
+    fn login_chatgpt_common(
+        &self,
+        config: &Config,
+        codex_streamlined_login: bool,
+        login_success_page: LoginSuccessPage,
+    ) -> std::result::Result<LoginServerOptions, JSONRPCErrorError> {
+        self.validate_chatgpt_login()?;
 
         let opts = LoginServerOptions {
             open_browser: false,
@@ -734,8 +739,15 @@ impl AccountRequestProcessor {
 
         {
             let mut guard = self.active_login.lock().await;
-            if self.auth_manager.is_external_chatgpt_auth_active() {
-                return Err(self.external_auth_active_error());
+            // Account policy publication uses this same lock. Check the
+            // options before disturbing any login that started while we waited.
+            self.validate_chatgpt_login()?;
+            if opts.forced_chatgpt_workspace_id
+                != self.auth_manager.effective_chatgpt_workspaces()
+            {
+                return Err(invalid_request(
+                    "ChatGPT login workspace restrictions changed. Restart device-code login.",
+                ));
             }
             Self::cancel_active_login_locked(&mut guard).await;
             *guard = Some(ActiveLogin::DeviceCode {
@@ -892,11 +904,15 @@ impl AccountRequestProcessor {
             )));
         }
 
-        let auth = CodexAuth::from_external_chatgpt_tokens(
-            &access_token,
-            &chatgpt_account_id,
-            chatgpt_plan_type.as_deref(),
-        )
+        let auth = tokio::task::spawn_blocking(move || {
+            CodexAuth::from_external_chatgpt_tokens(
+                &access_token,
+                &chatgpt_account_id,
+                chatgpt_plan_type.as_deref(),
+            )
+        })
+        .await
+        .map_err(|err| internal_error(format!("external auth validation task failed: {err}")))?
         .map_err(|err| internal_error(format!("failed to set external auth: {err}")))?;
         // Replace an active login only after the new credentials pass validation.
         let mut guard = Arc::clone(&self.active_login).lock_owned().await;

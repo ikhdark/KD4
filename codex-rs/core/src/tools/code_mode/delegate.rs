@@ -30,7 +30,7 @@ use crate::tools::parallel::ToolCallRuntime;
 use crate::tools::parallel::is_ordinary_turn_interruption;
 use crate::turn_timing::TurnTimingState;
 
-const MAX_PENDING_CONTINUATIONS_PER_CELL: usize = 64;
+pub(super) const MAX_PENDING_CONTINUATIONS_PER_CELL: usize = 64;
 const MAX_QUEUED_DISPATCHES: usize = 128;
 
 /// One terminal observation per dequeued invocation, including gate refusal,
@@ -177,14 +177,23 @@ impl CodeModeDispatchBroker {
         let Some(identity) = continuation.receipt.runtime_identity() else {
             return;
         };
-        if cell.pending_continuations.len() < MAX_PENDING_CONTINUATIONS_PER_CELL
-            && !cell
+        // Packet admission charges potential continuation custody before dispatch.
+        // Once a receipt exists, keep it until authenticated acknowledgment.
+        if !cell
                 .pending_continuations
                 .iter()
                 .any(|pending| pending.receipt.runtime_identity().as_ref() == Some(&identity))
         {
             cell.pending_continuations.push(continuation);
         }
+    }
+
+    pub(super) fn pending_continuation_count(&self, cell_id: &CellId) -> usize {
+        self.cells
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cell_id)
+            .map_or(0, |cell| cell.pending_continuations.len())
     }
 
     pub(super) fn continuation_snapshot(
@@ -526,10 +535,14 @@ fn dispatch_gate(
     cells: &Mutex<HashMap<CellId, CellDispatchState>>,
     cell_id: &CellId,
 ) -> watch::Sender<bool> {
-    let mut cells = match cells.lock() {
-        Ok(cells) => cells,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut cells = cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    dispatch_state(&mut cells, cell_id).ready.clone()
+}
+
+fn dispatch_state<'a>(
+    cells: &'a mut HashMap<CellId, CellDispatchState>,
+    cell_id: &CellId,
+) -> &'a mut CellDispatchState {
     cells
         .entry(cell_id.clone())
         .or_insert_with(|| CellDispatchState {
@@ -541,8 +554,6 @@ fn dispatch_gate(
             terminal: false,
             pending_continuations: Vec::new(),
         })
-        .ready
-        .clone()
 }
 
 fn close_cell(cells: &Mutex<HashMap<CellId, CellDispatchState>>, cell_id: &CellId) {
@@ -630,17 +641,26 @@ async fn wait_until_cell_ready_for_dispatch(
     cell_id: &CellId,
     cancellation_token: &CancellationToken,
 ) -> bool {
-    if cancellation_token.is_cancelled() {
-        return false;
-    }
-    let mut ready_rx = dispatch_gate(cells, cell_id).subscribe();
-    loop {
-        if cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(cell_id).is_some_and(|cell| cell.terminal) {
+    let mut ready_rx = {
+        let mut cells = cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Revocation precedes cell_closed. Checking under the registry lock
+        // prevents a delayed callback from recreating a removed dispatch gate.
+        if cancellation_token.is_cancelled() {
             return false;
         }
-        if *ready_rx.borrow_and_update() {
-            return true;
+        dispatch_state(&mut cells, cell_id).ready.subscribe()
+    };
+    loop {
+        {
+            let cells = cells.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cancellation_token.is_cancelled()
+                || cells.get(cell_id).is_none_or(|cell| cell.terminal)
+            {
+                return false;
+            }
+            if *ready_rx.borrow_and_update() {
+                return true;
+            }
         }
         tokio::select! {
             changed = ready_rx.changed() => {

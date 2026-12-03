@@ -574,6 +574,9 @@ impl StableContextManifest {
         projection_enabled: bool,
         fail_open: bool,
     ) -> Self {
+        // Preserve message order in the fingerprint; the component listing
+        // remains sorted for stable diagnostics.
+        let fingerprint = manifest_fingerprint(&components, projection_enabled, fail_open);
         components.sort_by(|left, right| {
             left.kind
                 .cmp(&right.kind)
@@ -581,7 +584,6 @@ impl StableContextManifest {
                 .then_with(|| left.identity.content_hash.cmp(&right.identity.content_hash))
                 .then_with(|| left.active.cmp(&right.active))
         });
-        let fingerprint = manifest_fingerprint(&components, projection_enabled, fail_open);
         Self {
             components: components.into(),
             fingerprint,
@@ -773,6 +775,27 @@ struct Occurrence {
 }
 
 impl Occurrence {
+    fn position(self) -> (usize, usize) {
+        (self.item_index, self.content_index)
+    }
+
+    fn role<'a>(&self, items: &'a [ResponseItem]) -> &'a str {
+        let ResponseItem::Message { role, .. } = &items[self.item_index] else {
+            unreachable!("stable context occurrences only reference messages");
+        };
+        role
+    }
+
+    fn payload_state_key(self) -> &'static [u8] {
+        if self.explicitly_removed {
+            b"removed"
+        } else if self.payload_content_index.is_some() {
+            b"following_text"
+        } else {
+            b"inline"
+        }
+    }
+
     fn text<'a>(&self, items: &'a [ResponseItem]) -> &'a str {
         let ResponseItem::Message { content, .. } = &items[self.item_index] else {
             unreachable!("stable context occurrences only reference messages");
@@ -794,6 +817,7 @@ struct StableItemSignatureEntry<'a> {
     slot: StableContextSlot,
     role: &'a str,
     payload: &'a str,
+    payload_state: StablePayload,
 }
 
 /// One classified section and the content items it occupies. A presence
@@ -820,32 +844,52 @@ pub(crate) fn stable_content_sections(
 }
 
 fn stable_item_signature(item: &ResponseItem) -> Option<Vec<StableItemSection<'_>>> {
+    match classify_stable_item(item) {
+        StableItemState::Parsed(signature) if !signature.is_empty() => Some(signature),
+        _ => None,
+    }
+}
+
+enum StableItemState<'a> {
+    Parsed(Vec<StableItemSection<'a>>),
+    Ambiguous(HashSet<StableContextKind>),
+}
+
+fn classify_stable_item(item: &ResponseItem) -> StableItemState<'_> {
     let ResponseItem::Message { role, content, .. } = item else {
-        return None;
+        return StableItemState::Parsed(Vec::new());
     };
     if !is_trusted_stable_context_item(item) {
-        return None;
+        return StableItemState::Parsed(Vec::new());
     }
+    let mut kinds = HashSet::new();
+    let mut ambiguous = false;
     let mut signature = Vec::new();
     let mut content_index = 0;
     while let Some(content_item) = content.get(content_index) {
         let ContentItem::InputText { text } = content_item else {
-            return None;
+            ambiguous = true;
+            content_index += 1;
+            continue;
         };
         let Some(classification) = classify_stable_text(role, text) else {
-            if known_open_marker_kind(text).is_some()
+            if let Some(kind) = known_open_marker_kind(text)
                 && !is_legacy_repository_observation(role, text)
             {
-                return None;
+                kinds.insert(kind);
+                ambiguous = true;
             }
             content_index += 1;
             continue;
         };
+        kinds.insert(classification.slot.kind());
         let (payload, consumed) = match classification.payload {
             StablePayload::Inline | StablePayload::Removed => (text.as_str(), 1),
             StablePayload::FollowingText => {
                 let Some(ContentItem::InputText { text }) = content.get(content_index + 1) else {
-                    return None;
+                    ambiguous = true;
+                    content_index += 1;
+                    continue;
                 };
                 (text.as_str(), 2)
             }
@@ -855,12 +899,17 @@ fn stable_item_signature(item: &ResponseItem) -> Option<Vec<StableItemSection<'_
                 slot: classification.slot,
                 role,
                 payload,
+                payload_state: classification.payload,
             },
             content: content_index..content_index + consumed,
         });
         content_index += consumed;
     }
-    (!signature.is_empty()).then_some(signature)
+    if ambiguous && !kinds.is_empty() {
+        StableItemState::Ambiguous(kinds)
+    } else {
+        StableItemState::Parsed(signature)
+    }
 }
 
 /// Removes unchanged non-volatile stable sections that are already the latest
@@ -903,7 +952,7 @@ pub fn turn_contribution_authority_retractions(
     }
     let mut indices = latest.into_iter().filter_map(|(index, entry)| {
         (entry.role == "developer"
-            && entry.payload != turn_contribution_removal(index)).then_some(index)
+            && entry.payload_state != StablePayload::Removed).then_some(index)
     }).collect::<Vec<_>>();
     indices.sort_unstable();
     indices.into_iter().map(turn_contribution_removal).collect()
@@ -996,26 +1045,42 @@ fn filter_unchanged_sections(
     sampling: bool,
     filterable: impl Fn(StableContextSlot) -> bool,
 ) -> Vec<ResponseItem> {
-    // Only trusted candidates can be filtered. Avoid walking history for empty
-    // injections or ordinary messages, including while the session lock is held.
-    if !candidates.iter().any(is_trusted_stable_context_item) {
-        return candidates;
+    let mut pending_slots = HashSet::new();
+    let mut wants_ledger = false;
+    for item in &candidates {
+        if let StableItemState::Parsed(signature) = classify_stable_item(item) {
+            pending_slots.extend(signature.into_iter()
+                .map(|section| section.entry.slot)
+                .filter(|slot| filterable(*slot)));
+        }
+        wants_ledger |= verification_ledger_updates(item).next().is_some();
     }
     let mut latest = HashMap::<StableContextSlot, StableItemSignatureEntry>::new();
     let mut latest_ledger = None;
-    for item in history {
-        if let Some((_, notice)) = verification_ledger_updates(item).last() {
-            latest_ledger = notice;
+    for item in history.iter().rev() {
+        if pending_slots.is_empty() && !wants_ledger {
+            break;
         }
-        if let Some(signature) = stable_item_signature(item) {
-            for section in signature {
-                latest.insert(section.entry.slot, section.entry);
-            }
+        if wants_ledger
+            && let Some((_, notice)) = verification_ledger_updates(item).last()
+        {
+            latest_ledger = notice;
+            wants_ledger = false;
         }
         if has_trusted_repository_diff(item) {
-            // A diff changes the effective value without replacing the complete
-            // body it depends on. Equality with that old body is no longer a no-op.
-            latest.remove(&StableContextSlot::Repository);
+            pending_slots.remove(&StableContextSlot::Repository);
+        }
+        match classify_stable_item(item) {
+            StableItemState::Parsed(signature) => {
+                for section in signature.into_iter().rev() {
+                    if pending_slots.remove(&section.entry.slot) {
+                        latest.insert(section.entry.slot, section.entry);
+                    }
+                }
+            }
+            StableItemState::Ambiguous(kinds) => {
+                pending_slots.retain(|slot| !kinds.contains(&slot.kind()));
+            }
         }
     }
 
@@ -1024,8 +1089,8 @@ fn filter_unchanged_sections(
         .map(|item| {
             let mut removed = Vec::new();
             let has_repository_diff = has_trusted_repository_diff(item);
-            if let Some(signature) = stable_item_signature(item) {
-                for section in signature {
+            match classify_stable_item(item) {
+                StableItemState::Parsed(signature) => for section in signature {
                     let slot = section.entry.slot;
                     // Compare against the value at this position, not the value
                     // before the message. A -> [B, A] must keep both updates.
@@ -1036,7 +1101,8 @@ fn filter_unchanged_sections(
                         removed.push(section.content);
                     }
                     latest.insert(slot, section.entry);
-                }
+                },
+                StableItemState::Ambiguous(kinds) => latest.retain(|slot, _| !kinds.contains(&slot.kind())),
             }
             if has_repository_diff {
                 latest.remove(&StableContextSlot::Repository);
@@ -1080,13 +1146,59 @@ fn filter_unchanged_sections(
         .collect()
 }
 
+enum StableContextEdits {
+    Replacement(Vec<ResponseItem>),
+    DropHistoryParts(HashMap<usize, HashSet<usize>>),
+}
+
+impl StableContextEdits {
+    fn replacement(self) -> Vec<ResponseItem> {
+        let Self::Replacement(items) = self else {
+            unreachable!("only owned sampling history uses removal edits");
+        };
+        items
+    }
+
+    fn apply_to_owned(self, mut items: Vec<ResponseItem>) -> Vec<ResponseItem> {
+        let removals = match self {
+            Self::Replacement(replacement) => return replacement,
+            Self::DropHistoryParts(removals) => removals,
+        };
+        let mut item_index = 0usize;
+        items.retain_mut(|item| {
+            let position = item_index;
+            item_index += 1;
+            let Some(removals) = removals.get(&position) else { return true };
+            let trusted = is_trusted_stable_context_item(item);
+            let ResponseItem::Message { content, .. } = item else {
+                unreachable!("removal positions refer to classified message parts");
+            };
+            let mut content_index = 0usize;
+            content.retain(|_| {
+                let retained = !removals.contains(&content_index);
+                content_index += 1;
+                retained
+            });
+            if content.is_empty() {
+                return false;
+            }
+            // Match projected_message's treatment of owner-trusted survivors.
+            if trusted {
+                mark_trusted_stable_context_item(item);
+            }
+            true
+        });
+        items
+    }
+}
+
 pub(crate) fn project_stable_context(
     items: Arc<[ResponseItem]>,
     target: StableContextTarget,
 ) -> StableContextProjection {
     let (projected, manifest, _) =
         project_stable_context_inner(&items, target, false, false, true);
-    let items = projected.map(Arc::from).unwrap_or(items);
+    let items = projected.map(|edits| Arc::from(edits.replacement())).unwrap_or(items);
     StableContextProjection {
         fallback_items: Arc::clone(&items),
         items,
@@ -1099,27 +1211,28 @@ pub(crate) fn project_stable_context(
 pub fn project_compaction_context(items: Arc<[ResponseItem]>) -> Vec<ResponseItem> {
     let (projected, _, _) =
         project_stable_context_inner(&items, StableContextTarget::Sampling, true, false, false);
-    projected.unwrap_or_else(|| items.to_vec())
+    projected.map(StableContextEdits::replacement).unwrap_or_else(|| items.to_vec())
 }
 
 /// Keep sent replacements and retractions in place until compaction. Only
 /// duplicate selected skills are filtered here, including in the active turn:
 /// deleting a duplicate only after the next user message rewrites a sent prefix.
 pub(crate) fn project_sampling_history_with_receipt(
-    items: Arc<[ResponseItem]>,
+    items: Vec<ResponseItem>,
 ) -> StableContextProjection {
-    let (projected, filtering_manifest, unchanged_manifest) =
+    let (projected, filtering_manifest, retained_manifest) =
         project_stable_context_inner(&items, StableContextTarget::Sampling, true, true, true);
-    let projection = match unchanged_manifest {
+    let items: Arc<[ResponseItem]> = match projected {
+        Some(edits) => edits.apply_to_owned(items),
+        None => items,
+    }.into();
+    let projection = match retained_manifest {
         Some(manifest) => StableContextProjection {
             fallback_items: Arc::clone(&items),
             items,
             manifest,
         },
-        None => project_stable_context(
-            projected.map(Arc::from).unwrap_or(items),
-            StableContextTarget::FailOpen,
-        ),
+        None => project_stable_context(items, StableContextTarget::FailOpen),
     };
     StableContextProjection {
         manifest: projection.manifest.with_filtering_receipts(filtering_manifest.components),
@@ -1134,7 +1247,7 @@ fn project_stable_context_inner(
     retain_task_state_history: bool,
     collect_metadata: bool,
 ) -> (
-    Option<Vec<ResponseItem>>,
+    Option<StableContextEdits>,
     StableContextManifest,
     Option<StableContextManifest>,
 ) {
@@ -1249,8 +1362,8 @@ fn project_stable_context_inner(
     let enabled =
         target == StableContextTarget::Sampling && (!ambiguous || !occurrences.is_empty());
     let fail_open = ambiguous || target_fail_open;
-    let (projected, components, unchanged_components) = if enabled {
-        let (projected, mut components, mut unchanged_components) = project_items(
+    let (projected, components, retained_components) = if enabled {
+        let (projected, mut components, mut retained_components) = project_items(
             items,
             &occurrences,
             latest_real_user,
@@ -1260,31 +1373,44 @@ fn project_stable_context_inner(
             collect_metadata,
         );
         if collect_metadata && !retained_ambiguous.is_empty() {
-            let ambiguous = analyze_unprojected(items, &retained_ambiguous, true);
-            if let Some(unchanged) = unchanged_components.as_mut() {
-                unchanged.extend(ambiguous.iter().cloned());
+            for occurrence in retained_ambiguous {
+                let component = unprojected_component(items, &occurrence, true);
+                if let Some(retained) = retained_components.as_mut() {
+                    retained.push((occurrence.position(), component.clone()));
+                }
+                components.push((occurrence.position(), component));
             }
-            components.extend(ambiguous);
         }
-        (projected, components, unchanged_components)
+        (projected, components, retained_components)
     } else {
         let components = if collect_metadata {
-            let mut components = analyze_unprojected(items, &occurrences, fail_open);
-            components.extend(analyze_unprojected(items, &retained_ambiguous, fail_open));
-            components
+            occurrences.iter().chain(&retained_ambiguous).map(|occurrence| (
+                occurrence.position(),
+                unprojected_component(items, occurrence, fail_open),
+            )).collect()
         } else {
             Vec::new()
         };
-        let unchanged = (collect_metadata && retain_task_state_history)
+        let retained = (collect_metadata && retain_task_state_history)
             .then(|| components.clone());
-        (None, components, unchanged)
+        (None, components, retained)
     };
     (
         projected,
-        StableContextManifest::from_components(components, enabled, fail_open),
-        unchanged_components
-            .map(|components| StableContextManifest::from_components(components, false, true)),
+        StableContextManifest::from_components(in_source_order(components), enabled, fail_open),
+        retained_components.map(|components| {
+            StableContextManifest::from_components(in_source_order(components), false, true)
+        }),
     )
+}
+
+type PositionedStableComponents = Vec<((usize, usize), StableContextComponent)>;
+
+fn in_source_order(mut components: PositionedStableComponents) -> Vec<StableContextComponent> {
+    if !components.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+        components.sort_unstable_by_key(|(position, _)| *position);
+    }
+    components.into_iter().map(|(_, component)| component).collect()
 }
 
 fn project_items(
@@ -1296,9 +1422,9 @@ fn project_items(
     retain_task_state_history: bool,
     collect_metadata: bool,
 ) -> (
-    Option<Vec<ResponseItem>>,
-    Vec<StableContextComponent>,
-    Option<Vec<StableContextComponent>>,
+    Option<StableContextEdits>,
+    PositionedStableComponents,
+    Option<PositionedStableComponents>,
 ) {
     let selected_skill_indexes =
         current_selected_skill_indexes(items, occurrences, latest_real_user, retain_task_state_history);
@@ -1412,15 +1538,18 @@ fn project_items(
         );
     }
 
-    // If every classified part stays in place, history-preserving sampling
-    // can keep the shared input (including large ordinary/tool output bodies).
-    let projected = if preserve_history
-        && retain_task_state_history
-        && occurrences
-            .iter()
-            .all(|occurrence| keep.contains(&(occurrence.item_index, occurrence.content_index)))
-    {
-        None
+    let projected = if preserve_history && retain_task_state_history {
+        // The sampling caller owns the normalized Vec. Return just the
+        // removals and move every unaffected item into the shared prompt.
+        let mut removals = HashMap::<usize, HashSet<usize>>::new();
+        for occurrence in occurrences.iter().filter(|occurrence| !keep.contains(&occurrence.position())) {
+            let parts = removals.entry(occurrence.item_index).or_default();
+            parts.insert(occurrence.content_index);
+            if let Some(payload) = occurrence.payload_content_index {
+                parts.insert(payload);
+            }
+        }
+        (!removals.is_empty()).then_some(StableContextEdits::DropHistoryParts(removals))
     } else if preserve_history {
         let occurrence_content = occurrence_content_keys(occurrences);
         let retained_content = occurrences
@@ -1434,7 +1563,7 @@ fn project_items(
                 )
             })
             .collect::<HashSet<_>>();
-        Some(
+        Some(StableContextEdits::Replacement(
             items
                 .iter()
                 .enumerate()
@@ -1446,9 +1575,6 @@ fn project_items(
                         let key = (item_index, content_index);
                         !occurrence_content.contains(&key) || retained_content.contains(&key)
                     };
-                    if retain_task_state_history && (0..content.len()).all(keep_part) {
-                        return Some(item.clone());
-                    }
                     let content = content
                         .iter()
                         .enumerate()
@@ -1460,7 +1586,7 @@ fn project_items(
                         .flatten()
                 })
                 .collect(),
-        )
+        ))
     } else {
         let occurrence_content = occurrence_content_keys(occurrences);
         let mut reusable = Vec::<(StableContextSlot, usize, ResponseItem)>::new();
@@ -1552,19 +1678,19 @@ fn project_items(
             }
         }
 
-        Some(projected)
+        Some(StableContextEdits::Replacement(projected))
     };
 
     if !collect_metadata {
         return (projected, Vec::new(), None);
     }
-    // When no items changed, classify and measure each occurrence once. The
-    // filtering receipt and retained manifest use different dispositions and
-    // identities, but both describe the same measured source text.
-    let unchanged_components = (retain_task_state_history && projected.is_none())
+    // History-preserving sampling removes only classified occurrences.
+    // Measure retained sections from the original scan; deleting an unrelated
+    // skill does not change the remaining section's role, payload or order.
+    let measured_components = retain_task_state_history
         .then(|| analyze_unprojected(items, occurrences, true));
     let measured_component = |index: usize| {
-        unchanged_components.as_ref().map_or_else(
+        measured_components.as_ref().map_or_else(
             || unprojected_component(items, &occurrences[index], true),
             |components| components[index].clone(),
         )
@@ -1595,10 +1721,12 @@ fn project_items(
             slot.kind(),
             &[
                 slot.semantic_key().as_bytes(),
+                occurrence.role(items).as_bytes(),
+                occurrence.payload_state_key(),
                 &component.identity.content_hash,
             ],
         );
-        components.push(component);
+        components.push((occurrence.position(), component));
     }
     for occurrence_index in selected_skill_indexes {
         let occurrence = &occurrences[occurrence_index];
@@ -1608,12 +1736,20 @@ fn project_items(
             StableContextKind::SelectedSkill,
             &[
                 occurrence.turn_id(items).unwrap_or_default().as_bytes(),
+                occurrence.role(items).as_bytes(),
+                occurrence.payload_state_key(),
                 &component.identity.content_hash,
             ],
         );
-        components.push(component);
+        components.push((occurrence.position(), component));
     }
-    (projected, components, unchanged_components)
+    let retained_components = measured_components.map(|components| {
+        occurrences.iter().zip(components).filter_map(|(occurrence, component)| {
+            let position = occurrence.position();
+            keep.contains(&position).then_some((position, component))
+        }).collect()
+    });
+    (projected, components, retained_components)
 }
 
 fn projected_message(
@@ -1779,9 +1915,9 @@ fn unprojected_component(
     occurrence: &Occurrence,
     retained_fallback: bool,
 ) -> StableContextComponent {
-    component_from_text(
+    let mut component = component_from_text(
         occurrence.slot.kind(),
-        &occurrence.slot.semantic_key(),
+        occurrence.slot.semantic_key().as_ref(),
         occurrence.text(items),
         true,
         if retained_fallback {
@@ -1789,7 +1925,17 @@ fn unprojected_component(
         } else {
             StableContextDisposition::Unchanged
         },
-    )
+    );
+    component.identity.semantic_id = semantic_id(
+        occurrence.slot.kind(),
+        &[
+            occurrence.slot.semantic_key().as_bytes(),
+            occurrence.role(items).as_bytes(),
+            occurrence.payload_state_key(),
+            &component.identity.content_hash,
+        ],
+    );
+    component
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2159,54 +2305,35 @@ fn stable_identity_sections(
 /// Removal markers that would retract a slot `history` currently represents as
 /// present. Any other lone removal marker retracts nothing and is noise.
 pub fn retractable_markers(history: &[ResponseItem]) -> Vec<&'static str> {
-    let mut developer_instructions = None;
-    let mut usage_hint = None;
-    let mut skill_catalog = None;
-    let mut skill_usage = None;
+    let mut slots = [
+        (StableContextSlot::DeveloperInstructions, DEVELOPER_INSTRUCTIONS_REMOVED_MARKER, None),
+        (StableContextSlot::MultiAgentUsageHint, MULTI_AGENT_USAGE_HINT_REMOVED_MARKER, None),
+        (StableContextSlot::SkillCatalog, SKILL_CATALOG_REMOVED, None),
+        (StableContextSlot::SkillUsage, SKILL_USAGE_REMOVED, None),
+    ];
     for item in history.iter().rev() {
-        if developer_instructions.is_some()
-            && usage_hint.is_some()
-            && skill_catalog.is_some()
-            && skill_usage.is_some()
-        {
+        if slots.iter().all(|(_, _, present)| present.is_some()) {
             break;
         }
-        if !is_trusted_stable_context_item(item) {
-            continue;
-        }
-        let ResponseItem::Message { role, content, .. } = item else {
-            continue;
-        };
-        for part in content.iter().rev() {
-            let ContentItem::InputText { text } = part else {
-                continue;
-            };
-            let Some(classification) = classify_stable_text(role, text) else {
-                continue;
-            };
-            let latest = match classification.slot {
-                StableContextSlot::DeveloperInstructions => &mut developer_instructions,
-                StableContextSlot::MultiAgentUsageHint => &mut usage_hint,
-                StableContextSlot::SkillCatalog => &mut skill_catalog,
-                StableContextSlot::SkillUsage => &mut skill_usage,
-                _ => continue,
-            };
-            latest.get_or_insert(classification.payload);
+        match classify_stable_item(item) {
+            StableItemState::Parsed(signature) => {
+                for section in signature.into_iter().rev() {
+                    if let Some((_, _, present)) = slots.iter_mut().find(|(slot, _, _)| *slot == section.entry.slot) {
+                        present.get_or_insert(section.entry.payload_state != StablePayload::Removed);
+                    }
+                }
+            }
+            StableItemState::Ambiguous(kinds) => {
+                for (slot, _, present) in &mut slots {
+                    if kinds.contains(&slot.kind()) {
+                        // Unknown effective value: retain an explicit retraction.
+                        present.get_or_insert(true);
+                    }
+                }
+            }
         }
     }
-    [
-        (
-            developer_instructions,
-            DEVELOPER_INSTRUCTIONS_REMOVED_MARKER,
-        ),
-        (usage_hint, MULTI_AGENT_USAGE_HINT_REMOVED_MARKER),
-        (skill_catalog, SKILL_CATALOG_REMOVED),
-        (skill_usage, SKILL_USAGE_REMOVED),
-    ]
-    .into_iter()
-    .filter(|(payload, _)| payload.is_some_and(|payload| payload != StablePayload::Removed))
-    .map(|(_, marker)| marker)
-    .collect()
+    slots.into_iter().filter_map(|(_, marker, present)| present.unwrap_or(false).then_some(marker)).collect()
 }
 
 pub fn disabled_builtin_retractions(
@@ -2217,11 +2344,16 @@ pub fn disabled_builtin_retractions(
     personality: bool,
 ) -> Vec<ResponseItem> {
     let mut latest = HashMap::new();
+    let mut ambiguous = HashSet::new();
     for item in history {
-        if let Some(signature) = stable_item_signature(item) {
-            for section in signature {
-                latest.insert(section.entry.slot, section.entry.payload);
+        match classify_stable_item(item) {
+            StableItemState::Parsed(signature) => {
+                for section in signature {
+                    ambiguous.remove(&section.entry.slot.kind());
+                    latest.insert(section.entry.slot, section.entry);
+                }
             }
+            StableItemState::Ambiguous(kinds) => ambiguous.extend(kinds),
         }
     }
     let personality_reset = PersonalitySpecInstructions::reset().render();
@@ -2265,7 +2397,8 @@ pub fn disabled_builtin_retractions(
     ]
     .into_iter()
     .filter(|&(enabled, _role, slot, marker)| {
-        !enabled && latest.get(&slot).is_some_and(|payload| *payload != marker)
+        !enabled && (ambiguous.contains(&slot.kind()) || latest.get(&slot).is_some_and(|entry|
+            entry.payload != marker || entry.payload_state == StablePayload::FollowingText))
     })
     .map(|(_enabled, role, _slot, marker)| {
         let mut item = ResponseItem::Message {

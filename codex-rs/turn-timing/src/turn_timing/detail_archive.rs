@@ -1,6 +1,6 @@
 //! Bounded ingress for the native overflow journal. Sequence slots are
 //! reserved under turn state, then filled after its guard drops. The writer
-//! consumes those slots in order without holding a lock needed by producers.
+//! encodes and persists those slots in order on bounded blocking workers.
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,10 +23,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use super::{PROCESS_WAIT_ATTRIBUTION_SEALED, TurnTimingState, TurnTimingStateInner};
 
 const MAX_PENDING_RECORDS: usize = 1024;
-const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PENDING_RAW_BYTES: usize = 8 * 1024 * 1024;
+// Only the blocking writer encodes, with one bounded JSONL buffer at a time.
+const MAX_ENCODED_RECORD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WRITE_BATCH_RECORDS: usize = 32;
 const TERMINAL_OBSERVATION: Duration = Duration::from_millis(100);
-// Limit concurrent disk work, not the number of live or idle archives.
+// Limit concurrent encoding and disk work, not the number of live or idle archives.
 static WRITER_SLOTS: Semaphore = Semaphore::const_new(16);
 
 #[derive(Debug)]
@@ -63,10 +65,7 @@ impl Drop for CloseIngress {
 #[derive(Debug)]
 struct ArchiveShared {
     records: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
-    // Only the producer doing the current off-lock serialization can use the
-    // uncharged scratch space. The writer only returns byte permits.
-    encoding: Mutex<()>,
+    raw_bytes: Arc<Semaphore>,
     sealed_expected: AtomicU64,
     ingress_missing: AtomicU64,
     retention_exhausted: AtomicBool,
@@ -81,44 +80,47 @@ enum WriterProgress {
 
 #[derive(Debug)]
 struct PendingRecord {
-    encoded: oneshot::Receiver<Option<EncodedRecord>>,
+    ready: oneshot::Receiver<RawRecord>,
     _slot: OwnedSemaphorePermit,
 }
 
 #[derive(Debug)]
-struct EncodedRecord {
-    line: Vec<u8>,
+struct RawRecord {
+    sequence: u64,
+    event: ArchiveEvent,
     _bytes: OwnedSemaphorePermit,
 }
 
 struct Reservation {
-    archive: Arc<Archive>,
     shared: Arc<ArchiveShared>,
     sequence: u64,
-    fill: Option<oneshot::Sender<Option<EncodedRecord>>>,
+    fill: Option<oneshot::Sender<RawRecord>>,
 }
 
 /// Declare before taking the turn-state guard so this producer drops later.
-/// The bounded queue contains only one-shot slots and charged JSONL buffers;
-/// already-owned event fields live here only until this producer encodes them.
+/// Drop only transfers charged records into their already reserved slots.
 #[derive(Default)]
 pub(super) struct ArchiveProducer {
-    pending: Vec<(Reservation, ArchiveEvent)>,
+    pending: Vec<(Reservation, RawRecord)>,
 }
 
 impl Drop for ArchiveProducer {
     fn drop(&mut self) {
-        for (reservation, event) in self.pending.drain(..) {
-            reservation.encode(event);
+        for (reservation, record) in self.pending.drain(..) {
+            reservation.fill(record);
         }
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum ArchiveEvent {
     Dependency { edge: TurnTimingDependencyEdge },
-    ToolCall { call: TurnTimingToolCall },
+    ToolCall {
+        call: TurnTimingToolCall,
+        #[serde(skip_serializing_if = "is_zero")]
+        handler_lifecycle_events_omitted_count: u32,
+    },
     Lifecycle {
         execution_id: ToolExecutionId,
         call_id: String,
@@ -127,6 +129,8 @@ pub(super) enum ArchiveEvent {
         retry_count: u32,
         reentry_count: u32,
         timer_waits_omitted_count: u32,
+        #[serde(skip_serializing_if = "is_zero")]
+        handler_lifecycle_events_omitted_count: u32,
         output_collected_at_ms: Option<u64>,
         first_poll_to_output_collected_ms: Option<u64>,
         first_poll_to_output_collected_ns: Option<u64>,
@@ -147,6 +151,88 @@ pub(super) enum ArchiveEvent {
     ModelResumed { at_ms: u64, context: ToolLifecycleContext, generation_id: String, dispatch_scoped: bool },
     ReadyToDispatch { duration_ns: u64 },
     BlockingInterval { interval: TurnTimingBlockingInterval },
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+fn string_bytes(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, String::capacity)
+}
+
+fn vector_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity().saturating_mul(size_of::<T>())
+}
+
+fn vector_with_heap_bytes<T>(values: &Vec<T>, heap_bytes: impl Fn(&T) -> usize) -> usize {
+    let mut total = vector_bytes(values);
+    for value in values {
+        if total > MAX_PENDING_RAW_BYTES {
+            break;
+        }
+        total = total.saturating_add(heap_bytes(value));
+    }
+    total
+}
+
+fn timer_wait_bytes(waits: &Vec<ToolLifecycleTimerWait>) -> usize {
+    vector_with_heap_bytes(waits, |wait| wait.wait_kind.capacity())
+}
+
+impl ArchiveEvent {
+    // Count owned backing allocations, including spare capacity. The slot
+    // budget separately bounds the channel and reservation bookkeeping.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Dependency { edge } => edge
+                .dependent
+                .capacity()
+                .saturating_add(edge.prerequisite.capacity())
+                .saturating_add(edge.relation.capacity()),
+            Self::ToolCall { call, .. } => {
+                let git_dependencies = &call.workspace_evidence_before_timed_out_git_dependencies;
+                [
+                    call.call_id.capacity(),
+                    call.tool_name.capacity(),
+                    call.execution_id.0.capacity(),
+                    call.sampling_generation_id.0.capacity(),
+                    string_bytes(&call.parent_call_id),
+                    string_bytes(&call.parent_cell_id),
+                    string_bytes(&call.runtime_tool_call_id),
+                    string_bytes(&call.outcome),
+                    vector_bytes(&call.lifecycle_events),
+                    timer_wait_bytes(&call.timer_waits),
+                    vector_with_heap_bytes(git_dependencies, String::capacity),
+                ]
+                .into_iter()
+                .fold(0, usize::saturating_add)
+            }
+            Self::Lifecycle {
+                execution_id,
+                call_id,
+                lifecycle_events,
+                timer_waits,
+                ..
+            } => execution_id
+                .0
+                .capacity()
+                .saturating_add(call_id.capacity())
+                .saturating_add(vector_bytes(lifecycle_events))
+                .saturating_add(timer_wait_bytes(timer_waits)),
+            Self::TimerWait { wait } => wait.wait_kind.capacity(),
+            Self::ModelVisible { execution_id, .. } => {
+                execution_id.as_ref().map_or(0, |id| id.0.capacity())
+            }
+            Self::ProcessExit { execution_id, .. } => execution_id.0.capacity(),
+            Self::ModelResumed { generation_id, .. } => generation_id.capacity(),
+            Self::BlockingInterval { interval } => interval
+                .dependent
+                .capacity()
+                .saturating_add(interval.prerequisite.capacity()),
+            Self::SampleBlockReason { .. } | Self::ReadyToDispatch { .. } => 0,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -198,8 +284,7 @@ impl Archive {
         let (progress_tx, progress) = watch::channel(WriterProgress::Pending(id));
         let shared = Arc::new(ArchiveShared {
             records: Arc::new(Semaphore::new(MAX_PENDING_RECORDS)),
-            bytes: Arc::new(Semaphore::new(MAX_PENDING_BYTES)),
-            encoding: Mutex::new(()),
+            raw_bytes: Arc::new(Semaphore::new(MAX_PENDING_RAW_BYTES)),
             sealed_expected: AtomicU64::new(0),
             ingress_missing: AtomicU64::new(0),
             retention_exhausted: AtomicBool::new(false),
@@ -223,7 +308,7 @@ impl Archive {
         }
     }
 
-    fn reserve(self: &Arc<Self>, sequence: u64) -> Option<Reservation> {
+    fn reserve(&self, sequence: u64) -> Option<Reservation> {
         let mut ingress = self.ingress.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(*ingress, Ingress::Dormant) {
             *ingress = self.start();
@@ -235,7 +320,7 @@ impl Archive {
             shared.retention_omitted.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        if shared.bytes.available_permits() == 0 {
+        if shared.raw_bytes.available_permits() == 0 {
             shared.ingress_missing.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -243,13 +328,12 @@ impl Archive {
             shared.ingress_missing.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        let (fill, encoded) = oneshot::channel();
-        if sender.0.try_send(PendingRecord { encoded, _slot: slot }).is_err() {
+        let (fill, ready) = oneshot::channel();
+        if sender.0.try_send(PendingRecord { ready, _slot: slot }).is_err() {
             shared.ingress_missing.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         Some(Reservation {
-            archive: Arc::clone(self),
             shared: Arc::clone(shared),
             sequence,
             fill: Some(fill),
@@ -278,44 +362,23 @@ impl Archive {
 }
 
 impl Reservation {
-    fn encode(mut self, event: ArchiveEvent) {
-        let Some(fill) = self.fill.take() else { return; };
-        // When a preceding line hits the ceiling while this producer waits to
-        // encode, it prevents even walking the next event's payload.
-        let _encoding = self.shared.encoding.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.shared.retention_exhausted.load(Ordering::Acquire) {
-            self.shared.retention_omitted.fetch_add(1, Ordering::Relaxed);
-            let _ = fill.send(None);
-            return;
-        }
-        let encoded = if fill.is_closed() { None } else { self.encode_line(event) };
-        let missing = encoded.is_none();
-        if missing {
-            self.shared.ingress_missing.fetch_add(1, Ordering::Relaxed);
-        }
-        if fill.send(encoded).is_err() && !missing {
-            self.shared.ingress_missing.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    fn encode_line(&self, event: ArchiveEvent) -> Option<EncodedRecord> {
-        let limit = self.shared.bytes.available_permits();
-        if limit == 0 {
+    fn charge(&self, event: ArchiveEvent) -> Option<RawRecord> {
+        let size = size_of::<RawRecord>().saturating_add(event.heap_bytes());
+        if size > MAX_PENDING_RAW_BYTES {
             return None;
         }
-        let event = JournalLine {
-            schema_version: 1,
-            sequence: self.sequence,
-            thread_id: &self.archive.thread_id,
-            turn_id: &self.archive.turn_id,
-            event,
-        };
-        let mut line = BoundedLine { bytes: Vec::new(), limit };
-        serde_json::to_writer(&mut line, &event).ok()?;
-        line.write_all(b"\n").ok()?;
-        let capacity = u32::try_from(line.bytes.capacity()).ok()?;
-        let bytes = Arc::clone(&self.shared.bytes).try_acquire_many_owned(capacity).ok()?;
-        Some(EncodedRecord { line: line.bytes, _bytes: bytes })
+        let bytes = Arc::clone(&self.shared.raw_bytes)
+            .try_acquire_many_owned(u32::try_from(size).ok()?)
+            .ok()?;
+        Some(RawRecord { sequence: self.sequence, event, _bytes: bytes })
+    }
+
+    fn fill(mut self, record: RawRecord) {
+        if let Some(fill) = self.fill.take()
+            && fill.send(record).is_err()
+        {
+            self.shared.ingress_missing.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -358,12 +421,34 @@ impl Writer {
         }
     }
 
-    fn write(&mut self, record: EncodedRecord) {
+    fn encode_line(&self, sequence: u64, event: ArchiveEvent) -> Option<Vec<u8>> {
+        let event = JournalLine {
+            schema_version: 1,
+            sequence,
+            thread_id: &self.thread_id,
+            turn_id: &self.turn_id,
+            event,
+        };
+        let mut line = BoundedLine { bytes: Vec::new(), limit: MAX_ENCODED_RECORD_BYTES };
+        serde_json::to_writer(&mut line, &event).ok()?;
+        line.write_all(b"\n").ok()?;
+        Some(line.bytes)
+    }
+
+    fn write(&mut self, RawRecord { sequence, event, _bytes }: RawRecord) {
+        if self.shared.retention_exhausted.load(Ordering::Acquire) {
+            self.shared.retention_omitted.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Some(line) = self.encode_line(sequence, event) else {
+            self.shared.ingress_missing.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         self.received = self.received.saturating_add(1);
-        let total = self.bytes.saturating_add(record.line.len() as u64);
+        let total = self.bytes.saturating_add(line.len() as u64);
         let limit = codex_tool_artifacts::MAX_COMMAND_LOG_BYTES;
         // Retain whole JSONL records and one stable prefix at the ceiling.
-        if self.shared.retention_exhausted.load(Ordering::Acquire) || total > limit {
+        if total > limit {
             self.shared.retention_exhausted.store(true, Ordering::Release);
             self.shared.retention_omitted.fetch_add(1, Ordering::Relaxed);
             return;
@@ -372,11 +457,11 @@ impl Writer {
             self.shared.retention_exhausted.store(true, Ordering::Release);
         }
         if let Some(task) = self.task.as_mut() {
-            task.write_chunk(&record.line);
+            task.write_chunk(&line);
         }
         self.retained = self.retained.saturating_add(1);
         self.bytes = total;
-        self.digest.update(&record.line);
+        self.digest.update(&line);
     }
 
     fn finish(mut self) {
@@ -445,16 +530,16 @@ async fn run_writer(
                 Err(_) => break,
             },
         };
-        let PendingRecord { encoded, _slot } = head;
-        let Ok(Some(encoded)) = encoded.await else { continue; };
-        let mut batch = vec![(encoded, _slot)];
+        let PendingRecord { ready, _slot } = head;
+        let Ok(record) = ready.await else { continue; };
+        let mut batch = vec![(record, _slot)];
         // Do not wait for an unfilled slot while holding a worker or delay
         // ready earlier records. Stash the first unfilled slot for the next pass.
         while batch.len() < MAX_WRITE_BATCH_RECORDS {
             let Ok(mut pending) = receiver.try_recv() else { break; };
-            match pending.encoded.try_recv() {
-                Ok(Some(encoded)) => batch.push((encoded, pending._slot)),
-                Ok(None) | Err(oneshot::error::TryRecvError::Closed) => {}
+            match pending.ready.try_recv() {
+                Ok(record) => batch.push((record, pending._slot)),
+                Err(oneshot::error::TryRecvError::Closed) => {}
                 Err(oneshot::error::TryRecvError::Empty) => {
                     next = Some(pending);
                     break;
@@ -498,8 +583,10 @@ impl TurnTimingStateInner {
         let Some(archive) = self.detail_archive.as_ref() else { return; };
         self.archive_sequence = self.archive_sequence.saturating_add(1);
         // Refused records never rewind the terminal expectation.
-        if let Some(reservation) = archive.reserve(self.archive_sequence) {
-            producer.pending.push((reservation, event()));
+        if let Some(reservation) = archive.reserve(self.archive_sequence)
+            && let Some(record) = reservation.charge(event())
+        {
+            producer.pending.push((reservation, record));
         }
     }
 }

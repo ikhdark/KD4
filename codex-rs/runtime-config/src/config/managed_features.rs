@@ -151,7 +151,6 @@ fn validate_pinned_features_constraint(
     let Some(source) = source else {
         return Ok(());
     };
-    let allowed = feature_requirements_display(pinned_features);
     for (feature, enabled) in pinned_features {
         if normalized_features.enabled(*feature) != *enabled {
             return Err(ConstraintError::InvalidValue {
@@ -161,7 +160,7 @@ fn validate_pinned_features_constraint(
                     feature.key(),
                     normalized_features.enabled(*feature)
                 ),
-                allowed,
+                allowed: feature_requirements_display(pinned_features),
                 requirement_source: source.clone(),
             });
         }
@@ -265,7 +264,6 @@ pub(crate) fn validate_explicit_feature_settings_in_config_toml(
         return Ok(());
     }
 
-    let allowed = feature_requirements_display(&pinned_features);
     for (path, feature, enabled) in explicit_feature_settings_in_config(cfg) {
         if pinned_features
             .get(&feature)
@@ -276,7 +274,7 @@ pub(crate) fn validate_explicit_feature_settings_in_config_toml(
                 ConstraintError::InvalidValue {
                     field_name: "features",
                     candidate: format!("{path}={enabled}"),
-                    allowed,
+                    allowed: feature_requirements_display(&pinned_features),
                     requirement_source: source.clone(),
                 },
             ));

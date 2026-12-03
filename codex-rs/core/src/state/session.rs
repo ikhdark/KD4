@@ -188,6 +188,7 @@ pub(crate) struct SessionState {
     )>,
     rate_limits: HashMap<String, RateLimitSnapshot>,
     active_rate_limit_id: Option<String>,
+    account_only_rate_limits: Option<RateLimitSnapshot>,
     rate_limit_account: Option<crate::responses_retry::AccountChangeIdentity>,
     /// Latest compaction request usage; see `published_token_info`.
     latest_compaction_receipt: Option<CompactionReceipt>,
@@ -235,6 +236,7 @@ impl SessionState {
             reasoning_effort_pin: None,
             rate_limits: HashMap::new(),
             active_rate_limit_id: None,
+            account_only_rate_limits: None,
             rate_limit_account: None,
             latest_compaction_receipt: None,
             last_published_token_info: None,
@@ -481,6 +483,7 @@ impl SessionState {
         }
         self.rate_limits.clear();
         self.active_rate_limit_id = None;
+        self.account_only_rate_limits = None;
         self.last_published_rate_limits = None;
         self.rate_limit_account = account;
         true
@@ -489,17 +492,43 @@ impl SessionState {
     pub(crate) fn active_rate_limit_credits(
         &self,
     ) -> Option<&codex_protocol::protocol::CreditsSnapshot> {
-        let id = self.active_rate_limit_id.as_ref()?;
-        self.rate_limits.get(id)?.credits.as_ref()
+        self.active_rate_limits()?.credits.as_ref()
     }
 
     pub(crate) fn set_rate_limits(&mut self, mut snapshot: RateLimitSnapshot) {
+        // A provider update with untrusted bucket identity can still carry
+        // account data. Update credits without selecting an unrelated bucket.
+        if snapshot.limit_id.is_none()
+            && snapshot.limit_name.is_none()
+            && snapshot.primary.is_none()
+            && snapshot.secondary.is_none()
+            && snapshot.individual_limit.is_none()
+            && snapshot.spend_control_reached.is_none()
+            && snapshot.rate_limit_reached_type.is_none()
+            && (snapshot.credits.is_some() || snapshot.plan_type.is_some())
+        {
+            let account = self.account_only_rate_limits.as_ref();
+            snapshot.credits = snapshot.credits.or_else(|| self.active_rate_limit_credits().cloned());
+            snapshot.plan_type = snapshot.plan_type.or_else(|| account.and_then(|prior| prior.plan_type));
+            for prior in self.rate_limits.values_mut() {
+                if let Some(credits) = &snapshot.credits {
+                    prior.credits = Some(credits.clone());
+                }
+                if let Some(plan_type) = snapshot.plan_type {
+                    prior.plan_type = Some(plan_type);
+                }
+            }
+            self.account_only_rate_limits = Some(snapshot);
+            return;
+        }
         let limit_id = snapshot.limit_id.as_deref().map(str::trim)
             .filter(|id| !id.is_empty()).unwrap_or("codex").to_ascii_lowercase().replace('-', "_");
         snapshot.limit_id = Some(limit_id.clone());
         // Credits are account-wide; bucket windows and policy fields are not.
-        let credits = snapshot.credits.clone().or_else(|| self.active_rate_limit_id
-            .as_ref().and_then(|id| self.rate_limits.get(id)).and_then(|prior| prior.credits.clone()));
+        let credits = snapshot.credits.clone().or_else(|| self.active_rate_limit_credits().cloned());
+        if snapshot.plan_type.is_none() {
+            snapshot.plan_type = self.account_only_rate_limits.as_ref().and_then(|prior| prior.plan_type);
+        }
         let mut snapshot = merge_rate_limit_fields(self.rate_limits.get(&limit_id), snapshot);
         snapshot.credits = credits.clone();
         for prior in self.rate_limits.values_mut() {
@@ -510,7 +539,9 @@ impl SessionState {
     }
 
     pub(crate) fn active_rate_limits(&self) -> Option<&RateLimitSnapshot> {
-        self.rate_limits.get(self.active_rate_limit_id.as_ref()?)
+        self.active_rate_limit_id.as_ref()
+            .and_then(|id| self.rate_limits.get(id))
+            .or(self.account_only_rate_limits.as_ref())
     }
 
     /// Quota events do not advance the published usage snapshot. Keep quota
@@ -530,7 +561,9 @@ impl SessionState {
         if let Some(info) = event.info {
             self.last_published_token_info = Some(info);
         }
-        self.last_published_rate_limits = event.rate_limits;
+        if let Some(limits) = event.rate_limits {
+            self.last_published_rate_limits = Some(limits);
+        }
     }
 
     pub(crate) fn set_token_usage_full(&mut self, context_window: i64) {

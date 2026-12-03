@@ -71,9 +71,9 @@ struct FrameSource {
     range: Value,
 }
 
-pub(super) fn deduplicate(source: &Arc<[ResponseItem]>) -> Arc<[ResponseItem]> {
+pub(super) fn deduplicate(source: &[ResponseItem]) -> BTreeMap<usize, Arc<ResponseItem>> {
     let mut included = IncludedContent::default();
-    let mut result = Arc::clone(source);
+    let mut result = BTreeMap::new();
     for (item_index, item) in source.iter().enumerate() {
         let (call_id, output) = match item {
             ResponseItem::CustomToolCall { name, namespace, call_id, .. }
@@ -155,7 +155,8 @@ pub(super) fn deduplicate(source: &Arc<[ResponseItem]>) -> Arc<[ResponseItem]> {
             else {
                 continue;
             };
-            let output = match &mut Arc::make_mut(&mut result)[item_index] {
+            let rewritten = result.entry(item_index).or_insert_with(|| Arc::new(item.clone()));
+            let output = match Arc::make_mut(rewritten) {
                 ResponseItem::FunctionCallOutput { output, .. }
                 | ResponseItem::CustomToolCallOutput { output, .. } => output,
                 _ => unreachable!(),
@@ -181,10 +182,7 @@ fn packed_evidence_display(text: &str) -> Option<(String, usize)> {
     if text.len() > 32 * 1024 || !text.starts_with('[') {
         return None;
     }
-    let value = serde_json::from_str::<Value>(text).ok()?;
-    if serde_json::to_string(&value).ok()? != text {
-        return None;
-    }
+    let value = parse_lossless_json(text)?;
     let rows = value.as_array()?;
     let (packet, instruction) = if let Some(packet) =
         codex_code_mode_protocol::pack_evidence_sequence(rows)
@@ -513,8 +511,14 @@ impl<'a> IncludedContent<'a> {
                     cursor = next;
                     continue;
                 }
-            } else if let Ok(mut value) = serde_json::from_str::<Value>(line) {
+            } else if let Ok(value) = serde_json::from_str::<Value>(line) {
                 frames.clear();
+                // A JSON-looking evidence line is not necessarily a lossless Value.
+                // Do not register field owners or rewrite unless every byte survives.
+                let Some(mut value) = retain_lossless_json(line, value) else {
+                    cursor = line_end;
+                    continue;
+                };
                 let shaped =
                     self.project_json(&mut value, None, location, &mut frames, is_code_mode_result);
                 let shared_plan = is_plan && cursor == 0 && line_end == text.len()
@@ -965,9 +969,16 @@ fn reference_with_digest(location: &Value, bytes: usize, digest: &[u8; 32]) -> V
     value
 }
 
+fn parse_lossless_json(text: &str) -> Option<Value> {
+    retain_lossless_json(text, serde_json::from_str(text).ok()?)
+}
+
+fn retain_lossless_json(text: &str, value: Value) -> Option<Value> {
+    (serde_json::to_string(&value).ok()? == text).then_some(value)
+}
+
 fn source_label(line: &str) -> Option<Value> {
-    let value: Value =
-        serde_json::from_str(line.strip_prefix("[source ")?.strip_suffix(']')?).ok()?;
+    let value = parse_lossless_json(line.strip_prefix("[source ")?.strip_suffix(']')?)?;
     (value.is_object()
         && value.get("same_as_body").is_none()
         && value.get("already_in_context").is_none()

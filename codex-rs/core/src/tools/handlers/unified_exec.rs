@@ -276,15 +276,9 @@ impl TryFrom<RawExecCommandArgs> for ExecCommandArgs {
         if raw.tty && raw.pipe_stdin {
             return Err("pipe_stdin requires tty=false; terminal input is not a pipe".into());
         }
-        let mut names = std::collections::BTreeSet::new();
         for (name, value) in &raw.env {
             if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
                 return Err("Invalid command environment: names must be nonempty and contain neither '=' nor NUL; values must not contain NUL.".into());
-            }
-            if cfg!(windows) && !names.insert(name.to_ascii_uppercase()) {
-                return Err(
-                    "Command environment contains case-insensitive duplicate names.".into(),
-                );
             }
         }
         let extra_argument_fields = raw

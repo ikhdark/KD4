@@ -34,16 +34,19 @@ pub use payload::WireNestedToolCall;
 pub use payload::WireRuntimeResponse;
 pub use payload::WireToolCatalog;
 pub use payload::WireToolDefinition;
+pub use payload::WireToolDefinitions;
 pub use payload::WireToolKind;
 pub use payload::WireToolName;
 pub use payload::WireWaitOutcome;
 pub use payload::WireWaitRequest;
+pub use payload::retained_tool_catalog_bytes;
 pub use types::Capability;
 pub use types::CapabilitySet;
 pub use types::DelegateRequestId;
 pub use types::DuplicateCapability;
 pub use types::InvalidIdentifier;
 pub use types::InvalidSupportedProtocolVersions;
+pub use types::MAX_SESSION_ID_BYTES;
 pub use types::ProtocolVersion;
 pub use types::RequestId;
 pub use types::SessionId;
@@ -51,9 +54,16 @@ pub use types::SupportedProtocolVersions;
 
 /// Operation requests a V1 host runs at once; it rejects requests beyond this.
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 256;
+/// Additional operation capacity for termination and session shutdown.
+pub const MAX_CONTROL_REQUESTS: usize = 16;
 /// Delegate requests a V1 host leaves awaiting client responses at once;
 /// further nested calls fail inside the host without reaching the client.
 pub const MAX_PENDING_DELEGATE_REQUESTS: usize = 256;
+/// Per-host bound on retained session storage, independent of active cells.
+pub const MAX_OPEN_SESSIONS: usize = 256;
+/// The host rejected an open before admitting that session. The client may
+/// open it on another host without replaying a cell. Keep the V1 wire text.
+pub const SESSION_OPEN_CAPACITY: &str = "code-mode host has too many open sessions";
 pub const TOOL_CATALOG_CAPABILITY: &str = "tool-catalog-v1";
 pub const NAMED_STATE_CAPABILITY: &str = "named-state-v1";
 pub const RECEIPT_RECOVERY_CAPABILITY: &str = "terminal-receipt-recovery-v1";

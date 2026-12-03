@@ -1,11 +1,13 @@
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures::future::BoxFuture;
 use regex::Regex;
 use serde_json::{Map, Value};
+use serde_json::value::RawValue;
 use tokio::time::Instant as TokioInstant;
 
 use crate::engine::ConfiguredHandler;
@@ -14,9 +16,10 @@ use crate::engine::command_runner::CommandOutputFailure;
 use crate::engine::command_runner::CommandRunResult;
 
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
-// Narrow references may read a larger event without cloning its large fields.
-// This bounds the one shared synchronous parse, not legacy command stdin.
-const MAX_REFERENCED_EVENT_BYTES: usize = 16 * 1024 * 1024;
+// Bound inspected substitutions, not unrelated event fields. JSON may
+// spell even a one-byte character as a six-byte Unicode escape.
+const MAX_REFERENCED_FIELD_BYTES: usize = 6 * MAX_INPUT_BYTES;
+const MAX_CACHED_EVENT_FIELDS: usize = 64;
 const MAX_INPUT_NODES: usize = 64 * 1024;
 const MAX_INPUT_DEPTH: usize = 128;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -150,26 +153,55 @@ pub(crate) async fn run_mcp_tool(
 
 pub(crate) struct SharedMcpEvent<'a> {
     json: &'a str,
-    parsed: OnceLock<Result<Value, serde_json::Error>>,
+    fields: OnceLock<Result<HashMap<String, &'a RawValue>, serde_json::Error>>,
+    resolved: Mutex<(usize, HashMap<String, Arc<Value>>)>,
 }
 
 impl<'a> SharedMcpEvent<'a> {
     pub(crate) fn new(json: &'a str) -> Self {
         Self {
             json,
-            parsed: OnceLock::new(),
+            fields: OnceLock::new(),
+            resolved: Mutex::default(),
         }
     }
 
-    fn value(&self) -> Result<&Value> {
-        ensure!(
-            self.json.len() <= MAX_REFERENCED_EVENT_BYTES,
-            "MCP hook cannot resolve event placeholders above the 16 MiB event JSON limit"
-        );
-        match self.parsed.get_or_init(|| serde_json::from_str(self.json)) {
-            Ok(event) => Ok(event),
-            Err(error) => bail!("could not parse MCP hook event: {error}"),
+    fn resolve(&self, path: &str, budget: &InputBudget) -> Result<Arc<Value>> {
+        let mut resolved = self.resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(value) = resolved.1.get(path) {
+            return Ok(Arc::clone(value));
         }
+
+        // Borrow raw field slices; large arrays/strings in unrelated fields
+        // are skipped by the parser and never turned into owned Value trees.
+        let fields = match self.fields.get_or_init(|| serde_json::from_str(self.json)) {
+            Ok(fields) => fields,
+            Err(error) => bail!("could not parse MCP hook event: {error}"),
+        };
+        let missing = || format!("hook input placeholder `${{{path}}}` was not found");
+        let mut components = path.split('.');
+        let mut raw = fields.get(components.next().unwrap_or_default()).copied().with_context(missing)?;
+        for field in components {
+            budget.check_deadline()?;
+            if !raw.get().starts_with('{') {
+                bail!("{}", missing());
+            }
+            let children: HashMap<String, &RawValue> = serde_json::from_str(raw.get())?;
+            raw = children.get(field).copied().with_context(missing)?;
+        }
+        let bytes = raw.get().len();
+        ensure!(
+            bytes <= MAX_REFERENCED_FIELD_BYTES,
+            "MCP hook input exceeds the 1 MiB expanded JSON limit"
+        );
+        budget.check_deadline()?;
+        let value = Arc::new(serde_json::from_str(raw.get())?);
+        budget.check_deadline()?;
+        if resolved.1.len() < MAX_CACHED_EVENT_FIELDS && bytes <= MAX_INPUT_BYTES - resolved.0 {
+            resolved.0 += bytes;
+            resolved.1.insert(path.to_owned(), Arc::clone(&value));
+        }
+        Ok(value)
     }
 }
 
@@ -342,8 +374,8 @@ impl InputBudget {
         let found = first.get_match();
         if found.as_str().len() == text.len() && first.name("escape").is_none() {
             let value = resolve_path(event, &first["path"], self)?;
-            self.charge_value(value, depth)?;
-            return Ok(value.clone());
+            self.charge_value(value.as_ref(), depth)?;
+            return Ok(value.as_ref().clone());
         }
         self.charge_node(depth)?;
         let mut result = String::new();
@@ -357,12 +389,12 @@ impl InputBudget {
                 append_fragment(&mut result, &found.as_str()[1..], limit)?;
             } else {
                 let value = resolve_path(event, &capture["path"], self)?;
-                match value {
+                match value.as_ref() {
                     Value::String(part) => append_fragment(&mut result, part, limit)?,
                     _ => {
                         let mut fragment = Self::new(self.deadline, limit - result.len());
-                        fragment.charge_value(value, 0)?;
-                        append_fragment(&mut result, &serde_json::to_string(value)?, limit)?;
+                        fragment.charge_value(value.as_ref(), 0)?;
+                        append_fragment(&mut result, &serde_json::to_string(value.as_ref())?, limit)?;
                     }
                 }
             }
@@ -393,18 +425,12 @@ fn placeholder_pattern() -> &'static Regex {
     &PATTERN
 }
 
-fn resolve_path<'a>(
-    event: &'a SharedMcpEvent<'_>,
+fn resolve_path(
+    event: &SharedMcpEvent<'_>,
     path: &str,
     budget: &InputBudget,
-) -> Result<&'a Value> {
+) -> Result<Arc<Value>> {
     // Literal-only (including escaped) templates never reach the lazy parse.
     budget.check_deadline()?;
-    let event = event.value()?;
-    budget.check_deadline()?;
-    path.split('.').try_fold(event, |value, field| {
-        value
-            .get(field)
-            .with_context(|| format!("hook input placeholder `${{{path}}}` was not found"))
-    })
+    event.resolve(path, budget)
 }

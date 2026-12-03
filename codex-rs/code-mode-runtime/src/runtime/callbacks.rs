@@ -1,5 +1,6 @@
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
 use codex_code_mode_protocol::MAX_TOOL_TIMEOUT_MS;
+use codex_code_mode_protocol::OutputAttribution;
 
 use super::DEFAULT_LIST_KEYS_LIMIT;
 use super::MAX_LIST_KEYS_LIMIT;
@@ -301,6 +302,7 @@ pub(super) fn graph_observation_callback(
             if let Some(value) = v8::String::new(scope, &id) { retval.set(value.into()); }
         }
         "helper_bind" => super::causal::bind_helper(scope, args.get(2), key),
+        "graph_bind" => super::causal::bind_graph(scope, args.get(2), key),
         "helper_fork_after_patch" => {
             if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
                 state.causal.helper_fork_after_patch(&key);
@@ -320,9 +322,12 @@ pub(super) fn graph_observation_callback(
             let trace_enabled = codex_protocol::timing::observations::enabled();
             let definition = topology.as_ref().filter(|_| trace_enabled)
                 .map(|topology| topology.trace_definition(&cell));
+            let context = scope.get_continuation_preserved_embedder_data();
+            let context = v8::Local::<v8::String>::try_from(context).ok()
+                .map(|value| value.to_rust_string_lossy(scope));
             if let Some(state) = scope.get_slot_mut::<RuntimeState>()
                 && let Some(topology) = topology {
-                state.causal.graph(&key, topology.deps);
+                state.causal.graph(&key, topology.deps, context.as_deref());
             }
             if trace_enabled {
                 let shared = codex_code_mode_protocol::shared_monotonic_now();
@@ -376,6 +381,9 @@ pub(super) fn graph_observation_callback(
             scope.set_continuation_preserved_embedder_data(args.get(4));
         }
         "finish" => {
+            if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
+                state.causal.graph_finished_all(&key);
+            }
             let outcome = args.get(2).to_rust_string_lossy(scope);
             if let Some(observation) = scope.get_slot_mut::<RuntimeState>()
                 .and_then(|state| state.graph_observations.remove(&key)) {
@@ -455,7 +463,8 @@ pub(super) fn text_callback(
     if skip_output_conversion(scope, value) {
         return;
     }
-    let text = match serialize_output_text(scope, value) {
+    let mut attribution = OutputAttribution::default();
+    let text = match serialize_output_text(scope, value, &mut attribution) {
         Ok(text) => text,
         Err(error_text) => {
             throw_type_error(scope, &error_text);
@@ -463,7 +472,7 @@ pub(super) fn text_callback(
         }
     };
     if let Some(state) = scope.get_slot::<RuntimeState>() {
-        state.emit_output(FunctionCallOutputContentItem::InputText { text });
+        state.emit_output(text_content_item(text, attribution));
     }
     retval.set(v8::undefined(scope).into());
 }
@@ -481,13 +490,24 @@ pub(super) fn console_log_callback(
         return;
     }
     let mut output = String::new();
+    let mut attribution = OutputAttribution::default();
     for index in 0..args.length() {
         if index != 0 {
             output.push(' ');
         }
-        let remaining = super::value::MAX_PAYLOAD_BYTES.saturating_sub(output.len());
-        match super::value::serialize_console_text(scope, args.get(index), remaining) {
-            Ok(text) => output.push_str(&text),
+        let offset = output.len();
+        let remaining = super::value::MAX_PAYLOAD_BYTES.saturating_sub(offset);
+        let mut argument_attribution = OutputAttribution::default();
+        match super::value::serialize_console_text(
+            scope,
+            args.get(index),
+            remaining,
+            &mut argument_attribution,
+        ) {
+            Ok(text) => {
+                output.push_str(&text);
+                append_console_attribution(&mut attribution, argument_attribution, offset);
+            }
             Err(error_text) => {
                 throw_type_error(scope, &error_text);
                 return;
@@ -495,9 +515,42 @@ pub(super) fn console_log_callback(
         }
     }
     if let Some(state) = scope.get_slot::<RuntimeState>() {
-        state.emit_output(FunctionCallOutputContentItem::InputText { text: output });
+        state.emit_output(text_content_item(output, attribution));
     }
     retval.set(v8::undefined(scope).into());
+}
+
+fn text_content_item(text: String, attribution: OutputAttribution) -> FunctionCallOutputContentItem {
+    if attribution.source_frames.is_empty() && attribution.search_records.is_empty() {
+        FunctionCallOutputContentItem::InputText { text }
+    } else {
+        FunctionCallOutputContentItem::AttributedText { text, attribution }
+    }
+}
+
+fn append_console_attribution(
+    output: &mut OutputAttribution,
+    argument: OutputAttribution,
+    offset: usize,
+) {
+    const MAX_RECORDS: usize = 256;
+    let frames_left = MAX_RECORDS.saturating_sub(output.source_frames.len());
+    output.source_frames.extend(
+        argument.source_frames.into_iter().take(frames_left).map(|mut frame| {
+            frame.label_start += offset;
+            frame.body_start += offset;
+            frame.body_end += offset;
+            frame
+        }),
+    );
+    let records_left = MAX_RECORDS.saturating_sub(output.search_records.len());
+    output.search_records.extend(
+        argument.search_records.into_iter().take(records_left).map(|mut record| {
+            record.start += offset;
+            record.end += offset;
+            record
+        }),
+    );
 }
 
 pub(super) fn image_callback(
@@ -1188,6 +1241,58 @@ pub(super) fn monotonic_now_callback(
         state.monotonic_origin.elapsed().as_secs_f64() * 1_000.0
     });
     retval.set(v8::Number::new(scope, elapsed).into());
+}
+
+/// Enumerate only the bounded, versioned search-helper namespace. Do not
+/// convert retained result bodies back to V8 just to reclaim their quota.
+pub(super) fn expired_search_keys_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut retval: v8::ReturnValue<v8::Value>,
+) {
+    let Some(now) = args.get(0).integer_value(scope).and_then(|now| u64::try_from(now).ok()) else {
+        return;
+    };
+    let Some(state) = scope.get_slot::<RuntimeState>() else { return; };
+    #[derive(serde::Deserialize)]
+    struct LegacyTraversalExpiry {
+        version: u64,
+        expires_at: u64,
+    }
+    let keys: Vec<_> = state.stored_values.iter().filter(|(key, value)| {
+        if let Some(id) = key.strip_prefix("__search_files_v1_") {
+            // Legacy keys have no time prefix. Read only expiry metadata, not
+            // the result into V8 or an owned JSON value.
+            return !id.is_empty()
+                && id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                && value.serialized.as_ref().is_some_and(|raw| {
+                    serde_json::from_str::<LegacyTraversalExpiry>(raw.get())
+                        .is_ok_and(|meta| meta.version == 1 && meta.expires_at <= now)
+                });
+        }
+        key.strip_prefix("__search_files_v2_")
+            .and_then(|rest| rest.split_once('_'))
+            .is_some_and(|(expiry, nonce)| {
+                expiry.len() == 13 && !nonce.is_empty()
+                    && nonce.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                    && expiry.parse::<u64>().is_ok_and(|expiry| expiry <= now)
+            })
+    }).map(|(key, _)| key.clone()).collect();
+    let result = v8::Array::new(scope, 0);
+    for (index, key) in keys.into_iter().enumerate() {
+        let Some(key) = v8::String::new(scope, &key) else { return; };
+        if result.set_index(scope, index as u32, key.into()) != Some(true) { return; }
+    }
+    retval.set(result.into());
+}
+
+pub(super) fn callback_capacity_available(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments,
+    mut retval: v8::ReturnValue<v8::Value>,
+) {
+    let available = scope.get_slot::<RuntimeState>().is_some_and(RuntimeState::can_admit_callback);
+    retval.set(v8::Boolean::new(scope, available).into());
 }
 
 pub(super) fn set_timeout_callback(

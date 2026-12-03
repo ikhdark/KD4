@@ -186,6 +186,36 @@ pub(crate) fn completion_diagnostics_from_task(task: &AgentTask) -> Option<Strin
 /// `completion_diagnostics_from_task`. Older terminal statuses and receipts may
 /// carry this text as a prefix.
 fn terminal_host_observation_summary(task: &AgentTask) -> Option<&str> {
+    terminal_host_observation(task)
+        .map(|observation| observation.summary.as_str())
+        .filter(|summary| !summary.is_empty() && *summary != NO_COMPLETION_DIAGNOSTICS)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ColdAgentReportRevision {
+    attempt: codex_agent_task_store::AttemptId,
+    sealed_at: chrono::DateTime<chrono::Utc>,
+    needs_main: bool,
+    host_observation: Option<codex_agent_task_store::MutationEventId>,
+}
+
+pub(crate) fn cold_agent_report_revision(task: &AgentTask) -> Option<ColdAgentReportRevision> {
+    let receipt = task.receipt.as_ref()?;
+    let current = &task.current_attempt;
+    if receipt.attempt_id != current.attempt_id {
+        return None;
+    }
+    // The store inserts one immutable receipt per attempt. The mutable
+    // attempt state and append-only host completion can alter its display.
+    Some(ColdAgentReportRevision {
+        attempt: current.attempt_id,
+        sealed_at: receipt.sealed_at,
+        needs_main: current.state == codex_agent_task_store::AttemptState::NeedsMain,
+        host_observation: terminal_host_observation(task).map(|observation| observation.event_id),
+    })
+}
+
+fn terminal_host_observation(task: &AgentTask) -> Option<&codex_agent_task_store::RuntimeObservation> {
     task.observations
         .iter()
         .rev()
@@ -197,8 +227,6 @@ fn terminal_host_observation_summary(task: &AgentTask) -> Option<&str> {
                     .as_deref()
                     .is_some_and(|origin| !is_delivery_recovery_origin(origin))
         })
-        .map(|observation| observation.summary.as_str())
-        .filter(|summary| !summary.is_empty() && *summary != NO_COMPLETION_DIAGNOSTICS)
 }
 
 /// Removes only an exact leading copy of a legacy host observation.
@@ -310,7 +338,21 @@ fn receipt_error_status(
         AgentStatusClaim::Violated => "violated",
         AgentStatusClaim::Abandoned => "abandoned",
     };
-    AgentStatus::Errored(format!("durable typed receipt status: {status}: {summary}"))
+    let mut message = format!("durable typed receipt status: {status}: {summary}");
+    if !receipt.blockers.is_empty() {
+        const DISPLAYED_BLOCKERS: usize = 8;
+        message.push_str("\nBlockers: ");
+        message.push_str(&receipt.blockers.iter().take(DISPLAYED_BLOCKERS).map(String::as_str)
+            .collect::<Vec<_>>().join("; "));
+        if receipt.blockers.len() > DISPLAYED_BLOCKERS {
+            message.push_str(&format!("; and {} more", receipt.blockers.len() - DISPLAYED_BLOCKERS));
+        }
+    }
+    if let Some(next_action) = receipt.next_action.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+        message.push_str("\nNext action: ");
+        message.push_str(next_action);
+    }
+    AgentStatus::Errored(message)
 }
 
 pub(crate) fn is_final(status: &AgentStatus) -> bool {

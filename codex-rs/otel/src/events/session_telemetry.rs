@@ -3,8 +3,10 @@ use crate::ToolDecisionSource;
 use crate::events::shared::log_and_trace_event;
 use crate::events::shared::log_event;
 use crate::events::shared::trace_event;
+use crate::events::websocket_telemetry::EventKind;
 use crate::metrics::API_CALL_COUNT_METRIC;
 use crate::metrics::API_CALL_DURATION_METRIC;
+use crate::metrics::MetricTags;
 use crate::metrics::MetricsClient;
 use crate::metrics::MetricsConfig;
 use crate::metrics::MetricsError;
@@ -51,9 +53,12 @@ use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::user_input::UserInput;
 use eventsource_stream::Event as StreamEvent;
 use eventsource_stream::EventStreamError as StreamError;
+use opentelemetry::KeyValue;
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use std::borrow::Cow;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 use tokio::time::error::Elapsed;
@@ -61,8 +66,6 @@ use tracing::Span;
 
 const SSE_UNKNOWN_KIND: &str = "unknown";
 const WEBSOCKET_UNKNOWN_KIND: &str = "unknown";
-const RESPONSES_WEBSOCKET_TIMING_KIND: &str = "responsesapi.websocket_timing";
-const RESPONSES_WEBSOCKET_TIMING_METRICS_FIELD: &str = "timing_metrics";
 pub(super) const RESPONSES_API_OVERHEAD_FIELD: &str =
     "responses_duration_excl_engine_and_client_tool_time_ms";
 pub(super) const RESPONSES_API_INFERENCE_FIELD: &str = "engine_service_total_ms";
@@ -87,6 +90,37 @@ pub(super) const RESPONSES_API_TIMING_METRICS: [(&str, &str); 6] = [
 pub struct ToolResultOutputStats {
     pub utf8_bytes: usize,
     pub line_count: usize,
+}
+
+#[derive(Default)]
+struct OutputDimensionWriter {
+    utf8_bytes: usize,
+    newlines: usize,
+    ends_with_newline: bool,
+}
+
+impl std::fmt::Write for OutputDimensionWriter {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.utf8_bytes += text.len();
+        self.newlines += text.bytes().filter(|byte| *byte == b'\n').count();
+        if !text.is_empty() {
+            self.ends_with_newline = text.ends_with('\n');
+        }
+        Ok(())
+    }
+}
+
+impl ToolResultOutputStats {
+    fn from_display(error: &impl std::fmt::Display) -> Self {
+        let mut writer = OutputDimensionWriter::default();
+        std::fmt::write(&mut writer, format_args!("{error}"))
+            .expect("Display returned an error while collecting tool result dimensions");
+        Self {
+            utf8_bytes: writer.utf8_bytes,
+            line_count: writer.newlines
+                + usize::from(writer.utf8_bytes != 0 && !writer.ends_with_newline),
+        }
+    }
 }
 
 impl From<&str> for ToolResultOutputStats {
@@ -140,6 +174,20 @@ fn trace_field_value<'a>(fields: &'a [(&str, &str)], key: &str) -> Option<&'a st
     fields
         .iter()
         .find_map(|(field_key, value)| (*field_key == key).then_some(*value))
+}
+
+enum ApiRequestErrorDetail<'a> {
+    Message(&'a str),
+    Http(&'a HttpError),
+}
+
+impl<'a> ApiRequestErrorDetail<'a> {
+    fn message(&self) -> Cow<'a, str> {
+        match self {
+            Self::Message(message) => Cow::Borrowed(message),
+            Self::Http(error) => Cow::Owned(error.to_string()),
+        }
+    }
 }
 
 fn tool_result_events_enabled() -> bool {
@@ -233,7 +281,8 @@ pub struct SessionTelemetryMetadata {
 pub struct SessionTelemetry {
     pub(crate) metadata: SessionTelemetryMetadata,
     pub(crate) metrics: Option<MetricsClient>,
-    pub(crate) metrics_use_metadata_tags: bool,
+    metrics_use_metadata_tags: bool,
+    metrics_base: OnceLock<Arc<[KeyValue]>>,
 }
 
 /// Privacy-safe, completed measurements for one physical model request.
@@ -599,6 +648,7 @@ impl SessionTelemetry {
         self.metadata.model = model.to_owned();
         self.metadata.metrics_model = sanitize_metric_tag_value(model);
         self.metadata.slug = slug.to_owned();
+        self.metrics_base.take();
         self
     }
 
@@ -612,18 +662,21 @@ impl SessionTelemetry {
 
     pub fn with_metrics_service_name(mut self, service_name: &str) -> Self {
         self.metadata.service_name = Some(sanitize_metric_tag_value(service_name));
+        self.metrics_base.take();
         self
     }
 
     pub fn with_metrics(mut self, metrics: MetricsClient) -> Self {
         self.metrics = Some(metrics);
         self.metrics_use_metadata_tags = true;
+        self.metrics_base.take();
         self
     }
 
     pub fn with_metrics_without_metadata_tags(mut self, metrics: MetricsClient) -> Self {
         self.metrics = Some(metrics);
         self.metrics_use_metadata_tags = false;
+        self.metrics_base.take();
         self
     }
 
@@ -632,11 +685,11 @@ impl SessionTelemetry {
         Ok(self.with_metrics(metrics))
     }
 
-    pub fn with_provider_metrics(self, provider: &OtelProvider) -> Self {
-        match provider.metrics() {
-            Some(metrics) => self.with_metrics(metrics.clone()),
-            None => self,
-        }
+    pub fn with_provider_metrics(mut self, provider: &OtelProvider) -> Self {
+        self.metrics = provider.metrics().cloned();
+        self.metrics_use_metadata_tags = true;
+        self.metrics_base.take();
+        self
     }
 
     pub fn counter(&self, name: &str, inc: i64, tags: &[(&str, &str)]) {
@@ -645,8 +698,8 @@ impl SessionTelemetry {
                 return Ok(());
             };
 
-            let tags = self.tags_with_metadata(tags)?;
-            metrics.counter(name, inc, &tags)
+            let tags = self.metric_tags(metrics, tags)?;
+            metrics.counter_with_tags(name, inc, tags)
         })();
 
         if let Err(e) = res {
@@ -654,14 +707,15 @@ impl SessionTelemetry {
         }
     }
 
+    /// Record through the floating-point histogram; large integers may round.
     pub fn histogram(&self, name: &str, value: i64, tags: &[(&str, &str)]) {
         let res: MetricsResult<()> = (|| {
             let Some(metrics) = &self.metrics else {
                 return Ok(());
             };
 
-            let tags = self.tags_with_metadata(tags)?;
-            metrics.histogram(name, value, &tags)
+            let tags = self.metric_tags(metrics, tags)?;
+            metrics.histogram_with_tags(name, value, tags)
         })();
 
         if let Err(e) = res {
@@ -675,8 +729,8 @@ impl SessionTelemetry {
                 return Ok(());
             };
 
-            let tags = self.tags_with_metadata(tags)?;
-            metrics.record_duration(name, duration, &tags)
+            let tags = self.metric_tags(metrics, tags)?;
+            metrics.record_duration_with_tags(name, duration, tags)
         })();
 
         if let Err(e) = res {
@@ -697,8 +751,8 @@ impl SessionTelemetry {
                 return Ok(());
             };
 
-            let tags = self.tags_with_metadata(tags)?;
-            metrics.record_count_and_duration(count_name, duration_name, inc, duration, &tags)
+            let tags = self.metric_tags(metrics, tags)?;
+            metrics.record_count_and_duration_with_tags(count_name, duration_name, inc, duration, tags)
         })();
 
         if let Err(e) = res {
@@ -858,6 +912,26 @@ impl SessionTelemetry {
         Ok((summary, snapshot))
     }
 
+    fn metric_tags<'a>(
+        &'a self,
+        metrics: &MetricsClient,
+        overrides: &'a [(&'a str, &'a str)],
+    ) -> MetricsResult<MetricTags<'a>> {
+        if !self.metrics_use_metadata_tags {
+            return Ok(overrides.into());
+        }
+        let base = if let Some(base) = self.metrics_base.get() {
+            base
+        } else {
+            let base = metrics.prepare_attributes(&self.metadata_tag_refs()?)?;
+            self.metrics_base.get_or_init(|| base)
+        };
+        Ok(MetricTags {
+            base: Some(base.as_ref()),
+            overrides,
+        })
+    }
+
     fn tags_with_metadata<'a>(
         &'a self,
         tags: &'a [(&'a str, &'a str)],
@@ -915,10 +989,14 @@ impl SessionTelemetry {
             },
             metrics: crate::metrics::global(),
             metrics_use_metadata_tags: true,
+            metrics_base: OnceLock::new(),
         }
     }
 
     pub fn record_responses(&self, handle_responses_span: &Span, event: &ResponseEvent) {
+        if handle_responses_span.is_disabled() {
+            return;
+        }
         handle_responses_span.record(
             "otel.name",
             SessionTelemetry::responses_type(event).as_ref(),
@@ -1011,12 +1089,15 @@ impl SessionTelemetry {
 
         let (status, error) = match &response {
             Ok(response) => (Some(response.status().as_u16()), None),
-            Err(error) => (error.status().map(|s| s.as_u16()), Some(error.to_string())),
+            Err(error) => (
+                error.status().map(|s| s.as_u16()),
+                Some(ApiRequestErrorDetail::Http(error)),
+            ),
         };
-        self.record_api_request(
+        self.record_api_request_with_error(
             attempt,
             status,
-            error.as_deref(),
+            error,
             duration,
             /*auth_header_attached*/ false,
             /*auth_header_name*/ None,
@@ -1053,18 +1134,56 @@ impl SessionTelemetry {
         auth_error_code: Option<&str>,
         agent_identity_telemetry: Option<&AgentIdentityTelemetry>,
     ) {
-        let success = status.is_some_and(|code| (200..=299).contains(&code)) && error.is_none();
-        let success_str = if success { "true" } else { "false" };
-        let status_str = status
-            .map(|code| code.to_string())
-            .unwrap_or_else(|| "none".to_string());
-        self.record_count_and_duration(
-            API_CALL_COUNT_METRIC,
-            API_CALL_DURATION_METRIC,
-            /*inc*/ 1,
+        self.record_api_request_with_error(
+            attempt,
+            status,
+            error.map(ApiRequestErrorDetail::Message),
             duration,
-            &[("status", status_str.as_str()), ("success", success_str)],
+            auth_header_attached,
+            auth_header_name,
+            retry_after_unauthorized,
+            recovery_mode,
+            recovery_phase,
+            endpoint,
+            request_id,
+            cf_ray,
+            auth_error,
+            auth_error_code,
+            agent_identity_telemetry,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_api_request_with_error(
+        &self,
+        attempt: u64,
+        status: Option<u16>,
+        error: Option<ApiRequestErrorDetail<'_>>,
+        duration: Duration,
+        auth_header_attached: bool,
+        auth_header_name: Option<&str>,
+        retry_after_unauthorized: bool,
+        recovery_mode: Option<&str>,
+        recovery_phase: Option<&str>,
+        endpoint: &str,
+        request_id: Option<&str>,
+        cf_ray: Option<&str>,
+        auth_error: Option<&str>,
+        auth_error_code: Option<&str>,
+        agent_identity_telemetry: Option<&AgentIdentityTelemetry>,
+    ) {
+        if self.metrics.is_some() {
+            let success = status.is_some_and(|code| (200..=299).contains(&code)) && error.is_none();
+            let success_str = if success { "true" } else { "false" };
+            let status_str = status.map_or(Cow::Borrowed("none"), |code| Cow::Owned(code.to_string()));
+            self.record_count_and_duration(
+                API_CALL_COUNT_METRIC,
+                API_CALL_DURATION_METRIC,
+                /*inc*/ 1,
+                duration,
+                &[("status", status_str.as_ref()), ("success", success_str)],
+            );
+        }
         log_and_trace_event!(
             self,
             common: {
@@ -1089,7 +1208,8 @@ impl SessionTelemetry {
                 auth.task_id = agent_identity_telemetry.map(|metadata| metadata.task_id.as_str()),
             },
             log: {
-                error.message = error,
+                // Only this enabled log callsite evaluates HTTP error Display.
+                error.message = error.as_ref().map(ApiRequestErrorDetail::message).as_deref(),
                 endpoint = endpoint,
                 auth.error = auth_error,
                 auth.error_code = auth_error_code,
@@ -1159,19 +1279,29 @@ impl SessionTelemetry {
         let available = unavailable_reason.is_none();
         let available_str = if available { "true" } else { "false" };
         let tags = [("phase", phase), ("available", available_str)];
-        if let Some(duration) = duration {
-            self.record_count_and_duration(
-                "codex.transport_phase.count",
-                TRANSPORT_PHASE_DURATION_METRIC,
-                1,
-                duration,
-                &tags,
-            );
-        } else {
-            self.counter("codex.transport_phase.count", 1, &tags);
-        }
-        if let Some(wire_bytes) = wire_bytes.and_then(|value| i64::try_from(value).ok()) {
-            self.histogram("codex.transport_phase.wire_bytes", wire_bytes, &tags);
+        if let Some(metrics) = &self.metrics {
+            let record = || -> MetricsResult<()> {
+                let attributes = metrics.attributes_for_tags(self.metric_tags(metrics, &tags)?)?;
+                let tags = MetricTags {
+                    base: Some(attributes.as_ref()),
+                    overrides: &[],
+                };
+                let count_name = "codex.transport_phase.count";
+                if let Some(duration) = duration {
+                    metrics.record_count_and_duration_with_tags(
+                        count_name, TRANSPORT_PHASE_DURATION_METRIC, 1, duration, tags,
+                    )?;
+                } else {
+                    metrics.counter_with_tags(count_name, 1, tags)?;
+                }
+                if let Some(wire_bytes) = wire_bytes.and_then(|value| i64::try_from(value).ok()) {
+                    metrics.histogram_with_tags("codex.transport_phase.wire_bytes", wire_bytes, tags)?;
+                }
+                Ok(())
+            };
+            if let Err(err) = record() {
+                tracing::warn!("transport phase metrics failed: {err}");
+            }
         }
         log_and_trace_event!(
             self,
@@ -1429,31 +1559,26 @@ impl SessionTelemetry {
                 ("premature_termination", termination),
             ]);
         };
-        let mut kind = None;
+        let mut kind = WEBSOCKET_UNKNOWN_KIND;
         let mut success = true;
 
         match result {
             Ok(Some(Ok(message))) => match message {
                 tokio_tungstenite::tungstenite::Message::Text(text) => {
                     match super::websocket_telemetry::parse(text) {
-                        Ok(value) => {
-                            kind = value
-                                .get("type")
-                                .and_then(|value| value.as_str())
-                                .map(std::string::ToString::to_string);
-                            if kind.as_deref() == Some(RESPONSES_WEBSOCKET_TIMING_KIND) {
+                        Ok(frame) => {
+                            kind = frame.kind.tag();
+                            success = frame.kind.succeeded();
+                            if matches!(frame.kind, EventKind::ServerTiming) {
                                 self.record_responses_websocket_timing_receipt(
-                                    &value,
+                                    frame.timing.as_ref(),
                                     logical_request_id,
                                 );
-                                self.record_responses_websocket_timing_metrics(&value);
-                            }
-                            if matches!(kind.as_deref(), Some("response.failed" | "error")) {
-                                success = false;
+                                self.record_responses_websocket_timing_metrics(frame.timing.as_ref());
                             }
                         }
                         Err(_) => {
-                            kind = Some("parse_error".to_string());
+                            kind = "parse_error";
                             success = false;
                         }
                     }
@@ -1488,9 +1613,8 @@ impl SessionTelemetry {
             }
         }
 
-        let kind_str = kind.as_deref().unwrap_or(WEBSOCKET_UNKNOWN_KIND);
         let success_str = if success { "true" } else { "false" };
-        record(&[("kind", kind_str), ("success", success_str)]);
+        record(&[("kind", kind), ("success", success_str)]);
     }
 
     pub fn log_sse_event<E>(
@@ -1646,7 +1770,8 @@ impl SessionTelemetry {
 
     /// Emits only the explicit allowlist in [`ModelAttemptTelemetry`].
     pub fn model_attempt_completed(&self, record: &ModelAttemptTelemetry) {
-        trace_event!(self,
+        let model = normalized_model_attempt_model(&self.metadata.model);
+        trace_event!(self, labels: (model, normalized_model_attempt_label(&self.metadata.slug)),
             event.name = if record.details_only { "codex.model_attempt_details" } else { "codex.model_attempt" },
             schema_version = 2_u32,
             clock_id = %record.clock_id,
@@ -1694,12 +1819,21 @@ impl SessionTelemetry {
         if !self.model_attempt_logging_enabled() {
             return;
         }
-        let prompt_context_categories = serde_json::to_string(&record.prompt_context_categories)
-            .unwrap_or_else(|_| "[]".to_string());
-        let tool_schema_breakdown = serde_json::to_string(&record.tool_schema_breakdown)
-            .unwrap_or_else(|_| "[]".to_string());
-        let tool_result_attribution = serde_json::to_string(&record.tool_result_attribution)
-            .unwrap_or_else(|_| "[]".to_string());
+        let prompt_context_categories = super::model_attempt_detail::serialize(
+            record,
+            "prompt_context_categories",
+            &record.prompt_context_categories,
+        );
+        let tool_schema_breakdown = super::model_attempt_detail::serialize(
+            record,
+            "tool_schema_breakdown",
+            &record.tool_schema_breakdown,
+        );
+        let tool_result_attribution = super::model_attempt_detail::serialize(
+            record,
+            "tool_result_attribution",
+            &record.tool_result_attribution,
+        );
         let prompt_category_estimated_tokens = record
             .prompt_context_categories
             .iter()
@@ -1718,7 +1852,6 @@ impl SessionTelemetry {
             .service_name
             .as_deref()
             .and_then(normalized_model_attempt_label);
-        let model = normalized_model_attempt_model(&self.metadata.model);
         tracing::event!(
                 target: crate::targets::OTEL_LOG_ONLY_TARGET,
                 tracing::Level::INFO,
@@ -1774,8 +1907,12 @@ impl SessionTelemetry {
                 tool_result_billing_basis = "unavailable",
                 usage_basis = "provider_reported_request_totals",
                 cached_input_basis = "provider_reported_request_subset_not_additive",
-                tool_result_attribution = %tool_result_attribution,
-                prompt_context_categories = %prompt_context_categories,
+                tool_result_attribution = tool_result_attribution.inline.as_deref(),
+                tool_result_attribution_chunks = tool_result_attribution.chunks,
+                tool_result_attribution_items = tool_result_attribution.items,
+                prompt_context_categories = prompt_context_categories.inline.as_deref(),
+                prompt_context_categories_chunks = prompt_context_categories.chunks,
+                prompt_context_categories_items = prompt_context_categories.items,
                 prompt_category_estimated_tokens = prompt_category_estimated_tokens,
                 relevance_proxy_basis = "producer_selected_context_plus_observed_tool_calls",
                 producer_selected_context_tokens = record.producer_selected_context_tokens,
@@ -1783,7 +1920,9 @@ impl SessionTelemetry {
                 observed_selected_tool_schema_tokens = record.observed_selected_tool_schema_tokens,
                 operational_relevance_proxy_tokens = record.operational_relevance_proxy_tokens,
                 operational_relevance_proxy_density_bps = record.operational_relevance_proxy_density_bps,
-                tool_schema_breakdown = %tool_schema_breakdown,
+                tool_schema_breakdown = tool_schema_breakdown.inline.as_deref(),
+                tool_schema_breakdown_chunks = tool_schema_breakdown.chunks,
+                tool_schema_breakdown_items = tool_schema_breakdown.items,
                 full_prompt_estimated_tokens = record.full_prompt_estimated_tokens,
                 local_prompt_reconciliation_residual = local_prompt_reconciliation_residual,
                 provider_prompt_reconciliation_residual = provider_prompt_reconciliation_residual,
@@ -1916,6 +2055,11 @@ impl SessionTelemetry {
         );
     }
 
+    /// Records a result, or an abandonment when the pending call is dropped.
+    ///
+    /// On completion, the recorder sets `tool` and `success`; `outcome` is
+    /// a caller-owned extra tag and is not the recorder's cancellation state.
+    /// On abandonment, the recorder replaces all three tags with its own.
     #[allow(clippy::too_many_arguments)]
     pub async fn log_tool_result_with_tags<F, Fut, T, E, IsSuccess, Describe, Output>(
         &self,
@@ -1937,22 +2081,24 @@ impl SessionTelemetry {
         E: std::fmt::Display,
     {
         let observation = PendingObservation::new(|duration| {
-            let mut tags = Vec::with_capacity(3 + extra_tags.len());
-            tags.extend(extra_tags.iter().copied().filter(|(key, _)| {
-                !matches!(*key, "tool" | "outcome" | "success")
-            }));
-            tags.extend([
-                ("tool", tool_name),
-                ("outcome", "abandoned"),
-                ("success", "unknown"),
-            ]);
-            self.record_count_and_duration(
-                TOOL_CALL_COUNT_METRIC,
-                TOOL_CALL_DURATION_METRIC,
-                1,
-                duration,
-                &tags,
-            );
+            if self.metrics.is_some() {
+                let mut tags = Vec::with_capacity(3 + extra_tags.len());
+                tags.extend(extra_tags.iter().copied().filter(|(key, _)| {
+                    !matches!(*key, "tool" | "outcome" | "success")
+                }));
+                tags.extend([
+                    ("tool", tool_name),
+                    ("outcome", "abandoned"),
+                    ("success", "unknown"),
+                ]);
+                self.record_count_and_duration(
+                    TOOL_CALL_COUNT_METRIC,
+                    TOOL_CALL_DURATION_METRIC,
+                    1,
+                    duration,
+                    &tags,
+                );
+            }
             // An attempted tool whose future was dropped has no result payload.
             // Give that metric observation its own matching terminal event
             // rather than manufacturing an ordinary successful/failed result.
@@ -1976,7 +2122,7 @@ impl SessionTelemetry {
         if tool_result_events_enabled() {
             let output: ToolResultOutputStats = match &result {
                 Ok(value) => describe(value).into(),
-                Err(error) => error.to_string().into(),
+                Err(error) => ToolResultOutputStats::from_display(error),
             };
             self.emit_tool_result_with_stats(
                 tool_name,
@@ -2100,6 +2246,9 @@ impl SessionTelemetry {
         success: bool,
         extra_tags: &[(&str, &str)],
     ) {
+        if self.metrics.is_none() {
+            return;
+        }
         let success_str = if success { "true" } else { "false" };
         let mut tags = Vec::with_capacity(2 + extra_tags.len());
         tags.extend(
@@ -2120,10 +2269,9 @@ impl SessionTelemetry {
 
     fn record_responses_websocket_timing_receipt(
         &self,
-        value: &serde_json::Value,
+        timing: Option<&serde_json::Map<String, serde_json::Value>>,
         logical_request_id: Option<&str>,
     ) {
-        let timing = value.get(RESPONSES_WEBSOCKET_TIMING_METRICS_FIELD);
         let field = |name: &str| {
             let raw = timing.and_then(|value| value.get(name));
             duration_from_ms_value(raw)?;
@@ -2148,8 +2296,10 @@ impl SessionTelemetry {
         );
     }
 
-    fn record_responses_websocket_timing_metrics(&self, value: &serde_json::Value) {
-        let timing_metrics = value.get(RESPONSES_WEBSOCKET_TIMING_METRICS_FIELD);
+    fn record_responses_websocket_timing_metrics(
+        &self,
+        timing_metrics: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) {
         for &(field, metric) in &RESPONSES_API_TIMING_METRICS {
             let value = timing_metrics.and_then(|timing| timing.get(field));
             if let Some(duration) = duration_from_ms_value(value) {

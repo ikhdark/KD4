@@ -1,10 +1,12 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
   "properties": {
     "classification": {
       "type": "string"
     },
     "extraLogFiles": {
+      "description": "Explicit file attachments, considered in order within the server's attachment-count and byte budgets, even when `includeLogs` is false.",
       "items": {
         "type": "string"
       },
@@ -14,6 +16,7 @@
       ]
     },
     "includeLogs": {
+      "description": "Include automatically collected logs and diagnostics. Defaults to false. Explicit `extraLogFiles` are considered independently.",
       "type": "boolean"
     },
     "reason": {

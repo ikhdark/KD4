@@ -144,22 +144,25 @@ pub(super) struct RunExecLikeResult {
     pub(super) validation_execution_outcome: ValidationExecutionOutcome,
     pub(super) canonical_output: Option<Vec<u8>>,
     pub(super) canonical_complete: bool,
+    failure_excerpt: Option<FailureDiagnosticExcerpt>,
 }
 
 pub(super) fn shell_failure_sampling_signal(
     attempt_key: Option<&CommandAttemptKey>,
     command: &str,
     exit_code: Option<i32>,
+    outcome: codex_tools::ToolOutputOutcome,
 ) -> Option<JsonValue> {
-    if exit_code == Some(0) {
+    if outcome == codex_tools::ToolOutputOutcome::Success {
         return None;
     }
     let action_fingerprint = attempt_key
         .map(CommandAttemptKey::fingerprint)
         .unwrap_or_else(|| hex::encode(Sha256::digest(command.as_bytes())));
-    let outcome_fingerprint = exit_code
-        .map(|code| format!("exit-{code}"))
-        .unwrap_or_else(|| "timeout".to_string());
+    let outcome_fingerprint = match outcome {
+        codex_tools::ToolOutputOutcome::TimedOut => "timeout".to_string(),
+        _ => exit_code.map_or_else(|| "unknown-status".to_string(), |code| format!("exit-{code}")),
+    };
     Some(json!({
         "outcome": "failure",
         "failure": {
@@ -175,9 +178,10 @@ pub(super) fn shell_sampling_signal(
     command: &str,
     exit_code: Option<i32>,
     canonical_output: Option<&[u8]>,
+    outcome: codex_tools::ToolOutputOutcome,
 ) -> Option<JsonValue> {
-    shell_failure_sampling_signal(attempt_key, command, exit_code).or_else(|| {
-        (exit_code == Some(0)).then(|| {
+    shell_failure_sampling_signal(attempt_key, command, exit_code, outcome).or_else(|| {
+        (outcome == codex_tools::ToolOutputOutcome::Success).then(|| {
             let mut signal = crate::tools::context::semantic_evidence_sampling_signal(
                 serde_json::json!(crate::tools::context::successful_command_evidence(
                     canonical_output.unwrap_or_default(),
@@ -209,6 +213,7 @@ pub(super) struct LegacyShellToolOutput {
     pub(super) inner: FunctionToolOutput,
     pub(super) canonical_output: Option<Vec<u8>>,
     pub(super) canonical_complete: bool,
+    failure_excerpt: Option<FailureDiagnosticExcerpt>,
     pub(super) exit_code: Option<i32>,
     pub(super) call_id: String,
     pub(super) validation_failure: bool,
@@ -293,12 +298,9 @@ impl ToolOutput for LegacyShellToolOutput {
                 self.outcome_for_logging(),
                 codex_tools::ToolOutputOutcome::Failure | codex_tools::ToolOutputOutcome::TimedOut
             ))
-            && let Some(canonical_output) = self.canonical_output.as_deref()
-            && let Ok(diagnostics) = std::str::from_utf8(canonical_output)
-            && !diagnostics.is_empty()
+            && let Some(excerpt) = &self.failure_excerpt
         {
             const VALIDATION_DIAGNOSTICS_ID: &str = "validation:diagnostics";
-            let excerpt = failure_diagnostic_excerpt(VALIDATION_DIAGNOSTICS_ID, diagnostics);
             metadata.fragments.insert(
                 1,
                 ToolOutputProjectionFragment::new(
@@ -307,11 +309,11 @@ impl ToolOutput for LegacyShellToolOutput {
                     } else {
                         ToolOutputProjectionFragmentKind::ErrorOrDiagnostic
                     },
-                    excerpt.text,
+                    excerpt.text.clone(),
                 )
                 .with_id(VALIDATION_DIAGNOSTICS_ID),
             );
-            if let Some(range) = excerpt.diagnostic_range {
+            if let Some(range) = excerpt.diagnostic_range.clone() {
                 metadata.predetermined_ranges.push(range);
             }
         }
@@ -418,66 +420,87 @@ pub(super) async fn run_exec_like(
         inner: result.output,
         canonical_output: result.canonical_output,
         canonical_complete: result.canonical_complete,
+        failure_excerpt: result.failure_excerpt,
         exit_code: result.exit_code,
         call_id,
         validation_failure,
     })
 }
 
+const MAX_FAILURE_DIAGNOSTIC_BYTES: usize = 12 * 1024;
+const MAX_FAILURE_DIAGNOSTIC_LINES: usize = 200;
+
+struct DiagnosticWindow {
+    start: usize,
+    end: usize,
+    start_line: usize,
+    end_line: usize,
+    line_count: usize,
+    critical: Option<(usize, usize)>,
+}
+
+impl DiagnosticWindow {
+    fn range(&self, id: &str) -> Option<ToolOutputProjectionRange> {
+        (!id.is_empty() && self.end > self.start).then(|| ToolOutputProjectionRange {
+            id: id.to_string(),
+            start_line: self.start_line,
+            end_line: self.end_line,
+        })
+    }
+}
+
+fn diagnostic_window(text: &str) -> DiagnosticWindow {
+    use std::collections::VecDeque;
+    let mut tail = VecDeque::new();
+    let mut offset = 0;
+    let mut line_count = 0;
+    let mut critical = None;
+    let (mut start, mut end, mut start_line, mut end_line) = (0, 0, 1, 0);
+    for line in text.split_inclusive('\n') {
+        line_count += 1;
+        let next = offset + line.len();
+        if critical.is_none() {
+            tail.push_back((offset, line_count));
+            while tail.front().is_some_and(|&(first, number)| {
+                next - first > MAX_FAILURE_DIAGNOSTIC_BYTES
+                    || line_count - number >= MAX_FAILURE_DIAGNOSTIC_LINES
+            }) {
+                tail.pop_front();
+            }
+            if codex_command_analysis::shell_output_summary::is_critical_output_line(line) {
+                critical = Some((offset, line_count));
+                start = offset;
+                end = start;
+                start_line = line_count;
+                end_line = line_count - 1;
+            }
+        }
+        if critical.is_some() && end == offset
+            && next - start <= MAX_FAILURE_DIAGNOSTIC_BYTES
+            && line_count - start_line < MAX_FAILURE_DIAGNOSTIC_LINES
+        {
+            end = next;
+            end_line = line_count;
+        }
+        offset = next;
+    }
+    if text.len() <= MAX_FAILURE_DIAGNOSTIC_BYTES && line_count <= MAX_FAILURE_DIAGNOSTIC_LINES {
+        (start, end, start_line, end_line) = (0, text.len(), 1, line_count);
+    } else if critical.is_none() {
+        (start, start_line) = tail.front().copied().unwrap_or((text.len(), line_count + 1));
+        (end, end_line) = (text.len(), line_count);
+    }
+    DiagnosticWindow { start, end, start_line, end_line, line_count, critical }
+}
+
 pub(crate) fn validation_diagnostic_range(
     id: &str,
     canonical_output: &[u8],
 ) -> Option<ToolOutputProjectionRange> {
-    const MAX_DIAGNOSTIC_BYTES: usize = 12 * 1024;
-    const MAX_DIAGNOSTIC_LINES: usize = 200;
-
     if id.is_empty() || canonical_output.is_empty() {
         return None;
     }
-    let text = std::str::from_utf8(canonical_output).ok()?;
-    let lines = text.split_inclusive('\n');
-    let line_count = lines.clone().count();
-    let start =
-        if canonical_output.len() <= MAX_DIAGNOSTIC_BYTES && line_count <= MAX_DIAGNOSTIC_LINES {
-            0
-        } else {
-            // Recover a bounded, exact range around the first compiler/test failure
-            // even when the complete output is too large to keep inline.
-            lines
-                .clone()
-                .position(codex_command_analysis::shell_output_summary::is_critical_output_line)
-                .unwrap_or_else(|| {
-                    let mut bytes = 0_usize;
-                    let count = lines
-                        .clone()
-                        .rev()
-                        .take(MAX_DIAGNOSTIC_LINES)
-                        .take_while(|line| {
-                            bytes = bytes.saturating_add(line.len());
-                            bytes <= MAX_DIAGNOSTIC_BYTES
-                        })
-                        .count();
-                    line_count - count
-                })
-        };
-    let mut bytes = 0_usize;
-    let count = lines
-        .clone()
-        .skip(start)
-        .take(MAX_DIAGNOSTIC_LINES)
-        .take_while(|line| {
-            bytes = bytes.saturating_add(line.len());
-            bytes <= MAX_DIAGNOSTIC_BYTES
-        })
-        .count();
-    if count == 0 {
-        return None;
-    }
-    Some(ToolOutputProjectionRange {
-        id: id.to_string(),
-        start_line: start + 1,
-        end_line: start + count,
-    })
+    diagnostic_window(std::str::from_utf8(canonical_output).ok()?).range(id)
 }
 
 struct FailureDiagnosticExcerpt {
@@ -489,54 +512,32 @@ struct FailureDiagnosticExcerpt {
 /// Keep the payload bounded even when a single diagnostic cannot fit as a line.
 /// Byte coordinates address the unchanged canonical log, including CRLF/Unicode.
 fn failure_diagnostic_excerpt(id: &str, text: &str) -> FailureDiagnosticExcerpt {
-    const MAX_BYTES: usize = 12 * 1024;
-    let mut offset = 0;
-    let diagnostic_start = text.split_inclusive('\n').find_map(|line| {
-        let start = offset;
-        offset += line.len();
-        codex_command_analysis::shell_output_summary::is_critical_output_line(line).then_some(start)
-    });
-    let range = validation_diagnostic_range(id, text.as_bytes());
-    let (start, end) = if let Some(range) = &range {
-        let start: usize = text
-            .split_inclusive('\n')
-            .take(range.start_line - 1)
-            .map(str::len)
-            .sum();
-        let bytes: usize = text
-            .split_inclusive('\n')
-            .skip(range.start_line - 1)
-            .take(range.end_line - range.start_line + 1)
-            .map(str::len)
-            .sum();
-        (start, start + bytes)
-    } else if let Some(start) = diagnostic_start {
-        (
-            start,
-            text.floor_char_boundary(start.saturating_add(MAX_BYTES).min(text.len())),
-        )
+    let window = diagnostic_window(text);
+    let range = window.range(id);
+    let (start, end, start_line) = if range.is_some() {
+        (window.start, window.end, window.start_line)
+    } else if let Some((start, line)) = window.critical {
+        (start, text.floor_char_boundary(start.saturating_add(MAX_FAILURE_DIAGNOSTIC_BYTES).min(text.len())), line)
     } else {
-        (
-            text.ceil_char_boundary(text.len().saturating_sub(MAX_BYTES)),
-            text.len(),
-        )
+        let start = text.ceil_char_boundary(text.len().saturating_sub(MAX_FAILURE_DIAGNOSTIC_BYTES));
+        let line = window.line_count - text[start..].lines().count() + 1;
+        (start, text.len(), line)
     };
-    let start_line = text[..start].bytes().filter(|&byte| byte == b'\n').count() + 1;
     let excerpt = &text[start..end];
     let end_line = start_line
         + excerpt.bytes().filter(|&byte| byte == b'\n').count()
         - usize::from(excerpt.ends_with('\n'));
-    let selection = if diagnostic_start.is_some() {
+    let selection = if window.critical.is_some() {
         "diagnostic_match"
     } else {
         "bounded_tail_fallback (no diagnostic match)"
     };
     let first_omitted_line_range = if start > 0 {
-        Some((1, start_line - usize::from(text[..start].ends_with('\n'))))
+        Some((1, start_line - usize::from(text.as_bytes()[start - 1] == b'\n')))
     } else if end < text.len() {
         Some((
             end_line + usize::from(excerpt.ends_with('\n')),
-            text.lines().count(),
+            window.line_count,
         ))
     } else {
         None
@@ -749,6 +750,7 @@ async fn run_exec_like_with_exit_code_inner(
             validation_execution_outcome: ValidationExecutionOutcome::ExecutedSuccess,
             canonical_output: None,
             canonical_complete: false,
+            failure_excerpt: None,
         });
     }
 
@@ -968,7 +970,7 @@ async fn finish_shell_execution(
         }
         Err(_) => false,
     };
-    let exit_code = out.as_ref().ok().map(|output| output.exit_code);
+    let exit_code = shell_execution_output(&out).map(|output| output.exit_code);
     let search_no_match = out.as_ref().ok().is_some_and(|output| {
         attempt_key
             .as_ref()
@@ -1011,20 +1013,21 @@ async fn finish_shell_execution(
         .as_ref()
         .and_then(|capture| capture.canonical.as_ref())
         .is_some_and(|canonical| canonical.complete);
-    let canonical_output = raw_capture
-        .as_ref()
-        .and_then(|capture| capture.canonical.as_ref())
-        .map(|canonical| canonical.bytes.clone());
+    let (canonical_output, captured_artifact) = match raw_capture {
+        Some(capture) => (capture.canonical.map(|canonical| canonical.bytes), Some(capture.artifact)),
+        None => (None, None),
+    };
     // Metadata priorities alone do not affect an already-small model summary.
     // Render the same bounded, coordinate-labelled excerpt on that path too.
+    let failure_excerpt = (!search_no_match
+        && shell_tool_outcome(&out) != codex_tools::ToolOutputOutcome::Success)
+        .then(|| std::str::from_utf8(canonical_output.as_deref()?).ok())
+        .flatten()
+        .filter(|text| !text.is_empty())
+        .map(|text| failure_diagnostic_excerpt("validation:diagnostics", text));
     let failure_content = execution_output
-        .filter(|output| !search_no_match && (output.exit_code != 0 || output.timed_out))
-        .zip(canonical_output.as_deref())
-        .and_then(|(output, bytes)| {
-            let text = std::str::from_utf8(bytes)
-                .ok()
-                .filter(|text| !text.is_empty())?;
-            let excerpt = failure_diagnostic_excerpt("validation:diagnostics", text);
+        .zip(failure_excerpt.as_ref())
+        .map(|(output, excerpt)| {
             let duration = (output.duration.as_secs_f32() * 10.0).round() / 10.0;
             let timeout = if output.timed_out {
                 format!(
@@ -1034,42 +1037,31 @@ async fn finish_shell_execution(
             } else {
                 String::new()
             };
-            Some((
+            (
                 format!(
                     "Exit code: {}\nWall time: {duration} seconds{timeout}\nOutput:\n{}",
                     output.exit_code, excerpt.text
                 ),
                 excerpt.first_omitted_line_range,
-            ))
+            )
         });
     let quiet_success_candidate = quiet_on_success && canonical_complete
         && out.as_ref().is_ok_and(|output| output.exit_code == 0 && !output.timed_out);
-    let raw_output_artifact = match raw_capture.map(|capture| capture.artifact) {
-        Some(artifact)
-            if !artifact.is_pending()
-                && !(quiet_success_candidate && matches!(artifact, RawOutputArtifact::Empty)) =>
-        {
-            Some(artifact)
-        }
-        // Small complete captures stay inline. A reduced display still needs a
-        // recovery handle, so retain the exact original bytes on demand.
-        _ if canonical_complete
-            && (quiet_success_candidate
-                || model_projection.as_ref().is_some_and(|projection| projection.reduced)
-                || failure_content.as_ref().is_some_and(|(_, range)| range.is_some())) =>
-        {
-            match canonical_output.as_deref() {
-                Some(bytes) => Some(
-                    crate::tools::command_output_artifact::create_raw_output_artifact(
-                        turn.config.codex_home.as_path(),
-                        &session.thread_id.to_string(),
-                        bytes,
-                    )
-                    .await,
-                ),
-                None => None,
-            }
-        }
+    let needs_recovery = canonical_complete
+        && (quiet_success_candidate
+            || model_projection.as_ref().is_some_and(|projection| projection.reduced)
+            || failure_content.as_ref().is_some_and(|(_, range)| range.is_some()));
+    let raw_output_artifact = match captured_artifact {
+        Some(artifact) if !artifact.is_pending()
+            && (!needs_recovery || !matches!(artifact, RawOutputArtifact::Empty)) => Some(artifact),
+        _ if needs_recovery => match canonical_output.as_deref() {
+            Some(bytes) => Some(crate::tools::command_output_artifact::create_raw_output_artifact(
+                turn.config.codex_home.as_path(),
+                &session.thread_id.to_string(),
+                bytes,
+            ).await),
+            None => None,
+        },
         _ => None,
     };
     let reduction_notice = raw_output_artifact.as_ref().and_then(|artifact| {
@@ -1206,6 +1198,7 @@ async fn finish_shell_execution(
             hook_command.as_str(),
             if search_no_match { Some(0) } else { exit_code },
             canonical_output.as_deref(),
+            tool_outcome,
         ),
         deterministic_continuation_receipts: Vec::new(),
         deterministic_continuation_owner_key: None,
@@ -1217,6 +1210,7 @@ async fn finish_shell_execution(
         validation_execution_outcome,
         canonical_output,
         canonical_complete,
+        failure_excerpt,
     })
 }
 
@@ -1346,6 +1340,7 @@ fn shell_tool_outcome(
     out: &Result<ExecToolCallOutput, ToolError>,
 ) -> codex_tools::ToolOutputOutcome {
     match out {
+        Ok(output) if output.timed_out => codex_tools::ToolOutputOutcome::TimedOut,
         Ok(output) if output.exit_code == 0 => codex_tools::ToolOutputOutcome::Success,
         Ok(_) | Err(ToolError::Codex(CodexErr::Sandbox(SandboxErr::Denied { .. }))) => {
             codex_tools::ToolOutputOutcome::Failure

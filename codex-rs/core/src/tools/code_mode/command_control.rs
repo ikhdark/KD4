@@ -66,11 +66,18 @@ pub(super) fn command_control_receipts(
     completed_cleanly: bool,
 ) -> Vec<FunctionCallOutputContentItem> {
     let mut items = Vec::new();
+    if states.is_empty() {
+        return items;
+    }
+    let parsed = visible.lines()
+        .filter_map(|line| serde_json::from_str::<JsonValue>(line).ok())
+        .collect::<Vec<_>>();
+    let visible = VisibleCommandControls::new(&parsed);
     // A zero text budget must not erase the only handle for still-owned work.
     for state in states {
         // A terminal process may still own an undrained pipe. Its handle is
         // actionable until the command owner removes it, even after exit.
-        if command_owns_work(state) && !shows_session_handle(visible, state) {
+        if command_owns_work(state) && !visible.shows_session_handle(state) {
             let has_capabilities = state["session_capabilities"].is_object();
             let running_receipt = has_capabilities && state["execution_state"] == "running";
             if !running_receipt {
@@ -105,7 +112,7 @@ pub(super) fn command_control_receipts(
         // A failed stage can have owner advice even when a later shell stage
         // made the script exit zero. Preserve it without reclassifying the exit.
         if let Some(repair) = state["repair"].as_str().filter(|repair| {
-            !visible_json_contains(visible, |value| value["repair"].as_str() == Some(*repair))
+            !visible.repairs.contains(repair)
         }) {
             items.push(FunctionCallOutputContentItem::InputText {
                 text: serde_json::json!({
@@ -127,7 +134,7 @@ pub(super) fn command_control_receipts(
             });
             if let Some(artifact_id) = state["raw_output_artifact_id"].as_str() {
                 // A shown route does not show that its log stopped at the ceiling.
-                if shows_command_recovery(visible, state)
+                if visible.shows_command_recovery(state)
                     && state["raw_output_artifact_retention_limit_reason"] != "per_command_log_ceiling"
                 {
                     continue;
@@ -181,79 +188,89 @@ pub(super) fn command_control_receipts(
     items
 }
 
-/// Whether visible text already carries this live handle: in a printed result
-/// envelope or an earlier structured receipt. Quoted source/history is not a
-/// receipt, and an ID without its current capabilities is insufficient.
-fn shows_session_handle(visible: &str, state: &JsonValue) -> bool {
-    visible
-        .lines()
-        .filter_map(|line| serde_json::from_str::<JsonValue>(line).ok())
-        .any(|value| {
-            let mut pending = vec![&value];
-            while let Some(value) = pending.pop() {
-                if value.get("session_id") == state.get("session_id")
-                    && value["session_capabilities"].is_object()
+/// Index actual JSON values once per rendered candidate. Quoted source/history
+/// remains a string, never an independent command or recovery receipt.
+#[derive(Default)]
+struct VisibleCommandControls<'a> {
+    sessions: std::collections::HashMap<u64, Vec<&'a JsonValue>>,
+    repairs: std::collections::HashSet<&'a str>,
+    recoveries: std::collections::HashMap<Option<&'a str>, Vec<&'a JsonValue>>,
+    artifacts: std::collections::HashMap<&'a str, Vec<&'a JsonValue>>,
+}
+
+impl<'a> VisibleCommandControls<'a> {
+    fn new(values: &'a [JsonValue]) -> Self {
+        let mut index = Self::default();
+        let mut pending = values.iter().collect::<Vec<_>>();
+        while let Some(value) = pending.pop() {
+            if let Some(id) = value["session_id"].as_u64()
+                && value["session_capabilities"].is_object()
+            {
+                index.sessions.entry(id).or_default().push(value);
+            }
+            if let Some(repair) = value["repair"].as_str() {
+                index.repairs.insert(repair);
+            }
+            if let Some(recovery) = value.get("recovery") {
+                index.recoveries.entry(recovery_artifact(recovery)).or_default().push(value);
+            }
+            for key in ["artifact_id", "raw_output_artifact_id"] {
+                if let Some(id) = value[key].as_str() {
+                    index.artifacts.entry(id).or_default().push(value);
+                }
+            }
+            match value {
+                JsonValue::Object(fields) => pending.extend(fields.values()),
+                JsonValue::Array(items) => pending.extend(items),
+                _ => {}
+            }
+        }
+        index
+    }
+
+    fn shows_session_handle(&self, state: &JsonValue) -> bool {
+        state["session_id"].as_u64()
+            .and_then(|id| self.sessions.get(&id))
+            .is_some_and(|values| values.iter().any(|value| {
+                value.get("session_id") == state.get("session_id")
                     && value.get("session_capabilities") == state.get("session_capabilities")
                     && (value["execution_state"] == "running"
                         || value.get("continuation").is_some_and(|continuation| {
                             !continuation.is_null()
                                 && Some(continuation) == state.get("continuation")
                         }))
-                {
-                    return true;
-                }
-                match value {
-                    JsonValue::Object(fields) => pending.extend(fields.values()),
-                    JsonValue::Array(items) => pending.extend(items),
-                    _ => {}
-                }
-            }
-            false
-        })
-}
+            }))
+    }
 
-fn shows_command_recovery(visible: &str, state: &JsonValue) -> bool {
-    visible_json_contains(visible, |value| {
-        if state.get("recovery_scope").is_some()
-            && value.get("recovery_scope") != state.get("recovery_scope")
-        {
-            return false;
-        }
+    fn shows_command_recovery(&self, state: &JsonValue) -> bool {
+        let scope_matches = |value: &JsonValue| {
+            state.get("recovery_scope").is_none_or(|scope| value.get("recovery_scope") == Some(scope))
+        };
+        let candidates = state["raw_output_artifact_id"].as_str()
+            .and_then(|id| self.artifacts.get(id));
         if let Some(recovery) = state.get("recovery") {
-            value.get("recovery") == Some(recovery)
-                || (value.get("raw_output_artifact_id") == state.get("raw_output_artifact_id")
-                    && recovery.pointer("/arguments/selectors").and_then(JsonValue::as_array)
-                        .is_some_and(|selectors| {
-                            matches!(selectors.as_slice(), [selector]
-                                if value.get("recovery_selector") == Some(selector))
-                        }))
+            if self.recoveries.get(&recovery_artifact(recovery)).is_some_and(|values| {
+                values.iter().any(|value| scope_matches(value) && value.get("recovery") == Some(recovery))
+            }) {
+                return true;
+            }
+            let Some(selectors) = recovery.pointer("/arguments/selectors").and_then(JsonValue::as_array)
+            else {
+                return false;
+            };
+            candidates.is_some_and(|values| values.iter().any(|value| {
+                scope_matches(value)
+                    && value.get("raw_output_artifact_id") == state.get("raw_output_artifact_id")
+                    && matches!(selectors.as_slice(), [selector] if value.get("recovery_selector") == Some(selector))
+            }))
         } else {
-            state["raw_output_artifact_id"].is_string()
-                && (value.get("artifact_id") == state.get("raw_output_artifact_id")
-                    || value.get("raw_output_artifact_id") == state.get("raw_output_artifact_id"))
+            candidates.is_some_and(|values| values.iter().any(|value| scope_matches(value)))
         }
-    })
+    }
 }
 
-fn visible_json_contains(visible: &str, mut matches: impl FnMut(&JsonValue) -> bool) -> bool {
-    // Batched envelopes can be nested, but quoted source and logs are data.
-    visible
-        .lines()
-        .filter_map(|line| serde_json::from_str::<JsonValue>(line).ok())
-        .any(|value| {
-            let mut pending = vec![&value];
-            while let Some(value) = pending.pop() {
-                if matches(value) {
-                    return true;
-                }
-                match value {
-                    JsonValue::Object(fields) => pending.extend(fields.values()),
-                    JsonValue::Array(items) => pending.extend(items),
-                    _ => {}
-                }
-            }
-            false
-        })
+fn recovery_artifact(recovery: &JsonValue) -> Option<&str> {
+    recovery.pointer("/arguments/artifact_id").and_then(JsonValue::as_str)
 }
 
 /// Remove nondeterministic diagnostics, not lifecycle or recovery controls.
@@ -329,6 +346,21 @@ pub(super) fn cancellation_confirmed(state: &JsonValue) -> bool {
     state["execution_state"] == "exited"
         && state.pointer("/session_capabilities/shutdown")
             == Some(&JsonValue::from("shutdown_confirmed"))
+}
+
+/// Completed successful commands already have exact packet/history custody.
+pub(super) fn command_state_proven_success(state: &JsonValue) -> bool {
+    state["execution_state"] == "exited"
+        && state["process_exited"] == true
+        && state["session_id"].is_null()
+        && (state["exit_code"] == 0
+            || (state["search_no_match"] == true && state["exit_code"] == 1))
+        && state["error"].is_null()
+        && state["streams_complete"] == true
+        && state["unobserved_settlement_output"] != true
+        && state["output_reduced"] != true
+        && state.get("pending_deferred_completions")
+            .is_none_or(|pending| pending.as_array().is_some_and(Vec::is_empty))
 }
 
 pub(super) fn command_state_session(state: &JsonValue) -> Option<&JsonValue> {

@@ -2,7 +2,6 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -11,6 +10,7 @@ use tokio::sync::MutexGuard;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 
 /// Largest individual stdin payload, including direct in-process callers.
 pub const MAX_STDIN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -97,29 +97,45 @@ async fn acquire_global_stdin(
 
 struct CustodyDiagnostics {
     channel: u64,
-    resident: AtomicUsize,
-    sampled: AtomicBool,
+    // The high bit marks a sampled burst. Updating it with the byte count
+    // lets a drain clear only its own burst, even when new sends race it.
+    state: AtomicUsize,
 }
 
 impl CustodyDiagnostics {
     fn record(&self, bytes: usize, release: bool, wait_micros: u128) {
-        let previous = if release {
-            self.resident.fetch_sub(bytes, Ordering::Relaxed)
-        } else {
-            self.resident.fetch_add(bytes, Ordering::Relaxed)
-        };
-        let (resident, global) = if release {
-            (previous - bytes, DIAGNOSTIC_GLOBAL_BYTES.fetch_sub(bytes, Ordering::Relaxed) - bytes)
-        } else {
-            (previous + bytes, DIAGNOSTIC_GLOBAL_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes)
-        };
-        // Coalesce small writes by MiB boundary; no payload, command, path or
-        // credentials are logged. Counters are diagnostic, not admission state.
-        if resident >= 1024 * 1024 {
-            self.sampled.store(true, Ordering::Relaxed);
+        const MIB: usize = 1024 * 1024;
+        const SAMPLED: usize = 1 << (usize::BITS - 1);
+        if bytes == 0 {
+            return;
         }
-        if (resident == 0 && self.sampled.load(Ordering::Relaxed))
-            || resident / (1024 * 1024) != previous / (1024 * 1024) {
+        let count_after = |previous| {
+            if release {
+                previous - bytes
+            } else {
+                previous + bytes
+            }
+        };
+        let previous_state = self
+            .state
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                let resident = count_after(state & !SAMPLED);
+                let sampled = resident != 0 && (state & SAMPLED != 0 || resident >= MIB);
+                Some(if sampled { resident | SAMPLED } else { resident })
+            })
+            .expect("diagnostic state update always supplies a new state");
+        let previous = previous_state & !SAMPLED;
+        let resident = count_after(previous);
+        let global = if release {
+            DIAGNOSTIC_GLOBAL_BYTES.fetch_sub(bytes, Ordering::Relaxed) - bytes
+        } else {
+            DIAGNOSTIC_GLOBAL_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes
+        };
+        // Coalesce by MiB boundary and report the end of the sampled burst.
+        // Counters are diagnostic; never log bytes, command, path or credentials.
+        if (resident == 0 && previous_state & SAMPLED != 0)
+            || resident / MIB != previous / MIB
+        {
             log::debug!(target: DIAGNOSTIC_TARGET,
                 "stdin_custody channel={} phase={} bytes={} resident={} global={} wait_us={}",
                 self.channel, if release { "released" } else { "reserved" }, bytes,
@@ -132,14 +148,24 @@ impl CustodyDiagnostics {
 /// discards it, not merely until an RPC acknowledges channel admission.
 pub struct StdinPayload {
     bytes: Vec<u8>,
+    charged_len: usize,
     _budgets: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
     diagnostics: Option<Arc<CustodyDiagnostics>>,
+}
+
+#[cfg(windows)]
+impl StdinPayload {
+    /// Windows input normalization may shrink the bytes, but the allocation
+    /// remains charged for its original length until the writer releases it.
+    pub(crate) fn bytes_for_normalization(&mut self) -> &mut Vec<u8> {
+        &mut self.bytes
+    }
 }
 
 impl Drop for StdinPayload {
     fn drop(&mut self) {
         if let Some(diagnostics) = &self.diagnostics {
-            diagnostics.record(self.bytes.len(), true, 0);
+            diagnostics.record(self.charged_len, true, 0);
         }
     }
 }
@@ -156,10 +182,13 @@ impl Deref for StdinPayload {
 pub struct StdinSender {
     sender: mpsc::Sender<StdinPayload>,
     admission_order: Arc<Mutex<()>>,
+    admission_closed: Arc<watch::Sender<bool>>,
     budget: Arc<Semaphore>,
     diagnostics: Option<Arc<CustodyDiagnostics>>,
 }
 
+/// Admitted input: an outstanding permit may commit after admission closes.
+/// The pipe cannot acknowledge EOF until every such permit is sent or dropped.
 pub struct StdinPermit<'a> {
     slot: mpsc::Permit<'a, StdinPayload>,
     payload: StdinPayload,
@@ -182,6 +211,7 @@ impl<'a> StdinReservation<'a> {
         StdinPermit {
             slot: self.slot,
             payload: StdinPayload {
+                charged_len: bytes.len(),
                 bytes,
                 _budgets: self.budgets,
                 diagnostics: self.diagnostics,
@@ -204,12 +234,12 @@ pub fn stdin_channel(capacity: usize) -> (StdinSender, mpsc::Receiver<StdinPaylo
         StdinSender {
             sender,
             admission_order: Arc::new(Mutex::new(())),
+            admission_closed: Arc::new(watch::Sender::new(false)),
             budget: Arc::new(Semaphore::new(PROCESS_STDIN_BYTES)),
             diagnostics: log::log_enabled!(target: DIAGNOSTIC_TARGET, log::Level::Debug).then(|| {
                 Arc::new(CustodyDiagnostics {
                     channel: NEXT_DIAGNOSTIC_CHANNEL.fetch_add(1, Ordering::Relaxed),
-                    resident: AtomicUsize::new(0),
-                    sampled: AtomicBool::new(false),
+                    state: AtomicUsize::new(0),
                 })
             }),
         },
@@ -218,6 +248,18 @@ pub fn stdin_channel(capacity: usize) -> (StdinSender, mpsc::Receiver<StdinPaylo
 }
 
 impl StdinSender {
+    pub(crate) fn close_admission(&self) {
+        self.admission_closed.send_replace(true);
+    }
+
+    async fn closed(&self) {
+        let mut admission = self.admission_closed.subscribe();
+        tokio::select! {
+            _ = admission.wait_for(|closed| *closed) => {},
+            _ = self.sender.closed() => {},
+        }
+    }
+
     async fn reserve_len(&self, length: usize) -> Result<StdinReservation<'_>, StdinSendError<()>> {
         if length > MAX_STDIN_CHUNK_BYTES {
             return Err(StdinSendError::TooLarge {
@@ -229,11 +271,21 @@ impl StdinSender {
         let diagnostic_started = self.diagnostics.as_ref().map(|_| std::time::Instant::now());
         // Hold the FIFO turn until commit (or cancellation). Small writes may
         // bypass bulk only across channels, not earlier writes on this channel.
+        let closed = self.closed();
+        tokio::pin!(closed);
         let turn = tokio::select! {
             biased;
-            _ = self.sender.closed() => return Err(StdinSendError::Closed(())),
+            _ = &mut closed => return Err(StdinSendError::Closed(())),
             turn = self.admission_order.lock() => turn,
         };
+        // A full local queue must not park any shared byte permits. The FIFO
+        // turn prevents other writes from overtaking this slot reservation.
+        let slot = tokio::select! {
+            biased;
+            _ = &mut closed => return Err(StdinSendError::Closed(())),
+            slot = self.sender.reserve() => slot,
+        }
+        .map_err(|_| StdinSendError::Closed(()))?;
         let budgets = if length == 0 {
             // An empty write consumes a channel slot, not a byte permit.
             None
@@ -243,23 +295,23 @@ impl StdinSender {
             // its own budget.
             let process = tokio::select! {
                 biased;
-                _ = self.sender.closed() => return Err(StdinSendError::Closed(())),
+                _ = &mut closed => return Err(StdinSendError::Closed(())),
                 permit = Arc::clone(&self.budget).acquire_many_owned(length) => permit,
             }
             .map_err(|_| StdinSendError::Closed(()))?;
             let global = tokio::select! {
                 biased;
-                _ = self.sender.closed() => return Err(StdinSendError::Closed(())),
+                _ = &mut closed => return Err(StdinSendError::Closed(())),
                 permit = acquire_global_stdin(length) => permit,
             }
             .map_err(|_| StdinSendError::Closed(()))?;
             Some((process, global))
         };
-        let slot = self
-            .sender
-            .reserve()
-            .await
-            .map_err(|_| StdinSendError::Closed(()))?;
+        // This final admission check orders a reservation against close even
+        // if both branches became ready during the last budget or slot poll.
+        if *self.admission_closed.borrow() || self.sender.is_closed() {
+            return Err(StdinSendError::Closed(()));
+        }
         Ok(StdinReservation {
             slot,
             budgets,

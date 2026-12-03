@@ -45,6 +45,28 @@
       "type": "string"
     }
   },
+  "not": {
+    "anyOf": [
+      {
+        "properties": {
+          "ancestorThreadId": {
+            "not": {
+              "type": "null"
+            }
+          },
+          "parentThreadId": {
+            "not": {
+              "type": "null"
+            }
+          }
+        },
+        "required": [
+          "parentThreadId",
+          "ancestorThreadId"
+        ]
+      }
+    ]
+  },
   "properties": {
     "ancestorThreadId": {
       "description": "Optional ancestor thread filter. Returns spawned descendants at any depth, excluding the ancestor itself. Mutually exclusive with `parentThreadId`.",
@@ -81,7 +103,8 @@
     "limit": {
       "description": "Optional page size; defaults to a reasonable server-side value.",
       "format": "uint32",
-      "minimum": 0.0,
+      "maximum": 4294967295,
+      "minimum": 0,
       "type": [
         "integer",
         "null"

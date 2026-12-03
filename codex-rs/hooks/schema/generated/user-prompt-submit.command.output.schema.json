@@ -12,7 +12,6 @@
       "additionalProperties": false,
       "properties": {
         "additionalContext": {
-          "default": null,
           "type": "string"
         },
         "hookEventName": {
@@ -26,6 +25,18 @@
       "type": "object"
     }
   },
+  "dependencies": {
+    "decision": {
+      "properties": {
+        "reason": {
+          "pattern": "[^\\t\\n\\u000b\\u000c\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    }
+  },
   "properties": {
     "continue": {
       "default": true,
@@ -36,23 +47,19 @@
         {
           "$ref": "#/definitions/BlockDecisionWire"
         }
-      ],
-      "default": null
+      ]
     },
     "hookSpecificOutput": {
       "allOf": [
         {
           "$ref": "#/definitions/UserPromptSubmitHookSpecificOutputWire"
         }
-      ],
-      "default": null
+      ]
     },
     "reason": {
-      "default": null,
       "type": "string"
     },
     "stopReason": {
-      "default": null,
       "type": "string"
     },
     "suppressOutput": {
@@ -60,7 +67,6 @@
       "type": "boolean"
     },
     "systemMessage": {
-      "default": null,
       "type": "string"
     }
   },

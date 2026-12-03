@@ -1,5 +1,6 @@
 set working-directory := "codex-rs"
 set positional-arguments
+export KD4_JUST_ROOT := justfile_directory()
 export JUST_SHELL := justfile_directory() / "scripts/build/just-shell.py"
 set shell := ["python", "-c", 'import os, runpy; runpy.run_path(os.environ["JUST_SHELL"], run_name="__main__")']
 set windows-shell := ["python", "-c", 'import os, runpy; runpy.run_path(os.environ["JUST_SHELL"], run_name="__main__")']
@@ -21,8 +22,10 @@ codex *args:
     cargo run --bin codex -- {args}
 
 # Prefer the already-built debug binary (may be stale); fall back to `cargo run`.
+[windows]
 alias codex-fast := codex-stale-ok
 
+[windows]
 codex-lane *args:
     just cargo-lane codex cargo run --bin codex -- {args}; exit $LASTEXITCODE
 
@@ -41,7 +44,7 @@ file-search *args:
 # Build the CLI and run the app-server test client in one target lane.
 [windows]
 app-server-test-client *args:
-    $forwarded_args = @($args | Select-Object -Skip 1); python "{{ justfile_directory() }}\scripts\build\rust_build_status.py" run-lane --lane app-server-test-client --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- just _app-server-test-client-reserved @forwarded_args; exit $LASTEXITCODE
+    $forwarded_args = @($args | Select-Object -Skip 1); python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane app-server-test-client --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- just _app-server-test-client-reserved @forwarded_args; exit $LASTEXITCODE
 
 [windows]
 _app-server-test-client-reserved *args:
@@ -50,48 +53,61 @@ _app-server-test-client-reserved *args:
 # Format the justfile and Rust code; --rust-package scopes Rust to one package.
 [script("python")]
 fmt *args:
+    import os
     import runpy
     import sys
-    script = r"{{ justfile_directory() }}/scripts/maintenance/format.py"
+    from pathlib import Path
+
+    script = str(Path(os.environ["KD4_JUST_ROOT"]) / "scripts/maintenance/format.py")
     sys.argv = [script, "--fast-local", *sys.argv[1:]]
     runpy.run_path(script, run_name="__main__")
 
 # Check the high-frequency local formatter set without modifying files.
 [script("python")]
 fmt-check-fast *args:
+    import os
     import runpy
     import sys
-    script = r"{{ justfile_directory() }}/scripts/maintenance/format.py"
+    from pathlib import Path
+
+    script = str(Path(os.environ["KD4_JUST_ROOT"]) / "scripts/maintenance/format.py")
     sys.argv = [script, "--check", "--fast-local", *sys.argv[1:]]
     runpy.run_path(script, run_name="__main__")
 
 # Format the justfile, Rust, Prettier targets, Python SDK code, and Python scripts.
 [script("python")]
 fmt-full *args:
+    import os
     import runpy
     import sys
-    script = r"{{ justfile_directory() }}/scripts/maintenance/format.py"
+    from pathlib import Path
+
+    script = str(Path(os.environ["KD4_JUST_ROOT"]) / "scripts/maintenance/format.py")
     sys.argv = [script, *sys.argv[1:]]
     runpy.run_path(script, run_name="__main__")
 
 # Check formatting without modifying files.
 [script("python")]
 fmt-check *args:
+    import os
     import runpy
     import sys
-    script = r"{{ justfile_directory() }}/scripts/maintenance/format.py"
+    from pathlib import Path
+
+    script = str(Path(os.environ["KD4_JUST_ROOT"]) / "scripts/maintenance/format.py")
     sys.argv = [script, "--check", *sys.argv[1:]]
     runpy.run_path(script, run_name="__main__")
 [windows]
 fix *args:
-    $forwarded_args = @($args | Select-Object -Skip 1); python "{{ justfile_directory() }}\scripts\build\rust_build_status.py" run-lane --lane auto --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going --fix --allow-dirty @forwarded_args; exit $LASTEXITCODE
+    $forwarded_args = @($args | Select-Object -Skip 1); python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane auto --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going --fix --allow-dirty @forwarded_args; exit $LASTEXITCODE
 
+[windows]
 alias fix-workspace := fix
 
 # Keep checking independent crates after an error, without hiding diagnostics.
 [windows]
 clippy *args:
-    $forwarded_args = @($args | Select-Object -Skip 1); python "{{ justfile_directory() }}\scripts\build\rust_build_status.py" run-lane --lane auto --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going @forwarded_args; exit $LASTEXITCODE
+    $forwarded_args = @($args | Select-Object -Skip 1); python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane auto --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going @forwarded_args; exit $LASTEXITCODE
 [windows]
 cargo-shear *args:
     @$forwarded_args = @($args | Select-Object -Skip 1); if ($forwarded_args.Count -gt 0 -and $forwarded_args[0] -eq "--") { $forwarded_args = @($forwarded_args | Select-Object -Skip 1) }; cargo shear --version *> $null; if ($LASTEXITCODE -ne 0) { Write-Error "cargo-shear is not installed. Install with: cargo install cargo-shear"; exit 2 }; cargo shear --deny-warnings @forwarded_args
@@ -112,49 +128,59 @@ lint-rust *clippy_args:
     sys.exit(clippy_code or shear_code)
 
 [windows]
+[script("python")]
 install:
-    #!powershell.exe -File
-    $requiredPwshVersion = [version]"7.5"
-    $pwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
-    if (-not $pwsh) {
-        Write-Error "PowerShell $requiredPwshVersion or newer is required. Install it before running setup."
-        exit 2
-    }
-    $actualPwshVersion = & $pwsh.Source -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
-    if ([version]$actualPwshVersion -lt $requiredPwshVersion) {
-        Write-Error "PowerShell $requiredPwshVersion or newer is required; found $actualPwshVersion."
-        exit 2
-    }
-    rustup show active-toolchain
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $rustfmtToolchain = & {{ python }} "{{ justfile_directory() }}\scripts\common\tool_versions.py"
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    rustup toolchain install $rustfmtToolchain --profile minimal --component rustfmt
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    cargo fetch
-    exit $LASTEXITCODE
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    def run(args, *, capture=False):
+        result = subprocess.run(args, check=False, text=True, stdout=subprocess.PIPE if capture else None)
+        if result.returncode:
+            sys.exit(result.returncode)
+        return result.stdout.strip() if capture else None
+
+    def version_error(message):
+        print(message, file=sys.stderr)
+        sys.exit(2)
+
+    required = (7, 5)
+    pwsh = shutil.which("pwsh.exe")
+    if pwsh is None:
+        version_error("PowerShell 7.5 or newer is required. Install it before running setup.")
+    actual = run([pwsh, "-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], capture=True)
+    if tuple(map(int, actual.split(".")[:2])) < required:
+        version_error(f"PowerShell 7.5 or newer is required; found {actual}.")
+
+    run(["rustup", "show", "active-toolchain"])
+    versions = Path(os.environ["KD4_JUST_ROOT"]) / "scripts/common/tool_versions.py"
+    rustfmt_toolchain = run([sys.executable, str(versions)], capture=True)
+    run(["rustup", "toolchain", "install", rustfmt_toolchain, "--profile", "minimal", "--component", "rustfmt"])
+    run(["cargo", "fetch"])
 
 [no-cd]
 [windows]
 publish-local-codex-final *args:
-    @powershell -NoProfile -ExecutionPolicy Bypass -File "{{ justfile_directory() }}\scripts\install\publish-local-codex.ps1" -Concise -Profile release -CloseRunningTargetTimeoutSeconds 30 -ConfigureDesktopLocalCli -DesktopCliEnvironmentTarget User -PublishForkFrontend -RestartDesktopIfNeeded {args}
+    @powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:KD4_JUST_ROOT "scripts\install\publish-local-codex.ps1") -Concise -Profile release -CloseRunningTargetTimeoutSeconds 30 -ConfigureDesktopLocalCli -DesktopCliEnvironmentTarget User -PublishForkFrontend -RestartDesktopIfNeeded {args}
 
 # Regular local rebuild/publish with release settings, no LTO and 16 codegen units.
 [no-cd]
 [windows]
 publish-local-codex-rebuild *args:
-    @powershell -NoProfile -ExecutionPolicy Bypass -File "{{ justfile_directory() }}\scripts\install\publish-local-codex.ps1" -Concise -Profile rebuild -CloseRunningTargetTimeoutSeconds 30 -ConfigureDesktopLocalCli -DesktopCliEnvironmentTarget User -PublishForkFrontend -RestartDesktopIfNeeded {args}
+    @powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:KD4_JUST_ROOT "scripts\install\publish-local-codex.ps1") -Concise -Profile rebuild -CloseRunningTargetTimeoutSeconds 30 -ConfigureDesktopLocalCli -DesktopCliEnvironmentTarget User -PublishForkFrontend -RestartDesktopIfNeeded {args}
 
 [no-cd]
 [windows]
 publish-local-codex-pgo *args:
-    @powershell -NoProfile -ExecutionPolicy Bypass -File "{{ justfile_directory() }}\scripts\install\publish-local-codex-pgo.ps1" {args}
+    @powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:KD4_JUST_ROOT "scripts\install\publish-local-codex-pgo.ps1") {args}
 
 [no-cd]
 [windows]
 prepare-codex-release version:
-    @{{ python }} "{{ justfile_directory() }}\scripts\codex_package\build_codex_package.py" --target x86_64-pc-windows-msvc --cargo-profile release --release-version "{{ version }}" --package-dir "{{ justfile_directory() }}\_build\packages\{{ version }}-x64" --release-dir "{{ justfile_directory() }}\_build\release\{{ version }}" --force
-    @{{ python }} "{{ justfile_directory() }}\scripts\codex_package\build_codex_package.py" --target aarch64-pc-windows-msvc --cargo-profile release --release-version "{{ version }}" --package-dir "{{ justfile_directory() }}\_build\packages\{{ version }}-arm64" --release-dir "{{ justfile_directory() }}\_build\release\{{ version }}" --force
+    @{{ python }} (Join-Path $env:KD4_JUST_ROOT "scripts\codex_package\build_codex_package.py") --target x86_64-pc-windows-msvc --cargo-profile release --release-version "{{ version }}" --package-dir (Join-Path $env:KD4_JUST_ROOT "_build\packages\{{ version }}-x64") --release-dir (Join-Path $env:KD4_JUST_ROOT "_build\release\{{ version }}") --force
+    @{{ python }} (Join-Path $env:KD4_JUST_ROOT "scripts\codex_package\build_codex_package.py") --target aarch64-pc-windows-msvc --cargo-profile release --release-version "{{ version }}" --package-dir (Join-Path $env:KD4_JUST_ROOT "_build\packages\{{ version }}-arm64") --release-dir (Join-Path $env:KD4_JUST_ROOT "_build\release\{{ version }}") --force
 
 [windows]
 _sign-codex-release-preflight:
@@ -168,31 +194,31 @@ _publish-codex-release-preflight:
 [no-cd]
 [windows]
 sign-codex-release version: _sign-codex-release-preflight (prepare-codex-release version)
-    $releaseDir = "{{ justfile_directory() }}\_build\release\{{ version }}"; foreach ($asset in @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '*.sigstore.json' -and $_.Name -notlike '.*' })) { cosign sign-blob --yes --bundle "$($asset.FullName).sigstore.json" $asset.FullName; if ($LASTEXITCODE -ne 0) { throw "cosign failed for $($asset.Name)" } }
+    $releaseDir = (Join-Path $env:KD4_JUST_ROOT "_build\release\{{ version }}"); foreach ($asset in @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '*.sigstore.json' -and $_.Name -notlike '.*' })) { cosign sign-blob --yes --bundle "$($asset.FullName).sigstore.json" $asset.FullName; if ($LASTEXITCODE -ne 0) { throw "cosign failed for $($asset.Name)" } }
 
 [no-cd]
 [windows]
 publish-codex-release version: _publish-codex-release-preflight (sign-codex-release version)
-    $releaseDir = "{{ justfile_directory() }}\_build\release\{{ version }}"; $tag = "rust-v{{ version }}"; foreach ($asset in @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '*.sigstore.json' -and $_.Name -notlike '.*' })) { cosign verify-blob --bundle "$($asset.FullName).sigstore.json" --certificate-identity $env:CODEX_RELEASE_CERTIFICATE_IDENTITY --certificate-oidc-issuer $env:CODEX_RELEASE_OIDC_ISSUER $asset.FullName; if ($LASTEXITCODE -ne 0) { throw "Sigstore verification failed for $($asset.Name)" } }; $assets = @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '.*' } | Select-Object -ExpandProperty FullName); gh release create $tag @assets --repo ikhdark/KD4 --verify-tag --title $tag; if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }; $expected = @($assets | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object); $actual = @(gh release view $tag --repo ikhdark/KD4 --json assets --jq '.assets[].name' | Sort-Object); if (Compare-Object $expected $actual) { throw "Published release inventory does not match the prepared assets" }
+    $releaseDir = (Join-Path $env:KD4_JUST_ROOT "_build\release\{{ version }}"); $tag = "rust-v{{ version }}"; foreach ($asset in @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '*.sigstore.json' -and $_.Name -notlike '.*' })) { cosign verify-blob --bundle "$($asset.FullName).sigstore.json" --certificate-identity $env:CODEX_RELEASE_CERTIFICATE_IDENTITY --certificate-oidc-issuer $env:CODEX_RELEASE_OIDC_ISSUER $asset.FullName; if ($LASTEXITCODE -ne 0) { throw "Sigstore verification failed for $($asset.Name)" } }; $assets = @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '.*' } | Select-Object -ExpandProperty FullName); gh release create $tag @assets --repo ikhdark/KD4 --verify-tag --title $tag; if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }; $expected = @($assets | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object); $actual = @(gh release view $tag --repo ikhdark/KD4 --json assets --jq '.assets[].name' | Sort-Object); if (Compare-Object $expected $actual) { throw "Published release inventory does not match the prepared assets" }
 
 [no-cd]
 [windows]
 sccache-stats:
-    @powershell -NoProfile -ExecutionPolicy Bypass -File "{{ justfile_directory() }}\scripts\build\sccache-perf.ps1" stats
+    @powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:KD4_JUST_ROOT "scripts\build\sccache-perf.ps1") stats
 
 [no-cd]
 [windows]
 sccache-reset:
-    @powershell -NoProfile -ExecutionPolicy Bypass -File "{{ justfile_directory() }}\scripts\build\sccache-perf.ps1" reset
+    @powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:KD4_JUST_ROOT "scripts\build\sccache-perf.ps1") reset
 
 [no-cd]
 [windows]
 sccache-restart:
-    @powershell -NoProfile -ExecutionPolicy Bypass -File "{{ justfile_directory() }}\scripts\build\sccache-perf.ps1" restart
+    @powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:KD4_JUST_ROOT "scripts\build\sccache-perf.ps1") restart
 
 [windows]
 rust-perf-env *args:
-    $forwarded_args = @($args | Select-Object -Skip 1); & "{{ justfile_directory() }}\scripts\build\invoke-rust-perf-env.ps1" -CargoTargetLane "perf" -WorkingDirectory "{{ justfile_directory() }}\codex-rs" -ProgramArgs $forwarded_args; exit $LASTEXITCODE
+    $forwarded_args = @($args | Select-Object -Skip 1); & (Join-Path $env:KD4_JUST_ROOT "scripts\build\invoke-rust-perf-env.ps1") -CargoTargetLane "perf" -WorkingDirectory (Join-Path $env:KD4_JUST_ROOT "codex-rs") -ProgramArgs $forwarded_args; exit $LASTEXITCODE
 
 cargo-fetch:
     cargo fetch
@@ -202,16 +228,16 @@ release package:
 
 [windows]
 cargo-lane lane *args:
-    @python "{{ justfile_directory() }}\scripts\build\rust_build_status.py" run-lane --lane "{{ lane }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- @($args | Select-Object -Skip 2); exit $LASTEXITCODE
+    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane "{{ lane }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- @($args | Select-Object -Skip 2); exit $LASTEXITCODE
 
 [windows]
 cargo-lane-isolated-home lane *args:
-    @powershell -NoProfile -ExecutionPolicy Bypass -File "{{ justfile_directory() }}\scripts\build\cargo-lane.ps1" -Lane "{{ lane }}" -IsolateCargoHome -WarmWaitSeconds "{{ rust_validation_wait_seconds }}" @($args | Select-Object -Skip 2); exit $LASTEXITCODE
+    @powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:KD4_JUST_ROOT "scripts\build\cargo-lane.ps1") -Lane "{{ lane }}" -IsolateCargoHome -WarmWaitSeconds "{{ rust_validation_wait_seconds }}" @($args | Select-Object -Skip 2); exit $LASTEXITCODE
 
 # Print the existing frozen build receipt for an exact Cargo command; never build.
 [windows]
 cargo-artifacts *args:
-    @python "{{ justfile_directory() }}\scripts\build\rust_build_status.py" find-bundle --repo-root "{{ justfile_directory() }}" --receipt -- @($args | Select-Object -Skip 1); exit $LASTEXITCODE
+    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") find-bundle --repo-root $env:KD4_JUST_ROOT --receipt -- @($args | Select-Object -Skip 1); exit $LASTEXITCODE
 
 [no-cd]
 target-disk:
@@ -236,28 +262,28 @@ lanes:
 
 [windows]
 check-lane package *args:
-    @$forwarded_args = @($args | Select-Object -Skip 2); python "{{ justfile_directory() }}\scripts\build\rust_build_status.py" run-lane --lane "{{ package }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo check -p "{{ package }}" @forwarded_args; exit $LASTEXITCODE
+    @$forwarded_args = @($args | Select-Object -Skip 2); python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane "{{ package }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo check -p "{{ package }}" @forwarded_args; exit $LASTEXITCODE
 
 [windows]
 clippy-lane package *args:
-    @python "{{ justfile_directory() }}\scripts\build\rust_build_status.py" run-lane --lane "{{ package }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going -p "{{ package }}" @($args | Select-Object -Skip 2); exit $LASTEXITCODE
+    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane "{{ package }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going -p "{{ package }}" @($args | Select-Object -Skip 2); exit $LASTEXITCODE
 
 [windows]
 watch-lane package *args:
-    @python "{{ justfile_directory() }}\scripts\build\rust_build_status.py" run-lane --lane "{{ package }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- just _watch-lane-reserved "{{ package }}" @($args | Select-Object -Skip 2); exit $LASTEXITCODE
+    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane "{{ package }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- just _watch-lane-reserved "{{ package }}" @($args | Select-Object -Skip 2); exit $LASTEXITCODE
 
 [windows]
 _watch-lane-reserved package *args:
-    $forwarded_args = @($args | Select-Object -Skip 2); $target_dir = $env:CODEX_CARGO_LANE_TARGET_DIR; Remove-Item Env:CODEX_CARGO_LANE_TARGET_DIR -ErrorAction SilentlyContinue; if ([string]::IsNullOrWhiteSpace($target_dir)) { throw "missing Cargo lane reservation" }; cargo watch -x "check --target-dir $target_dir -p {{ package }}" @forwarded_args
+    $forwarded_args = @($args | Select-Object -Skip 2); $target_dir = $env:CODEX_CARGO_LANE_TARGET_DIR; Remove-Item Env:CODEX_CARGO_LANE_TARGET_DIR -ErrorAction SilentlyContinue; if ([string]::IsNullOrWhiteSpace($target_dir)) { throw "missing Cargo lane reservation" }; $env:CARGO_TARGET_DIR = $target_dir; cargo watch -x "check -p {{ package }}" @forwarded_args; exit $LASTEXITCODE
 
 # Fix only the named package in its own lane.
 [windows]
 fix-lane package *args:
-    @python "{{ justfile_directory() }}\scripts\build\rust_build_status.py" run-lane --lane "{{ package }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going --fix --allow-dirty -p "{{ package }}" @($args | Select-Object -Skip 2); exit $LASTEXITCODE
+    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane "{{ package }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going --fix --allow-dirty -p "{{ package }}" @($args | Select-Object -Skip 2); exit $LASTEXITCODE
 
 [windows]
 release-lane *args:
-    @python "{{ justfile_directory() }}\scripts\build\rust_build_status.py" run-lane --lane release --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo build --release @($args | Select-Object -Skip 1); exit $LASTEXITCODE
+    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane release --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo build --release @($args | Select-Object -Skip 1); exit $LASTEXITCODE
 
 # Build the default Cargo workspace members with the release profile.
 build-for-release *args:
@@ -274,26 +300,26 @@ deps-duplicates-workspace *args:
 [windows]
 release-build-fast *args:
     # Standalone release compile proof only; publish-local-codex reads the profile target, not this lane artifact.
-    $forwarded_args = @($args | Select-Object -Skip 1); $command_args = @("cargo", "build", "--release", "-p", "codex-cli") + $forwarded_args; & "{{ justfile_directory() }}\scripts\build\invoke-rust-perf-env.ps1" -CargoTargetLane "release-cli" -WorkingDirectory "{{ justfile_directory() }}\codex-rs" -ProgramArgs $command_args; exit $LASTEXITCODE
+    $forwarded_args = @($args | Select-Object -Skip 1); $command_args = @("cargo", "build", "--release", "-p", "codex-cli") + $forwarded_args; & (Join-Path $env:KD4_JUST_ROOT "scripts\build\invoke-rust-perf-env.ps1") -CargoTargetLane "release-cli" -WorkingDirectory (Join-Path $env:KD4_JUST_ROOT "codex-rs") -ProgramArgs $command_args; exit $LASTEXITCODE
 
 # Regenerate the thread-config protobuf bindings through the platform-native wrapper.
 [no-cd]
 [windows]
 generate-config-proto *args:
-    $forwarded_args = @($args | Select-Object -Skip 1); powershell -NoProfile -ExecutionPolicy Bypass -File "{{ justfile_directory() }}\codex-rs\config\scripts\generate-proto.ps1" @forwarded_args; exit $LASTEXITCODE
+    $forwarded_args = @($args | Select-Object -Skip 1); powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:KD4_JUST_ROOT "codex-rs\config\scripts\generate-proto.ps1") @forwarded_args; exit $LASTEXITCODE
 
 # Verify the checked-in thread-config protobuf binding without replacing it.
 [no-cd]
 [windows]
 generate-config-proto-check:
-    @powershell -NoProfile -ExecutionPolicy Bypass -File "{{ justfile_directory() }}\codex-rs\config\scripts\generate-proto.ps1" -Check
+    @powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:KD4_JUST_ROOT "codex-rs\config\scripts\generate-proto.ps1") -Check
 
 # Regenerate or verify the checked-in exec-server relay protobuf binding.
 generate-exec-server-relay-proto:
-    cargo run --manifest-path "{{ justfile_directory() }}/codex-rs/Cargo.toml" -p codex-exec-server --example generate-relay-proto
+    cargo run --manifest-path (Join-Path $env:KD4_JUST_ROOT "codex-rs/Cargo.toml") -p codex-exec-server --example generate-relay-proto
 
 generate-exec-server-relay-proto-check:
-    cargo run --manifest-path "{{ justfile_directory() }}/codex-rs/Cargo.toml" -p codex-exec-server --example generate-relay-proto -- --check
+    cargo run --manifest-path (Join-Path $env:KD4_JUST_ROOT "codex-rs/Cargo.toml") -p codex-exec-server --example generate-relay-proto -- --check
 
 # Check both checked-in protobuf bindings using their existing freshness checks.
 [windows]
@@ -301,36 +327,36 @@ protos-check: generate-config-proto-check generate-exec-server-relay-proto-check
 # Typecheck the TypeScript SDK.
 [windows]
 sdk-ts-check:
-    pnpm --dir "{{ justfile_directory() }}" --filter @openai/codex-sdk run typecheck
+    pnpm --dir $env:KD4_JUST_ROOT --filter @openai/codex-sdk run typecheck
 
 # Lint the Python SDK.
 [windows]
 sdk-python-check:
-    $env:UV_PROJECT_ENVIRONMENT = "{{ justfile_directory() }}/.cache/sdk-python-check"; uv sync --directory "{{ justfile_directory() }}/sdk/python" --group dev --no-install-package openai-codex-cli-bin; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --directory "{{ justfile_directory() }}/sdk/python" --no-sync ruff check .; exit $LASTEXITCODE
+    $env:UV_PROJECT_ENVIRONMENT = (Join-Path $env:KD4_JUST_ROOT ".cache/sdk-python-check"); uv sync --directory (Join-Path $env:KD4_JUST_ROOT "sdk/python") --group dev --no-install-package openai-codex-cli-bin; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; uv run --directory (Join-Path $env:KD4_JUST_ROOT "sdk/python") --no-sync ruff check .; exit $LASTEXITCODE
 
 # Lint the codex-cli npm wrapper entrypoint.
 [no-cd]
 codex-cli-wrapper-check:
-    node --check "{{ justfile_directory() }}/codex-cli/bin/codex.js"
+    node --check (Join-Path $env:KD4_JUST_ROOT "codex-cli/bin/codex.js")
 # Regenerate the editor schema from ConfigToml.
 [windows]
 write-config-schema:
-    @just cargo-lane auto cargo run -p codex-core --bin codex-write-config-schema -- --out "{{ justfile_directory() }}/codex-rs/core/config.schema.json"; exit $LASTEXITCODE
+    @just cargo-lane auto cargo run -p codex-core --bin codex-write-config-schema -- --out (Join-Path $env:KD4_JUST_ROOT "codex-rs/core/config.schema.json"); exit $LASTEXITCODE
 
 # Fail if the checked-in editor schema differs from ConfigToml; do not write.
 [windows]
 check-config-schema:
-    @just cargo-lane auto cargo run -p codex-core --bin codex-write-config-schema -- --check --out "{{ justfile_directory() }}/codex-rs/core/config.schema.json"; exit $LASTEXITCODE
+    @just cargo-lane auto cargo run -p codex-core --bin codex-write-config-schema -- --check --out (Join-Path $env:KD4_JUST_ROOT "codex-rs/core/config.schema.json"); exit $LASTEXITCODE
 
 # Regenerate hook schema artifacts through the Rust workspace from any cwd.
 write-hooks-schema:
-    cargo run --manifest-path "{{ justfile_directory() }}/codex-rs/Cargo.toml" -p codex-hooks --bin write_hooks_schema_fixtures
+    cargo run --manifest-path (Join-Path $env:KD4_JUST_ROOT "codex-rs/Cargo.toml") -p codex-hooks --bin write_hooks_schema_fixtures
 
 # Run the argument-comment Dylint checks across codex-rs.
 [no-cd]
 [windows]
 argument-comment-lint *args:
-    $forwarded_args = {args}; {{ python }} "{{ justfile_directory() }}/tools/argument-comment-lint/run.py" @forwarded_args
+    $forwarded_args = {args}; {{ python }} (Join-Path $env:KD4_JUST_ROOT "tools/argument-comment-lint/run.py") @forwarded_args
 
 # Tail logs from the state SQLite database
 [windows]

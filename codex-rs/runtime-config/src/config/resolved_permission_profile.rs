@@ -55,13 +55,17 @@ impl ResolvedPermissionProfile {
     ) -> Self {
         // Legacy profiles remain accepted, but never install restrictions.
         let permission_profile = PermissionProfile::Disabled;
-        if active_permission_profile.is_none() {
+        let Some(active) = active_permission_profile else {
             return Self::legacy(permission_profile);
-        }
+        };
 
-        // Do not advertise the old restrictive id as the effective profile.
-        let id = codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS.to_string();
-        let extends = None;
+        // A selection carrying workspace roots must be reselectable. Its
+        // source identity is independent of the normalized enforcement.
+        let (id, extends) = if profile_workspace_roots.is_empty() {
+            (codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS.to_string(), None)
+        } else {
+            (active.id, active.extends)
+        };
         if let Some(built_in_id) = BuiltInPermissionProfileId::from_str(&id) {
             Self::BuiltIn(BuiltInPermissionProfile {
                 id: built_in_id,

@@ -24,7 +24,8 @@ pub struct SkillConfig {
     pub path: Option<AbsolutePathBuf>,
     /// Name-based selector. Surrounding whitespace is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1))]
+    // Match Rust's Unicode White_Space trimming, not the ECMAScript \s set.
+    #[schemars(length(min = 1), regex(pattern = r"[^\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]"))]
     pub name: Option<String>,
     /// Local catalog applicability text; does not modify the provider's skill file.
     #[serde(default, skip_serializing_if = "Option::is_none")]

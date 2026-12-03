@@ -2,6 +2,18 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
     "ExperimentalFeature": {
+      "if": {
+        "properties": {
+          "stage": {
+            "not": {
+              "const": "beta"
+            }
+          }
+        },
+        "required": [
+          "stage"
+        ]
+      },
       "properties": {
         "announcement": {
           "description": "Announcement copy shown to users when the feature is introduced. Null when this feature is not in beta.",
@@ -62,6 +74,19 @@
         "name",
         "stage"
       ],
+      "then": {
+        "properties": {
+          "announcement": {
+            "type": "null"
+          },
+          "description": {
+            "type": "null"
+          },
+          "displayName": {
+            "type": "null"
+          }
+        }
+      },
       "type": "object"
     },
     "ExperimentalFeatureConsumer": {

@@ -137,11 +137,36 @@ impl CodeModeService {
                 && !metrics.delivery_recovery.is_empty()
                 && let Some(turn_id) = metrics.turn_id
             {
-                admission
-                    .closed_recovery
-                    .entry(turn_id)
-                    .or_default()
-                    .push(metrics.delivery_recovery);
+                let closed = admission.closed_recovery.entry(turn_id).or_default();
+                if let Some(primary) = closed.first_mut() {
+                    let mut conflicting = std::collections::HashMap::new();
+                    for (id, coverage) in metrics.delivery_recovery {
+                        match primary.entry(id) {
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert(coverage);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut entry)
+                                if entry.get().sha256 == coverage.sha256
+                                    && entry.get().bytes == coverage.bytes =>
+                            {
+                                entry.get_mut().merge_matching(coverage);
+                                if entry.get().recovered() {
+                                    entry.remove();
+                                }
+                            }
+                            std::collections::hash_map::Entry::Occupied(entry) => {
+                                // Disagreeing canonical spaces can never
+                                // satisfy each other, even for the same ID.
+                                conflicting.insert(entry.key().clone(), coverage);
+                            }
+                        }
+                    }
+                    if !conflicting.is_empty() {
+                        closed.push(conflicting);
+                    }
+                } else {
+                    closed.push(metrics.delivery_recovery);
+                }
             }
         }
         self.cell_parent_call_ids
@@ -250,7 +275,10 @@ impl CodeModeService {
                     std::mem::take(&mut packet.pending_delivery_observations);
                 metrics.delivery_recovery = std::mem::take(&mut packet.delivery_recovery);
                 if metrics.delivery_intent.is_some() {
-                    metrics.command_states = packet.command_states.clone();
+                    metrics.command_states = packet.command_states.iter()
+                        .filter(|state| !super::command_control::command_state_proven_success(state))
+                        .cloned()
+                        .collect();
                 }
                 if retain_terminal {
                     metrics.first_required_terminal = packet.first_required_terminal.clone();

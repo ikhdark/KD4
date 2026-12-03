@@ -26,7 +26,14 @@ use tracing::Level;
 use tracing::field::Visit;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::Layer;
+use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::filter::Targets;
+use tracing_subscriber::fmt::FmtContext;
+use tracing_subscriber::fmt::FormattedFields;
+use tracing_subscriber::fmt::format::DefaultFields;
+use tracing_subscriber::fmt::format::FormatEvent;
+use tracing_subscriber::fmt::format::FormatFields;
+use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::writer::MakeWriter;
 use tracing_subscriber::registry::LookupSpan;
 
@@ -207,20 +214,21 @@ impl CodexFeedback {
         }
     }
 
-    /// Returns a [`tracing_subscriber`] layer that captures full-fidelity logs into this feedback
-    /// ring buffer.
-    ///
-    /// This is intended for initialization code so call sites don't have to duplicate the exact
-    /// `fmt::layer()` configuration and filter logic.
+    /// Returns a [`tracing_subscriber`] layer that captures logs in the feedback ring buffer,
+    /// bounding formatted records and stored span fields before they reach the ring.
     pub fn logger_layer<S>(&self) -> impl Layer<S> + Send + Sync + 'static
     where
         S: tracing::Subscriber + for<'a> LookupSpan<'a>,
     {
         tracing_subscriber::fmt::layer()
             .with_writer(self.make_writer())
-            .with_timer(tracing_subscriber::fmt::time::SystemTime)
-            .with_ansi(false)
-            .with_target(false)
+            .event_format(BoundedFeedbackEvent(
+                tracing_subscriber::fmt::format()
+                    .with_timer(tracing_subscriber::fmt::time::SystemTime)
+                    .with_ansi(false)
+                    .with_target(false),
+            ))
+            .fmt_fields(BoundedFeedbackFields(DefaultFields::new()))
             // Capture everything, regardless of the caller's `RUST_LOG`, so feedback includes the
             // full trace when the user uploads a report. OTel export-only targets stay with their
             // exporters, as in the SQLite log sink: accepting them here would keep telemetry
@@ -707,6 +715,24 @@ impl FeedbackSnapshot {
             }
         }
 
+        // Apply Sentry's wire limits to every origin after resolving precedence.
+        // Omit invalid keys instead of rewriting them and risking collisions.
+        tags.retain(|key, value| {
+            if key.is_empty()
+                || key.len() > 32
+                || !key.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-')
+                })
+            {
+                return false;
+            }
+            let end = value.char_indices().nth(200).map_or(value.len(), |(index, _)| index);
+            value.truncate(end);
+            if value.contains(['\n', '\r']) {
+                *value = value.replace(['\n', '\r'], " ");
+            }
+            true
+        });
         tags
     }
 
@@ -988,6 +1014,92 @@ impl<W: fmt::Write> fmt::Write for BoundedTextWriter<W> {
             self.truncated = true;
             Err(fmt::Error)
         }
+    }
+}
+
+const FEEDBACK_EVENT_FORMAT_BYTES: usize = 4 * 1024 * 1024;
+const FEEDBACK_SPAN_FORMAT_BYTES: usize = 16 * 1024;
+const FORMAT_TRUNCATED: &str = " [truncated]";
+const FORMAT_INTERRUPTED: &str = " [formatting interrupted]";
+// Leave room for either marker without growing past the budget.
+const FORMAT_MARKER_BYTES: usize = FORMAT_INTERRUPTED.len();
+
+struct BoundedFeedbackEvent<F>(F);
+
+impl<S, N, F> FormatEvent<S, N> for BoundedFeedbackEvent<F>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+    F: FormatEvent<S, N>,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> fmt::Result {
+        let mut output = BoundedTextWriter::with_limit(
+            writer,
+            FEEDBACK_EVENT_FORMAT_BYTES - FORMAT_MARKER_BYTES - 1,
+        );
+        let result = self.0.format_event(ctx, Writer::new(&mut output), event);
+        if output.truncated {
+            writeln!(output.output, "{FORMAT_TRUNCATED}")
+        } else if result.is_err() {
+            writeln!(output.output, "{FORMAT_INTERRUPTED}")
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct BoundedFeedbackFields(DefaultFields);
+
+impl BoundedFeedbackFields {
+    fn write<'a>(
+        &self,
+        writer: Writer<'a>,
+        written: usize,
+        fields: impl RecordFields,
+    ) -> fmt::Result {
+        let Some(available) =
+            (FEEDBACK_SPAN_FORMAT_BYTES - FORMAT_MARKER_BYTES).checked_sub(written)
+        else {
+            return Ok(());
+        };
+        let mut output = BoundedTextWriter::with_limit(writer, available);
+        let result = (|| {
+            if written != 0 {
+                output.write_char(' ')?;
+            }
+            self.0.format_fields(Writer::new(&mut output), fields)
+        })();
+        if output.truncated {
+            output.output.write_str(FORMAT_TRUNCATED)
+        } else if result.is_err() {
+            // Returning a formatting error on a new span makes tracing-subscriber
+            // try to format the same fields again through an unbounded fallback.
+            output.output.write_str(FORMAT_INTERRUPTED)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<'a> FormatFields<'a> for BoundedFeedbackFields {
+    fn format_fields<R: RecordFields>(&self, writer: Writer<'a>, fields: R) -> fmt::Result {
+        self.write(writer, 0, fields)
+    }
+
+    fn add_fields(
+        &self,
+        current: &'a mut FormattedFields<Self>,
+        fields: &tracing::span::Record<'_>,
+    ) -> fmt::Result {
+        // A truncated record plus its marker already exceeds the payload budget.
+        // Don't interpret identical text in an ordinary field as the marker.
+        let written = current.fields.len();
+        self.write(current.as_writer(), written, fields)
     }
 }
 

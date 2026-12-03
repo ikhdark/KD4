@@ -106,11 +106,7 @@ impl TurnTimingTimeline {
         };
         let elapsed = interval.end_ns.saturating_sub(interval.start_ns);
         summary.end_ns = interval.end_ns;
-        let duration = summary
-            .exclusive_ns
-            .entry(interval.phase.clone())
-            .or_default();
-        *duration = duration.saturating_add(elapsed);
+        add_duration(&mut summary.exclusive_ns, &interval.phase, elapsed);
         for (name, active) in [
             ("modelActive", interval.model_active),
             ("toolActive", interval.tool_active),
@@ -128,8 +124,7 @@ impl TurnTimingTimeline {
             ),
         ] {
             if active {
-                let duration = summary.unions_ns.entry(name.to_string()).or_default();
-                *duration = duration.saturating_add(elapsed);
+                add_duration(&mut summary.unions_ns, name, elapsed);
             }
         }
     }
@@ -145,6 +140,14 @@ impl TurnTimingTimeline {
         }
         let end_ns = self.started_at_ns.checked_add(self.duration_ns)?;
         process_clock().1.checked_add(Duration::from_nanos(end_ns))
+    }
+}
+
+fn add_duration(target: &mut BTreeMap<String, u64>, name: &str, elapsed: u64) {
+    if let Some(duration) = target.get_mut(name) {
+        *duration = duration.saturating_add(elapsed);
+    } else {
+        target.insert(name.to_owned(), elapsed);
     }
 }
 

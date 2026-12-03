@@ -21,6 +21,7 @@ codex-utils-pty = { workspace = true }
 codex-utils-string = { workspace = true }
 hex = { workspace = true }
 jsonptr = { workspace = true }
+jsonschema = { workspace = true }
 rmcp = { workspace = true, default-features = false, features = [
     "base64",
     "macros",

@@ -68,6 +68,12 @@ pub async fn apply_git_patch_async(req: ApplyGitRequest) -> io::Result<ApplyGitR
 
 fn apply_git_patch_inner(req: &ApplyGitRequest, control: &GitCommandControl) -> io::Result<ApplyGitResult> {
     let git_root = resolve_git_root(&req.cwd, control)?;
+    if patch_has_gitlink_mode(&req.diff) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "gitlink patches are not supported by worktree-only apply",
+        ));
+    }
 
     // Write unified diff into a temporary file
     let (tmpdir, patch_path) = write_temp_patch(&req.diff)?;
@@ -118,8 +124,11 @@ fn apply_git_patch_inner(req: &ApplyGitRequest, control: &GitCommandControl) -> 
     let output = run_git_output_os(&git_root, &cfg_parts, &args, &git_env, None, control)?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let (mut applied_paths, mut skipped_paths, conflicted_paths) =
+    let (mut applied_paths, mut skipped_paths, mut conflicted_paths) =
         parse_git_apply_output(&stdout, &stderr);
+    // Git emits raw single-quoted paths here, so a filename can span lines.
+    // Bind a complete narration record to the machine-readable path inventory.
+    extend_manifest_conflicts(&stderr, &paths.prepare, &mut conflicted_paths);
     let code = output.status.code().unwrap_or(-1);
     // Git's --3way --check performs the in-core merge but skips the
     // write-out phase that normally turns recorded conflicts into failure.
@@ -128,6 +137,11 @@ fn apply_git_patch_inner(req: &ApplyGitRequest, control: &GitCommandControl) -> 
     } else {
         code
     };
+    if exit_code != 0 {
+        // A clean in-memory merge is narrated before the write phase, which
+        // may not run at all on failure. Do not certify those paths as written.
+        applied_paths.clear();
+    }
     if exit_code == 0
         && let Some(changed) = paths.changed
     {
@@ -145,6 +159,7 @@ fn apply_git_patch_inner(req: &ApplyGitRequest, control: &GitCommandControl) -> 
         applied_paths = applied.into_iter().collect();
     }
 
+    skipped_paths.retain(|path| !conflicted_paths.contains(path));
     Ok(ApplyGitResult {
         exit_code,
         applied_paths,
@@ -154,6 +169,55 @@ fn apply_git_patch_inner(req: &ApplyGitRequest, control: &GitCommandControl) -> 
         stderr,
         cmd_for_log,
     })
+}
+
+fn patch_has_gitlink_mode(diff: &str) -> bool {
+    let mut header = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            header = true;
+        } else if line.starts_with("@@") || line == "GIT binary patch" {
+            header = false;
+        } else if header
+            && (["old mode ", "new mode ", "new file mode ", "deleted file mode "]
+                .iter()
+                .any(|prefix| line.strip_prefix(prefix) == Some("160000"))
+                || line.starts_with("index ") && line.ends_with(" 160000"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extend_manifest_conflicts(stderr: &str, paths: &BTreeSet<OsString>, conflicted: &mut Vec<String>) {
+    if !paths.iter().any(|path| path.as_encoded_bytes().contains(&b'\n')) {
+        return;
+    }
+    let mut extra = BTreeSet::new();
+    let mut offset = 0;
+    for line in stderr.split_inclusive('\n') {
+        if let Some(tail) = stderr[offset..].strip_prefix("Applied patch to '") {
+            // Most records fit a single line. The manifest, not a newline,
+            // determines where a raw pathname ends.
+            for raw in paths.iter().filter(|path| path.as_encoded_bytes().contains(&b'\n')) {
+                let path = raw.to_string_lossy();
+                if tail.strip_prefix(path.as_ref()).is_some_and(|rest| {
+                    rest.starts_with("' with conflicts.\n")
+                        || rest.starts_with("' with conflicts.\r\n")
+                        || rest == "' with conflicts."
+                }) {
+                    extra.insert(path.into_owned());
+                }
+            }
+        }
+        offset += line.len();
+    }
+    if !extra.is_empty() {
+        conflicted.extend(extra);
+        conflicted.sort_unstable();
+        conflicted.dedup();
+    }
 }
 
 fn resolve_git_root(cwd: &Path, control: &GitCommandControl) -> io::Result<PathBuf> {
@@ -386,31 +450,36 @@ fn materialize_worktree_in_temporary_index(
 ) -> io::Result<()> {
     let mut remove = Vec::new();
     let mut update = Vec::new();
-    let mut directories = BTreeSet::new();
+    let mut exact_files = BTreeSet::new();
     for path in paths {
         control.check()?;
         match worktree_path(git_root, path)? {
-            WorktreePath::File => push_index_input(&mut update, path)?,
-            WorktreePath::Absent => push_index_input(&mut remove, path)?,
-            WorktreePath::Directory => {
-                directories.insert(path.clone());
+            WorktreePath::File => {
+                push_index_input(&mut update, path)?;
+                exact_files.insert(path.clone());
             }
+            // Never recursively stage a directory at a selected file path.
+            WorktreePath::Absent | WorktreePath::Directory => push_index_input(&mut remove, path)?,
         }
     }
-    let gitlinks = indexed_gitlinks(git_root, git_cfg, &directories, env, control)?;
-    for path in &directories {
-        if !gitlinks.contains(path) {
-            // A directory at a file path means that file is absent. Never
-            // recursively stage the directory's contents for a file patch.
-            push_index_input(&mut remove, path)?;
-        } else if git_root.join(path).join(".git").exists() {
-            push_index_input(&mut update, path)?;
-        }
+    let (indexed, gitlinks) = exact_index_paths(git_root, git_cfg, paths, env, control)?;
+    if !gitlinks.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "gitlink patches are not supported by worktree-only apply",
+        ));
+    }
+    let mut selected_stage_zero = Vec::new();
+    for path in indexed.intersection(&exact_files) {
+        push_index_input(&mut selected_stage_zero, path)?;
+    }
+    for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
+        update_temporary_index(git_root, git_cfg, env, &[flag], &selected_stage_zero, control)?;
     }
 
-    // Remove exact missing entries before adding files: file/directory
-    // transitions can otherwise hit an obsolete entry in the private index.
-    // Also prevents Git from recreating a missing preimage during --check.
+    // Remove missing entries to prevent Git from recreating a preimage
+    // during --check. --replace resolves obsolete ancestors/descendants of
+    // selected files, exclusively inside this private index.
     update_temporary_index(
         git_root, git_cfg, env, &["--force-remove"], &remove, control,
     )?;
@@ -418,7 +487,7 @@ fn materialize_worktree_in_temporary_index(
     // entry replaces selected unmerged stages and records the relevant stat
     // data without relying on a combined diff or a whole-index refresh.
     update_temporary_index(
-        git_root, git_cfg, env, &["--add", "--remove", "--ignore-skip-worktree-entries"], &update,
+        git_root, git_cfg, env, &["--add", "--remove", "--replace"], &update,
         control,
     )
 }
@@ -461,23 +530,22 @@ fn update_temporary_index(
     }
 }
 
-fn indexed_gitlinks(
+fn exact_index_paths(
     git_root: &Path,
     git_cfg: &[String],
-    directories: &BTreeSet<OsString>,
+    selected: &BTreeSet<OsString>,
     env: &[(OsString, OsString)],
     control: &GitCommandControl,
-) -> io::Result<BTreeSet<OsString>> {
-    // Only directory candidates need an index lookup to distinguish
-    // existing gitlinks from ordinary directories. Bound this argv-only
-    // lookup conservatively for Windows quoting and POSIX ARG_MAX.
+) -> io::Result<(BTreeSet<OsString>, BTreeSet<OsString>)> {
+    // Bound this argv-only lookup conservatively for Windows and POSIX.
     const PATH_ARG_BUDGET: usize = 16 * 1024;
+    let mut indexed = BTreeSet::new();
     let mut gitlinks = BTreeSet::new();
     let args_overhead = git_cfg.iter().fold(0_usize, |total, arg| {
         total.saturating_add(arg.len().saturating_mul(2).saturating_add(3))
     });
     let path_arg_budget = PATH_ARG_BUDGET.saturating_sub(args_overhead);
-    let mut paths = directories.iter().peekable();
+    let mut paths = selected.iter().peekable();
     while paths.peek().is_some() {
         let mut args = ["ls-files", "--stage", "-z", "--"].map(OsString::from).to_vec();
         let mut budget = path_arg_budget;
@@ -501,17 +569,20 @@ fn indexed_gitlinks(
             return Err(git_output_error("inspect temporary git index", &output));
         }
         for entry in output.stdout.split(|byte| *byte == 0) {
-            if let Some(path) = entry
-                .strip_prefix(b"160000 ")
-                .and_then(|rest| rest.iter().position(|byte| *byte == b'\t').map(|tab| &rest[tab + 1..]))
-                .map(|path| os_string_from_git_path_bytes(path.to_vec()))
-                .filter(|path| directories.contains(path))
-            {
-                gitlinks.insert(path);
+            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let path = os_string_from_git_path_bytes(entry[tab + 1..].to_vec());
+            if selected.contains(&path) {
+                if entry[..tab].starts_with(b"160000 ") {
+                    gitlinks.insert(path);
+                } else if entry[..tab].ends_with(b" 0") {
+                    indexed.insert(path);
+                }
             }
         }
     }
-    Ok(gitlinks)
+    Ok((indexed, gitlinks))
 }
 
 fn git_output_error(action: &str, output: &std::process::Output) -> io::Error {
@@ -673,7 +744,7 @@ fn patch_git_sections(diff: &str) -> Vec<PatchSection> {
     sections
 }
 
-fn parse_diff_git_paths(line: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn parse_diff_git_paths(line: &str) -> Option<(Vec<u8>, Vec<u8>)> {
     if line.starts_with('"') {
         let (first, remaining) = c_quoted_git_path(line)?;
         let second = whole_git_path(remaining.strip_prefix(' ')?)?;

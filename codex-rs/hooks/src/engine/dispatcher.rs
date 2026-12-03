@@ -46,7 +46,7 @@ pub(crate) fn matching_handlers_for_matcher_inputs<'h, 'm>(
         .filter(move |handler| matches_handler(handler, event_name, matcher_inputs))
 }
 
-fn matches_handler(
+pub(crate) fn matches_handler(
     handler: &ConfiguredHandler,
     event_name: HookEventName,
     matcher_inputs: &[&str],

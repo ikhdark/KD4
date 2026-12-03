@@ -40,8 +40,10 @@ use crate::request_processors::WindowsSandboxRequestProcessor;
 use crate::request_processors::git_diff_to_remote_response;
 use crate::request_serialization::QueuedInitializedRequest;
 use crate::request_serialization::RequestAdmission;
+use crate::request_serialization::RequestSerializationAccess;
 use crate::request_serialization::RequestSerializationQueueKey;
 use crate::request_serialization::RequestSerializationQueues;
+use crate::request_serialization::ThreadPreparationIdentity;
 use crate::skills_watcher::SkillsWatcher;
 use crate::thread_state::ConnectionCapabilities;
 use crate::thread_state::ThreadStateManager;
@@ -52,6 +54,7 @@ use codex_analytics::AppServerRpcTransport;
 use codex_app_server_transport::serialized_request_bytes_up_to;
 use codex_app_server_protocol_types::ClientNotification;
 use codex_app_server_protocol_types::ClientRequest;
+use codex_app_server_protocol_types::ClientRequestSerializationScope;
 use codex_app_server_protocol_types::ClientResponsePayload;
 use codex_app_server_protocol_types::ConfigWarningNotification;
 use codex_app_server_protocol_types::ExperimentalApi;
@@ -85,7 +88,13 @@ use tracing::Instrument;
 use crate::models_refresh_worker::ModelsRefreshWorker;
 
 const SERIALIZED_REQUEST_QUEUE_FULL_MESSAGE: &str = "Serialized request queue is full";
+const THREAD_PATH_PREPARATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 const LOGGED_NOTIFICATION_METHOD_BYTES: usize = 128;
+const MAX_CONTROL_REQUEST_BYTES: usize = 64 * 1024;
+const MAX_ORDINARY_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+// Match the transport's ID bound for rejections. Rejected requests never
+// retain a large caller-supplied method or trace in the reserved error lane.
+const MAX_RAW_REJECTION_METADATA_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 struct NotificationLogMetadata {
@@ -127,14 +136,51 @@ struct InitializedClientMetadata {
     prepared_thread_id: Option<ThreadId>,
 }
 
+fn serialized_request_queue_overloaded() -> JSONRPCErrorError {
+    overloaded_error(
+        OverloadReason::SerializedRequestQueue,
+        SERIALIZED_REQUEST_QUEUE_FULL_MESSAGE,
+    )
+}
+
+fn bounded_decode_diagnostic(error: impl std::fmt::Display, fallback: &'static str) -> String {
+    struct BoundedString(String);
+
+    impl std::fmt::Write for BoundedString {
+        fn write_str(&mut self, value: &str) -> std::fmt::Result {
+            // Even worst-case JSON escaping keeps this diagnostic small.
+            const MAX_BYTES: usize = 4096;
+            if value.len() > MAX_BYTES.saturating_sub(self.0.len()) {
+                return Err(std::fmt::Error);
+            }
+            self.0.push_str(value);
+            Ok(())
+        }
+    }
+
+    let mut text = BoundedString(String::new());
+    if std::fmt::write(&mut text, format_args!("{error}")).is_ok() {
+        text.0
+    } else {
+        fallback.to_string()
+    }
+}
+
+fn unknown_client_request(method: &str) -> JSONRPCErrorError {
+    crate::error_code::method_not_found(bounded_decode_diagnostic(
+        format_args!("Unknown method: {method}"),
+        "Unknown method",
+    ))
+}
+
 fn deserialize_client_request(request: JSONRPCRequest) -> Result<ClientRequest, JSONRPCErrorError> {
     let invalid_file_target = matches!(request.method.as_str(), "fs/readFile" | "fs/readFileRange")
         && request.params.as_ref().and_then(|params| params.get("path"))
             .and_then(serde_json::Value::as_str)
             .is_some_and(|path| !std::path::Path::new(path).is_absolute());
     ClientRequest::decode_jsonrpc(request).map_err(|error| match error {
-        codex_app_server_protocol_types::ClientRequestDecodeError::UnknownMethod(_) => {
-            crate::error_code::method_not_found(error.to_string())
+        codex_app_server_protocol_types::ClientRequestDecodeError::UnknownMethod(method) => {
+            unknown_client_request(&method)
         }
         codex_app_server_protocol_types::ClientRequestDecodeError::InvalidParams { .. } => {
             if invalid_file_target {
@@ -147,9 +193,41 @@ fn deserialize_client_request(request: JSONRPCRequest) -> Result<ClientRequest, 
                 }));
                 return error;
             }
-            crate::error_code::invalid_params(error.to_string())
+            crate::error_code::invalid_params(bounded_decode_diagnostic(error, "Invalid parameters"))
         }
     })
+}
+
+fn start_raw_request_admission(operation: &str) -> codex_protocol::timing::observations::Span {
+    codex_protocol::timing::observations::Span::start(
+        if operation.starts_with("local:") {
+            "local_rpc_admission"
+        } else {
+            "mobile_rpc_admission"
+        },
+        "",
+        "",
+        operation,
+        serde_json::json!({"boundary":"decode_and_dispatch_not_handler_completion"}),
+    )
+}
+
+fn finish_raw_request_admission(
+    observation: Option<codex_protocol::timing::observations::Span>,
+    result: Result<(), &JSONRPCErrorError>,
+    unimplemented_method: Option<String>,
+) {
+    if let Some(observation) = observation {
+        let error_code = result.as_ref().err().map(|error| error.code);
+        let mut facts = serde_json::json!({"error_code":error_code});
+        if error_code == Some(-32601) {
+            facts["unimplemented_method"] = serde_json::json!(unimplemented_method);
+        }
+        observation.finish(
+            if result.is_ok() { "dispatched_or_initialized" } else { "rejected" },
+            facts,
+        );
+    }
 }
 
 pub struct MessageProcessor {
@@ -463,7 +541,6 @@ impl MessageProcessor {
             thread_processor.background_tasks.clone(),
         );
         let turn_processor = TurnRequestProcessor::new(
-            auth_manager.clone(),
             Arc::clone(&thread_manager),
             outgoing.clone(),
             analytics_events_client.clone(),
@@ -473,6 +550,7 @@ impl MessageProcessor {
             bug_worker_shutdown.clone(),
             thread_processor.background_tasks.clone(),
         );
+        turn_processor.resume_durable_bug_dispatch();
         let thread_queue_processor = ThreadQueueRequestProcessor::new(
             state_db.clone(),
             &thread_processor,
@@ -574,7 +652,7 @@ impl MessageProcessor {
     pub async fn process_request(
         self: &Arc<Self>,
         connection_id: ConnectionId,
-        request: JSONRPCRequest,
+        mut request: JSONRPCRequest,
         transport: &AppServerTransport,
         session: Arc<ConnectionSessionState>,
     ) {
@@ -634,6 +712,87 @@ impl MessageProcessor {
         } else {
             None
         };
+        // The typed work budget runs only after decoding. Bound every raw
+        // envelope, including unknown methods and invalid parameters, before
+        // copying request IDs or trace data into a registered context.
+        let control_envelope = request_method == "initialize"
+            || codex_app_server_protocol_types::client_request_is_control(request_method);
+        let request_limit = if control_envelope {
+            MAX_CONTROL_REQUEST_BYTES
+        } else {
+            MAX_ORDINARY_REQUEST_BYTES
+        };
+        let raw_bytes = serialized_request_bytes_up_to(&request, request_limit);
+        if raw_bytes > request_limit {
+            if let Some(operation) = mobile_observation_id.as_deref() {
+                let _ = codex_protocol::timing::observations::record(
+                    if operation.starts_with("local:") { "local_rpc_rejected" } else { "mobile_rpc_rejected" }, "", "", operation,
+                    serde_json::json!({"reason":if control_envelope {
+                        "control_envelope_too_large"
+                    } else {
+                        "request_envelope_too_large"
+                    }}),
+                );
+            }
+            let JSONRPCRequest { id, method, params, trace } = request;
+            drop((method, params, trace));
+            self.reject_raw_envelope(
+                ConnectionRequestId { connection_id, request_id: id },
+                invalid_request(if control_envelope {
+                    "control envelope exceeds the 64 KiB limit; request not admitted"
+                } else {
+                    "request exceeds the 16 MiB limit"
+                }),
+            ).await;
+            return;
+        }
+        // Observed methods outside the allowlist are recorded as "other", which
+        // cannot name an API this server lacks. Retain only a protocol identifier.
+        let unimplemented_method = mobile_observation_id.as_ref().and_then(|_| {
+            (request_method.len() <= 64
+                && request_method.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'_' | b'-')
+                }))
+                .then(|| request_method.to_owned())
+        });
+        let needs_compact_rejection = raw_bytes > MAX_RAW_REJECTION_METADATA_BYTES
+            && serialized_request_bytes_up_to(
+                &(&request.method, &request.id, &request.trace),
+                MAX_RAW_REJECTION_METADATA_BYTES,
+            ) > MAX_RAW_REJECTION_METADATA_BYTES;
+        let (early_decoded, early_observation) = if needs_compact_rejection {
+            // The raw envelope is already bounded. Decode without creating a
+            // span or cloning the trace carrier: failed requests can retain
+            // only the compact rejection ID, even in tracing exporters.
+            let observation = mobile_observation_id.as_deref().map(start_raw_request_admission);
+            let decoded = if ClientRequest::canonical_method_name(request_method).is_some() {
+                // A registered method is small and may be an alias. Keep its
+                // original spelling and trace for the accepted request's span.
+                deserialize_client_request(JSONRPCRequest {
+                    id: request.id.clone(),
+                    method: request.method.clone(),
+                    params: request.params.take(),
+                    trace: None,
+                })
+            } else {
+                Err(unknown_client_request(request_method))
+            };
+            match decoded {
+                Ok(decoded) => (Some(decoded), observation),
+                Err(error) => {
+                    finish_raw_request_admission(observation, Err(&error), unimplemented_method);
+                    let JSONRPCRequest { id, method, params, trace } = request;
+                    drop((method, params, trace));
+                    self.reject_raw_envelope(
+                        ConnectionRequestId { connection_id, request_id: id },
+                        error,
+                    ).await;
+                    return;
+                }
+            }
+        } else {
+            (None, None)
+        };
         tracing::trace!(
             ?connection_id,
             request_id = ?request.id,
@@ -643,29 +802,6 @@ impl MessageProcessor {
             rpc.method_category = ClientRequest::canonical_method_name(request_method).unwrap_or("other"),
             "app-server request: {request_method}"
         );
-        // Reject the complete wire envelope (including trace fields) before
-        // cloning it into request contexts. Interrupt is the registered control RPC.
-        if (request.method == "initialize"
-            || codex_app_server_protocol_types::client_request_is_control(&request.method))
-            && serialized_request_bytes_up_to(&request, 64 * 1024) > 64 * 1024
-        {
-            if let Some(operation) = mobile_observation_id.as_deref() {
-                let _ = codex_protocol::timing::observations::record(
-                    if operation.starts_with("local:") { "local_rpc_rejected" } else { "mobile_rpc_rejected" }, "", "", operation,
-                    serde_json::json!({"reason":"control_envelope_too_large"}),
-                );
-            }
-            self.outgoing
-                .send_unregistered_error(
-                    ConnectionRequestId {
-                        connection_id,
-                        request_id: request.id,
-                    },
-                    invalid_request("control envelope exceeds the 64 KiB limit; request not admitted"),
-                )
-                .await;
-            return;
-        }
         let request_id = ConnectionRequestId {
             connection_id,
             request_id: request.id.clone(),
@@ -675,9 +811,9 @@ impl MessageProcessor {
         if let Some(operation) = mobile_observation_id.as_deref() {
             request_span.record("rpc.operation_id", operation);
         }
-        let request_trace = request.trace.as_ref().map(|trace| W3cTraceContext {
-            traceparent: trace.traceparent.clone(),
-            tracestate: trace.tracestate.clone(),
+        let request_trace = request.trace.take().map(|trace| W3cTraceContext {
+            traceparent: trace.traceparent,
+            tracestate: trace.tracestate,
         });
         let mut request_context = RequestContext::new(request_id.clone(), request_span, request_trace);
         request_context.set_mobile_observation_id(mobile_observation_id);
@@ -685,25 +821,14 @@ impl MessageProcessor {
             Arc::clone(&self.outgoing),
             request_context.clone(),
             async {
-                let observation = request_context.mobile_observation_id().map(|operation| {
-                    codex_protocol::timing::observations::Span::start(
-                        if operation.starts_with("local:") { "local_rpc_admission" } else { "mobile_rpc_admission" }, "", "", operation,
-                        serde_json::json!({"boundary":"decode_and_dispatch_not_handler_completion"}),
-                    )
+                let observation = early_observation.or_else(|| {
+                    request_context.mobile_observation_id().map(start_raw_request_admission)
                 });
-                // Observed methods outside the allowlist are recorded as "other", which
-                // cannot name an API this server lacks. A method name is a protocol
-                // identifier, not user content; keep a plainly formed one for that case.
-                let unimplemented_method = observation.as_ref().and_then(|_| {
-                    let method = request.method.as_str();
-                    (method.len() <= 64
-                        && method.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'_' | b'.' | b'-')
-                        }))
-                    .then(|| method.to_owned())
-                });
-                let codex_request = deserialize_client_request(request);
-                let result = match codex_request {
+                let decoded = match early_decoded {
+                    Some(request) => Ok(request),
+                    None => deserialize_client_request(request),
+                };
+                let result = match decoded {
                     Ok(codex_request) => {
                         // Websocket callers finalize outbound readiness in lib.rs after mirroring
                         // session state into outbound state and sending initialize notifications to
@@ -720,21 +845,30 @@ impl MessageProcessor {
                     }
                     Err(error) => Err(error),
                 };
-                if let Some(observation) = observation {
-                    let error_code = result.as_ref().err().map(|error| error.code);
-                    let mut facts = serde_json::json!({"error_code":error_code});
-                    // -32601: the JSON-RPC method-not-found code.
-                    if error_code == Some(-32601) {
-                        facts["unimplemented_method"] = serde_json::json!(unimplemented_method);
-                    }
-                    observation.finish(if result.is_ok() { "dispatched_or_initialized" } else { "rejected" }, facts);
-                }
+                finish_raw_request_admission(
+                    observation,
+                    result.as_ref().map(|()| ()),
+                    unimplemented_method,
+                );
                 if let Err(error) = result {
                     self.outgoing.queue_error(request_id.clone(), error).await;
                 }
             },
         )
         .await;
+    }
+
+    async fn reject_raw_envelope(&self, request_id: ConnectionRequestId, error: JSONRPCErrorError) {
+        if serialized_request_bytes_up_to(&request_id.request_id, MAX_RAW_REJECTION_METADATA_BYTES)
+            > MAX_RAW_REJECTION_METADATA_BYTES
+        {
+            // As in transport-level rejection, an oversized identity is not
+            // safe to echo. Retire the route rather than alter or truncate it.
+            self.outgoing.fail_connection_delivery(request_id.connection_id).await;
+        } else {
+            // The RPC owner fences duplicates and bounds the rejection tasks.
+            self.outgoing.send_unregistered_error(request_id, error).await;
+        }
     }
 
     /// Handles a typed request path used by in-process embedders.
@@ -1024,7 +1158,7 @@ impl MessageProcessor {
         }
         let control = codex_request.is_control();
         let steering = matches!(&codex_request, ClientRequest::TurnSteer { .. });
-        let max_request_bytes = 16 * 1024 * 1024;
+        let max_request_bytes = MAX_ORDINARY_REQUEST_BYTES;
         let estimated_request_bytes = serialized_request_bytes_up_to(
             &(&codex_request, &connection_request_id.request_id),
             max_request_bytes,
@@ -1036,7 +1170,7 @@ impl MessageProcessor {
         );
         // Capacity released by other work cannot make an individually oversized
         // request fit. Report that separately from temporary admission pressure.
-        let request_byte_limit = if control { 64 * 1024 } else { max_request_bytes };
+        let request_byte_limit = if control { MAX_CONTROL_REQUEST_BYTES } else { max_request_bytes };
         let request_too_large = estimated_request_bytes > request_byte_limit;
         if request_too_large
             || !self
@@ -1073,12 +1207,6 @@ impl MessageProcessor {
         );
 
         let serialization_scope = codex_request.serialization_scope();
-        let ordered_preparation =
-            !control
-                && !steering
-                && matches!(&serialization_scope,
-            Some(codex_app_server_protocol_types::ClientRequestSerializationScope::Thread { .. }
-                | codex_app_server_protocol_types::ClientRequestSerializationScope::ThreadPath { .. }));
         let preparation_gate = Arc::clone(&session.rpc_gate);
         let error_id = connection_request_id.request_id.clone();
         // Capture the generation before the request can wait in preparation.
@@ -1175,18 +1303,104 @@ impl MessageProcessor {
         ).retain_settlement(retain_settlement);
 
         if let Some(scope) = serialization_scope {
+            // A loaded explicit resume ID already owns the handler's live path.
+            // Probe without waiting on the thread map: a cold or contended
+            // lookup must keep its ordered path ticket and resolve as before.
+            let (scope, prepared_thread_id) = if !control
+                && !steering
+                && matches!(&scope, ClientRequestSerializationScope::ThreadPath { .. })
+                && let Some(thread_id) = resume_thread_id
+                && self
+                    .thread_manager
+                    .get_thread(thread_id)
+                    .now_or_never()
+                    .is_some_and(|result| result.is_ok())
+            {
+                (
+                    ClientRequestSerializationScope::Thread { thread_id: thread_id.to_string() },
+                    Some(thread_id),
+                )
+            } else {
+                (scope, None)
+            };
+            if !control
+                && !steering
+                && matches!(&scope, ClientRequestSerializationScope::Thread { .. })
+            {
+                let (key, access) = RequestSerializationQueueKey::try_from_scope(connection_id, scope)
+                    .await
+                    .map_err(|error| invalid_request(format!(
+                        "thread request preparation failed before dispatch: {error}"
+                    )))?;
+                let processor = Arc::clone(self);
+                let deferred_key = key.clone();
+                let deferred_error_id = admission_error_request_id.clone();
+                let admission = self
+                    .request_serialization_queues
+                    .enqueue_known_thread(key, make_request(prepared_thread_id), move |request| {
+                        QueuedInitializedRequest::new_with_estimated_bytes(
+                            preparation_gate,
+                            estimated_request_bytes,
+                            async move {
+                                processor.publish_prepared_request(
+                                    deferred_key,
+                                    access,
+                                    request,
+                                    ConnectionRequestId {
+                                        connection_id,
+                                        request_id: deferred_error_id,
+                                    },
+                                ).await;
+                            },
+                        )
+                    })
+                    .await;
+                if matches!(admission, RequestAdmission::Rejected(_)) {
+                    self.initialize_processor.track_initialized_request_error(
+                        connection_id,
+                        admission_error_request_id,
+                    );
+                    return Err(serialized_request_queue_overloaded());
+                }
+                return Ok(());
+            }
+
+            let path_preparation = matches!(&scope, ClientRequestSerializationScope::ThreadPath { .. });
+            let identity_ticket = ThreadPreparationIdentity::default();
             let preparation_processor = Arc::clone(self);
             let preparation_rejected_request_id = admission_error_request_id.clone();
-            // Resolve concurrently, but publish into per-thread queues in the
-            // existing FIFO ticket order. An unresolved path may alias an ID.
+            let preparation_cancellation = preparation_gate.cancellation_token();
+            // The path may alias any thread. Resolve path tickets concurrently,
+            // publish them in arrival order, and release a cancelled ticket
+            // without waiting for the bounded store worker to finish.
             let resolution = match scope {
-                codex_app_server_protocol_types::ClientRequestSerializationScope::ThreadPath { path } => {
+                ClientRequestSerializationScope::ThreadPath { path } => {
                     let processor = Arc::clone(self);
+                    let deadline = tokio::time::Instant::now() + THREAD_PATH_PREPARATION_DEADLINE;
+                    let identity = identity_ticket.clone();
                     let resolver = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                        processor.thread_processor.prepare_thread_path_identity(
-                            path,
-                            resume_thread_id,
-                        ).await
+                        let resolution = tokio::time::timeout_at(deadline, async {
+                            // A loaded explicit resume ID already determines the
+                            // queue key. Probe before entering the bounded I/O
+                            // pool; the handler still validates path and identity.
+                            if let Some(thread_id) = resume_thread_id
+                                && processor.thread_manager.get_thread(thread_id).await.is_ok()
+                            {
+                                return Ok(thread_id);
+                            }
+                            processor.thread_processor.prepare_thread_path_identity(
+                                path,
+                                resume_thread_id,
+                            ).await
+                        }).await;
+                        let resolution = match resolution {
+                            Ok(result) if tokio::time::Instant::now() < deadline => result,
+                            _ => Err(invalid_request(
+                                "thread path preparation timed out; request not dispatched",
+                            )),
+                        };
+                        identity.settle(resolution.as_ref().ok().map(ToString::to_string));
+                        resolution
                     }));
                     futures::future::Either::Left(async move {
                         let thread_id = resolver.await.map_err(|error| {
@@ -1194,7 +1408,7 @@ impl MessageProcessor {
                         })??;
                         Ok((
                             RequestSerializationQueueKey::Thread { thread_id: thread_id.to_string() },
-                            crate::request_serialization::RequestSerializationAccess::Exclusive,
+                            RequestSerializationAccess::Exclusive,
                             Some(thread_id),
                         ))
                     })
@@ -1209,7 +1423,12 @@ impl MessageProcessor {
                 }),
             };
             let prepare = async move {
-                let (key, access, prepared_thread_id) = match resolution.await {
+                let result = tokio::select! {
+                    biased;
+                    _ = preparation_cancellation.cancelled() => return,
+                    result = resolution => result,
+                };
+                let (key, access, prepared_thread_id) = match result {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         preparation_processor
@@ -1239,54 +1458,27 @@ impl MessageProcessor {
                 } else {
                     key
                 };
-                let access = if control
-                    && access == crate::request_serialization::RequestSerializationAccess::Exclusive
-                {
-                    crate::request_serialization::RequestSerializationAccess::OrderedControl
+                let access = if control && access == RequestSerializationAccess::Exclusive {
+                    RequestSerializationAccess::OrderedControl
                 } else {
                     access
                 };
-                if matches!(
-                    preparation_processor
-                        .request_serialization_queues
-                        .enqueue(key, access, make_request(prepared_thread_id))
-                        .await,
-                    RequestAdmission::Rejected(_)
-                ) {
-                    preparation_processor
-                        .initialize_processor
-                        .track_initialized_request_error(connection_id, admission_error_request_id);
-                    preparation_processor
-                        .outgoing
-                        .queue_error(
-                            ConnectionRequestId {
-                                connection_id,
-                                request_id: error_id,
-                            },
-                            overloaded_error(
-                                OverloadReason::SerializedRequestQueue,
-                                SERIALIZED_REQUEST_QUEUE_FULL_MESSAGE,
-                            ),
-                        )
-                        .await;
-                }
+                preparation_processor.publish_prepared_request(
+                    key,
+                    access,
+                    make_request(prepared_thread_id),
+                    ConnectionRequestId { connection_id, request_id: error_id },
+                ).await;
             };
-            if ordered_preparation {
-                // An unresolved path may alias an ordinary thread request. Keep
-                // those admission tickets FIFO without occupying shared ingress.
-                // Controls, callback replies, initialize and close bypass it.
+            if path_preparation {
                 let prepare = QueuedInitializedRequest::new_with_estimated_bytes(
                     preparation_gate,
                     estimated_request_bytes,
                     prepare,
-                );
+                ).with_preparation_identity(identity_ticket);
                 if matches!(
                     self.request_serialization_queues
-                        .enqueue(
-                            RequestSerializationQueueKey::Global("thread-request-preparation"),
-                            crate::request_serialization::RequestSerializationAccess::Exclusive,
-                            prepare,
-                        )
+                        .enqueue_thread_path_preparation(prepare)
                         .await,
                     RequestAdmission::Rejected(_)
                 ) {
@@ -1294,10 +1486,7 @@ impl MessageProcessor {
                         connection_id,
                         preparation_rejected_request_id,
                     );
-                    return Err(overloaded_error(
-                        OverloadReason::SerializedRequestQueue,
-                        SERIALIZED_REQUEST_QUEUE_FULL_MESSAGE,
-                    ));
+                    return Err(serialized_request_queue_overloaded());
                 }
             } else {
                 prepare.await;
@@ -1308,6 +1497,25 @@ impl MessageProcessor {
             });
         }
         Ok(())
+    }
+
+    async fn publish_prepared_request(
+        self: &Arc<Self>,
+        key: RequestSerializationQueueKey,
+        access: RequestSerializationAccess,
+        request: QueuedInitializedRequest,
+        request_id: ConnectionRequestId,
+    ) {
+        if matches!(
+            self.request_serialization_queues.enqueue(key, access, request).await,
+            RequestAdmission::Rejected(_)
+        ) {
+            self.initialize_processor.track_initialized_request_error(
+                request_id.connection_id,
+                request_id.request_id.clone(),
+            );
+            self.outgoing.queue_error(request_id, serialized_request_queue_overloaded()).await;
+        }
     }
 
     // Keep handler state out of the cancellation/select wrapper's stack frame.
@@ -1855,7 +2063,7 @@ impl MessageProcessor {
                     }
                     ClientRequest::McpServerStatusList { params, .. } => {
                         self.mcp_processor
-                            .mcp_server_status_list(&request_id, params)
+                            .mcp_server_status_list(&request_id, params, rpc_gate.cancellation_token())
                             .await
                     }
                     ClientRequest::McpResourceRead { params, .. } => {

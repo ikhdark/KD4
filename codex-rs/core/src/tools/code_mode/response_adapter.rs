@@ -1,4 +1,5 @@
 use codex_code_mode::ImageDetail as CodeModeImageDetail;
+use codex_code_mode::OutputAttribution;
 use codex_protocol::models::DEFAULT_IMAGE_DETAIL;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ImageDetail;
@@ -9,8 +10,17 @@ trait IntoProtocol<T> {
 
 pub(super) fn into_function_call_output_content_items(
     items: Vec<codex_code_mode::FunctionCallOutputContentItem>,
-) -> Vec<FunctionCallOutputContentItem> {
-    items.into_iter().map(IntoProtocol::into_protocol).collect()
+) -> (Vec<FunctionCallOutputContentItem>, Vec<Option<OutputAttribution>>) {
+    let mut attribution = Vec::new();
+    let items = items.into_iter().enumerate().map(|(index, item)| match item {
+        codex_code_mode::FunctionCallOutputContentItem::AttributedText { text, attribution: owner } => {
+            attribution.resize_with(index, || None);
+            attribution.push(Some(owner));
+            FunctionCallOutputContentItem::InputText { text }
+        }
+        other => other.into_protocol(),
+    }).collect();
+    (items, attribution)
 }
 
 impl IntoProtocol<ImageDetail> for CodeModeImageDetail {
@@ -31,7 +41,8 @@ impl IntoProtocol<FunctionCallOutputContentItem>
     fn into_protocol(self) -> FunctionCallOutputContentItem {
         let value = self;
         match value {
-            codex_code_mode::FunctionCallOutputContentItem::InputText { text } => {
+            codex_code_mode::FunctionCallOutputContentItem::InputText { text }
+            | codex_code_mode::FunctionCallOutputContentItem::AttributedText { text, .. } => {
                 FunctionCallOutputContentItem::InputText { text }
             }
             codex_code_mode::FunctionCallOutputContentItem::InputImage { image_url, detail } => {

@@ -17,3 +17,7 @@ notify = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true, features = ["log"] }
 
+[target.'cfg(windows)'.dependencies]
+codex-file-system = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Globalization"] }
+

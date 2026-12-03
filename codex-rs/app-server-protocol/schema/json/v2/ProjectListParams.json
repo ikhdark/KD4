@@ -16,6 +16,18 @@
       "type": "string"
     }
   },
+  "if": {
+    "properties": {
+      "sortDirection": {
+        "not": {
+          "type": "null"
+        }
+      }
+    },
+    "required": [
+      "sortDirection"
+    ]
+  },
   "properties": {
     "cursor": {
       "type": [
@@ -24,8 +36,10 @@
       ]
     },
     "limit": {
+      "description": "Defaults to 25 when omitted or null. The server clamps provided values to 1–100.",
       "format": "uint32",
-      "minimum": 0.0,
+      "maximum": 4294967295,
+      "minimum": 0,
       "type": [
         "integer",
         "null"
@@ -40,7 +54,7 @@
           "type": "null"
         }
       ],
-      "description": "Requires sortKey. Defaults to asc for position and desc for recencyAt."
+      "description": "A non-null direction requires a non-null sortKey. Defaults to asc for position and desc for recencyAt."
     },
     "sortKey": {
       "anyOf": [
@@ -53,6 +67,18 @@
       ],
       "description": "Defaults to position. Recency sorting always places empty projects last."
     }
+  },
+  "then": {
+    "properties": {
+      "sortKey": {
+        "not": {
+          "type": "null"
+        }
+      }
+    },
+    "required": [
+      "sortKey"
+    ]
   },
   "title": "ProjectListParams",
   "type": "object"

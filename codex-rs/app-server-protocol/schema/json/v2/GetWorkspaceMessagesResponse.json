@@ -6,6 +6,8 @@
         "archivedAt": {
           "description": "Unix timestamp (in seconds) when the message was archived.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"
@@ -14,6 +16,8 @@
         "createdAt": {
           "description": "Unix timestamp (in seconds) when the message was created.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"

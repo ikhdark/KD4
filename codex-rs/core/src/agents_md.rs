@@ -371,38 +371,14 @@ pub(crate) async fn load_project_instructions_with_fallback(
         .collect::<Vec<_>>();
     let environment_labels_required = loaded.environment_labels_required;
     let mut first_project_environment = true;
-    // Prefetch environment bodies with a bounded speculative allowance. Shared
-    // source/rendered budgets are committed below in the selected order.
-    let mut environment_reads = futures::stream::iter(environments)
-        .map(|(discovery, retained)| async move {
-            let prefetched = match &discovery.result {
-                Ok(candidates) => Some(
-                    read_discovered_project_docs(
-                        discovery.filesystem.as_ref(),
-                        candidates.clone(),
-                        config.project_doc_max_bytes,
-                        previous.map(|(_, sources)| {
-                            (sources, discovery.environment_id.as_str(), &discovery.cwd)
-                        }),
-                    )
-                    .await,
-                ),
-                Err(_) => None,
-            };
-            (discovery, retained, prefetched)
-        })
-        .buffered(4);
-    while let Some((
-        EnvironmentProjectInstructionsDiscovery {
-            environment_id,
-            cwd,
-            filesystem: _,
-            result,
-        },
-        retained,
-        prefetched,
-    )) = environment_reads.next().await
-    {
+    // Discovery is parallel, but body reads start only after the earlier
+    // environment has charged the shared budget.
+    for (EnvironmentProjectInstructionsDiscovery {
+        environment_id,
+        cwd,
+        filesystem,
+        result,
+    }, retained) in environments {
         let (candidates, retained) = match result {
             Ok(candidates) => (candidates, None),
             Err(err) => {
@@ -447,13 +423,25 @@ pub(crate) async fn load_project_instructions_with_fallback(
 
         let source_order = candidates
             .iter()
-            .map(|candidate| candidate.path.clone())
-            .collect::<Vec<_>>();
+            .enumerate()
+            .map(|(index, candidate)| (candidate.path.clone(), index))
+            .collect::<std::collections::HashMap<_, _>>();
         let mut project_docs = if let Some(retained) = retained {
             retained
         } else {
-            let (project_docs, failed_sources) = prefetched.unwrap_or_default();
+            let (project_docs, failed_sources, skipped) = read_discovered_project_docs(
+                filesystem.as_ref(),
+                &candidates,
+                remaining_source_bytes.min(remaining_rendered_bytes),
+                previous.map(|(_, sources)| (sources, environment_id.as_str(), &cwd)),
+            ).await;
             complete &= failed_sources.is_empty();
+            omitted_documents.extend(skipped.iter().map(|candidate| ProjectDocOmission {
+                environment_id: environment_id.clone(),
+                cwd: cwd.inferred_native_path_string(),
+                path: candidate.path.inferred_native_path_string(),
+                source_bytes: candidate.size,
+            }));
             project_docs
         };
         // Allocation uses actual retained prefixes, including fallback bodies
@@ -481,8 +469,8 @@ pub(crate) async fn load_project_instructions_with_fallback(
         }
         loaded.entries[environment_start..].sort_by_key(|entry| match &entry.provenance {
             InstructionProvenance::Project { source_path, .. } => source_order
-                .iter()
-                .position(|path| path == source_path)
+                .get(source_path)
+                .copied()
                 .unwrap_or(usize::MAX),
             _ => usize::MAX,
         });
@@ -544,31 +532,32 @@ fn retain_failed_environment(
     retained
 }
 
-async fn read_discovered_project_docs(
+async fn read_discovered_project_docs<'a>(
     fs: &dyn ExecutorFileSystem,
-    paths: Vec<ProjectDocCandidate>,
+    paths: &'a [ProjectDocCandidate],
     max_total: usize,
     fallback: Option<(&[RetainedProjectDoc], &str, &PathUri)>,
-) -> (Vec<LoadedProjectDoc>, Vec<PathUri>) {
-    if paths.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
+) -> (Vec<LoadedProjectDoc>, Vec<PathUri>, &'a [ProjectDocCandidate]) {
+    const BODY_READ_WINDOW: usize = 2;
 
-    let mut remaining = max_total;
+    let remaining = std::sync::atomic::AtomicUsize::new(max_total);
     let mut project_docs = Vec::new();
     let mut failed_sources = Vec::new();
-
-    // Acquire bounded prefixes concurrently, but admit their actual retained
-    // bytes nearest-first. Reserving discovered sizes would mishandle growth,
-    // empty documents, failed reads and split UTF-8 characters. `buffered`
-    // keeps both admission order and speculative memory bounded.
-    let mut reads = futures::stream::iter(paths.into_iter().rev())
-        .map(|candidate| async move {
-            let read = read_project_doc(fs, &candidate, max_total).await;
-            (candidate, read)
+    let mut admitted = 0;
+    // Keep just one speculative body beyond the nearest pending candidate.
+    // Deduct actual bytes, never the potentially stale discovery sizes.
+    let mut reads = futures::stream::iter(paths.iter().rev().cloned())
+        .map(|candidate| {
+            let remaining = remaining.load(std::sync::atomic::Ordering::Relaxed);
+            async move {
+                let read = read_project_doc(fs, &candidate, remaining).await;
+                (candidate, read)
+            }
         })
-        .buffered(MAX_CONCURRENT_DIRECTORY_SEARCHES);
-    while let Some((candidate, read)) = reads.next().await {
+        .buffered(BODY_READ_WINDOW);
+    while remaining.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        let Some((candidate, read)) = reads.next().await else { break };
+        admitted += 1;
         let mut project_doc = match read {
             Ok(Some(read)) => read,
             Ok(None) => continue,
@@ -594,16 +583,20 @@ async fn read_discovered_project_docs(
         if let Some(valid_up_to) = project_doc.utf8_boundary_truncation {
             project_doc.retained_data.truncate(valid_up_to);
         }
-        let retained_bytes = retained_project_doc_bytes(&project_doc.retained_data, remaining);
+        let allowance = remaining.load(std::sync::atomic::Ordering::Relaxed);
+        let retained_bytes = retained_project_doc_bytes(&project_doc.retained_data, allowance);
         project_doc.retained_data.truncate(retained_bytes);
         project_docs.push(LoadedProjectDoc {
             candidate,
             read: project_doc,
         });
-        remaining = remaining.saturating_sub(retained_bytes);
+        remaining.store(allowance.saturating_sub(retained_bytes), std::sync::atomic::Ordering::Relaxed);
     }
+    // Dropping this stream cancels lookahead without reordering any accepted
+    // document. The unadmitted candidates still have discovery metadata.
+    drop(reads);
     project_docs.reverse();
-    (project_docs, failed_sources)
+    (project_docs, failed_sources, &paths[..paths.len() - admitted])
 }
 
 fn render_project_docs(
@@ -755,38 +748,61 @@ fn render_project_doc_to_budget(
     environment_id: &str,
     max_bytes: usize,
 ) -> Option<(String, usize)> {
-    truncate_project_doc_to_budget(read, max_bytes);
-    loop {
-        let retained_bytes = read.retained_data.len();
-        let omitted_bytes = read.original_bytes.saturating_sub(retained_bytes as u64);
-        let decoded = String::from_utf8_lossy(&read.retained_data);
+    fn render(
+        raw: &[u8],
+        original_bytes: u64,
+        path: &PathUri,
+        environment_id: &str,
+    ) -> String {
+        let decoded = String::from_utf8_lossy(raw);
         let invalid_utf8 = matches!(decoded, std::borrow::Cow::Owned(_));
         let mut text = decoded.into_owned();
         if invalid_utf8 {
             text.push_str("\n\n[Project documentation encoding notice: invalid UTF-8 bytes were replaced with U+FFFD; instructions may be incomplete.]");
         }
-        if omitted_bytes > 0 {
+        if original_bytes > raw.len() as u64 {
             if !text.is_empty() {
                 text.push_str("\n\n");
             }
             text.push_str(&project_doc_truncation_notice(
-                path,
-                environment_id,
-                read.original_bytes,
-                retained_bytes,
-                invalid_utf8,
+                path, environment_id, original_bytes, raw.len(), invalid_utf8,
             ));
         }
-        let encoded_bytes = ContextUserInstructions::escaped_text_len(&text);
-        if encoded_bytes <= max_bytes {
-            return Some((text, retained_bytes));
-        }
-        if retained_bytes == 0 {
-            return None;
-        }
-        let excess = encoded_bytes.saturating_sub(max_bytes).max(1);
-        truncate_project_doc_to_budget(read, retained_bytes.saturating_sub(excess));
+        text
     }
+
+    let raw = &read.retained_data;
+    let limit = raw.len().min(max_bytes);
+    let candidate = |probe| {
+        let bytes = retained_project_doc_bytes(raw, probe);
+        let text = render(&raw[..bytes], read.original_bytes, path, environment_id);
+        (bytes, text)
+    };
+    // Full content has no omission notice and may fit even immediately above
+    // a partial prefix that would not. Check that boundary separately.
+    let (last_bytes, last_text) = candidate(limit);
+    if ContextUserInstructions::escaped_text_len(&last_text) <= max_bytes {
+        read.retained_data.truncate(last_bytes);
+        return Some((last_text, last_bytes));
+    }
+
+    let mut lo = 0;
+    let mut hi = limit;
+    let mut best = None;
+    while lo < hi {
+        let middle = lo + (hi - lo) / 2;
+        let (bytes, text) = candidate(middle);
+        if ContextUserInstructions::escaped_text_len(&text) <= max_bytes {
+            best = Some((text, bytes));
+            lo = middle + 1;
+        } else {
+            hi = middle;
+        }
+    }
+    if let Some((_, bytes)) = &best {
+        read.retained_data.truncate(*bytes);
+    }
+    best
 }
 
 fn truncate_project_doc_to_budget(project_doc: &mut ProjectDocRead, max_bytes: usize) {
@@ -1220,6 +1236,8 @@ struct AcceptedProjectSources {
     entries: Vec<InstructionEntry>,
     sources: Vec<RetainedProjectDoc>,
     environment_labels_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aggregate_omission_notice: Option<String>,
 }
 
 struct RenderedStableContext {
@@ -1290,6 +1308,11 @@ impl LoadedAgentsMd {
                 .collect(),
             sources: sources.to_vec(),
             environment_labels_required: self.environment_labels_required,
+            aggregate_omission_notice: self.entries.iter().find_map(|entry| {
+                (matches!(entry.provenance, InstructionProvenance::Internal)
+                    && entry.contents.starts_with("Project docs omitted:"))
+                .then(|| entry.contents.clone())
+            }),
         })
         .unwrap_or(serde_json::Value::Null)
     }
@@ -1315,14 +1338,24 @@ impl LoadedAgentsMd {
         {
             return None;
         }
-        Some((
-            Self {
-                user_instructions,
-                entries: saved.entries,
-                environment_labels_required: saved.environment_labels_required,
-            },
-            saved.sources,
-        ))
+        let mut entries = saved.entries;
+        if let Some(contents) = saved.aggregate_omission_notice
+            && contents.starts_with("Project docs omitted:")
+            && ContextUserInstructions::escaped_text_len(&contents) <= PROJECT_DOC_AGGREGATE_NOTICE_RESERVE_BYTES
+        {
+            entries.push(InstructionEntry {
+                contents,
+                provenance: InstructionProvenance::Internal,
+            });
+        }
+        // The saved notice describes omitted instructions, but it does not
+        // independently prove its artifact locator still works after restart.
+        let loaded = Self {
+            user_instructions,
+            entries,
+            environment_labels_required: saved.environment_labels_required,
+        }.without_unverified_omission_receipts();
+        Some((loaded, saved.sources))
     }
 
     /// Creates loaded instructions containing one user-level AGENTS.md entry.

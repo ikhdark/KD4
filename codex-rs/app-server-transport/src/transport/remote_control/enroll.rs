@@ -1,4 +1,5 @@
 use super::RemoteControlServiceDeferred;
+use super::diagnostic_remote_control_url;
 use super::pairing_unavailable_error;
 use super::protocol::RemoteControlPairingStatusRequest;
 use super::protocol::RemoteControlTarget;
@@ -126,8 +127,9 @@ impl RemoteControlEnrollment {
             .await
             .map_err(|err| {
                 io::Error::other(format!(
-                    "failed to start remote control pairing at `{}`: {err}",
-                    self.remote_control_target.pair_url
+                    "failed to start remote control pairing at `{}`: {}",
+                    diagnostic_remote_control_url(&self.remote_control_target.pair_url),
+                    err.without_url(),
                 ))
             })?;
         let headers = response.headers().clone();
@@ -138,10 +140,10 @@ impl RemoteControlEnrollment {
             .map_err(|err| {
                 io::Error::other(format!(
                     "failed to read remote control pairing response from `{}`: {err}",
-                    self.remote_control_target.pair_url
+                    diagnostic_remote_control_url(&self.remote_control_target.pair_url),
                 ))
             })?;
-        let body_preview = || preview_remote_control_response_body(&body);
+        let body_preview = || describe_remote_control_error_body(&body);
         if !status.is_success() {
             let error_kind = match status.as_u16() {
                 401 | 403 => ErrorKind::PermissionDenied,
@@ -155,7 +157,7 @@ impl RemoteControlEnrollment {
                 error_kind,
                 format!(
                     "remote control pairing failed at `{}`: HTTP {status}, {}, body: {}",
-                    self.remote_control_target.pair_url,
+                    diagnostic_remote_control_url(&self.remote_control_target.pair_url),
                     format_headers(&headers),
                     body_preview()
                 ),
@@ -167,7 +169,7 @@ impl RemoteControlEnrollment {
                 let err = format_remote_control_decode_error(&err);
                 io::Error::other(format!(
                     "failed to parse remote control pairing response from `{}`: HTTP {status}, {}, body: {}, decode error: {err}",
-                    self.remote_control_target.pair_url,
+                    diagnostic_remote_control_url(&self.remote_control_target.pair_url),
                     format_headers(&headers),
                     body_preview()
                 ))
@@ -192,7 +194,7 @@ impl RemoteControlEnrollment {
                     ErrorKind::InvalidData,
                     format!(
                         "failed to parse remote control pairing response from `{}`: HTTP {status}, {}, body: {}, expires_at parse error: {err}",
-                        self.remote_control_target.pair_url,
+                        diagnostic_remote_control_url(&self.remote_control_target.pair_url),
                         format_headers(&headers),
                         body_preview()
                     ),
@@ -235,8 +237,9 @@ impl RemoteControlEnrollment {
             .await
             .map_err(|err| {
                 io::Error::other(format!(
-                    "failed to check remote control pairing status at `{}`: {err}",
-                    self.remote_control_target.pair_status_url
+                    "failed to check remote control pairing status at `{}`: {}",
+                    diagnostic_remote_control_url(&self.remote_control_target.pair_status_url),
+                    err.without_url(),
                 ))
             })?;
         let headers = response.headers().clone();
@@ -247,10 +250,10 @@ impl RemoteControlEnrollment {
             .map_err(|err| {
                 io::Error::other(format!(
                     "failed to read remote control pairing status response from `{}`: {err}",
-                    self.remote_control_target.pair_status_url
+                    diagnostic_remote_control_url(&self.remote_control_target.pair_status_url),
                 ))
             })?;
-        let body_preview = || preview_remote_control_response_body(&body);
+        let body_preview = || describe_remote_control_error_body(&body);
         if !status.is_success() {
             let error_kind = match status.as_u16() {
                 401 | 403 => ErrorKind::PermissionDenied,
@@ -264,7 +267,7 @@ impl RemoteControlEnrollment {
                 error_kind,
                 format!(
                     "remote control pairing status failed at `{}`: HTTP {status}, {}, body: {}",
-                    self.remote_control_target.pair_status_url,
+                    diagnostic_remote_control_url(&self.remote_control_target.pair_status_url),
                     format_headers(&headers),
                     body_preview()
                 ),
@@ -276,7 +279,7 @@ impl RemoteControlEnrollment {
                 let err = format_remote_control_decode_error(&err);
                 io::Error::other(format!(
                     "failed to parse remote control pairing status response from `{}`: HTTP {status}, {}, body: {}, decode error: {err}",
-                    self.remote_control_target.pair_status_url,
+                    diagnostic_remote_control_url(&self.remote_control_target.pair_status_url),
                     format_headers(&headers),
                     body_preview()
                 ))
@@ -356,7 +359,9 @@ pub(super) async fn load_persisted_remote_control_enrollment(
             ErrorKind::NotFound,
             format!(
                 "remote control enrollment cache unavailable because sqlite state db is disabled: websocket_url={}, account_id={}, app_server_client_name={:?}",
-                remote_control_target.websocket_url, account_id, app_server_client_name
+                diagnostic_remote_control_url(&remote_control_target.websocket_url),
+                account_id,
+                app_server_client_name,
             ),
         ));
     };
@@ -372,7 +377,9 @@ pub(super) async fn load_persisted_remote_control_enrollment(
         Err(err) => {
             warn!(
                 "failed to load persisted remote control enrollment: websocket_url={}, account_id={}, app_server_client_name={:?}, err={err}",
-                remote_control_target.websocket_url, account_id, app_server_client_name
+                diagnostic_remote_control_url(&remote_control_target.websocket_url),
+                account_id,
+                app_server_client_name,
             );
             return Err(io::Error::other(err));
         }
@@ -382,7 +389,7 @@ pub(super) async fn load_persisted_remote_control_enrollment(
         Some(enrollment) => {
             info!(
                 "reusing persisted remote control enrollment: websocket_url={}, account_id={}, app_server_client_name={:?}, server_id={}, environment_id={}",
-                remote_control_target.websocket_url,
+                diagnostic_remote_control_url(&remote_control_target.websocket_url),
                 account_id,
                 app_server_client_name,
                 enrollment.server_id,
@@ -396,7 +403,9 @@ pub(super) async fn load_persisted_remote_control_enrollment(
         None => {
             info!(
                 "no persisted remote control enrollment found: websocket_url={}, account_id={}, app_server_client_name={:?}",
-                remote_control_target.websocket_url, account_id, app_server_client_name
+                diagnostic_remote_control_url(&remote_control_target.websocket_url),
+                account_id,
+                app_server_client_name,
             );
             Ok(None)
         }
@@ -416,7 +425,7 @@ pub(super) async fn update_persisted_remote_control_enrollment(
             ErrorKind::NotFound,
             format!(
                 "remote control enrollment persistence unavailable because sqlite state db is disabled: websocket_url={}, account_id={}, app_server_client_name={:?}, has_enrollment={}",
-                remote_control_target.websocket_url,
+                diagnostic_remote_control_url(&remote_control_target.websocket_url),
                 account_id,
                 app_server_client_name,
                 enrollment.is_some()
@@ -446,7 +455,7 @@ pub(super) async fn update_persisted_remote_control_enrollment(
             .map_err(io::Error::other)?;
         info!(
             "persisted remote control enrollment: websocket_url={}, account_id={}, app_server_client_name={:?}, server_id={}, environment_id={}",
-            remote_control_target.websocket_url,
+            diagnostic_remote_control_url(&remote_control_target.websocket_url),
             account_id,
             app_server_client_name,
             enrollment.server_id,
@@ -464,7 +473,9 @@ pub(super) async fn update_persisted_remote_control_enrollment(
             .map_err(io::Error::other)?;
         info!(
             "cleared persisted remote control enrollment: websocket_url={}, account_id={}, app_server_client_name={:?}, rows_affected={rows_affected}",
-            remote_control_target.websocket_url, account_id, app_server_client_name
+            diagnostic_remote_control_url(&remote_control_target.websocket_url),
+            account_id,
+            app_server_client_name,
         );
         Ok(())
     }
@@ -507,7 +518,7 @@ pub(super) async fn read_remote_control_response_body(
             } else {
                 ErrorKind::Other
             },
-            err,
+            err.without_url(),
         )
     })? {
         if chunk.len() > REMOTE_CONTROL_RESPONSE_READ_MAX_BYTES - body.len() {
@@ -531,57 +542,10 @@ pub(super) fn format_remote_control_decode_error(err: &serde_json::Error) -> Str
     )
 }
 
-pub(crate) fn preview_remote_control_response_body(body: &[u8]) -> String {
-    let body = String::from_utf8_lossy(body);
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return "<empty>".to_string();
-    }
-    let redacted = redact_remote_control_response_body(trimmed);
-    if redacted.len() <= REMOTE_CONTROL_RESPONSE_BODY_MAX_BYTES {
-        return redacted;
-    }
-
-    let mut cut = REMOTE_CONTROL_RESPONSE_BODY_MAX_BYTES;
-    while !redacted.is_char_boundary(cut) {
-        cut = cut.saturating_sub(1);
-    }
-    let mut truncated = redacted[..cut].to_string();
-    truncated.push_str("...");
-    truncated
-}
-
-fn redact_remote_control_response_body(body: &str) -> String {
-    let Ok(mut body_json) = serde_json::from_str::<serde_json::Value>(body) else {
-        return "<omitted non-JSON response body>".to_string();
-    };
-    fn redact(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(object) => {
-                for (key, value) in object {
-                    if matches!(
-                        key.as_str(),
-                        "remote_control_token" | "pairing_code" | "manual_pairing_code"
-                    ) {
-                        *value = serde_json::Value::String("<redacted>".to_string());
-                    } else {
-                        redact(value);
-                    }
-                }
-            }
-            serde_json::Value::Array(values) => {
-                for value in values {
-                    redact(value);
-                }
-            }
-            _ => {}
-        }
-    }
-    if !body_json.is_object() && !body_json.is_array() {
-        return "<omitted scalar response body>".to_string();
-    }
-    redact(&mut body_json);
-    body_json.to_string()
+pub(super) fn describe_remote_control_error_body(body: &[u8]) -> String {
+    // Error bodies can echo the original credential-bearing URL, including
+    // inside free-form JSON messages. Log size, not server-controlled content.
+    format!("{} bytes (content omitted)", body.len())
 }
 
 pub(crate) fn format_headers(headers: &HeaderMap) -> String {

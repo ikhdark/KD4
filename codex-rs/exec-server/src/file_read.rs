@@ -7,6 +7,9 @@ use codex_file_system::FILE_READ_CHUNK_SIZE;
 use tokio::sync::Mutex;
 
 pub(crate) const MAX_OPEN_FILE_READS: usize = 128;
+// A single additional chunk per request. Keep the worst-case per-stream
+// allocation bounded independent of file size or network round-trip.
+pub(crate) const MAX_FILE_READ_BLOCK_LEN: usize = 2 * FILE_READ_CHUNK_SIZE;
 
 /// Internal opt-in RPC using ordinary fs/readFile parameters. A null result
 /// means the probed path was not regular; errors keep their fs kind and carry
@@ -63,15 +66,18 @@ impl FileReadHandleManager {
                 .cloned()
                 .ok_or_else(|| unknown_handle_error(handle_id))?
         };
-        let result =
-            match tokio::task::spawn_blocking(move || read_block_at(&file, offset, len)).await {
-                Ok(result) => result,
-                Err(error) => Err(io::Error::other(format!(
-                    "file read task stopped unexpectedly: {error}"
-                ))),
-            };
+        let read_file = Arc::clone(&file);
+        let result = match tokio::task::spawn_blocking(move || read_block_at(&read_file, offset, len)).await {
+            Ok(result) => result,
+            Err(error) => Err(io::Error::other(format!(
+                "file read task stopped unexpectedly: {error}"
+            ))),
+        };
         if result.is_err() {
-            self.close(handle_id).await;
+            let mut handles = self.handles.lock().await;
+            if handles.get(handle_id).is_some_and(|current| Arc::ptr_eq(current, &file)) {
+                handles.remove(handle_id);
+            }
         }
         result
     }
@@ -111,10 +117,10 @@ fn read_file_at(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<usize>
 }
 
 fn validate_read_block_len(len: usize) -> io::Result<()> {
-    if !(1..=FILE_READ_CHUNK_SIZE).contains(&len) {
+    if !(1..=MAX_FILE_READ_BLOCK_LEN).contains(&len) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("file read block length must be between 1 and {FILE_READ_CHUNK_SIZE}"),
+            format!("file read block length must be between 1 and {MAX_FILE_READ_BLOCK_LEN}"),
         ));
     }
     Ok(())

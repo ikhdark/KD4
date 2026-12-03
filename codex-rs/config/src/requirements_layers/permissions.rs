@@ -72,9 +72,7 @@ impl DenyReadMergeState {
                     .filter(|pattern| patterns.insert(pattern.clone())),
             );
         }
-        if existing.source != source {
-            existing.source = RequirementSource::composite([existing.source.clone(), source]);
-        }
+        existing.source.merge_lower_priority(source);
     }
 
     fn merge_source(&mut self, source: &RequirementSource) {

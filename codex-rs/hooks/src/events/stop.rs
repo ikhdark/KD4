@@ -193,10 +193,14 @@ pub(crate) async fn run(
     )
     .await;
 
-    let aggregate = aggregate_results(results.iter().map(|result| &result.data));
+    let mut hook_events = Vec::with_capacity(results.len());
+    let aggregate = aggregate_results(results.into_iter().map(|result| {
+        hook_events.push(result.completed);
+        result.data
+    }));
 
     StopOutcome {
-        hook_events: results.into_iter().map(|result| result.completed).collect(),
+        hook_events,
         should_stop: aggregate.should_stop,
         stop_reason: aggregate.stop_reason,
         should_block: aggregate.should_block,
@@ -318,9 +322,9 @@ fn parse_completed(
                 }
             }
             Some(2) => {
+                status = HookRunStatus::Blocked;
+                should_block = true;
                 if let Some(reason) = common::trimmed_non_empty(&run_result.stderr) {
-                    status = HookRunStatus::Blocked;
-                    should_block = true;
                     block_reason = Some(reason.clone());
                     continuation_prompt = Some(reason.clone());
                     entries.push(HookOutputEntry {
@@ -328,19 +332,13 @@ fn parse_completed(
                         text: reason,
                     });
                 } else {
-                    status = HookRunStatus::Failed;
+                    let reason = format!(
+                        "{hook_event_name:?} hook exited with code 2 but did not write a continuation prompt to stderr"
+                    );
+                    block_reason = Some(reason.clone());
                     entries.push(HookOutputEntry {
                         kind: HookOutputEntryKind::Error,
-                        text: match hook_event_name {
-                            HookEventName::Stop => {
-                                "Stop hook exited with code 2 but did not write a continuation prompt to stderr"
-                            }
-                            HookEventName::SubagentStop => {
-                                "SubagentStop hook exited with code 2 but did not write a continuation prompt to stderr"
-                            }
-                            _ => unreachable!("validated stop hook event"),
-                        }
-                        .to_string(),
+                        text: reason,
                     });
                 }
             }
@@ -387,40 +385,39 @@ fn parse_completed(
     }
 }
 
-fn aggregate_results<'a>(
-    results: impl IntoIterator<Item = &'a StopHandlerData>,
-) -> StopHandlerData {
-    let results = results.into_iter().collect::<Vec<_>>();
-    let should_stop = results.iter().any(|result| result.should_stop);
-    let stop_reason = results.iter().find_map(|result| result.stop_reason.clone());
-    let should_block = !should_stop && results.iter().any(|result| result.should_block);
-    let block_reason = if should_block {
-        common::join_text_chunks(
-            results
-                .iter()
-                .filter_map(|result| result.block_reason.clone())
-                .collect(),
-        )
-    } else {
-        None
+fn aggregate_results(results: impl IntoIterator<Item = StopHandlerData>) -> StopHandlerData {
+    let mut aggregate = StopHandlerData {
+        should_stop: false,
+        stop_reason: None,
+        should_block: false,
+        block_reason: None,
+        continuation_fragments: Vec::new(),
     };
-    let continuation_fragments = if should_block {
-        results
-            .iter()
-            .filter(|result| result.should_block)
-            .flat_map(|result| result.continuation_fragments.clone())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    StopHandlerData {
-        should_stop,
-        stop_reason,
-        should_block,
-        block_reason,
-        continuation_fragments,
+    let mut reasons = Vec::new();
+    for result in results {
+        aggregate.should_stop |= result.should_stop;
+        if aggregate.stop_reason.is_none() {
+            aggregate.stop_reason = result.stop_reason;
+        }
+        aggregate.should_block |= result.should_block;
+        if let Some(reason) = result.block_reason {
+            reasons.push(reason);
+        }
+        if result.should_block {
+            aggregate.continuation_fragments.extend(result.continuation_fragments);
+        }
     }
+    if aggregate.should_stop || !aggregate.should_block {
+        aggregate.should_block = false;
+        aggregate.continuation_fragments = Vec::new();
+    } else {
+        aggregate.block_reason = if reasons.len() == 1 {
+            reasons.pop()
+        } else {
+            common::join_text_chunks(reasons)
+        };
+    }
+    aggregate
 }
 
 fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> StopOutcome {

@@ -25,7 +25,8 @@ use super::types::RemoteSession;
 
 impl ConnectionDriver {
     pub(super) fn handle_command(&mut self, command: DriverCommand) -> bool {
-        if let Some(error) = self.admission_error() {
+        let control = matches!(&command, DriverCommand::Terminate { .. } | DriverCommand::ShutdownSession { .. });
+        if let Some(error) = self.admission_error(control) {
             match command {
                 DriverCommand::ShutdownSession { response_tx, .. }
                     if self.alive.load(std::sync::atomic::Ordering::Acquire) => {
@@ -53,10 +54,18 @@ impl ConnectionDriver {
             DriverCommand::Execute {
                 session,
                 request,
+                before_possible_execution,
                 on_possible_execution,
                 caller_cancellation,
                 response_tx,
-            } => self.execute(session, request, on_possible_execution, caller_cancellation, response_tx),
+            } => self.execute(
+                session,
+                request,
+                before_possible_execution,
+                on_possible_execution,
+                caller_cancellation,
+                response_tx,
+            ),
             DriverCommand::Wait {
                 session,
                 request,
@@ -134,6 +143,7 @@ impl ConnectionDriver {
         &mut self,
         session: RemoteSession,
         mut request: ExecuteRequest,
+        before_possible_execution: Box<dyn FnOnce() -> bool + Send>,
         on_possible_execution: Box<dyn FnOnce() + Send>,
         caller_cancellation: CancellationToken,
         response_tx: oneshot::Sender<Result<DeliveredExecute, String>>,
@@ -155,23 +165,27 @@ impl ConnectionDriver {
         let mut replacement = None;
         let catalog = if self.tool_catalog_references {
             match self.catalogs.get(&session.id) {
-                Some((revision, tools)) if tools == &request.enabled_tools => {
+                Some(previous) if previous.confirmed && previous.tools == request.enabled_tools => {
                     request.enabled_tools = Arc::from([]);
                     Some(codex_code_mode_protocol::host::WireToolCatalog {
-                        revision: *revision,
+                        revision: previous.revision,
                         register: false,
                     })
                 }
                 previous => {
                     let Some(revision) =
-                        previous.map_or(Some(1), |(revision, _)| revision.checked_add(1))
+                        previous.map_or(Some(1), |catalog| catalog.revision.checked_add(1))
                     else {
                         let _ = response_tx.send(Err(
                             "code-mode tool catalog revision exhausted; no cell started".into(),
                         ));
                         return true;
                     };
-                    replacement = Some((revision, request.enabled_tools.clone()));
+                    replacement = Some(super::ClientToolCatalog {
+                        revision,
+                        tools: Arc::clone(&request.enabled_tools),
+                        confirmed: false,
+                    });
                     Some(codex_code_mode_protocol::host::WireToolCatalog {
                         revision,
                         register: true,
@@ -215,10 +229,23 @@ impl ConnectionDriver {
                 return true;
             }
         };
+        if caller_cancellation.is_cancelled() || response_tx.is_closed() {
+            let _ = response_tx.send(Err("code-mode request cancelled".to_string()));
+            return true;
+        }
+        // Record the possibility before publishing any wire or catalog
+        // effects. The session refuses if this generation has already retired.
+        if !before_possible_execution() {
+            let _ = response_tx.send(Err(
+                "code-mode host connection closed before cell admission".to_string(),
+            ));
+            return true;
+        }
         let (initial_response_tx, initial_response_rx) = oneshot::channel();
+        let catalog_registration = replacement.as_ref().map(|catalog| catalog.revision);
         if let Some(replacement) = replacement {
-            // Publish only after frame encoding succeeds. The host registers
-            // catalogs synchronously in wire order, before cell admission.
+            // Keep the issued revision monotonic, but do not send references
+            // until the host confirms admission of this exact registration.
             self.catalogs.insert(session.id.clone(), replacement);
         }
         let cancellation = CancellableRequest::new(caller_cancellation);
@@ -226,6 +253,7 @@ impl ConnectionDriver {
             request_id,
             PendingRequest::Execute {
                 session,
+                catalog_registration,
                 on_possible_execution,
                 response_tx,
                 initial_response_tx,
@@ -275,12 +303,23 @@ impl ConnectionDriver {
             return true;
         }
         if self.requests.has_cancelled_wait(&session, &request.cell_id) {
-            self.requests.push_deferred_wait(DeferredWait {
-                session,
-                request,
-                caller_cancellation,
-                response_tx,
-            });
+            let id = match self.requests.allocate_id() {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = response_tx.send(Err(err));
+                    return false;
+                }
+            };
+            self.requests.push_deferred_wait(
+                id,
+                DeferredWait {
+                    session,
+                    request,
+                    caller_cancellation,
+                    response_tx,
+                },
+                &self.event_tx,
+            );
             return true;
         }
         self.start_wait(session, request, caller_cancellation, response_tx)
@@ -369,6 +408,15 @@ impl ConnectionDriver {
     }
 
     pub(super) fn send_request(&mut self, request: HostRequest, pending: PendingRequest) -> bool {
+        self.send_request_with_permit(request, pending, None)
+    }
+
+    pub(super) fn send_request_with_permit(
+        &mut self,
+        request: HostRequest,
+        pending: PendingRequest,
+        permit: Option<tokio::sync::mpsc::OwnedPermit<super::DriverOutgoingFrame>>,
+    ) -> bool {
         let request_id = match self.requests.allocate_id() {
             Ok(id) => id,
             Err(err) => {
@@ -391,6 +439,11 @@ impl ConnectionDriver {
         };
         self.requests
             .insert_pending(request_id, pending, &self.event_tx);
-        self.queue_frame(frame)
+        if let Some(permit) = permit {
+            permit.send(super::DriverOutgoingFrame::plain(frame));
+            true
+        } else {
+            self.queue_frame(frame)
+        }
     }
 }

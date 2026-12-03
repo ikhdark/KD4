@@ -81,7 +81,13 @@ impl CodeModeService {
         &self,
         request: codex_code_mode::ExecuteRequest,
         step_context: &Arc<StepContext>,
+        owner: &Arc<Session>,
+        cancellation: &tokio_util::sync::CancellationToken,
     ) -> Result<codex_code_mode::StartedCell, String> {
+        const CANCELLED: &str = "Code Mode execution was cancelled; no cell was started.";
+        if cancellation.is_cancelled() {
+            return Err(CANCELLED.into());
+        }
         self.seal_completed_cells();
         // Terminal custody cannot grow without bound when callers abandon
         // yielded cells. Refuse only new execution; never evict known effects.
@@ -103,9 +109,25 @@ impl CodeModeService {
             .turn
             .turn_timing_state
             .begin_local_phase(crate::turn_timing::TurnLocalPhase::ExecutorReadinessWait);
-        let session = self.session().await;
+        let session = if self.session.get().is_some() {
+            self.session().await
+        } else {
+            // Keep shared session initialization owned if this caller stops
+            // waiting, but do not let that task submit this caller's cell.
+            let owner_session = Arc::clone(owner);
+            let ready = owner.terminal_tasks.spawn(async move {
+                owner_session.services.code_mode_service.session().await
+            });
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err(CANCELLED.into()),
+                result = ready => result.map_err(|error| format!("Code Mode startup task failed: {error}"))?,
+            }
+        };
         drop(readiness);
         let result = match session {
+            Ok(_) if cancellation.is_cancelled() => Err(CANCELLED.into()),
+            // Once execution is submitted, keep polling to acquire its handle.
             Ok(session) => session.execute(request).await,
             Err(error) => Err(error),
         };

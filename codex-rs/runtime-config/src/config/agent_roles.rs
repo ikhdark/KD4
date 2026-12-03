@@ -52,15 +52,11 @@ pub(crate) async fn load_agent_roles(
         let mut layer_roles: BTreeMap<String, AgentRoleConfig> = BTreeMap::new();
         let mut declared_role_files = BTreeSet::new();
         let config_folder = layer.config_folder();
-        let agents_toml = match agents_toml_from_layer(&layer.config, config_folder.as_deref()) {
-            Ok(agents_toml) => agents_toml,
-            Err(err) => {
-                push_agent_role_warning(startup_warnings, err);
-                None
-            }
-        };
-        if let Some(agents_toml) = agents_toml {
-            for result in read_declared_roles(fs, &mut files, &agents_toml.roles).await {
+        let layer_declarations = agent_roles_from_layer(
+            &layer.config, config_folder.as_deref(), startup_warnings,
+        );
+        {
+            for result in read_declared_roles(fs, &mut files, &layer_declarations).await {
                 let (role_name, role) = match result {
                     Ok(role) => role,
                     Err(err) => {
@@ -291,21 +287,38 @@ fn merge_missing_role_fields(role: &mut AgentRoleConfig, fallback: &AgentRoleCon
         .or(fallback.nickname_candidates.clone());
 }
 
-fn agents_toml_from_layer(
+fn agent_roles_from_layer(
     layer_toml: &TomlValue,
     config_base_dir: Option<&Path>,
-) -> std::io::Result<Option<AgentsToml>> {
-    let Some(agents_toml) = layer_toml.get("agents") else {
-        return Ok(None);
+    startup_warnings: &mut Vec<String>,
+) -> BTreeMap<String, AgentRoleToml> {
+    let Some(raw_agents) = layer_toml.get("agents") else {
+        return BTreeMap::new();
     };
-
-    // AbsolutePathBufGuard resolves relative paths while it remains in scope.
     let _guard = config_base_dir.map(AbsolutePathBufGuard::new);
-    agents_toml
-        .clone()
-        .try_into()
-        .map(Some)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    if let Ok(agents) = raw_agents.clone().try_into::<AgentsToml>() {
+        return agents.roles;
+    }
+    let Some(agents) = raw_agents.as_table() else {
+        push_agent_role_warning(startup_warnings, io::Error::new(
+            ErrorKind::InvalidData, "expected an agents table",
+        ));
+        return BTreeMap::new();
+    };
+    agents.iter().filter_map(|(name, value)| {
+        if matches!(name.as_str(), "max_threads" | "max_depth" | "job_max_runtime_seconds" | "interrupt_message") {
+            return None;
+        }
+        match value.clone().try_into() {
+            Ok(role) => Some((name.clone(), role)),
+            Err(err) => {
+                push_agent_role_warning(startup_warnings, io::Error::new(
+                    ErrorKind::InvalidData, format!("invalid agents.{name} declaration: {err}"),
+                ));
+                None
+            }
+        }
+    }).collect()
 }
 
 fn inline_agent_role_config(role_name: &str, role: &AgentRoleToml) -> io::Result<AgentRoleConfig> {
@@ -342,18 +355,25 @@ struct AgentRoleFileMetadata {
     nickname_candidates: Option<Vec<String>>,
 }
 
-fn parse_agent_role_file_metadata(
+#[derive(Clone)]
+struct AgentRoleFileBase {
+    role_name: Option<String>,
+    description: Option<String>,
+    nickname_candidates: CachedRoleResult<Option<Vec<String>>>,
+    has_developer_instructions: bool,
+}
+
+fn parse_agent_role_file_base(
     contents: &str,
     role_file_label: &Path,
     config_base_dir: &Path,
-    role_name_hint: Option<&str>,
-) -> io::Result<AgentRoleFileMetadata> {
+) -> io::Result<AgentRoleFileBase> {
     let role_file_toml: TomlValue = toml::from_str(contents).map_err(|err| {
         io::Error::new(
             ErrorKind::InvalidData,
             format!(
-                "failed to parse agent role file at {}: {err}",
-                role_file_label.display()
+                "failed to parse agent role file at {}: {}",
+                role_file_label.display(), err.message()
             ),
         )
     })?;
@@ -364,8 +384,8 @@ fn parse_agent_role_file_metadata(
         io::Error::new(
             ErrorKind::InvalidData,
             format!(
-                "failed to deserialize agent role file at {}: {err}",
-                role_file_label.display()
+                "failed to deserialize agent role file at {}: {}",
+                role_file_label.display(), err.message()
             ),
         )
     })?;
@@ -376,55 +396,28 @@ fn parse_agent_role_file_metadata(
     validate_agent_role_file_developer_instructions(
         role_file_label,
         parsed.config.developer_instructions.as_deref(),
-        role_name_hint.is_none(),
+        /*require_present*/ false,
     )?;
-
-    let role_name = parsed
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            role_name_hint
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(ToOwned::to_owned)
-        })
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "agent role file at {} must define a non-empty `name`",
-                    role_file_label.display()
-                ),
-            )
-        })?;
-
+    let role_name = parsed.name.as_deref().map(str::trim)
+        .filter(|name| !name.is_empty()).map(ToOwned::to_owned);
     let nickname_candidates = normalize_agent_role_nickname_candidates(
-        &format!(
-            "agent role file {}.nickname_candidates",
-            role_file_label.display()
-        ),
+        &format!("agent role file {}.nickname_candidates", role_file_label.display()),
         parsed.nickname_candidates.as_deref(),
-    )?;
-
-    Ok(AgentRoleFileMetadata {
-        role_name,
-        description,
-        nickname_candidates,
+    ).map_err(|error| (error.kind(), error.to_string()));
+    Ok(AgentRoleFileBase {
+        role_name, description, nickname_candidates,
+        has_developer_instructions: parsed.config.developer_instructions.is_some(),
     })
 }
 
 type CachedRoleResult<T> = Result<T, (ErrorKind, String)>;
 
-/// Observe file kinds and content once per path in a configuration load. Name
-/// hints remain part of parsing identity because declared and discovered roles differ.
+/// Observe each file once per configuration load. Keep only parsed metadata
+/// so aliases need neither a second read nor another full config parse.
 #[derive(Default)]
 struct RoleFileCache {
     file_kinds: BTreeMap<AbsolutePathBuf, io::Result<bool>>,
-    contents: BTreeMap<AbsolutePathBuf, CachedRoleResult<String>>,
-    parsed: BTreeMap<(AbsolutePathBuf, Option<String>), CachedRoleResult<AgentRoleFileMetadata>>,
+    parsed: BTreeMap<AbsolutePathBuf, CachedRoleResult<AgentRoleFileBase>>,
 }
 
 impl RoleFileCache {
@@ -438,7 +431,7 @@ impl RoleFileCache {
             let kind = self.file_kinds.get(path);
             let probe_kind = validate && kind.is_none();
             let read_contents = read_contents
-                && !self.contents.contains_key(path)
+                && !self.parsed.contains_key(path)
                 && (!validate || kind.is_none_or(|kind| matches!(kind, Ok(true))));
             if !probe_kind && !read_contents {
                 return None;
@@ -461,6 +454,10 @@ impl RoleFileCache {
                     Some(
                         fs.read_file_text(&uri, /*sandbox*/ None)
                             .await
+                            .and_then(|contents| {
+                                let base = path.parent().unwrap_or_else(|| path.clone());
+                                parse_agent_role_file_base(&contents, path.as_path(), base.as_path())
+                            })
                             .map_err(|error| (error.kind(), error.to_string())),
                     )
                 } else {
@@ -475,7 +472,7 @@ impl RoleFileCache {
                 self.file_kinds.insert(path.clone(), kind);
             }
             if let Some(contents) = contents {
-                self.contents.insert(path.clone(), contents);
+                self.parsed.insert(path.clone(), contents);
             }
         }
     }
@@ -505,24 +502,21 @@ impl RoleFileCache {
         path: &AbsolutePathBuf,
         role_name_hint: Option<&str>,
     ) -> io::Result<AgentRoleFileMetadata> {
-        let key = (path.clone(), role_name_hint.map(str::to_string));
-        self.parsed
-            .entry(key)
-            .or_insert_with(|| match &self.contents[path] {
-                Ok(contents) => {
-                    let base = path.parent().unwrap_or_else(|| path.clone());
-                    parse_agent_role_file_metadata(
-                        contents,
-                        path.as_path(),
-                        base.as_path(),
-                        role_name_hint,
-                    )
-                    .map_err(|error| (error.kind(), error.to_string()))
-                }
-                Err(error) => Err(error.clone()),
-            })
-            .clone()
-            .map_err(|(kind, message)| io::Error::new(kind, message))
+        let base = self.parsed[path].as_ref().map_err(|(kind, message)| io::Error::new(*kind, message.clone()))?;
+        if role_name_hint.is_none() && !base.has_developer_instructions {
+            validate_agent_role_file_developer_instructions(path.as_path(), None, true)?;
+        }
+        let role_name = base.role_name.clone().or_else(|| {
+            role_name_hint.map(str::trim).filter(|name| !name.is_empty()).map(ToOwned::to_owned)
+        }).ok_or_else(|| io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("agent role file at {} must define a non-empty `name`", path.as_path().display()),
+        ))?;
+        let nickname_candidates = base.nickname_candidates.clone()
+            .map_err(|(kind, message)| io::Error::new(kind, message))?;
+        Ok(AgentRoleFileMetadata {
+            role_name, description: base.description.clone(), nickname_candidates,
+        })
     }
 }
 

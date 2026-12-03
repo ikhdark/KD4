@@ -36,26 +36,6 @@
       ],
       "type": "string"
     },
-    "ActivePermissionProfile": {
-      "properties": {
-        "extends": {
-          "default": null,
-          "description": "Parent profile identifier from the selected permissions profile's `extends` setting, when present.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "id": {
-          "description": "Identifier from `default_permissions` or the implicit built-in default, such as `:workspace` or a user-defined `[permissions.<id>]` profile.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "id"
-      ],
-      "type": "object"
-    },
     "AgentPath": {
       "type": "string"
     },
@@ -118,13 +98,17 @@
     "ByteRange": {
       "properties": {
         "end": {
+          "description": "Exclusive UTF-8 byte offset into the parent text. Queue admission checks ordering, bounds and UTF-8 character boundaries; Draft-07 checks the shape only.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "start": {
+          "description": "Inclusive UTF-8 byte offset into the parent text.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -158,7 +142,8 @@
               "properties": {
                 "httpStatusCode": {
                   "format": "uint16",
-                  "minimum": 0.0,
+                  "maximum": 65535,
+                  "minimum": 0,
                   "type": [
                     "integer",
                     "null"
@@ -182,7 +167,8 @@
               "properties": {
                 "httpStatusCode": {
                   "format": "uint16",
-                  "minimum": 0.0,
+                  "maximum": 65535,
+                  "minimum": 0,
                   "type": [
                     "integer",
                     "null"
@@ -206,7 +192,8 @@
               "properties": {
                 "httpStatusCode": {
                   "format": "uint16",
-                  "minimum": 0.0,
+                  "maximum": 65535,
+                  "minimum": 0,
                   "type": [
                     "integer",
                     "null"
@@ -230,7 +217,8 @@
               "properties": {
                 "httpStatusCode": {
                   "format": "uint16",
-                  "minimum": 0.0,
+                  "maximum": 65535,
+                  "minimum": 0,
                   "type": [
                     "integer",
                     "null"
@@ -727,215 +715,6 @@
       ],
       "type": "object"
     },
-    "FileSystemAccessMode": {
-      "description": "Access mode for a filesystem entry.\n\nWhen two equally specific entries target the same path, we compare these by conflict precedence rather than by capability breadth: `deny` beats `write`, and `write` beats `read`.",
-      "oneOf": [
-        {
-          "enum": [
-            "read",
-            "write"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "`none` is a legacy input alias retained temporarily for compatibility.",
-          "enum": [
-            "deny"
-          ],
-          "type": "string"
-        }
-      ]
-    },
-    "FileSystemPath_for_AbsolutePathBuf": {
-      "oneOf": [
-        {
-          "properties": {
-            "path": {
-              "$ref": "#/definitions/AbsolutePathBuf"
-            },
-            "type": {
-              "enum": [
-                "path"
-              ],
-              "title": "PathFileSystemPath_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "path",
-            "type"
-          ],
-          "title": "PathFileSystemPath_for_AbsolutePathBuf",
-          "type": "object"
-        },
-        {
-          "description": "A git-style glob pattern. Pattern entries currently support FileSystemAccessMode::Deny only.",
-          "properties": {
-            "pattern": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "glob_pattern"
-              ],
-              "title": "GlobPatternFileSystemPath_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "pattern",
-            "type"
-          ],
-          "title": "GlobPatternFileSystemPath_for_AbsolutePathBuf",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "type": {
-              "enum": [
-                "special"
-              ],
-              "title": "SpecialFileSystemPath_for_AbsolutePathBufType",
-              "type": "string"
-            },
-            "value": {
-              "$ref": "#/definitions/FileSystemSpecialPath"
-            }
-          },
-          "required": [
-            "type",
-            "value"
-          ],
-          "title": "SpecialFileSystemPath_for_AbsolutePathBuf",
-          "type": "object"
-        }
-      ]
-    },
-    "FileSystemSandboxEntry_for_AbsolutePathBuf": {
-      "properties": {
-        "access": {
-          "$ref": "#/definitions/FileSystemAccessMode"
-        },
-        "path": {
-          "$ref": "#/definitions/FileSystemPath_for_AbsolutePathBuf"
-        }
-      },
-      "required": [
-        "access",
-        "path"
-      ],
-      "type": "object"
-    },
-    "FileSystemSpecialPath": {
-      "oneOf": [
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "root"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "RootFileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "minimal"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "MinimalFileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "project_roots"
-              ],
-              "type": "string"
-            },
-            "subpath": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "KindFileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "tmpdir"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "TmpdirFileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "kind": {
-              "enum": [
-                "slash_tmp"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "title": "SlashTmpFileSystemSpecialPath",
-          "type": "object"
-        },
-        {
-          "description": "WARNING: `:special_path` tokens are part of config compatibility. Do not make older runtimes reject newly introduced tokens. New parser support should be additive, while unknown values must stay representable so config from a newer Codex degrades to warn-and-ignore instead of failing to load. Codex 0.112.0 rejected unknown values here, which broke forward compatibility for newer config. Preserves future special-path tokens so older runtimes can ignore them without rejecting config authored by a newer release.",
-          "properties": {
-            "kind": {
-              "enum": [
-                "unknown"
-              ],
-              "type": "string"
-            },
-            "path": {
-              "type": "string"
-            },
-            "subpath": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "kind",
-            "path"
-          ],
-          "type": "object"
-        }
-      ]
-    },
     "FileUpdateChange": {
       "properties": {
         "diff": {
@@ -1064,7 +843,8 @@
         "inputTokens": {
           "description": "Total image-model input tokens, not an uncached count. The cached/uncached split is unknown.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1088,7 +868,8 @@
         },
         "outputTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1110,7 +891,8 @@
         },
         "totalTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1126,7 +908,8 @@
       "properties": {
         "imageTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1134,7 +917,8 @@
         },
         "textTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1145,60 +929,6 @@
     },
     "LegacyAppPathString": {
       "type": "string"
-    },
-    "ManagedFileSystemPermissions_for_AbsolutePathBuf": {
-      "description": "Filesystem permissions for profiles where Codex owns sandbox construction.",
-      "oneOf": [
-        {
-          "description": "Apply a managed filesystem sandbox from the listed entries.",
-          "properties": {
-            "entries": {
-              "items": {
-                "$ref": "#/definitions/FileSystemSandboxEntry_for_AbsolutePathBuf"
-              },
-              "type": "array"
-            },
-            "glob_scan_max_depth": {
-              "format": "uint",
-              "minimum": 1.0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "type": {
-              "enum": [
-                "restricted"
-              ],
-              "title": "RestrictedManagedFileSystemPermissions_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "entries",
-            "type"
-          ],
-          "title": "RestrictedManagedFileSystemPermissions_for_AbsolutePathBuf",
-          "type": "object"
-        },
-        {
-          "description": "Apply a managed sandbox that allows all filesystem access.",
-          "properties": {
-            "type": {
-              "enum": [
-                "unrestricted"
-              ],
-              "title": "UnrestrictedManagedFileSystemPermissions_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "UnrestrictedManagedFileSystemPermissions_for_AbsolutePathBuf",
-          "type": "object"
-        }
-      ]
     },
     "McpToolCallAppContext": {
       "properties": {
@@ -1256,6 +986,7 @@
       "properties": {
         "_meta": true,
         "content": {
+          "description": "Thread items may be reconstructed from older rollout records whose MCP result content was stored as arbitrary JSON. Preserve those records; the direct tool-call response has a separate live content-block contract.",
           "items": true,
           "type": "array"
         },
@@ -1307,13 +1038,6 @@
       ]
     },
     "NetworkAccess": {
-      "enum": [
-        "restricted",
-        "enabled"
-      ],
-      "type": "string"
-    },
-    "NetworkSandboxPolicy": {
       "enum": [
         "restricted",
         "enabled"
@@ -1382,7 +1106,19 @@
         },
         {
           "properties": {
+            "movePathUri": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/PathUri"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Lossless destination identity when `move_path` does not round-trip."
+            },
             "move_path": {
+              "description": "Legacy display spelling of the rename destination, or null for an in-place update.",
               "type": [
                 "string",
                 "null"
@@ -1407,74 +1143,6 @@
     "PathUri": {
       "type": "string"
     },
-    "PermissionProfile_for_AbsolutePathBuf": {
-      "description": "Canonical active runtime permissions for a conversation, turn, or command.",
-      "oneOf": [
-        {
-          "description": "Codex owns sandbox construction for this profile.",
-          "properties": {
-            "file_system": {
-              "$ref": "#/definitions/ManagedFileSystemPermissions_for_AbsolutePathBuf"
-            },
-            "network": {
-              "$ref": "#/definitions/NetworkSandboxPolicy"
-            },
-            "type": {
-              "enum": [
-                "managed"
-              ],
-              "title": "ManagedPermissionProfile_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "file_system",
-            "network",
-            "type"
-          ],
-          "title": "ManagedPermissionProfile_for_AbsolutePathBuf",
-          "type": "object"
-        },
-        {
-          "description": "Do not apply an outer sandbox.",
-          "properties": {
-            "type": {
-              "enum": [
-                "disabled"
-              ],
-              "title": "DisabledPermissionProfile_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "DisabledPermissionProfile_for_AbsolutePathBuf",
-          "type": "object"
-        },
-        {
-          "description": "Filesystem isolation is enforced by an external caller.",
-          "properties": {
-            "network": {
-              "$ref": "#/definitions/NetworkSandboxPolicy"
-            },
-            "type": {
-              "enum": [
-                "external"
-              ],
-              "title": "ExternalPermissionProfile_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "network",
-            "type"
-          ],
-          "title": "ExternalPermissionProfile_for_AbsolutePathBuf",
-          "type": "object"
-        }
-      ]
-    },
     "ReasoningEffort": {
       "description": "A non-empty reasoning effort value advertised by the model.",
       "minLength": 1,
@@ -1485,32 +1153,38 @@
       "properties": {
         "dequeuedEvents": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "enqueueWaitNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "enqueuedEvents": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "maxEnqueueWaitNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "maxQueueResidenceNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "queueResidenceNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "terminalReceived": {
@@ -1717,6 +1391,8 @@
                 },
                 "depth": {
                   "format": "int32",
+                  "maximum": 2147483647,
+                  "minimum": -2147483648,
                   "type": "integer"
                 },
                 "parent_thread_id": {
@@ -1752,7 +1428,7 @@
       ]
     },
     "SurfacedToolResult": {
-      "description": "Authoritative typed tool result surfaced as the terminal result of a turn. `canonical_message`, when present, is owner-authored and may be copied unchanged into legacy last-message consumers. `value` is never rendered into synthetic assistant prose by the host.",
+      "description": "Authoritative typed tool result surfaced as the terminal result of a turn. `canonicalMessage`, when present, is owner-authored and may be copied unchanged into legacy last-message consumers. `value` is never rendered into synthetic assistant prose by the host.",
       "properties": {
         "adapter": {
           "type": "string"
@@ -1823,6 +1499,8 @@
         "createdAt": {
           "description": "Unix timestamp (in seconds) when the thread was created.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "cwd": {
@@ -1907,6 +1585,8 @@
         "recencyAt": {
           "description": "Unix timestamp (in seconds) used for thread recency ordering.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"
@@ -1953,6 +1633,8 @@
         "updatedAt": {
           "description": "Unix timestamp (in seconds) when the thread was last updated.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         }
       },
@@ -1979,10 +1661,6 @@
         "waitingOnUserInput"
       ],
       "type": "string"
-    },
-    "ThreadExtra": {
-      "description": "Extra app-server data for a thread.",
-      "type": "object"
     },
     "ThreadHistoryMode": {
       "enum": [
@@ -2187,6 +1865,8 @@
             "durationMs": {
               "description": "The duration of the command execution in milliseconds.",
               "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": 0.0,
               "type": [
                 "integer",
                 "null"
@@ -2212,6 +1892,8 @@
             "exitCode": {
               "description": "The command's exit code.",
               "format": "int32",
+              "maximum": 2147483647,
+              "minimum": -2147483648,
               "type": [
                 "integer",
                 "null"
@@ -2367,6 +2049,8 @@
             "durationMs": {
               "description": "The duration of the MCP tool call in milliseconds.",
               "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": 0.0,
               "type": [
                 "integer",
                 "null"
@@ -2451,6 +2135,8 @@
             "durationMs": {
               "description": "The duration of the dynamic tool call in milliseconds.",
               "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": 0.0,
               "type": [
                 "integer",
                 "null"
@@ -2703,7 +2389,8 @@
           "properties": {
             "durationMs": {
               "format": "uint64",
-              "minimum": 0.0,
+              "maximum": 18446744073709551615,
+              "minimum": 0,
               "type": "integer"
             },
             "id": {
@@ -2743,6 +2430,19 @@
               "description": "Separate image-model receipt; never add these tokens to text inference."
             },
             "result": {
+              "allOf": [
+                {
+                  "not": {
+                    "pattern": "[^A-Za-z0-9+/=]",
+                    "type": "string"
+                  },
+                  "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              ],
               "description": "Inline image data as base64, including when the consumer cannot open the saved path.",
               "type": [
                 "string",
@@ -2841,7 +2541,8 @@
             "omittedImageCount": {
               "description": "Images dropped from the retained task input.",
               "format": "uint",
-              "minimum": 0.0,
+              "maximum": 18446744073709551615,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -2857,7 +2558,8 @@
             "retainedImageCount": {
               "description": "Images kept in the retained task input.",
               "format": "uint",
-              "minimum": 0.0,
+              "maximum": 18446744073709551615,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -2866,6 +2568,8 @@
             "tokensAfter": {
               "description": "Active context tokens after the replacement.",
               "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": 0.0,
               "type": [
                 "integer",
                 "null"
@@ -2874,6 +2578,8 @@
             "tokensBefore": {
               "description": "Active context tokens before the replacement.",
               "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": 0.0,
               "type": [
                 "integer",
                 "null"
@@ -2895,21 +2601,6 @@
           "type": "object"
         }
       ]
-    },
-    "ThreadSelectedEnvironment": {
-      "properties": {
-        "cwd": {
-          "$ref": "#/definitions/PathUri"
-        },
-        "environmentId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "cwd",
-        "environmentId"
-      ],
-      "type": "object"
     },
     "ThreadSource": {
       "type": "string"
@@ -3006,48 +2697,58 @@
           "default": 0,
           "description": "Sum of the explicitly reported cache-write input class, not an estimate. Interpret with cache_write_receipts; an absent class is never known zero.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": 0.0,
           "type": "integer"
         },
         "cache_write_receipts": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "cached_input_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "input_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "invalid_receipts": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "output_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "reasoning_output_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "receipts": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "reported_receipts": {
           "description": "Whole usage objects received. None preserves legacy coverage uncertainty.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -3058,7 +2759,8 @@
         },
         "total_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -3101,27 +2803,32 @@
       "properties": {
         "activeToolCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "parallelGateWaiterCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "processOutputWaiterCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "relayQueueDepth": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "samplingGateWaiterCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -3133,7 +2840,8 @@
         "deadlineAtMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -3142,7 +2850,8 @@
         "effectiveTimeoutMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -3151,7 +2860,8 @@
         "requestedTimeoutMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -3160,7 +2870,8 @@
         "sequence": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "waitKind": {
@@ -3190,10 +2901,54 @@
       "type": "string"
     },
     "Turn": {
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "not": {
+                  "const": "failed"
+                }
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "error": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "itemsView": {
+                "const": "notLoaded"
+              }
+            },
+            "required": [
+              "itemsView"
+            ]
+          },
+          "then": {
+            "properties": {
+              "items": {
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      ],
       "properties": {
         "completedAt": {
           "description": "Unix timestamp (in seconds) when the turn completed.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"
@@ -3202,6 +2957,8 @@
         "durationMs": {
           "description": "Duration between turn start and completion in milliseconds, if known.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": 0.0,
           "type": [
             "integer",
             "null"
@@ -3241,6 +2998,8 @@
         "startedAt": {
           "description": "Unix timestamp (in seconds) when the turn started.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"
@@ -3403,7 +3162,8 @@
         },
         "renderedAtMs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -3432,7 +3192,8 @@
         },
         "firstContentHostMs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -3440,7 +3201,8 @@
         },
         "fullContentHostMs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -3460,7 +3222,8 @@
         },
         "measurementVersion": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         },
         "nativeRenderAck": {
@@ -3477,7 +3240,8 @@
         "reconciledHostMs": {
           "description": "Host observation of the admitted final candidate, not proof that every user obligation or external evidence source was reconciled.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -3508,7 +3272,8 @@
         },
         "textCodepoints": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -3516,7 +3281,8 @@
         },
         "textUtf8Bytes": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -3524,7 +3290,8 @@
         },
         "whitespaceWords": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -3565,7 +3332,8 @@
       "properties": {
         "availableHostMs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "provenance": {
@@ -3622,7 +3390,8 @@
         },
         "mutation_revision": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "plan_revision": {
@@ -3636,7 +3405,8 @@
         },
         "schema_version": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "terminal_action": {
@@ -3688,6 +3458,8 @@
         "completedAtUnixMs": {
           "default": null,
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"
@@ -3728,7 +3500,8 @@
         "deterministicContinuationReceiptOverflow": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "deterministicContinuationReceipts": {
@@ -3754,12 +3527,14 @@
         },
         "inclusiveDurationMs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "inclusiveDurationNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "local": {
@@ -3767,13 +3542,15 @@
         },
         "machineDurationMs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "machineDurationNs": {
           "description": "Inclusive duration minus only the interactive-only wait partition.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "measurementEvidence": {
@@ -3874,12 +3651,15 @@
         },
         "schemaVersion": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         },
         "startedAtUnixMs": {
           "default": null,
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"
@@ -3924,7 +3704,8 @@
         "toolCallTimingOverflow": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolCalls": {
@@ -3984,7 +3765,8 @@
         },
         "endNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "interactiveWait": {
@@ -3995,6 +3777,18 @@
         },
         "phase": {
           "description": "One of the ten canonical exclusive bucket names (without the Ns suffix).",
+          "enum": [
+            "finalization",
+            "interactiveOnlyWait",
+            "interactivePlusMachine",
+            "modelOnly",
+            "modelPlusTool",
+            "orchestration",
+            "retryOnly",
+            "standaloneWork",
+            "toolOnly",
+            "unclassified"
+          ],
           "type": "string"
         },
         "planning": {
@@ -4006,7 +3800,8 @@
         },
         "startNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolActive": {
@@ -4030,30 +3825,60 @@
       "properties": {
         "endNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "exclusiveNs": {
           "additionalProperties": {
             "format": "uint64",
-            "minimum": 0.0,
+            "maximum": 18446744073709551615,
+            "minimum": 0,
             "type": "integer"
           },
           "description": "Canonical exclusive phase names to durations; sums to end minus start.",
+          "propertyNames": {
+            "enum": [
+              "finalization",
+              "interactiveOnlyWait",
+              "interactivePlusMachine",
+              "modelOnly",
+              "modelPlusTool",
+              "orchestration",
+              "retryOnly",
+              "standaloneWork",
+              "toolOnly",
+              "unclassified"
+            ]
+          },
           "type": "object"
         },
         "startNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "unionsNs": {
           "additionalProperties": {
             "format": "uint64",
-            "minimum": 0.0,
+            "maximum": 18446744073709551615,
+            "minimum": 0,
             "type": "integer"
           },
           "description": "Union durations named after interval flags, plus modelProcessOverlap and modelToolOverlap. Missing keys are measured zero, not unknown. Values overlap and must not be added to the exclusive partition.",
+          "propertyNames": {
+            "enum": [
+              "modelActive",
+              "toolActive",
+              "processInFlight",
+              "interactiveWait",
+              "compaction",
+              "planning",
+              "modelProcessOverlap",
+              "modelToolOverlap"
+            ]
+          },
           "type": "object"
         }
       },
@@ -4077,17 +3902,20 @@
       "properties": {
         "fallback": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "primary": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "retry": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -4116,12 +3944,14 @@
         },
         "droppedDependencies": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "droppedIntervals": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "intervals": {
@@ -4132,7 +3962,8 @@
         },
         "version": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -4159,7 +3990,8 @@
         },
         "endNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -4167,7 +3999,8 @@
         },
         "id": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "prerequisite": {
@@ -4175,7 +4008,8 @@
         },
         "startNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -4193,7 +4027,8 @@
       "properties": {
         "approvalWaitCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "attemptsByKind": {
@@ -4212,51 +4047,59 @@
           "default": 0,
           "description": "Tool-result generations immediately following an observed direct `read_tool_output` recovery transaction. In-cell reads are counted separately. This is independent of whether the recovered projection was truncated again.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "batchingAdviceCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "clockRegressionCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "continuationAfterTruncationCount": {
           "default": 0,
           "description": "Tool-result generations immediately following provider-visible output that actually omitted or truncated canonical tool information. Temporal succession only: this does not establish an extra generation caused by truncation. Historical causal spelling is accepted on input.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "executedValidationCount": {
           "default": 0,
           "description": "Validation commands that executed.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "executedValidationDurationNs": {
           "default": 0,
           "description": "Total wall-clock nanoseconds spent in validation commands that executed.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "failureDiagnosisCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "failureSignatureCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "generationsByDisposition": {
@@ -4307,133 +4150,155 @@
         "internallyDrainedWaitCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "invalidTransitionCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "logicalGenerationCount": {
           "default": 0,
           "description": "Logical workflow generations. `model_request_count` remains the authoritative physical transport-attempt aggregate in timing schema 34+: each identity is counted once at transport entry, including internal auth retries. This does not prove provider receipt. Older schemas may count only the first dispatch/readiness in a sampling row.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "mcpElicitationWaitCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "modelFallbackCount": {
           "description": "Schema 37+: unique fallback entries. A subset of model_retry_count.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "modelRequestCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "modelRequestDetailEvictionCount": {
           "default": 0,
           "description": "Bounded detail loss; diagnostics derived from request rows cover only retained detail when either eviction counter is nonzero.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "modelRetryCount": {
           "description": "Schema 37+: unique physical retry/fallback transport entries, not plans.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "noProgressDirectiveCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "ownerDrainedContinuationCount": {
           "default": 0,
           "description": "Continuations drained and recorded by their code-mode owner.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "permissionWaitCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "physicalAttemptDetailEvictionCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "planRevisionGenerationCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "planningFailureCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "planningFixedPointIterationCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "planningGenerationCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "planningInvalidationCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "planningSemanticEffectCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "progressAssessmentCount": {
           "default": 0,
           "description": "Cross-continuation guard notices; each is also a no-progress directive.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "projectionSourceDependenciesFallbackCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "projectionSourceDependenciesReuseCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "provenLoopActivationCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "purposeAggregates": {
@@ -4441,20 +4306,23 @@
           "items": {
             "$ref": "#/definitions/TurnTimingGenerationPurposeAggregate"
           },
+          "maxItems": 10,
           "type": "array"
         },
         "readyStartupPrewarmCount": {
           "default": 0,
           "description": "Ready startup prewarms observed by the first model request.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "residualDeterministicGenerationCount": {
           "default": null,
           "description": "Residual deterministic generation requests proved by turn execution. Null means production execution control does not measure this counter.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -4463,165 +4331,192 @@
         "samePurposeContinuationCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "saturationCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "suppressedDeterministicContinuationCount": {
           "default": 0,
           "description": "Authoritative number of model boundaries suppressed by accepted deterministic-continuation receipts. A receipt whose `suppressed_continuation_count` is N contributes N, not one. Invalid, rejected, and zero-count receipts contribute nothing. This counter is independent of `generations_by_disposition`.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolCallCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputArtifactCreationCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputArtifactRereadCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputArtifactReuseCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputBudgetDropCount": {
           "default": 0,
           "description": "Tool results the aggregate output budget dropped across every request this turn actually sent. Preparing an unchanged projection again adds nothing; only a dispatched request contributes.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputBudgetDroppedTokenCount": {
           "default": 0,
           "description": "Tokens those dropped results would have occupied.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputCanonicalByteCount": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputCanonicalTokenCount": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputInCellRecoveryCallCount": {
           "default": 0,
           "description": "Recovery transactions performed inside code-mode cells, without a separate provider tool-result generation.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputModelByteCount": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputModelTokenCount": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputOmittedSectionCount": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputProjectedTokenCount": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputProjectionTruncationCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputRecoveryCallCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputRecoveryRetruncationCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputRecursiveSpillCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputTruncationCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolRouterRebuildCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolRouterReuseCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "userInputWaitCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "waitAdviceCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "waitGenerationsWithSameRevisionCount": {
           "default": 0,
           "description": "Wait generations sharing coarse revisions; this does not establish that the wait action, cursor, or owner state repeated.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "waitOnlyGenerationCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -4674,7 +4569,8 @@
         },
         "durationNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "finishNode": {
@@ -4691,7 +4587,8 @@
         },
         "schemaVersion": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         },
         "startNode": {
@@ -4699,7 +4596,8 @@
         },
         "startedAtNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "unavailableReasons": {
@@ -4732,7 +4630,8 @@
         },
         "endNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -4783,7 +4682,8 @@
         },
         "startNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -4828,7 +4728,8 @@
         },
         "suppressedContinuationCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "wireIdentity": {
@@ -4849,37 +4750,44 @@
       "properties": {
         "decisionLatencyNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "decisionReadyAttempts": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "logicalGenerations": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "modelStreamWaitNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "physicalAttempts": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolActiveUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolCalls": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -4898,7 +4806,8 @@
       "properties": {
         "cachedInputTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "coverage": {
@@ -4912,9 +4821,10 @@
           ]
         },
         "expectedUsageCount": {
-          "description": "Expected physical usage reports; absent in legacy aggregates.",
+          "description": "Expected physical usage reports. Absent in legacy aggregates and when model request history is truncated; in that case token totals cover retained history only, not the whole turn.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -4922,18 +4832,21 @@
         },
         "inputTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "logicalGenerations": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "observedUsageCount": {
           "description": "Attributable reports observed. Totals are lower bounds unless equal to expected.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -4942,7 +4855,8 @@
         "outputExcludingReportedReasoningTokens": {
           "description": "Same provider remainder as the per-request canonical field. Retained window only when TurnTiming.model_request_history_truncated is true.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -4950,18 +4864,21 @@
         },
         "reasoningTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "totalTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "visibleOutputTokens": {
           "description": "Deprecated compatibility remainder; never add it to the canonical field.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -4996,7 +4913,8 @@
       "properties": {
         "actualCount": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "complete": {
@@ -5021,7 +4939,8 @@
       "properties": {
         "actualCount": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "complete": {
@@ -5057,52 +4976,62 @@
       "properties": {
         "finalizationNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "interactiveOnlyWaitNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "interactivePlusMachineNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "modelOnlyNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "modelPlusToolNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "orchestrationNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "retryOnlyNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "standaloneWorkNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOnlyNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "unclassifiedNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -5133,19 +5062,22 @@
         "decisionBearing": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "deterministic": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "unknown": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -5171,7 +5103,8 @@
         "cachedInputTokens": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "coverage": {
@@ -5188,19 +5121,22 @@
           "default": 0,
           "description": "Sum of dispatch-to-first-actionable-output latency for requests where an actionable output was observed.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "decisionReadyRequests": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "expectedUsageCount": {
-          "description": "Expected physical usage reports; absent in legacy aggregates.",
+          "description": "Expected physical usage reports. Absent in legacy aggregates and when model request history is truncated; in that case token totals cover retained history only, not the whole turn.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5208,24 +5144,28 @@
         },
         "generations": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "inputTokens": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "modelStreamWaitNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "observedUsageCount": {
           "description": "Attributable reports observed. Totals are lower bounds unless equal to expected.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5234,7 +5174,8 @@
         "outputExcludingReportedReasoningTokens": {
           "description": "Provider remainder, not visible/final text. Completeness also requires TurnTiming.model_request_history_truncated == Some(false).",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5242,7 +5183,8 @@
         },
         "outputTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "purpose": {
@@ -5250,32 +5192,37 @@
         },
         "reasoningOutputTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolActiveUnionNs": {
           "default": 0,
           "description": "Sum of per-generation unioned tool-active durations. Parallel tools within one generation are not double-counted.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolCalls": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "totalTokens": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "visibleOutputTokens": {
           "default": 0,
           "description": "Deprecated compatibility remainder; never add it to the canonical field.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -5294,56 +5241,66 @@
         "artifactContinuation": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "compactionRecovery": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "coordination": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "failureDiagnosis": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "implementationDecision": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "initialReasoning": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "repair": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "terminalCompletionReasoning": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "validationInterpretation": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "wait": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -5362,7 +5319,9 @@
         "tool_continuation",
         "compaction",
         "subagent",
-        "other"
+        "other",
+        "completion_review",
+        "completion_repair_rereview"
       ],
       "type": "string"
     },
@@ -5370,27 +5329,32 @@
       "properties": {
         "compaction": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "initial": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "other": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "subagent": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolContinuation": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -5437,57 +5401,67 @@
       "properties": {
         "compactionUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "executorReadinessWaitUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "persistenceUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "planningCompactionOverlapUnionNs": {
           "default": 0,
           "description": "Time simultaneously attributed to planning and compaction.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "planningExclusiveUnionNs": {
           "default": 0,
           "description": "Planning union with nested compaction overlap removed.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "planningUnionNs": {
           "description": "Inclusive planning union, including any nested compaction.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "preparationUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "routerBuildUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "serializationUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "startupPrewarmWaitUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -5579,7 +5553,8 @@
         "firstActionableOutputMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5588,7 +5563,8 @@
         "firstAgentMessageMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5604,7 +5580,8 @@
         "firstAssistantTextMs": {
           "description": "First nonempty assistant text accepted by the post-filter host queue; reasoning, completed messages and native paint are separate milestones.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5625,7 +5602,8 @@
           "default": null,
           "description": "Time from turn start until the first authorized domain-work handler is entered.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5635,7 +5613,8 @@
           "default": null,
           "description": "Time from turn start until the first authorized control/plumbing tool handler is entered.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5644,7 +5623,8 @@
         "firstModelOutputMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5653,7 +5633,8 @@
         "firstRequestPreparationStartedMs": {
           "description": "First ordinary request-preparation entry before any provider dispatch. The preceding span includes initial turn setup, not provider work.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5663,7 +5644,8 @@
           "default": null,
           "description": "Time from turn start until the first domain-work tool completes successfully.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5673,7 +5655,8 @@
           "default": null,
           "description": "Time from turn start until the first domain-work tool completes successfully.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5683,7 +5666,8 @@
           "default": null,
           "description": "Time from turn start until the first tool call is accepted for dispatch.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5693,7 +5677,8 @@
           "default": null,
           "description": "Time from turn start until the first authorized tool-schema discovery handler is entered.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5703,7 +5688,8 @@
           "default": null,
           "description": "Time from turn start until the first tool call passes the parallel gate.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5713,7 +5699,8 @@
           "default": null,
           "description": "Time from turn start until the first authorized tool handler is entered.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5723,7 +5710,8 @@
           "default": null,
           "description": "Time from turn start until the first authorized domain-work tool handler is entered.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5733,7 +5721,8 @@
           "default": null,
           "description": "Time from turn start until the first domain-work tool is accepted for dispatch.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5743,7 +5732,8 @@
           "default": null,
           "description": "Time from turn start until the first domain-work tool passes the parallel gate.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5752,7 +5742,8 @@
         "firstVisibleOutputMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5761,7 +5752,8 @@
         "turnWorkerStartedMs": {
           "description": "Worker entry after the task-installation barrier, from turn start. Absent is unknown; it must not be reconstructed from wall timestamps.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5771,7 +5763,8 @@
           "default": null,
           "description": "Time from turn start until the first user input begins durable recording.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5800,7 +5793,8 @@
         "completedMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5810,7 +5804,8 @@
           "default": null,
           "description": "Dispatch-to-first-actionable-output latency. This excludes reasoning deltas and partial tool arguments; missing actionable output stays null.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5819,7 +5814,8 @@
         "dispatchMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5837,20 +5833,23 @@
           "default": 0,
           "description": "Direct model-issued calls that acquired the executor admission gate.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "executorMaxConcurrentToolCalls": {
           "default": 0,
           "description": "Peak direct model-issued calls holding executor admission concurrently.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "firstActionableOutputMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5859,7 +5858,8 @@
         "firstModelOutputMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5876,7 +5876,8 @@
           "default": 0,
           "description": "Zero-based logical generation owning this physical provider attempt.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "generationPurpose": {
@@ -5912,14 +5913,16 @@
           "default": 0,
           "description": "Tool calls parsed from completed model output before relay persistence or executor polling. Recorded on the generation's primary attempt.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "modelStreamWaitNs": {
           "default": 0,
           "description": "Directly observed model-stream wait for this physical attempt.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "nextStructuredActionChanged": {
@@ -5932,7 +5935,8 @@
         "outputTokens": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "physicalAttemptIds": {
@@ -5958,7 +5962,8 @@
         "reasoningOutputTokens": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "relevantStateFingerprint": {
@@ -6033,7 +6038,8 @@
         "setupPhaseNs": {
           "additionalProperties": {
             "format": "uint64",
-            "minimum": 0.0,
+            "maximum": 18446744073709551615,
+            "minimum": 0,
             "type": "integer"
           },
           "description": "Named setup-phase union durations in nanoseconds, frozen at dispatch. Measured from request preparation (or attempt start for retries), not cumulative across the turn. Phases can overlap and must not be summed. Empty for older records or attempts that never dispatched.",
@@ -6075,14 +6081,16 @@
           "default": 0,
           "description": "Unioned tool-active duration attributed to this generation. Parallel tool calls are counted once per wall-clock interval.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolCallCount": {
           "default": 0,
           "description": "Unique tool calls accepted for this generation, including unpolled calls. Timing schemas <=32 counted calls at executor polling instead.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "unchangedRelevantState": {
@@ -6102,12 +6110,14 @@
         },
         "droppedConnections": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "droppedTransportPhases": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "resourceSampleAvailable": {
@@ -6181,57 +6191,68 @@
       "properties": {
         "attributedClientUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "capturedAtNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "clientCriticalPathNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "firstRequestDispatchReadyNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "historySnapshotNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "normalizationNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "promptConstructionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "requestTransformationNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "serializationNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "transportReadinessNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "unattributedPreOutputNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -6255,7 +6276,13 @@
         "workspace_mutation",
         "validation_result",
         "failure_observation",
-        "new_source_evidence"
+        "new_source_evidence",
+        "new_input",
+        "plan_change",
+        "completion_state",
+        "structured_action_change",
+        "new_named_evidence",
+        "source_closure"
       ],
       "type": "string"
     },
@@ -6263,7 +6290,8 @@
       "properties": {
         "cachedInputTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "coverage": {
@@ -6278,13 +6306,15 @@
         },
         "inputTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "outputExcludingReportedReasoningTokens": {
           "description": "Provider output minus explicitly reported reasoning, not visible text.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6292,18 +6322,21 @@
         },
         "reasoningTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "totalTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "visibleOutputTokens": {
           "description": "Deprecated compatibility remainder. Not a final-answer text count; consult coverage and the canonical optional field before interpreting it.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -6324,7 +6357,8 @@
         },
         "cached_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6332,7 +6366,8 @@
         },
         "input_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6340,7 +6375,8 @@
         },
         "output_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6348,7 +6384,8 @@
         },
         "reasoning_tokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6375,7 +6412,8 @@
       "properties": {
         "actual_request_count": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "attempts": {
@@ -6451,19 +6489,22 @@
         "baseInstructions": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "conversationHistory": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "currentInput": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "fixedPrefixChangedCategories": {
@@ -6476,7 +6517,8 @@
         "historyFirstDivergentIndex": {
           "description": "First input index whose digest differs from the preceding request's.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6485,7 +6527,8 @@
         "historyItemsPrevious": {
           "description": "Input items the preceding request sent, from this request's own comparison. Absent on the first request of a comparison chain, which has no predecessor to diverge from.\n\nA whole-history digest changes on every request by design, so it cannot distinguish appending from rewriting. These three fields can: with `history_prefix_items_reused == history_items_previous` the request only appended, and a smaller `history_first_divergent_index` locates where the prefix was rewritten or truncated instead.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6494,7 +6537,8 @@
         "historyPrefixItemsReused": {
           "description": "Leading input items identical to the preceding request's.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6504,26 +6548,31 @@
           "default": 0,
           "description": "One-pass local estimate over the complete serialized logical prompt.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "localReconciliationResidual": {
           "default": 0,
           "description": "`local_input_estimate - logical_total`. This exposes estimator and JSON envelope effects instead of silently assigning them to a category.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "logicalTotal": {
           "default": 0,
           "description": "Sum of the mutually exclusive category estimates above.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "otherInjectedContext": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "promptSectionSha256": {
@@ -6537,7 +6586,8 @@
           "default": null,
           "description": "Provider-reported full input tokens, when usage was returned.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6547,6 +6597,8 @@
           "default": null,
           "description": "`provider_input_tokens - logical_total`, when provider usage exists.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"
@@ -6556,39 +6608,45 @@
           "default": 0,
           "description": "Overlapping diagnostic: logical tokens in categories whose exact hash matched the preceding request. This is not added to `logical_total`.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "repositoryContext": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "skills": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputBudgetDropCount": {
           "default": 0,
           "description": "Tool results the aggregate output budget dropped from the representation this request actually sent.\n\nAttributed to one request and one representation: the budget runs over several candidate projections, and summing them would count drops that never reached the model.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputBudgetDroppedTokenCount": {
           "default": 0,
           "description": "Tokens those dropped results would have occupied.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolOutputSerializedBytes": {
           "description": "Serialized tool-result bytes in this request's full logical input, including retained results. Subset of conversation_history; not transport bytes.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6597,7 +6655,8 @@
         "toolOutputTokensEstimate": {
           "description": "Native tool-result token estimate for this request's full logical input, including retained results. Subset of conversation_history; not provider usage.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6606,7 +6665,8 @@
         "toolSchemas": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -6617,108 +6677,126 @@
         "deliveryAttemptNs": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "diffRefreshCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "diffReuseCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "durableCommitNs": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "fenceNs": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "finalMutationToSealNs": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "freshnessNs": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "gateNs": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "hooksQuiescenceNs": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "interactionReleaseNs": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "postCleanupNs": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "preparationNs": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "terminalMemoHitCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "unclassifiedNs": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "validationAggregateCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "validationAggregateNs": {
           "default": 0,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "validationLaunchCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "validationProcessNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -6766,12 +6844,14 @@
         },
         "droppedIntervals": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "durationNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "intervals": {
@@ -6783,13 +6863,15 @@
         "openProcessCount": {
           "description": "Processes still observed in flight at the frozen window end are censored.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "startedAtNs": {
           "description": "Turn start in the named process domain; intervals below are turn-relative.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "tailUnknown": {
@@ -6798,7 +6880,8 @@
         },
         "version": {
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -6827,7 +6910,8 @@
         "acceptedAtMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6836,7 +6920,8 @@
         "authorizationStateCoordinationMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6854,11 +6939,20 @@
           "default": null,
           "description": "Historical relay-completion boundary. This predates persistence timing and therefore does not prove that the output reached conversation history or the rollout recorder.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
           ]
+        },
+        "durationNs": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TurnTimingToolDurationsNs"
+            }
+          ],
+          "default": {}
         },
         "eager": {
           "default": false,
@@ -6876,7 +6970,8 @@
         "firstPollAtMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6885,7 +6980,8 @@
         "generationIndex": {
           "default": null,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6894,7 +6990,8 @@
         "handlerDurationMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6903,7 +7000,8 @@
         "handlerEntryAtMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6912,7 +7010,8 @@
         "handlerExitAtMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6921,7 +7020,8 @@
         "historyPersistenceMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6930,7 +7030,8 @@
         "itemToFirstPollMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6948,7 +7049,8 @@
           "default": null,
           "description": "The next model generation began after this result became model-visible.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6973,7 +7075,8 @@
           "default": null,
           "description": "The tool result has been collected into the host relay, before any post-handler evidence, projection, persistence, or delivery work.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6983,7 +7086,8 @@
           "default": null,
           "description": "The direct tool output was committed to model-visible conversation history. Durable rollout persistence is tracked independently by the tool-closure ledger. Nested code-mode calls are represented by the outer direct tool output and leave this absent.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -6992,7 +7096,8 @@
         "outputProjectionMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -7001,7 +7106,8 @@
         "parallelGateAdmittedAtMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -7010,7 +7116,8 @@
         "parallelGateWaitMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -7033,7 +7140,8 @@
         "postHandlerMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -7042,7 +7150,8 @@
         "postToolHookMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -7051,7 +7160,8 @@
         "preToolHookMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -7064,7 +7174,8 @@
         "processExitedAtMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -7073,7 +7184,8 @@
         "processSpawnedAtMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -7083,7 +7195,8 @@
           "default": null,
           "description": "Monotonic latency from the host proving that sampling is unblocked to the provider request reaching its transport dispatch boundary.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -7092,13 +7205,15 @@
         "reentryCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "retryCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "runningProcessAfterCleanup": {
@@ -7132,13 +7247,22 @@
           },
           "type": "array"
         },
+        "timerWaitsOmittedCount": {
+          "default": 0,
+          "description": "Non-coalescible timer-wait rows omitted from this tool's ledger.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
         "toolName": {
           "type": "string"
         },
         "totalDurationMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -7147,7 +7271,8 @@
         "workspaceEvidenceAfterMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -7164,7 +7289,8 @@
         "workspaceEvidenceBeforeMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -7227,12 +7353,95 @@
       "type": "string"
     },
     "TurnTimingToolClosure": {
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "measurementAvailable": {
+                "const": false
+              }
+            },
+            "required": [
+              "measurementAvailable"
+            ]
+          },
+          "then": {
+            "properties": {
+              "complete": {
+                "const": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "acceptedCount": {
+                "minimum": 1
+              },
+              "complete": {
+                "const": true
+              }
+            },
+            "required": [
+              "acceptedCount",
+              "complete"
+            ]
+          },
+          "then": {
+            "properties": {
+              "duplicateAcceptanceCount": {
+                "const": 0
+              },
+              "duplicateCallIdCount": {
+                "const": 0
+              },
+              "duplicatePersistenceCount": {
+                "const": 0
+              },
+              "duplicateTimingCount": {
+                "const": 0
+              },
+              "orphanCalls": {
+                "maxItems": 0
+              },
+              "orphanPersistenceCount": {
+                "const": 0
+              },
+              "orphanTimingCount": {
+                "const": 0
+              },
+              "overflowCount": {
+                "const": 0
+              },
+              "persistedCount": {
+                "minimum": 1
+              },
+              "terminalCount": {
+                "minimum": 1
+              },
+              "timingPairedCount": {
+                "minimum": 1
+              },
+              "unresolvedCalls": {
+                "maxItems": 0
+              }
+            },
+            "required": [
+              "timingPairedCount",
+              "terminalCount",
+              "persistedCount"
+            ]
+          }
+        }
+      ],
       "description": "Reconciliation summary for all accepted tool executions in a turn.\n\n`complete` is true for a turn with no accepted calls. Otherwise it requires every accepted execution to have a timing record, terminal outcome, and exactly-once persisted projection, with no orphan or duplicate lifecycle records and no ledger overflow.",
       "properties": {
         "acceptedCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "complete": {
@@ -7242,25 +7451,29 @@
         "duplicateAcceptanceCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "duplicateCallIdCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "duplicatePersistenceCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "duplicateTimingCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "measurementAvailable": {
@@ -7277,37 +7490,43 @@
         "orphanPersistenceCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "orphanTimingCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "overflowCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "persistedCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "terminalCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "timingPairedCount": {
           "default": 0,
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "unresolvedCalls": {
@@ -7319,12 +7538,181 @@
       },
       "type": "object"
     },
+    "TurnTimingToolDurationsNs": {
+      "description": "Native-precision durations, alongside legacy millisecond projections.",
+      "properties": {
+        "authorizationStateCoordination": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "execExitToDelivery": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "execRequestToSpawn": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "execSpawnToDelivery": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "execSpawnToExit": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "firstPollToHandlerEntry": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "firstPollToOutputCollected": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "handlerDuration": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "historyPersistence": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "itemToFirstPoll": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "outputProjection": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "parallelGateWait": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "postHandler": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "postToolHook": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "preToolHook": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "totalDuration": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "workspaceEvidenceAfter": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "workspaceEvidenceBefore": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "TurnTimingToolLifecycleEvent": {
       "description": "Exact event-site timestamp from the turn's single monotonic clock.",
       "properties": {
         "atMs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "boundary": {
@@ -7340,12 +7728,14 @@
         },
         "reentryCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "retryCount": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -7359,42 +7749,50 @@
       "properties": {
         "interactiveWaitUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "modelActiveUnionMs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "modelActiveUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "modelRequestWaitUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "modelStreamProcessingUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "modelStreamWaitUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolActiveUnionMs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "toolActiveUnionNs": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -7431,7 +7829,8 @@
         },
         "version": {
           "format": "uint8",
-          "minimum": 0.0,
+          "maximum": 255,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -7444,6 +7843,16 @@
       "type": "object"
     },
     "TurnsPage": {
+      "if": {
+        "properties": {
+          "data": {
+            "maxItems": 0
+          }
+        },
+        "required": [
+          "data"
+        ]
+      },
       "properties": {
         "backwardsCursor": {
           "type": [
@@ -7467,6 +7876,13 @@
       "required": [
         "data"
       ],
+      "then": {
+        "properties": {
+          "backwardsCursor": {
+            "type": "null"
+          }
+        }
+      },
       "type": "object"
     },
     "UserInput": {
@@ -7795,7 +8211,7 @@
           "$ref": "#/definitions/SandboxPolicy"
         }
       ],
-      "description": "Legacy sandbox policy retained for compatibility. Experimental clients should prefer `permissionProfile` for exact permissions and `activePermissionProfile` for profile provenance."
+      "description": "Legacy sandbox policy retained for compatibility. Exact permission information is exposed by the experimental protocol export."
     },
     "serviceTier": {
       "type": [

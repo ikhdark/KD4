@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
+use std::sync::RwLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use codex_exec_server_protocol::JSONRPCNotification;
 use codex_http_client::HttpError;
 use codex_utils_absolute_path::is_windows_absolute_path;
@@ -250,11 +250,7 @@ struct Inner {
     // process on the connection. Keep a local process_id -> session registry so
     // we can turn those connection-global notifications into process wakeups
     // without making notifications the source of truth for output delivery.
-    sessions: ArcSwap<HashMap<ProcessId, Arc<SessionState>>>,
-    // ArcSwap makes reads cheap on the hot notification path, but writes still
-    // need serialization so concurrent register/remove operations do not
-    // overwrite each other's copy-on-write updates.
-    sessions_write_lock: StdMutex<()>,
+    sessions: RwLock<HashMap<ProcessId, Arc<SessionState>>>,
     // Streaming HTTP responses are keyed by a client-generated request id
     // because they share the same connection-global notification channel as
     // process output. Keep the routing table local to the client so higher
@@ -633,6 +629,7 @@ pub enum ExecServerError {
         status: http::StatusCode,
         code: Option<String>,
         message: String,
+        retry_after: Option<Duration>,
     },
     #[error("environment registry configuration error: {0}")]
     EnvironmentRegistryConfig(String),
@@ -751,6 +748,12 @@ impl ExecServerClient {
         &self,
     ) -> Result<crate::protocol::CapabilityManifest, ExecServerError> {
         let rpc_client = self.rpc_client().await?;
+        Self::capability_manifest_on(&rpc_client).await
+    }
+
+    pub(crate) async fn capability_manifest_on(
+        rpc_client: &Arc<RpcClient>,
+    ) -> Result<crate::protocol::CapabilityManifest, ExecServerError> {
         // The reply is a small inventory. A live transport (including a relay
         // that answers Pings) does not guarantee the executor will return it.
         let manifest = map_rpc_call_result(
@@ -1309,8 +1312,7 @@ impl ExecServerClient {
                 active_process_starts: 0,
             }),
             connection_changed,
-            sessions: ArcSwap::from_pointee(HashMap::new()),
-            sessions_write_lock: StdMutex::new(()),
+            sessions: RwLock::new(HashMap::new()),
             http_body_streams: Mutex::new(HttpBodyStreams::default()),
             http_body_stream_next_id: AtomicU64::new(1),
             session_id,
@@ -2091,7 +2093,11 @@ impl Inner {
         }
     }
     fn get_session(&self, process_id: &str) -> Option<Arc<SessionState>> {
-        self.sessions.load().get(process_id).cloned()
+        self.sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(process_id)
+            .cloned()
     }
 
     fn insert_session(
@@ -2099,9 +2105,8 @@ impl Inner {
         process_id: &ProcessId,
         session: Arc<SessionState>,
     ) -> Result<(), ExecServerError> {
-        let _sessions_write_guard = self
-            .sessions_write_lock
-            .lock()
+        let mut sessions = self.sessions
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Do not register a process session that can never receive environment
         // notifications. Without this check, remote MCP startup could create a
@@ -2109,44 +2114,33 @@ impl Inner {
         if let Some(message) = self.failure_message() {
             return Err(ExecServerError::Disconnected(message));
         }
-        let sessions = self.sessions.load();
         if sessions.contains_key(process_id) {
             return Err(ExecServerError::Protocol(format!(
                 "session already registered for process {process_id}"
             )));
         }
-        let mut next_sessions = sessions.as_ref().clone();
-        next_sessions.insert(process_id.clone(), session);
-        self.sessions.store(Arc::new(next_sessions));
+        sessions.insert(process_id.clone(), session);
         Ok(())
     }
 
     fn remove_session_if(&self, process_id: &ProcessId, expected: &Arc<SessionState>) {
-        let _sessions_write_guard = self
-            .sessions_write_lock
-            .lock()
+        let mut sessions = self.sessions
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sessions = self.sessions.load();
         if !sessions
             .get(process_id)
             .is_some_and(|session| Arc::ptr_eq(session, expected))
         {
             return;
         }
-        let mut next_sessions = sessions.as_ref().clone();
-        next_sessions.remove(process_id);
-        self.sessions.store(Arc::new(next_sessions));
+        sessions.remove(process_id);
     }
 
     fn take_all_sessions(&self) -> HashMap<ProcessId, Arc<SessionState>> {
-        let _sessions_write_guard = self
-            .sessions_write_lock
-            .lock()
+        let mut sessions = self.sessions
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sessions = self.sessions.load();
-        let drained_sessions = sessions.as_ref().clone();
-        self.sessions.store(Arc::new(HashMap::new()));
-        drained_sessions
+        std::mem::take(&mut *sessions)
     }
 }
 

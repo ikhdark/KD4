@@ -320,43 +320,74 @@ impl PreparedOutputSchema {
                 "message": error.to_string(),
             })
         })?;
-        let errors: Vec<Value> = self
-            .validator
-            .iter_errors(&value)
-            .map(|error| {
-                let pointer = error.instance_path().as_str();
-                let child_pointer = |name: &str| {
-                    format!("{pointer}/{}", name.replace('~', "~0").replace('/', "~1"))
-                };
-                let field_pointers = match error.kind() {
-                    jsonschema::error::ValidationErrorKind::Required { property } => property
-                        .as_str()
-                        .map(child_pointer)
-                        .into_iter()
-                        .collect::<Vec<_>>(),
-                    jsonschema::error::ValidationErrorKind::AdditionalProperties { unexpected } => {
-                        unexpected.iter().map(|name| child_pointer(name)).collect()
-                    }
-                    _ => vec![pointer.to_string()],
-                };
-                serde_json::json!({
-                    "instance_pointer": pointer,
-                    "field_pointers": field_pointers,
-                    "schema_pointer": error.schema_path().as_str(),
-                    "constraint": error.kind().keyword(),
-                    "message": error.to_string(),
-                })
-            })
-            .collect();
-        if errors.is_empty() {
+        const MAX_ERRORS: usize = 8;
+        const MAX_DETAILS_BYTES: usize = 4 * 1024;
+        fn bounded(value: &str, max: usize) -> &str {
+            &value[..value.floor_char_boundary(max.min(value.len()))]
+        }
+        struct BoundedMessage(String);
+        impl std::fmt::Write for BoundedMessage {
+            fn write_str(&mut self, value: &str) -> std::fmt::Result {
+                let room = 384usize.saturating_sub(self.0.len());
+                let prefix = bounded(value, room);
+                self.0.push_str(prefix);
+                if prefix.len() == value.len() { Ok(()) } else { Err(std::fmt::Error) }
+            }
+        }
+        let mut errors = Vec::new();
+        let mut charge = 0;
+        let mut omitted = false;
+        for error in self.validator.iter_errors(&value) {
+            if errors.len() == MAX_ERRORS {
+                omitted = true;
+                break;
+            }
+            let pointer = error.instance_path().as_str();
+            let child_pointer = |name: &str| {
+                format!("{}/{}", bounded(pointer, 128), bounded(name, 64).replace('~', "~0").replace('/', "~1"))
+            };
+            let field_pointers = match error.kind() {
+                jsonschema::error::ValidationErrorKind::Required { property } => {
+                    property.as_str().map(child_pointer).into_iter().collect::<Vec<_>>()
+                }
+                jsonschema::error::ValidationErrorKind::AdditionalProperties { unexpected } => {
+                    omitted |= unexpected.len() > 4;
+                    unexpected.iter().take(4).map(|name| child_pointer(name)).collect()
+                }
+                _ => vec![bounded(pointer, 128).to_string()],
+            };
+            let mut message = BoundedMessage(String::new());
+            omitted |= std::fmt::write(&mut message, format_args!("{error}")).is_err();
+            let detail = serde_json::json!({
+                "instance_pointer": bounded(pointer, 128),
+                "field_pointers": field_pointers,
+                "schema_pointer": bounded(error.schema_path().as_str(), 128),
+                "constraint": error.kind().keyword(),
+                "message": message.0,
+            });
+            let bytes = detail.to_string().len() + 1;
+            if charge + bytes > MAX_DETAILS_BYTES {
+                omitted = true;
+                break;
+            }
+            charge += bytes;
+            errors.push(detail);
+        }
+        if errors.is_empty() && !omitted {
             Ok(())
         } else {
             Err(serde_json::json!({
                 "category": "schema_mismatch",
-                "instance_pointer": errors[0]["instance_pointer"],
+                "instance_pointer": errors.first().and_then(|error| error.get("instance_pointer")),
                 "errors": errors,
+                "details_omitted": omitted,
             }))
         }
+    }
+
+    pub(crate) fn is_valid_text(&self, text: &str) -> bool {
+        serde_json::from_str(text).is_ok_and(|value: Value| self.validator.is_valid(&value))
+
     }
 }
 
@@ -479,6 +510,7 @@ pub struct TurnContext {
     /// Keeping one shared projection avoids rebuilding and cloning the list for
     /// every tool attempt and context projection.
     pub(crate) effective_workspace_roots: Arc<[AbsolutePathBuf]>,
+    pub(crate) model_filesystem_context: OnceLock<Arc<str>>,
     /// Fully resolved instructions for this turn. Keeping the rendered text on
     /// the turn avoids rebuilding it during token-estimate and retry paths.
     pub(crate) base_instructions: Arc<BaseInstructions>,
@@ -988,6 +1020,7 @@ impl TurnContext {
             trace_id: self.trace_id.clone(),
             config: Arc::new(config),
             effective_workspace_roots,
+            model_filesystem_context: OnceLock::new(),
             // A model switch changes the active catalog metadata, but the provider request must
             // keep using the base instructions that established this session. The compact
             // `<model_switch>` delta communicates the compatibility boundary to the new model.
@@ -1565,6 +1598,7 @@ impl Session {
             trace_id: current_span_trace_id(),
             config: per_turn_config,
             effective_workspace_roots,
+            model_filesystem_context: OnceLock::new(),
             base_instructions,
             auth_manager: auth_manager_for_context,
             model_info,

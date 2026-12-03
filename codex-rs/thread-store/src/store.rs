@@ -285,6 +285,34 @@ pub trait ThreadStore: Any + Send + Sync {
         })
     }
 
+    /// Resolves the retained artifact attached to the current stored command item.
+    ///
+    /// Use the same visibility as an item listing with archived threads included.
+    /// Return `None` for an absent item or one without retained output, and report
+    /// unsupported stores and unreadable or missing history separately.
+    fn command_output_artifact_id(
+        &self,
+        _thread_id: ThreadId,
+        _turn_id: String,
+        _item_id: String,
+    ) -> ThreadStoreFuture<'_, Option<String>> {
+        Box::pin(async {
+            Err(ThreadStoreError::Unsupported {
+                operation: "command_output_artifact_id",
+            })
+        })
+    }
+
+    /// Returns an optional revision for caching a projection of full history reads.
+    ///
+    /// A revision is scoped to this store instance and thread and must change on
+    /// every change to readable history or its visibility, including recreation.
+    /// Callers must check it around a cache fill. `None` means a store cannot
+    /// attest an unchanged history and callers must not cache it.
+    fn history_revision(&self, _thread_id: ThreadId) -> ThreadStoreFuture<'_, Option<u64>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Applies a literal metadata patch and returns the updated thread.
     ///
     /// Implementations should apply the supplied fields directly. Policy such as deciding whether

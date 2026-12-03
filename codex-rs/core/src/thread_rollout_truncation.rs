@@ -409,27 +409,24 @@ pub(crate) fn carry_source_integrity_notice(
     if retained.is_empty() {
         return retained;
     }
-    for item in source {
-        let notices: &[ResponseItem] = match item {
+    fn notices(item: &RolloutItem) -> impl Iterator<Item = &ResponseItem> {
+        let messages = match item {
             RolloutItem::ResponseItem(item) => std::slice::from_ref(item),
             RolloutItem::Compacted(item) => item.replacement_history.as_deref().unwrap_or_default(),
             _ => &[],
         };
-        for notice in notices
-            .iter()
-            .filter(|item| codex_rollout::is_rollout_reconstruction_notice(item))
-        {
-            let already_retained = retained.iter().any(|item| match item {
-                RolloutItem::ResponseItem(item) => item == notice,
-                RolloutItem::Compacted(item) => item
-                    .replacement_history
-                    .as_ref()
-                    .is_some_and(|items| items.contains(notice)),
-                _ => false,
-            });
-            if !already_retained {
-                retained.push(RolloutItem::ResponseItem(notice.clone()));
-            }
+        messages.iter().filter(|item| codex_rollout::is_rollout_reconstruction_notice(item))
+    }
+    let mut seen = std::collections::HashSet::new();
+    for notice in retained.iter().flat_map(notices) {
+        if let Ok(key) = serde_json::to_vec(notice) {
+            seen.insert(key);
+        }
+    }
+    for notice in source.iter().flat_map(notices) {
+        // Reconstruction notices are native text messages, not tool payloads.
+        if serde_json::to_vec(notice).map_or(true, |key| seen.insert(key)) {
+            retained.push(RolloutItem::ResponseItem(notice.clone()));
         }
     }
     retained
@@ -547,17 +544,13 @@ pub(crate) fn truncate_rollout_to_last_n_fork_turns(
         return Ok((Vec::new(), DiagnosticOrigins::new()));
     };
     let mut retained = (Vec::with_capacity(items.len() - keep_idx), DiagnosticOrigins::new());
-    // A pre-input compaction belongs to the excluded history, even if planning
-    // wrote it after TurnStarted. Keep the opening event, not that checkpoint.
-    for (index, item) in items.iter().enumerate().skip(keep_idx) {
-        if index >= anchor || !matches!(item, RolloutItem::Compacted(_)) {
-            push_selected_item(&mut retained, item.clone(), origins, index);
-        }
-    }
-    let (mut retained, retained_origins) = retained;
-    let anchor_offset = retained.len() - (items.len() - anchor);
     if boundaries.checkpoints.last().is_none_or(|index| *index < anchor) {
-        return Ok((carry_source_integrity_notice(items, retained), retained_origins));
+        for (index, item) in items.iter().enumerate().skip(keep_idx) {
+            if index >= anchor || !matches!(item, RolloutItem::Compacted(_)) {
+                push_selected_item(&mut retained, item.clone(), origins, index);
+            }
+        }
+        return Ok((carry_source_integrity_notice(items, retained.0), retained.1));
     }
     let cannot_bound_checkpoint = || {
         CodexErr::InvalidRequest(
@@ -598,41 +591,44 @@ pub(crate) fn truncate_rollout_to_last_n_fork_turns(
             matched.then_some(index)
         })
         .collect::<Vec<_>>();
-    for (offset, item) in retained[anchor_offset..].iter_mut().enumerate() {
-        let checkpoint_index = anchor + offset;
-        // A rolled-back checkpoint is retired by the fork filter; it must
-        // neither determine what is inherited nor veto a valid cut.
-        if let RolloutItem::Compacted(compacted) = item
-            && boundaries.checkpoints.binary_search(&checkpoint_index).is_ok()
-        {
-            if matching_positions.partition_point(|index| *index < checkpoint_index) != 1 {
-                return Err(cannot_bound_checkpoint());
+    for (checkpoint_index, item) in items.iter().enumerate().skip(keep_idx) {
+        // Do not clone excluded checkpoints or excluded prefixes of retained
+        // checkpoints. Only active checkpoints take part in anchor matching.
+        let item = match item {
+            RolloutItem::Compacted(_) if checkpoint_index < anchor => continue,
+            RolloutItem::Compacted(compacted)
+                if boundaries.checkpoints.binary_search(&checkpoint_index).is_ok() =>
+            {
+                if matching_positions.partition_point(|index| *index < checkpoint_index) != 1 {
+                    return Err(cannot_bound_checkpoint());
+                }
+                let history = compacted.replacement_history.as_deref().ok_or_else(cannot_bound_checkpoint)?;
+                let mut matches = history.iter().enumerate()
+                    .filter_map(|(index, item)| matches_boundary(item).then_some(index));
+                let start = matches.next().ok_or_else(cannot_bound_checkpoint)?;
+                if matches.next().is_some() {
+                    return Err(cannot_bound_checkpoint());
+                }
+                let replacement_history = history.iter().enumerate()
+                    .filter(|(index, item)| *index >= start
+                        || codex_rollout::is_rollout_reconstruction_notice(item)
+                        || is_checkpoint_handoff(item))
+                    .map(|(_, item)| item.clone()).collect();
+                RolloutItem::Compacted(codex_protocol::protocol::CompactedItem {
+                    replacement_history: Some(replacement_history),
+                    message: compacted.message.clone(),
+                    provenance: compacted.provenance.clone(),
+                    window_number: compacted.window_number,
+                    first_window_id: compacted.first_window_id.clone(),
+                    previous_window_id: compacted.previous_window_id.clone(),
+                    window_id: compacted.window_id.clone(),
+                })
             }
-            let history = compacted
-                .replacement_history
-                .as_mut()
-                .ok_or_else(cannot_bound_checkpoint)?;
-            let mut matches = history
-                .iter()
-                .enumerate()
-                .filter_map(|(index, item)| matches_boundary(item).then_some(index));
-            let start = matches.next().ok_or_else(cannot_bound_checkpoint)?;
-            if matches.next().is_some() {
-                return Err(cannot_bound_checkpoint());
-            }
-            let mut index = 0;
-            history.retain(|item| {
-                // Source-integrity diagnostics are global, not excluded turns.
-                // Local compaction inserts its handoff before the retained task
-                // input; dropping it would erase the retained turns' work.
-                let keep = index >= start
-                    || codex_rollout::is_rollout_reconstruction_notice(item)
-                    || is_checkpoint_handoff(item);
-                index += 1;
-                keep
-            });
-        }
+            _ => item.clone(),
+        };
+        push_selected_item(&mut retained, item, origins, checkpoint_index);
     }
+    let (retained, retained_origins) = retained;
     Ok((carry_source_integrity_notice(items, retained), retained_origins))
 }
 

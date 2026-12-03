@@ -19,6 +19,8 @@ use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::Weak;
 
 const CATEGORY_HASH_DOMAIN: &[u8] = b"codex.prompt-context-category.v1";
 // These identities live only in the in-memory sidecar. One JSON message follows
@@ -34,44 +36,130 @@ pub fn content_aware_serialized_tokens(serialized: &[u8]) -> u64 {
     if !serialized.windows(b"\"input_image\"".len()).any(|part| part == b"\"input_image\"") {
         return ordinary();
     }
-    fn strip_images(value: &mut serde_json::Value) -> u64 {
-        match value {
-            serde_json::Value::Array(items) => items.iter_mut().fold(0u64, |sum, item|
-                sum.saturating_add(strip_images(item))),
-            serde_json::Value::Object(object) => {
-                if object.get("type").and_then(serde_json::Value::as_str) == Some("input_image") {
-                    let detail = object.get("detail").cloned()
-                        .and_then(|detail| serde_json::from_value(detail).ok());
-                    if let Some(url) = object.get_mut("image_url")
-                        && let Some(text) = url.as_str()
-                    {
-                        let bytes = crate::context_manager::estimate_image_bytes(text, detail);
-                        *url = serde_json::Value::String(String::new());
-                        return (bytes.max(0) as u64).div_ceil(4);
-                    }
-                    return 0;
-                }
-                // Only actual request/content envelopes, never schema examples
-                // or a tool's argument JSON, can confer modality semantics.
-                let kind = object.get("type").and_then(serde_json::Value::as_str);
-                let fields: &[&str] = match kind {
-                    Some("message") => &["content"],
-                    Some("function_call_output" | "custom_tool_call_output") => &["output"],
-                    None if object.contains_key("input") => &["input"],
-                    _ => &[],
-                };
-                fields.iter().fold(0u64, |sum, key| sum.saturating_add(
-                    object.get_mut(*key).map_or(0, strip_images)))
-            }
-            _ => 0,
-        }
-    }
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(serialized) else {
         return ordinary();
     };
-    let images = strip_images(&mut value);
+    let images = strip_prompt_image_urls(&mut value);
     if images == 0 { return ordinary(); }
     (approx_token_count(&value.to_string()) as u64).saturating_add(images)
+}
+
+/// Replace image URLs only in recognized prompt envelopes and return the
+/// detail-aware image token contribution. Used by both whole-prompt and
+/// independently decoded, composable prompt fragments.
+pub fn strip_prompt_image_urls(value: &mut serde_json::Value) -> u64 {
+    strip_prompt_image_urls_with_checkpoint(value, &|| Ok(())).expect("the image checkpoint cannot fail")
+}
+
+fn strip_prompt_image_urls_with_checkpoint(
+    value: &mut serde_json::Value,
+    checkpoint: &impl Fn() -> serde_json::Result<()>,
+) -> serde_json::Result<u64> {
+    checkpoint()?;
+    match value {
+        serde_json::Value::Array(items) => {
+            let mut image_tokens = 0u64;
+            for item in items {
+                image_tokens = image_tokens.saturating_add(strip_prompt_image_urls_with_checkpoint(item, checkpoint)?);
+            }
+            Ok(image_tokens)
+        }
+        serde_json::Value::Object(object) => {
+            if object.get("type").and_then(serde_json::Value::as_str) == Some("input_image") {
+                let detail = object.get("detail").cloned()
+                    .and_then(|detail| serde_json::from_value(detail).ok());
+                if let Some(url) = object.get_mut("image_url")
+                    && let Some(text) = url.as_str()
+                {
+                    let bytes = crate::context_manager::ContextManager::estimate_image_bytes_with_checkpoint(text, detail, checkpoint)?;
+                    *url = serde_json::Value::String(String::new());
+                    return Ok((bytes.max(0) as u64).div_ceil(4));
+                }
+                return Ok(0);
+            }
+            // Only actual request/content envelopes, never schema examples
+            // or a tool's argument JSON, can confer modality semantics.
+            let field = match object.get("type").and_then(serde_json::Value::as_str) {
+                Some("message") => "content",
+                Some("function_call_output" | "custom_tool_call_output") => "output",
+                None => "input",
+                _ => return Ok(0),
+            };
+            object.get_mut(field).map_or(Ok(0), |nested| strip_prompt_image_urls_with_checkpoint(nested, checkpoint))
+        }
+        _ => Ok(0),
+    }
+}
+
+fn content_aware_serialized_tokens_with_checkpoint(
+    serialized: &[u8],
+    checkpoint: &impl Fn() -> serde_json::Result<()>,
+) -> serde_json::Result<u64> {
+    const IMAGE_MARKER: &[u8] = b"\"input_image\"";
+    let mut offset = 0;
+    let mut has_image_marker = false;
+    while offset < serialized.len() {
+        checkpoint()?;
+        let end = (offset + CHECKPOINT_BYTES + IMAGE_MARKER.len() - 1).min(serialized.len());
+        if memchr::memmem::find(&serialized[offset..end], IMAGE_MARKER).is_some() {
+            has_image_marker = true;
+            break;
+        }
+        offset += CHECKPOINT_BYTES;
+    }
+    if has_image_marker {
+        let parsed = if serialized.len() <= CHECKPOINT_BYTES {
+            serde_json::from_slice::<serde_json::Value>(serialized)
+        } else {
+            let failure = std::cell::Cell::new(None);
+            let parsed = serde_json::from_reader(CheckpointReader::new(serialized, checkpoint, &failure));
+            if let Some(error) = failure.into_inner() {
+                return Err(error);
+            }
+            parsed
+        };
+        match parsed {
+            Ok(mut value) => {
+                let images = strip_prompt_image_urls_with_checkpoint(&mut value, checkpoint)?;
+                if images != 0 {
+                    let mut writer = CheckpointWriter::new(ByteCounter::default(), checkpoint);
+                    serde_json::to_writer(&mut writer, &value)?;
+                    checkpoint()?;
+                    return Ok(writer.inner.0.div_ceil(4).saturating_add(images));
+                }
+            }
+            Err(error) if error.is_io() => return Err(error),
+            Err(_) => {}
+        }
+    }
+    // Validate UTF-8 in chunks to preserve the public estimator's fallback
+    // for invalid bytes without an uninterruptible full-item scan.
+    let mut tail = serialized;
+    while !tail.is_empty() {
+        checkpoint()?;
+        let len = tail.len().min(CHECKPOINT_BYTES);
+        match std::str::from_utf8(&tail[..len]) {
+            Ok(_) => tail = &tail[len..],
+            Err(error) if error.error_len().is_none() && len < tail.len() =>
+                tail = &tail[error.valid_up_to()..],
+            Err(_) => return Ok(0),
+        }
+    }
+    Ok(u64::try_from(serialized.len().div_ceil(4)).unwrap_or(u64::MAX))
+}
+
+#[derive(Default)]
+struct ByteCounter(u64);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -301,6 +389,12 @@ impl AlignedPromptItems {
     }
 }
 
+#[derive(Clone, Debug)]
+struct RetainedToolResultTokens {
+    items: Weak<Vec<ResponseItem>>,
+    counts: Arc<Mutex<HashMap<usize, u64>>>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PromptProvenanceSidecar {
     contributions_by_item: PromptContributionsByItem,
@@ -308,9 +402,22 @@ pub struct PromptProvenanceSidecar {
     aligned_items: AlignedPromptItems,
     current_turn_id: Option<String>,
     current_input_fingerprint: Option<[u8; 32]>,
+    tool_result_token_source: Option<RetainedToolResultTokens>,
 }
 
 impl PromptProvenanceSidecar {
+    pub(crate) fn set_tool_result_token_source(
+        &mut self,
+        items: Weak<Vec<ResponseItem>>,
+        counts: Arc<Mutex<HashMap<usize, u64>>>,
+    ) {
+        self.tool_result_token_source = Some(RetainedToolResultTokens { items, counts });
+    }
+
+    pub(crate) fn inherit_tool_result_token_source(&mut self, source: &Self) {
+        self.tool_result_token_source = source.tool_result_token_source.clone();
+    }
+
     /// Extend attribution for a normalization-safe suffix without shifting the prefix.
     pub fn with_appended_items(
         &self,
@@ -433,6 +540,7 @@ impl PromptProvenanceSidecar {
             aligned_items: aligned_items.into(),
             current_turn_id: current_turn_id.map(str::to_string),
             current_input_fingerprint,
+            tool_result_token_source: None,
         }
     }
 
@@ -595,6 +703,7 @@ impl PromptProvenanceSidecar {
             aligned_items: aligned_items.into(),
             current_turn_id: self.current_turn_id.clone(),
             current_input_fingerprint: self.current_input_fingerprint,
+            tool_result_token_source: self.tool_result_token_source.clone(),
         }
     }
 
@@ -680,12 +789,25 @@ impl PromptProvenanceSidecar {
         items: &[impl Borrow<ResponseItem>],
         logical_positions: &[usize],
     ) -> Self {
-        if items.len() != logical_positions.len() || self.aligned_items.len == 0 {
-            // Without alignment every item is recovered by fingerprint, which
-            // does not depend on order.
+        if self.aligned_items.len == 0 {
             return self.clone();
         }
-        let offset = items.len().saturating_sub(self.aligned_items.len);
+        let mut seen = vec![false; items.len()];
+        let valid_order = self.aligned_items.len <= items.len()
+            && items.len() == logical_positions.len()
+            && logical_positions.iter().all(|&position| {
+                seen.get_mut(position).is_some_and(|seen| !std::mem::replace(seen, true))
+            });
+        if !valid_order {
+            // No positional metadata can be trusted. Allow independent
+            // fingerprint or turn-ID recovery, not occurrence-bound hints.
+            return Self {
+                aligned_items: Default::default(),
+                exact_contributions: None,
+                ..self.clone()
+            };
+        }
+        let offset = items.len() - self.aligned_items.len;
         let logical = self
             .aligned_items_with_offset(offset)
             .take(items.len())
@@ -732,11 +854,7 @@ impl PromptProvenanceSidecar {
         self.contributions_by_item.get(&response_item_fingerprint(item)?)
     }
 
-    fn contributions(&self, item: &ResponseItem) -> Option<&[Option<PromptContextCategory>]> {
-        if self.contributions_by_item.is_empty() && self.exact_contributions.is_none() {
-            return None;
-        }
-        let fingerprint = response_item_fingerprint(item)?;
+    fn contributions_for_fingerprint(&self, fingerprint: [u8; 32]) -> Option<&[Option<PromptContextCategory>]> {
         self.exact_contributions
             .as_ref()
             .and_then(|exact| exact.get(&fingerprint))
@@ -804,23 +922,106 @@ pub struct PromptContextBreakdown {
     categories: BTreeMap<PromptContextCategory, CategoryAccumulator>,
 }
 
-struct CheckpointJsonWriter<'a, F> {
-    bytes: Vec<u8>,
+const CHECKPOINT_BYTES: usize = 64 * 1024;
+
+struct CheckpointWriter<'a, W, F> {
+    inner: W,
     checkpoint: &'a F,
+    remaining: usize,
 }
 
-impl<F: Fn() -> serde_json::Result<()>> std::io::Write for CheckpointJsonWriter<'_, F> {
+impl<'a, W, F> CheckpointWriter<'a, W, F> {
+    fn new(inner: W, checkpoint: &'a F) -> Self {
+        Self { inner, checkpoint, remaining: CHECKPOINT_BYTES }
+    }
+}
+
+impl<W: std::io::Write, F: Fn() -> serde_json::Result<()>> std::io::Write
+    for CheckpointWriter<'_, W, F>
+{
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        for chunk in bytes.chunks(64 * 1024) {
-            (self.checkpoint)().map_err(std::io::Error::other)?;
-            self.bytes.extend_from_slice(chunk);
-        }
+        self.write_all(bytes)?;
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        (self.checkpoint)().map_err(std::io::Error::other)
+    fn write_all(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+        while !bytes.is_empty() {
+            let (chunk, rest) = bytes.split_at(bytes.len().min(self.remaining));
+            self.inner.write_all(chunk)?;
+            self.remaining -= chunk.len();
+            if self.remaining == 0 {
+                (self.checkpoint)().map_err(checkpoint_write_error)?;
+                self.remaining = CHECKPOINT_BYTES;
+            }
+            bytes = rest;
+        }
+        Ok(())
     }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        (self.checkpoint)().map_err(checkpoint_write_error)?;
+        self.inner.flush()
+    }
+}
+
+fn checkpoint_write_error(error: serde_json::Error) -> std::io::Error {
+    // Preserve caller interruption so an encoded-input cancellation cannot
+    // be misclassified as a reason to retry with logical input.
+    let kind = if error.io_error_kind() == Some(std::io::ErrorKind::Interrupted) {
+        std::io::ErrorKind::Interrupted
+    } else {
+        std::io::ErrorKind::Other
+    };
+    std::io::Error::new(kind, error)
+}
+
+struct CheckpointReader<'a, F> {
+    bytes: &'a [u8],
+    checkpoint: &'a F,
+    failure: &'a std::cell::Cell<Option<serde_json::Error>>,
+    remaining: usize,
+}
+
+impl<'a, F> CheckpointReader<'a, F> {
+    fn new(
+        bytes: &'a [u8],
+        checkpoint: &'a F,
+        failure: &'a std::cell::Cell<Option<serde_json::Error>>,
+    ) -> Self {
+        Self { bytes, checkpoint, failure, remaining: 0 }
+    }
+}
+
+impl<F: Fn() -> serde_json::Result<()>> std::io::Read for CheckpointReader<'_, F> {
+    fn read(&mut self, target: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            // Read::bytes retries Interrupted. Retain the original error to
+            // return it after the parser stops reading.
+            if let Err(error) = (self.checkpoint)() {
+                self.failure.set(Some(error));
+                return Err(std::io::Error::other("prompt measurement checkpoint rejected"));
+            }
+            self.remaining = CHECKPOINT_BYTES;
+        }
+        let count = target.len().min(self.remaining).min(self.bytes.len());
+        let (chunk, rest) = self.bytes.split_at(count);
+        target[..count].copy_from_slice(chunk);
+        self.bytes = rest;
+        self.remaining -= count;
+        Ok(count)
+    }
+}
+
+fn checkpointed_hash_update(
+    hasher: &mut Sha256,
+    bytes: &[u8],
+    checkpoint: &impl Fn() -> serde_json::Result<()>,
+) -> serde_json::Result<()> {
+    for chunk in bytes.chunks(CHECKPOINT_BYTES) {
+        checkpoint()?;
+        hasher.update(chunk);
+    }
+    Ok(())
 }
 
 impl PromptContextBreakdown {
@@ -869,8 +1070,10 @@ impl PromptContextBreakdown {
         embedded_base_index: Option<usize>,
         checkpoint: &impl Fn() -> serde_json::Result<()>,
     ) -> serde_json::Result<Self> {
+        checkpoint()?;
         let mut breakdown = Self::default();
         let origins = Self::tool_origins(items, checkpoint)?;
+        let retained_tokens = RetainedToolResultTokenLookup::new(sidecar, checkpoint)?;
         let aligned_offset = items.len().saturating_sub(sidecar.aligned_items.len);
         let aligned = sidecar.aligned_items_with_offset(aligned_offset);
         for (index, (item, aligned)) in items.iter().zip(aligned).enumerate() {
@@ -880,12 +1083,10 @@ impl PromptContextBreakdown {
                 ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. })
                 && tracing::enabled!(target: "codex.prompt_measurement", tracing::Level::DEBUG))
                 .then(std::time::Instant::now);
-            let mut writer = CheckpointJsonWriter {
-                bytes: Vec::new(),
-                checkpoint,
-            };
+            let mut writer = CheckpointWriter::new(Vec::new(), checkpoint);
             serde_json::to_writer(&mut writer, item)?;
-            let serialized_item = writer.bytes;
+            checkpoint()?;
+            let serialized_item = writer.inner;
             if let Some(started) = serialization_started {
                 tracing::debug!(target: "codex.prompt_measurement",
                     measurement_phase = "tool_result_serialization", input_index = index,
@@ -895,14 +1096,12 @@ impl PromptContextBreakdown {
             }
             let before = breakdown.contribution_counts();
             let embedded_base = embedded_base_index == Some(index);
-            if !breakdown.record_tool_result(index, item, &serialized_item, &origins, embedded_base) {
+            if !breakdown.record_tool_result(
+                index, item, &serialized_item, &origins, retained_tokens.as_ref(),
+                embedded_base, checkpoint,
+            )? {
                 breakdown.record_response_item(
-                    item,
-                    &serialized_item,
-                    None,
-                    sidecar,
-                    aligned,
-                    embedded_base,
+                    item, &serialized_item, sidecar, aligned, embedded_base, checkpoint,
                 )?;
             }
             breakdown.observe_prefix_item(index, before);
@@ -915,6 +1114,7 @@ impl PromptContextBreakdown {
             PromptContextCategory::OtherInjected,
             sequence_envelope_bytes(items.len()),
         );
+        checkpoint()?;
         Ok(breakdown)
     }
 
@@ -944,6 +1144,23 @@ impl PromptContextBreakdown {
         embedded_base_index: Option<usize>,
         checkpoint: &impl Fn() -> serde_json::Result<()>,
     ) -> serde_json::Result<Self> {
+        let slices = serialized_items.iter().map(|item| {
+            checkpoint()?;
+            Ok(item.get().as_bytes())
+        }).collect::<serde_json::Result<Vec<_>>>()?;
+        Self::from_serialized_response_slices_with_checkpoint(
+            items, &slices, sidecar, embedded_base_index, checkpoint,
+        )
+    }
+
+    pub fn from_serialized_response_slices_with_checkpoint(
+        items: &[impl Borrow<ResponseItem>],
+        serialized_items: &[&[u8]],
+        sidecar: &PromptProvenanceSidecar,
+        embedded_base_index: Option<usize>,
+        checkpoint: &impl Fn() -> serde_json::Result<()>,
+    ) -> serde_json::Result<Self> {
+        checkpoint()?;
         if items.len() != serialized_items.len() {
             return Err(serde_json::Error::io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -954,22 +1171,21 @@ impl PromptContextBreakdown {
         let aligned = sidecar.aligned_items_with_offset(aligned_offset);
         let mut breakdown = Self::default();
         let origins = Self::tool_origins(items, checkpoint)?;
+        let retained_tokens = RetainedToolResultTokenLookup::new(sidecar, checkpoint)?;
         for (index, ((item, raw_item), aligned)) in
             items.iter().zip(serialized_items).zip(aligned).enumerate()
         {
             checkpoint()?;
             let item = item.borrow();
-            let serialized_item = raw_item.get().as_bytes();
+            let serialized_item = *raw_item;
             let before = breakdown.contribution_counts();
             let embedded_base = embedded_base_index == Some(index);
-            if !breakdown.record_tool_result(index, item, serialized_item, &origins, embedded_base) {
+            if !breakdown.record_tool_result(
+                index, item, serialized_item, &origins, retained_tokens.as_ref(),
+                embedded_base, checkpoint,
+            )? {
                 breakdown.record_response_item(
-                    item,
-                    serialized_item,
-                    Some(*raw_item),
-                    sidecar,
-                    aligned,
-                    embedded_base,
+                    item, serialized_item, sidecar, aligned, embedded_base, checkpoint,
                 )?;
             }
             breakdown.observe_prefix_item(index, before);
@@ -978,6 +1194,7 @@ impl PromptContextBreakdown {
             PromptContextCategory::OtherInjected,
             sequence_envelope_bytes(items.len()),
         );
+        checkpoint()?;
         Ok(breakdown)
     }
 
@@ -987,25 +1204,38 @@ impl PromptContextBreakdown {
         item: &ResponseItem,
         serialized: &[u8],
         origins: &HashMap<&str, Option<(&str, Option<&str>)>>,
+        retained_tokens: Option<&RetainedToolResultTokenLookup<'_>>,
         embedded_base: bool,
-    ) -> bool {
+        checkpoint: &impl Fn() -> serde_json::Result<()>,
+    ) -> serde_json::Result<bool> {
         let (kind, call_id, output) = match item {
             ResponseItem::FunctionCallOutput { call_id, output, .. } =>
                 ("function_call_output", call_id, output),
             ResponseItem::CustomToolCallOutput { call_id, output, .. } =>
                 ("custom_tool_call_output", call_id, output),
-            _ => return false,
+            _ => return Ok(false),
         };
         let text_only = match &output.body {
             FunctionCallOutputBody::Text(_) => true,
-            FunctionCallOutputBody::ContentItems(items) => items.iter().all(|item|
-                matches!(item, FunctionCallOutputContentItem::InputText { .. })),
+            FunctionCallOutputBody::ContentItems(items) => {
+                let mut text_only = true;
+                for item in items {
+                    checkpoint()?;
+                    if !matches!(item, FunctionCallOutputContentItem::InputText { .. }) {
+                        text_only = false;
+                        break;
+                    }
+                }
+                text_only
+            }
         };
         // Hashes identify the actual projected representation, not its original
         // artifact. Retries and later history inclusions each retain a record.
         let started = tracing::enabled!(target: "codex.prompt_measurement", tracing::Level::DEBUG)
             .then(std::time::Instant::now);
-        let representation_hash = Sha256::digest(serialized).into();
+        let mut hasher = Sha256::new();
+        checkpointed_hash_update(&mut hasher, serialized, checkpoint)?;
+        let representation_hash = hasher.finalize().into();
         let hash_elapsed_ns = started.map(|started| started.elapsed().as_nanos());
         let attribution = ModelToolResultTelemetry {
             input_index,
@@ -1017,8 +1247,21 @@ impl PromptContextBreakdown {
             call_id_sha256: hex_hash(&Sha256::digest(call_id.as_bytes()).into()),
             representation_sha256: hex_hash(&representation_hash),
             serialized_bytes: u64::try_from(serialized.len()).unwrap_or(u64::MAX),
-            estimated_tokens: content_aware_serialized_tokens(serialized),
-            tokenizer_estimate: text_only.then(|| cached_tool_result_tokens(serialized, representation_hash)),
+            estimated_tokens: content_aware_serialized_tokens_with_checkpoint(serialized, checkpoint)?,
+            // Exact telemetry is optional; the synchronous tokenizer has no
+            // checkpoints, so bound each new count and retain the coarse estimate.
+            tokenizer_estimate: if text_only && serialized.len() <= MAX_TOOL_TOKENIZER_BYTES {
+                checkpoint()?;
+                let retained = match retained_tokens {
+                    Some(lookup) => lookup.count(item, serialized, checkpoint)?,
+                    None => None,
+                };
+                let tokens = retained.unwrap_or_else(|| cached_tool_result_tokens(serialized, representation_hash));
+                checkpoint()?;
+                Some(tokens)
+            } else {
+                None
+            },
         };
         if let Some(started) = started {
             tracing::debug!(target: "codex.prompt_measurement",
@@ -1038,9 +1281,10 @@ impl PromptContextBreakdown {
             attribution.serialized_bytes,
             attribution.estimated_tokens,
             serialized,
-        );
+            checkpoint,
+        )?;
         self.tool_result_attribution.push(attribution);
-        true
+        Ok(true)
     }
 
     fn contribution_counts(&self) -> (usize, usize) {
@@ -1063,9 +1307,19 @@ impl PromptContextBreakdown {
     }
 
     pub fn record_serialized(&mut self, category: PromptContextCategory, serialized: &[u8]) {
+        let result = self.record_serialized_with_checkpoint(category, serialized, &|| Ok(()));
+        debug_assert!(result.is_ok());
+    }
+
+    fn record_serialized_with_checkpoint(
+        &mut self,
+        category: PromptContextCategory,
+        serialized: &[u8],
+        checkpoint: &impl Fn() -> serde_json::Result<()>,
+    ) -> serde_json::Result<()> {
         let serialized_bytes = u64::try_from(serialized.len()).unwrap_or(u64::MAX);
-        let estimated_tokens = content_aware_serialized_tokens(serialized);
-        self.record(category, serialized_bytes, estimated_tokens, serialized);
+        let estimated_tokens = content_aware_serialized_tokens_with_checkpoint(serialized, checkpoint)?;
+        self.record(category, serialized_bytes, estimated_tokens, serialized, checkpoint)
     }
 
     pub fn bytes(&self, category: PromptContextCategory) -> u64 {
@@ -1124,30 +1378,43 @@ impl PromptContextBreakdown {
         &mut self,
         item: &ResponseItem,
         serialized_item: &[u8],
-        raw_item: Option<&RawValue>,
         sidecar: &PromptProvenanceSidecar,
         provenance: Option<&PromptItemProvenance>,
         embedded_base: bool,
+        checkpoint: &impl Fn() -> serde_json::Result<()>,
     ) -> serde_json::Result<()> {
+        let record_whole_item = |this: &mut Self, category| {
+            this.record_serialized_with_checkpoint(category, serialized_item, checkpoint)
+        };
         if embedded_base {
-            self.record_serialized(PromptContextCategory::BaseSystem, serialized_item);
-            return Ok(());
+            return record_whole_item(self, PromptContextCategory::BaseSystem);
         }
         if matches!(item, ResponseItem::AdditionalTools { .. }) {
-            self.record_serialized(PromptContextCategory::ToolSchemas, serialized_item);
-            return Ok(());
+            return record_whole_item(self, PromptContextCategory::ToolSchemas);
         }
         if contains_discovered_tool_schemas(item) {
-            self.record_serialized(PromptContextCategory::DiscoveredToolSchemas, serialized_item);
-            return Ok(());
+            return record_whole_item(self, PromptContextCategory::DiscoveredToolSchemas);
         }
         let ResponseItem::Message { role, content, .. } = item else {
-            self.record_serialized(PromptContextCategory::History, serialized_item);
-            return Ok(());
+            return record_whole_item(self, PromptContextCategory::History);
         };
-        let fallback = if role == "user"
-            && provenance.map_or_else(|| sidecar.is_current_input(item), |value| value.current_input)
+        let recovery_fingerprint = if provenance.is_none()
+            && (sidecar.current_input_fingerprint.is_some()
+                || !sidecar.contributions_by_item.is_empty()
+                || sidecar.exact_contributions.is_some())
         {
+            response_item_fingerprint_with_checkpoint(item, checkpoint)?
+        } else {
+            None
+        };
+        let current_input = provenance.map_or_else(
+            || sidecar.current_turn_id.as_deref().map_or_else(
+                || recovery_fingerprint.is_some() && recovery_fingerprint == sidecar.current_input_fingerprint,
+                |turn| item.turn_id() == Some(turn),
+            ),
+            |value| value.current_input,
+        );
+        let fallback = if role == "user" && current_input {
             PromptContextCategory::TaskInput
         } else if role == "developer" {
             PromptContextCategory::OtherInjected
@@ -1156,45 +1423,34 @@ impl PromptContextBreakdown {
         };
         let hints = provenance
             .map(PromptItemProvenance::categories)
-            .or_else(|| sidecar.contributions(item));
+            .or_else(|| sidecar.contributions_for_fingerprint(recovery_fingerprint?));
         let categories = (0..content.len()).map(|index| {
             hints.and_then(|values| values.get(index).copied().flatten())
                 .unwrap_or(fallback)
         });
         let first = categories.clone().next().unwrap_or(fallback);
-        if categories.clone().all(|category| category == first) {
-            self.record_serialized(first, serialized_item);
-            return Ok(());
+        let mut mixed = false;
+        for category in categories.clone() {
+            checkpoint()?;
+            if category != first {
+                mixed = true;
+                break;
+            }
+        }
+        if !mixed {
+            return record_whole_item(self, first);
         }
 
         let mut content_bytes = 0_u64;
-        if let Some(raw_item) = raw_item {
-            #[derive(Deserialize)]
-            struct RawMessage<'a> {
-                #[serde(borrow)]
-                content: Vec<&'a RawValue>,
-            }
-
-            let raw_message: RawMessage<'_> = serde_json::from_str(raw_item.get())?;
-            if raw_message.content.len() != content.len() {
-                return Err(serde_json::Error::io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "serialized message content does not match logical content",
-                )));
-            }
-            for (part, category) in raw_message.content.into_iter().zip(categories) {
-                let bytes = part.get().as_bytes();
-                content_bytes = content_bytes
-                    .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-                self.record_serialized(category, bytes);
-            }
-        } else {
-            for (part, category) in content.iter().zip(categories) {
-                let bytes = serde_json::to_vec(part)?;
-                content_bytes = content_bytes
-                    .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-                self.record_serialized(category, &bytes);
-            }
+        let raw_content = message_content_slices(serialized_item, checkpoint)?;
+        if raw_content.len() != content.len() {
+            return Err(invalid_measured_message("serialized message content does not match logical content"));
+        }
+        for (bytes, category) in raw_content.into_iter().zip(categories) {
+            checkpoint()?;
+            content_bytes =
+                content_bytes.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            self.record_serialized_with_checkpoint(category, bytes, checkpoint)?;
         }
         // Category hashes attribute content; ordered per-item wire digests
         // independently compare the actual envelope and request order.
@@ -1222,7 +1478,8 @@ impl PromptContextBreakdown {
             serialized_bytes,
             serialized_bytes.saturating_add(3) / 4,
             stable_source,
-        );
+            &|| Ok(()),
+        ).expect("the overhead checkpoint cannot fail");
     }
 
     /// Charges envelope bytes to a category without contributing to its
@@ -1248,7 +1505,8 @@ impl PromptContextBreakdown {
         serialized_bytes: u64,
         estimated_tokens: u64,
         stable_source: &[u8],
-    ) {
+        checkpoint: &impl Fn() -> serde_json::Result<()>,
+    ) -> serde_json::Result<()> {
         self.contribution_count += 1;
         if PromptContextCategory::FIXED_PREFIX.contains(&category) {
             self.fixed_contribution_count += 1;
@@ -1260,8 +1518,120 @@ impl PromptContextBreakdown {
         entry.serialized_bytes = entry.serialized_bytes.saturating_add(serialized_bytes);
         entry.estimated_tokens = entry.estimated_tokens.saturating_add(estimated_tokens);
         entry.hasher.update(serialized_bytes.to_be_bytes());
-        entry.hasher.update(stable_source);
+        checkpointed_hash_update(&mut entry.hasher, stable_source, checkpoint)
     }
+}
+
+fn invalid_measured_message(message: &'static str) -> serde_json::Error {
+    serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, message))
+}
+
+fn message_content_slices<'a>(
+    bytes: &'a [u8],
+    checkpoint: &impl Fn() -> serde_json::Result<()>,
+) -> serde_json::Result<Vec<&'a [u8]>> {
+    #[derive(Deserialize)]
+    struct RawMessage<'a> {
+        #[serde(borrow)]
+        content: Vec<&'a RawValue>,
+    }
+
+    if bytes.len() <= CHECKPOINT_BYTES {
+        let message: RawMessage<'_> = serde_json::from_slice(bytes)?;
+        return Ok(message.content.into_iter().map(|part| part.get().as_bytes()).collect());
+    }
+
+    // RawValue borrows directly from a slice but cannot checkpoint its scan.
+    // Use serde's streaming skip parser to get exact offsets for large items.
+    let mut tail = bytes;
+    let mut parts = None;
+    expect_json_byte(&mut tail, b'{', checkpoint)?;
+    loop {
+        let key = take_json_value(&mut tail, checkpoint)?;
+        expect_json_byte(&mut tail, b':', checkpoint)?;
+        if key.first() != Some(&b'"') {
+            return Err(invalid_measured_message("invalid serialized message key"));
+        }
+        if key == br#""content""# || (key.len() <= 2 + 6 * "content".len() && key.contains(&b'\\')
+            && serde_json::from_slice::<String>(key).is_ok_and(|key| key == "content"))
+        {
+            if parts.is_some() {
+                return Err(invalid_measured_message("duplicate serialized message content"));
+            }
+            expect_json_byte(&mut tail, b'[', checkpoint)?;
+            let mut content = Vec::new();
+            skip_json_whitespace(&mut tail, checkpoint)?;
+            if tail.first() != Some(&b']') {
+                loop {
+                    content.push(take_json_value(&mut tail, checkpoint)?);
+                    skip_json_whitespace(&mut tail, checkpoint)?;
+                    if tail.first() == Some(&b']') {
+                        break;
+                    }
+                    expect_json_byte(&mut tail, b',', checkpoint)?;
+                }
+            }
+            expect_json_byte(&mut tail, b']', checkpoint)?;
+            parts = Some(content);
+        } else {
+            take_json_value(&mut tail, checkpoint)?;
+        }
+        skip_json_whitespace(&mut tail, checkpoint)?;
+        if tail.first() == Some(&b'}') {
+            break;
+        }
+        expect_json_byte(&mut tail, b',', checkpoint)?;
+    }
+    expect_json_byte(&mut tail, b'}', checkpoint)?;
+    skip_json_whitespace(&mut tail, checkpoint)?;
+    if !tail.is_empty() {
+        return Err(invalid_measured_message("trailing bytes after measured message"));
+    }
+    parts.ok_or_else(|| invalid_measured_message("serialized message has no content"))
+}
+
+fn skip_json_whitespace(
+    tail: &mut &[u8],
+    checkpoint: &impl Fn() -> serde_json::Result<()>,
+) -> serde_json::Result<()> {
+    while !tail.is_empty() {
+        checkpoint()?;
+        let chunk = &tail[..tail.len().min(CHECKPOINT_BYTES)];
+        if let Some(offset) = chunk.iter().position(|byte| !matches!(byte, b' ' | b'\n' | b'\r' | b'\t')) {
+            *tail = &tail[offset..];
+            break;
+        }
+        *tail = &tail[chunk.len()..];
+    }
+    Ok(())
+}
+
+fn expect_json_byte(
+    tail: &mut &[u8],
+    byte: u8,
+    checkpoint: &impl Fn() -> serde_json::Result<()>,
+) -> serde_json::Result<()> {
+    skip_json_whitespace(tail, checkpoint)?;
+    *tail = tail.strip_prefix(&[byte]).ok_or_else(|| invalid_measured_message("invalid serialized message"))?;
+    Ok(())
+}
+
+fn take_json_value<'a>(
+    tail: &mut &'a [u8],
+    checkpoint: &impl Fn() -> serde_json::Result<()>,
+) -> serde_json::Result<&'a [u8]> {
+    skip_json_whitespace(tail, checkpoint)?;
+    let failure = std::cell::Cell::new(None);
+    let mut stream = serde_json::Deserializer::from_reader(CheckpointReader::new(tail, checkpoint, &failure))
+        .into_iter::<serde::de::IgnoredAny>();
+    let parsed = stream.next();
+    if let Some(error) = failure.take() {
+        return Err(error);
+    }
+    parsed.ok_or_else(|| invalid_measured_message("missing serialized message value"))??;
+    let (value, rest) = tail.split_at(stream.byte_offset());
+    *tail = rest;
+    Ok(value)
 }
 
 fn sequence_envelope_bytes(item_count: usize) -> u64 {
@@ -1279,6 +1649,13 @@ fn contains_discovered_tool_schemas(item: &ResponseItem) -> bool {
 }
 
 fn response_item_fingerprint(item: &ResponseItem) -> Option<[u8; 32]> {
+    response_item_fingerprint_with_checkpoint(item, &|| Ok(())).ok().flatten()
+}
+
+fn response_item_fingerprint_with_checkpoint(
+    item: &ResponseItem,
+    checkpoint: &impl Fn() -> serde_json::Result<()>,
+) -> serde_json::Result<Option<[u8; 32]>> {
     // Only messages have provenance contributions. Borrow their serialized
     // fields while excluding provider-specific turn metadata from identity.
     #[derive(Serialize)]
@@ -1301,12 +1678,12 @@ fn response_item_fingerprint(item: &ResponseItem) -> Option<[u8; 32]> {
         internal_chat_message_metadata_passthrough: _,
     } = item
     else {
-        return None;
+        return Ok(None);
     };
     let mut hasher = Sha256::new();
     hasher.update(RESPONSE_ITEM_FINGERPRINT_DOMAIN);
     serde_json::to_writer(
-        DigestWriter(&mut hasher),
+        CheckpointWriter::new(DigestWriter(&mut hasher), checkpoint),
         &MessageIdentity {
             kind: "message",
             id: id.as_ref(),
@@ -1314,9 +1691,9 @@ fn response_item_fingerprint(item: &ResponseItem) -> Option<[u8; 32]> {
             content,
             phase: phase.as_ref(),
         },
-    )
-    .ok()?;
-    Some(hasher.finalize().into())
+    )?;
+    checkpoint()?;
+    Ok(Some(hasher.finalize().into()))
 }
 
 fn category_lookup_hash(text: &str) -> [u8; 32] {
@@ -1364,14 +1741,106 @@ fn category_for_stable_kind(kind: StableContextKind) -> PromptContextCategory {
     }
 }
 
-/// Repeated history inclusions still emit distinct attribution records, but an
-/// unchanged final representation need not run BPE again. Custody is bounded;
-/// exact bytes, not the hash alone, decide reuse. Never hold the cache lock
-/// while tokenizing or acquire another owner lock under it.
+const MAX_TOOL_TOKENIZER_BYTES: usize = 128 * 1024;
+
+struct RetainedToolResultTokenLookup<'a> {
+    source: &'a RetainedToolResultTokens,
+    positions: [HashMap<String, Option<usize>>; 2],
+}
+
+impl<'a> RetainedToolResultTokenLookup<'a> {
+    fn new(
+        sidecar: &'a PromptProvenanceSidecar,
+        checkpoint: &impl Fn() -> serde_json::Result<()>,
+    ) -> serde_json::Result<Option<Self>> {
+        let Some(source) = &sidecar.tool_result_token_source else { return Ok(None) };
+        let Some(items) = source.items.upgrade() else { return Ok(None) };
+        let mut positions: [HashMap<String, Option<usize>>; 2] = Default::default();
+        // Retain only lookup keys during diagnostics, not the raw history Arc.
+        // An ambiguous legacy ID takes the representation-checked fallback.
+        for (index, item) in items.iter().enumerate() {
+            checkpoint()?;
+            if let Some((kind, false, call_id)) = crate::tool_occurrence::identity(item)
+                && let Some(positions) = positions.get_mut(usize::from(kind))
+            {
+                positions.entry(call_id.to_owned())
+                    .and_modify(|position| *position = None)
+                    .or_insert(Some(index));
+            }
+        }
+        Ok(Some(Self { source, positions }))
+    }
+
+    fn count(
+        &self,
+        item: &ResponseItem,
+        serialized: &[u8],
+        checkpoint: &impl Fn() -> serde_json::Result<()>,
+    ) -> serde_json::Result<Option<u64>> {
+        let Some((kind, false, id)) = crate::tool_occurrence::identity(item) else {
+            return Ok(None);
+        };
+        let Some(index) = self.positions[usize::from(kind)].get(id).copied().flatten() else {
+            return Ok(None);
+        };
+
+        // Neither the logical item nor the wire bytes imply the exact retained
+        // representation: projections can substitute receipts or encode a
+        // different envelope. Compare the actual bytes without copying them.
+        {
+            let Some(items) = self.source.items.upgrade() else { return Ok(None) };
+            let mut writer = CheckpointWriter::new(ExactBytes(serialized), checkpoint);
+            let matched = serde_json::to_writer(&mut writer, &items[index]);
+            match matched {
+                Ok(()) if writer.inner.0.is_empty() => {}
+                Ok(()) => return Ok(None),
+                Err(error) if error.io_error_kind() == Some(std::io::ErrorKind::InvalidData) => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(count) = self.source.counts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).get(&index).copied()
+        {
+            return Ok(Some(count));
+        }
+        checkpoint()?;
+        let count = tool_result_tokens(serialized);
+        checkpoint()?;
+        self.source.counts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).insert(index, count);
+        Ok(Some(count))
+    }
+}
+
+struct ExactBytes<'a>(&'a [u8]);
+
+impl std::io::Write for ExactBytes<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let Some(rest) = self.0.strip_prefix(bytes) else {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        };
+        self.0 = rest;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn tool_result_tokens(serialized: &[u8]) -> u64 {
+    u64::try_from(model_token_count(std::str::from_utf8(serialized).unwrap_or_default()))
+        .unwrap_or(u64::MAX)
+}
+
+/// Keep a bounded exact-byte fallback for standalone or reprojected requests
+/// that do not match a retained history output. Never tokenize while locked.
 fn cached_tool_result_tokens(serialized: &[u8], hash: [u8; 32]) -> u64 {
-    const MAX_BYTES: usize = 1024 * 1024;
-    const MAX_ENTRY_BYTES: usize = 64 * 1024;
-    const MAX_ENTRIES: usize = 128;
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_ENTRY_BYTES: usize = MAX_TOOL_TOKENIZER_BYTES;
+    const MAX_ENTRIES: usize = 512;
     type Entry = ([u8; 32], Box<[u8]>, u64);
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<Entry>>> =
         std::sync::OnceLock::new();
@@ -1384,8 +1853,7 @@ fn cached_tool_result_tokens(serialized: &[u8], hash: [u8; 32]) -> u64 {
             return *tokens;
         }
     }
-    let tokens = u64::try_from(model_token_count(std::str::from_utf8(serialized).unwrap_or_default()))
-        .unwrap_or(u64::MAX);
+    let tokens = tool_result_tokens(serialized);
     if serialized.len() <= MAX_ENTRY_BYTES {
         let mut entries = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Another request may have finished the same count while this one ran.

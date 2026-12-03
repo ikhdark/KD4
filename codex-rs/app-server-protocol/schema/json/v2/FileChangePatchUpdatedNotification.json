@@ -68,7 +68,19 @@
         },
         {
           "properties": {
+            "movePathUri": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/PathUri"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Lossless destination identity when `move_path` does not round-trip."
+            },
             "move_path": {
+              "description": "Legacy display spelling of the rename destination, or null for an in-place update.",
               "type": [
                 "string",
                 "null"
@@ -96,6 +108,7 @@
   },
   "properties": {
     "changes": {
+      "description": "In-progress snapshot for this item, not a delta. Replace the previous preview for the same thread, turn and item rather than appending it. Final file changes arrive with the file-change item lifecycle.",
       "items": {
         "$ref": "#/definitions/FileUpdateChange"
       },

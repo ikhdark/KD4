@@ -20,11 +20,7 @@ pub(super) fn evaluate_main_module(
         // the parser stopped, as a runtime frame would.
         let location = tc.message().and_then(|message| {
             let line = message.get_line_number(&tc)?;
-            let source_line = message
-                .get_source_line(&tc)
-                .map(|text| text.to_rust_string_lossy(&tc))
-                .unwrap_or_default();
-            Some(compile_error_location(line, message.get_start_column(), &source_line))
+            Some(compile_error_location(line, message.get_start_column(), source_text))
         });
         let mut text = tc
             .exception()
@@ -64,26 +60,42 @@ pub(super) fn evaluate_main_module(
 }
 
 /// `exec_main.mjs:line:column` plus a bounded excerpt of the line with a caret.
-fn compile_error_location(line: usize, utf16_column: usize, source_line: &str) -> String {
+fn compile_error_location(line: usize, utf16_column: usize, source: &str) -> String {
     const CONTEXT_CHARS: usize = 80;
-    let chars = source_line.trim_end_matches('\r').chars().collect::<Vec<_>>();
-    // Keep V8's UTF-16 column in the location, but don't split a scalar in the excerpt.
+    // Find the reported line in the existing source using JavaScript line
+    // terminators. CRLF is one terminator. Don't scan past the visible suffix.
+    let is_line_end = |ch| matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}');
+    let mut source_chars = source.chars().peekable();
+    for _ in 1..line {
+        match source_chars.find(|&ch| is_line_end(ch)) {
+            Some('\r') if source_chars.peek() == Some(&'\n') => {
+                source_chars.next();
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    let mut chars = source_chars.take_while(|&ch| !is_line_end(ch)).peekable();
+    // Keep V8's UTF-16 location and align the caret to a complete scalar,
+    // including when the reported column falls inside a surrogate pair.
     let mut remaining = utf16_column;
-    let mut scalar_column: usize = 0;
-    for ch in &chars {
+    let mut prefix = std::collections::VecDeque::with_capacity(CONTEXT_CHARS);
+    while let Some(&ch) = chars.peek() {
         let Some(next) = remaining.checked_sub(ch.len_utf16()) else {
             break;
         };
         remaining = next;
-        scalar_column += 1;
+        chars.next();
+        if prefix.len() == CONTEXT_CHARS {
+            prefix.pop_front();
+        }
+        prefix.push_back(ch);
     }
-    let start = scalar_column.saturating_sub(CONTEXT_CHARS);
-    let end = scalar_column.saturating_add(CONTEXT_CHARS).min(chars.len());
-    let excerpt = chars[start..end].iter().collect::<String>();
+    let caret = " ".repeat(prefix.len());
+    let excerpt: String = prefix.into_iter().chain(chars.take(CONTEXT_CHARS)).collect();
     format!(
-        "\n    at exec_main.mjs:{line}:{}\n{excerpt}\n{}^",
+        "\n    at exec_main.mjs:{line}:{}\n{excerpt}\n{caret}^",
         utf16_column + 1,
-        " ".repeat(scalar_column - start)
     )
 }
 

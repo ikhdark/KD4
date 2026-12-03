@@ -1,5 +1,6 @@
 use crate::auth::SharedAuthProvider;
 use crate::endpoint::session::EndpointSession;
+use crate::endpoint::session::process_json_response;
 use crate::error::ApiError;
 use crate::images::ImageEditRequest;
 use crate::images::ImageGenerationRequest;
@@ -65,7 +66,7 @@ impl<T: HttpTransport> ImagesClient<T> {
         path: &str,
         request: &R,
         extra_headers: HeaderMap,
-        operation: &str,
+        operation: &'static str,
         image_count: u64,
     ) -> Result<ImageResponse, ApiError> {
         // Each supported image may contain 64 MiB of decoded data. Allow base64
@@ -90,10 +91,15 @@ impl<T: HttpTransport> ImagesClient<T> {
                 max_response_bytes,
             )
             .await?;
-        serde_json::from_slice(&resp.body)
-            .map_err(|error| ApiError::invalid_response(crate::responses_stream::decode_diagnostic(
-                &format!("failed to decode {operation} response"), &error,
-            )))
+        process_json_response(resp.body, move |body| {
+            serde_json::from_slice(&body).map_err(|error| {
+                ApiError::invalid_response(crate::responses_stream::decode_diagnostic(
+                    &format!("failed to decode {operation} response"),
+                    &error,
+                ))
+            })
+        })
+        .await
     }
 }
 

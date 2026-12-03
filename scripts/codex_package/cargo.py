@@ -23,7 +23,7 @@ from scripts.common.generated_output_lock import repository_lock
 
 from scripts.common.process_owner import CleanupFailed, run_owned
 from .layout import pe_machine
-from .targets import REPO_ROOT
+from .targets import PATCH_ALIAS_BIN, PATCH_ALIAS_EXE, REPO_ROOT
 from .targets import PackageVariant
 from .targets import TargetSpec
 
@@ -44,6 +44,7 @@ WINDOWS_LLVM_LLD_LINK_DEFAULT = shared_rust_tool_env.WINDOWS_LLVM_LLD_LINK_DEFAU
 class SourceBuildOutputs:
     entrypoint_bin: Path
     code_mode_host_bin: Path
+    patch_alias_bin: Path
 
 
 _build_leases = ContextVar("package_build_leases", default=frozenset())
@@ -114,6 +115,7 @@ def build_source_binaries(
     profile: str,
     entrypoint_bin: Path | None,
     code_mode_host_bin: Path | None,
+    patch_alias_bin: Path | None,
     reuse_existing: bool = False,
     force_rebuild: bool = False,
     release_version: str | None = None,
@@ -122,10 +124,12 @@ def build_source_binaries(
         spec,
         entrypoint_bin=entrypoint_bin,
         code_mode_host_bin=code_mode_host_bin,
+        patch_alias_bin=patch_alias_bin,
     )
     validate_explicit_output_paths(
         entrypoint_bin=entrypoint_bin,
         code_mode_host_bin=code_mode_host_bin,
+        patch_alias_bin=patch_alias_bin,
     )
 
     requested_binaries = source_binaries_for_target(
@@ -133,6 +137,7 @@ def build_source_binaries(
         variant,
         build_entrypoint=entrypoint_bin is None,
         build_code_mode_host=code_mode_host_bin is None,
+        build_patch_alias=patch_alias_bin is None,
     )
     target_dir = (
         cargo_package_target_dir(spec, profile)
@@ -149,6 +154,7 @@ def build_source_binaries(
             code_mode_host_bin,
             output_dir / spec.code_mode_host_name,
         ),
+        patch_alias_bin=resolve_output_path(patch_alias_bin, output_dir / PATCH_ALIAS_EXE),
     )
     validate_distinct_output_paths(outputs)
 
@@ -234,7 +240,7 @@ def build_source_binaries(
             reused_outputs.clear()
         explicit_in_target = any(
             path is not None and path.resolve().is_relative_to(target_dir)
-            for path in (entrypoint_bin, code_mode_host_bin)
+            for path in (entrypoint_bin, code_mode_host_bin, patch_alias_bin)
         )
         if not native_target_proven and (
             external["status"] != "ok"
@@ -411,12 +417,15 @@ def source_binaries_for_target(
     *,
     build_entrypoint: bool,
     build_code_mode_host: bool,
+    build_patch_alias: bool,
 ) -> list[str]:
     binaries = []
     if build_entrypoint:
         binaries.append(variant.cargo_bin)
     if build_code_mode_host:
         binaries.append("codex-code-mode-host")
+    if build_patch_alias:
+        binaries.append(PATCH_ALIAS_BIN)
     return binaries
 
 
@@ -425,11 +434,13 @@ def validate_prebuilt_executable_targets(
     *,
     entrypoint_bin: Path | None,
     code_mode_host_bin: Path | None,
+    patch_alias_bin: Path | None,
 ) -> None:
     expected_machine = spec.pe_machine
     for role, path in (
         ("entrypoint", entrypoint_bin),
         ("code-mode-host", code_mode_host_bin),
+        ("apply-patch-alias", patch_alias_bin),
     ):
         if path is None or not path.is_file():
             continue
@@ -447,6 +458,7 @@ def validate_explicit_output_paths(
     *,
     entrypoint_bin: Path | None,
     code_mode_host_bin: Path | None,
+    patch_alias_bin: Path | None,
 ) -> None:
     explicit_paths = [
         ("--entrypoint-bin", "prebuilt entrypoint executable", entrypoint_bin),
@@ -455,6 +467,7 @@ def validate_explicit_output_paths(
             "prebuilt code-mode host executable",
             code_mode_host_bin,
         ),
+        ("--patch-alias-bin", "prebuilt native apply-patch alias", patch_alias_bin),
     ]
     resolved: list[tuple[str, Path]] = []
     for flag, description, path in explicit_paths:
@@ -849,6 +862,8 @@ def expected_output_for_binary(
         return outputs.entrypoint_bin
     if binary == "codex-code-mode-host":
         return outputs.code_mode_host_bin
+    if binary == PATCH_ALIAS_BIN:
+        return outputs.patch_alias_bin
     raise RuntimeError(f"unknown source binary output: {binary}")
 
 
@@ -861,6 +876,8 @@ def source_output_key_for_binary(
         return "entrypoint_bin"
     if binary == "codex-code-mode-host":
         return "code_mode_host_bin"
+    if binary == PATCH_ALIAS_BIN:
+        return "patch_alias_bin"
     raise RuntimeError(f"unknown source binary output: {binary}")
 
 
@@ -868,6 +885,7 @@ def validate_source_outputs(outputs: SourceBuildOutputs) -> None:
     for path in [
         outputs.entrypoint_bin,
         outputs.code_mode_host_bin,
+        outputs.patch_alias_bin,
     ]:
         if path is not None and not path.is_file():
             raise RuntimeError(f"cargo build did not produce expected binary: {path}")
@@ -1622,6 +1640,7 @@ def source_output_fingerprints(outputs: SourceBuildOutputs) -> dict[str, dict | 
     return {
         "entrypoint_bin": source_output_fingerprint(outputs.entrypoint_bin),
         "code_mode_host_bin": source_output_fingerprint(outputs.code_mode_host_bin),
+        "patch_alias_bin": source_output_fingerprint(outputs.patch_alias_bin),
     }
 
 
@@ -1646,6 +1665,7 @@ def source_outputs_match_fingerprints(
         for key, path in {
             "entrypoint_bin": outputs.entrypoint_bin,
             "code_mode_host_bin": outputs.code_mode_host_bin,
+            "patch_alias_bin": outputs.patch_alias_bin,
         }.items()
     )
 

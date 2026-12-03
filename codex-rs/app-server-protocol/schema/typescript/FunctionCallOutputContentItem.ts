@@ -5,6 +5,8 @@ import type { ImageDetail } from "./ImageDetail";
 
 /**
  * Responses API compatible content items that can be returned by a tool call.
- * This is a subset of ContentItem with the types we support as function call outputs.
+ * `input_text` and `input_image` are also accepted as `ContentItem` variants.
+ * `encrypted_content` is specific to function-call output, so this is not a
+ * subset of `ContentItem`.
  */
 export type FunctionCallOutputContentItem = { "type": "input_text", text: string, } | { "type": "input_image", image_url: string, detail?: ImageDetail, } | { "type": "encrypted_content", encrypted_content: string, };

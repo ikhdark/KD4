@@ -1,5 +1,6 @@
 use crate::auth::SharedAuthProvider;
 use crate::endpoint::session::EndpointSession;
+use crate::endpoint::session::process_json_response;
 use crate::error::ApiError;
 use crate::provider::Provider;
 use codex_client::HttpTransport;
@@ -121,28 +122,30 @@ impl<T: HttpTransport> ModelsClient<T> {
             .and_then(|value| value.to_str().ok())
             .map(ToString::to_string);
 
-        let envelope = serde_json::from_slice::<ModelsEnvelope>(&resp.body)
-            .map_err(|e| {
+        let status = resp.status;
+        let models = process_json_response(resp.body, move |body| {
+            let envelope = serde_json::from_slice::<ModelsEnvelope>(&body).map_err(|e| {
                 ApiError::Stream(format!(
-                    "failed to decode models response: {:?} at line {} column {}; status: {}; body length: {}",
+                    "failed to decode models response: {:?} at line {} column {}; status: {status}; body length: {}",
                     e.classify(),
                     e.line(),
                     e.column(),
-                    resp.status,
-                    resp.body.len()
+                    body.len()
                 ))
             })?;
-        let models = match envelope {
-            ModelsEnvelope::Codex(ModelsResponse { models }) => models,
-            ModelsEnvelope::Public { data } => {
-                if data.iter().any(|model| model.id.trim().is_empty()) {
-                    return Err(ApiError::Stream(
-                        "models response contains an empty model id".into(),
-                    ));
+            match envelope {
+                ModelsEnvelope::Codex(ModelsResponse { models }) => Ok(models),
+                ModelsEnvelope::Public { data } => {
+                    if data.iter().any(|model| model.id.trim().is_empty()) {
+                        return Err(ApiError::Stream(
+                            "models response contains an empty model id".into(),
+                        ));
+                    }
+                    Ok(ModelInfo::from_public_model_ids(data.into_iter().map(|model| model.id)))
                 }
-                ModelInfo::from_public_model_ids(data.into_iter().map(|model| model.id))
             }
-        };
+        })
+        .await?;
 
         Ok(ModelsListResult::Modified {
             models,

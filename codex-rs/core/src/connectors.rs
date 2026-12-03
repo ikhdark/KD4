@@ -1,5 +1,7 @@
+use std::future::Future;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::time::Duration;
 
 use async_channel::unbounded;
@@ -22,6 +24,8 @@ use crate::config::Config;
 use crate::mcp::McpManager;
 use crate::plugins::list_tool_suggest_discoverable_plugins;
 use crate::session::INITIAL_SUBMIT_ID;
+use codex_config::AppsRequirementsToml;
+use codex_config::types::AppsConfigToml;
 use codex_config::types::ToolSuggestDiscoverableType;
 use codex_core_plugins::PluginsManager;
 use codex_features::Feature;
@@ -63,7 +67,7 @@ pub async fn list_accessible_connectors_from_mcp_tools(
 #[instrument(level = "trace", skip_all)]
 pub(crate) async fn list_tool_suggest_discoverable_tools_with_auth(
     config: &Config,
-    plugins_manager: &PluginsManager,
+    plugins_manager: &Arc<PluginsManager>,
     auth: Option<&CodexAuth>,
     accessible_connectors: &[AppInfo],
     loaded_plugin_app_connector_ids: &[String],
@@ -169,17 +173,19 @@ pub async fn list_accessible_connectors_from_mcp_tools_with_options_and_status(
 ) -> anyhow::Result<AccessibleConnectorsStatus> {
     // Standalone discovery for callers without persistent managers. App-server
     // callers reuse their managers through the with_mcp_manager entry point.
-    let local_runtime_paths =
-        ExecServerRuntimePaths::from_optional_path(config.codex_self_exe.clone())?;
-    let environment_manager =
-        EnvironmentManager::from_codex_home_with_http_client_factory(config.codex_home.clone(), Some(local_runtime_paths), config.http_client_factory())
-            .await?;
-    list_accessible_connectors_from_mcp_tools_with_environment_manager(
-        config,
-        force_refetch,
-        Arc::new(environment_manager),
-    )
-    .await
+    let auth_manager =
+        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await;
+    let plugins_manager = connector_discovery_plugins_manager(config, auth_manager.as_ref());
+    let mcp_manager = Arc::new(McpManager::new(plugins_manager));
+    list_accessible_connectors_with_generation_inner(
+        config, force_refetch, auth_manager, mcp_manager, async {
+            let paths = ExecServerRuntimePaths::from_optional_path(config.codex_self_exe.clone())?;
+            let manager = EnvironmentManager::from_codex_home_with_http_client_factory(
+                config.codex_home.clone(), Some(paths), config.http_client_factory(),
+            ).await?;
+            Ok(Arc::new(manager))
+        },
+    ).await.map(|(status, _)| status)
 }
 
 pub async fn list_accessible_connectors_from_mcp_tools_with_environment_manager(
@@ -211,23 +217,102 @@ fn connector_discovery_plugins_manager(
     ))
 }
 
+/// Identifies the live MCP tools and effective plugin provenance used to project
+/// accessible apps. The derived catalog does not retain the raw tool list.
+pub struct AccessibleConnectorsGeneration {
+    tools: Weak<CodexAppsToolsSnapshot>,
+    provenance: ToolPluginProvenance,
+}
+
+impl AccessibleConnectorsGeneration {
+    pub fn matches(&self, other: &Self) -> bool {
+        self.tools.ptr_eq(&other.tools) && self.provenance == other.provenance
+    }
+}
+
+fn accessible_connectors_generation(
+    snapshot: &Arc<CodexAppsToolsSnapshot>,
+    provenance: ToolPluginProvenance,
+) -> Option<AccessibleConnectorsGeneration> {
+    snapshot
+        .is_fresh_for(codex_connectors::CONNECTORS_CACHE_TTL)
+        .then(|| AccessibleConnectorsGeneration {
+            tools: Arc::downgrade(snapshot),
+            provenance,
+        })
+}
+
+/// Checks the same auth/catalog route and freshness as normal discovery
+/// without projecting the tools into a connector list.
+pub async fn current_accessible_connectors_generation(
+    config: &Config,
+    auth: &CodexAuth,
+    mcp_manager: &McpManager,
+) -> Option<AccessibleConnectorsGeneration> {
+    if !config.features.apps_enabled_for_auth(auth.uses_codex_backend()) {
+        return None;
+    }
+    let mcp_config = mcp_manager.runtime_config(config).await;
+    let snapshot = mcp_manager
+        .codex_apps_tools_cache()
+        .current_snapshot(
+            config.codex_home.to_path_buf(),
+            mcp_config.codex_apps_tools_cache_key(Some(auth)),
+        )
+        .await?;
+    accessible_connectors_generation(&snapshot, tool_plugin_provenance(&mcp_config))
+}
+
 pub async fn list_accessible_connectors_from_mcp_tools_with_mcp_manager(
     config: &Config,
     force_refetch: bool,
     environment_manager: Arc<EnvironmentManager>,
     mcp_manager: Arc<McpManager>,
 ) -> anyhow::Result<AccessibleConnectorsStatus> {
+    list_accessible_connectors_with_generation(
+        config,
+        force_refetch,
+        environment_manager,
+        mcp_manager,
+    )
+    .await
+    .map(|(status, _)| status)
+}
+
+/// Loads accessible connectors and identifies the exact shared live tools used,
+/// if the result was produced from a ready, fresh owner generation.
+pub async fn list_accessible_connectors_with_generation(
+    config: &Config,
+    force_refetch: bool,
+    environment_manager: Arc<EnvironmentManager>,
+    mcp_manager: Arc<McpManager>,
+) -> anyhow::Result<(AccessibleConnectorsStatus, Option<AccessibleConnectorsGeneration>)> {
     let auth_manager =
         AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await;
+    list_accessible_connectors_with_generation_inner(
+        config, force_refetch, auth_manager, mcp_manager, async { Ok(environment_manager) },
+    ).await
+}
+
+async fn list_accessible_connectors_with_generation_inner(
+    config: &Config,
+    force_refetch: bool,
+    auth_manager: Arc<AuthManager>,
+    mcp_manager: Arc<McpManager>,
+    environment_manager: impl Future<Output = anyhow::Result<Arc<EnvironmentManager>>>,
+) -> anyhow::Result<(AccessibleConnectorsStatus, Option<AccessibleConnectorsGeneration>)> {
     let auth = auth_manager.auth().await;
     if !config
         .features
         .apps_enabled_for_auth(auth.as_ref().is_some_and(CodexAuth::uses_codex_backend))
     {
-        return Ok(AccessibleConnectorsStatus {
-            connectors: Vec::new(),
-            codex_apps_ready: true,
-        });
+        return Ok((
+            AccessibleConnectorsStatus {
+                connectors: Vec::new(),
+                codex_apps_ready: true,
+            },
+            None,
+        ));
     }
     let tools_cache = mcp_manager.codex_apps_tools_cache();
     let mcp_config = mcp_manager.runtime_config(config).await;
@@ -242,20 +327,24 @@ pub async fn list_accessible_connectors_from_mcp_tools_with_mcp_manager(
         let mut cached_status = accessible_connectors_status_from_tools_snapshot(&snapshot);
         cached_status.connectors =
             with_app_plugin_sources(cached_status.connectors, &tool_plugin_provenance);
-        return Ok(cached_status);
+        let generation = accessible_connectors_generation(&snapshot, tool_plugin_provenance);
+        return Ok((cached_status, generation));
     }
 
     let mut mcp_servers = effective_mcp_servers(&mcp_config, auth.as_ref());
     mcp_servers.retain(|name, _| name == CODEX_APPS_MCP_SERVER_NAME);
     if mcp_servers.is_empty() {
-        return Ok(AccessibleConnectorsStatus {
-            connectors: Vec::new(),
-            codex_apps_ready: true,
-        });
+        return Ok((
+            AccessibleConnectorsStatus {
+                connectors: Vec::new(),
+                codex_apps_ready: true,
+            },
+            None,
+        ));
     }
 
     let runtime_context =
-        McpRuntimeContext::new(Arc::clone(&environment_manager), config.cwd.to_path_buf());
+        McpRuntimeContext::new(environment_manager.await?, config.cwd.to_path_buf());
     let auth_status_entries = compute_auth_statuses(
         mcp_servers.iter(),
         &config.codex_home,
@@ -360,10 +449,8 @@ pub async fn list_accessible_connectors_from_mcp_tools_with_mcp_manager(
     let snapshot = tools_cache
         .current_snapshot(config.codex_home.to_path_buf(), tools_cache_key)
         .await;
-    let tools = if let Some(snapshot) = snapshot
-        .as_ref()
-        .filter(|snapshot| snapshot.codex_apps_ready())
-    {
+    let live_snapshot = snapshot.as_ref().filter(|snapshot| snapshot.codex_apps_ready());
+    let tools = if let Some(snapshot) = live_snapshot {
         codex_apps_ready = true;
         snapshot.tools()
     } else {
@@ -373,10 +460,15 @@ pub async fn list_accessible_connectors_from_mcp_tools_with_mcp_manager(
         accessible_connectors_for_app_list_from_mcp_tools(tools),
         &tool_plugin_provenance,
     );
-    Ok(AccessibleConnectorsStatus {
-        connectors: accessible_connectors,
-        codex_apps_ready,
-    })
+    let generation = live_snapshot
+        .and_then(|snapshot| accessible_connectors_generation(snapshot, tool_plugin_provenance));
+    Ok((
+        AccessibleConnectorsStatus {
+            connectors: accessible_connectors,
+            codex_apps_ready,
+        },
+        generation,
+    ))
 }
 
 fn accessible_connectors_status_from_tools_snapshot(
@@ -500,18 +592,30 @@ fn accessible_connectors_for_app_list_from_mcp_tools(mcp_tools: &[ToolInfo]) -> 
     collect_accessible_connectors_from_mcp_tools(non_synthetic_tools)
 }
 
-pub fn with_app_enabled_state(mut connectors: Vec<AppInfo>, config: &Config) -> Vec<AppInfo> {
-    let user_apps_config = match apps_config_from_layer_stack(&config.config_layer_stack) {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::warn!(%error, "disabling app availability because its policy is invalid");
-            for connector in &mut connectors {
-                connector.is_enabled = false;
-            }
-            return connectors;
-        }
-    };
-    let requirements_apps_config = config.config_layer_stack.requirements_toml().apps.as_ref();
+#[derive(PartialEq)]
+pub struct AppListPolicy {
+    user: Option<AppsConfigToml>,
+    requirements: Option<AppsRequirementsToml>,
+}
+
+impl AppListPolicy {
+    pub fn from_config(config: &Config) -> anyhow::Result<Self> {
+        Ok(Self {
+            user: apps_config_from_layer_stack(&config.config_layer_stack)?,
+            requirements: config.config_layer_stack.requirements_toml().apps.clone(),
+        })
+    }
+
+    pub fn apply(&self, connectors: Vec<AppInfo>) -> Vec<AppInfo> {
+        apply_app_list_policy(connectors, self.user.as_ref(), self.requirements.as_ref())
+    }
+}
+
+fn apply_app_list_policy(
+    mut connectors: Vec<AppInfo>,
+    user_apps_config: Option<&AppsConfigToml>,
+    requirements_apps_config: Option<&AppsRequirementsToml>,
+) -> Vec<AppInfo> {
     if user_apps_config.is_none() && requirements_apps_config.is_none() {
         return connectors;
     }
@@ -521,7 +625,7 @@ pub fn with_app_enabled_state(mut connectors: Vec<AppInfo>, config: &Config) -> 
             connector.is_enabled = false;
             continue;
         };
-        if let Some(apps_config) = user_apps_config.as_ref()
+        if let Some(apps_config) = user_apps_config
             && (apps_config.default.is_some() || apps_config.apps.contains_key(connector_id))
         {
             connector.is_enabled = app_is_enabled(apps_config, Some(connector_id));
@@ -536,6 +640,23 @@ pub fn with_app_enabled_state(mut connectors: Vec<AppInfo>, config: &Config) -> 
     }
 
     connectors
+}
+
+pub fn with_app_enabled_state(mut connectors: Vec<AppInfo>, config: &Config) -> Vec<AppInfo> {
+    match apps_config_from_layer_stack(&config.config_layer_stack) {
+        Ok(user_apps_config) => apply_app_list_policy(
+            connectors,
+            user_apps_config.as_ref(),
+            config.config_layer_stack.requirements_toml().apps.as_ref(),
+        ),
+        Err(error) => {
+            tracing::warn!(%error, "disabling app availability because its policy is invalid");
+            for connector in &mut connectors {
+                connector.is_enabled = false;
+            }
+            connectors
+        }
+    }
 }
 
 pub fn with_app_plugin_sources(

@@ -26,6 +26,8 @@ pub(crate) fn emit_fetch_final_metric(
     outcome: &str,
     reason: &str,
     attempt_count: usize,
+    request_count: usize,
+    phase: &str,
     status_code: Option<u16>,
     bundle: Option<&CloudConfigBundle>,
 ) {
@@ -35,7 +37,10 @@ pub(crate) fn emit_fetch_final_metric(
             ("trigger", trigger.to_string()),
             ("outcome", outcome.to_string()),
             ("reason", reason.to_string()),
+            // Preserve the legacy budget ordinal; recovery can replay it.
             ("attempt_count", attempt_count.to_string()),
+            ("request_count", request_count.to_string()),
+            ("phase", phase.to_string()),
             ("status_code", status_code_tag(status_code)),
             ("bundle_shape", bundle_shape_tag(bundle)),
         ],

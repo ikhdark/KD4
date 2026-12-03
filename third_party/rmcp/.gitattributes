@@ -1,0 +1,2 @@
+# The lockfile updater checks this manifest against the committed Git blob.
+/Cargo.toml text eol=lf

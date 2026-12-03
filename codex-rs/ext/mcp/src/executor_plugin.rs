@@ -47,50 +47,45 @@ const VALIDATION_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(crate) struct SelectedExecutorPluginMcpState {
-    cache: Mutex<Vec<CachedSelectedRoot>>,
+    cache: Mutex<HashMap<SelectedCapabilityRoot, RootBindings>>,
 }
 
-struct CachedSelectedRoot {
-    root: SelectedCapabilityRoot,
-    // The binding identity is the captured environment instance, not its logical ID. Do not
-    // keep a retired connection alive merely because metadata for it was cached.
-    binding: Option<Weak<Environment>>,
-    load: Arc<AsyncMutex<SelectedRootLoad>>,
-}
+type RootLoad = Arc<AsyncMutex<SelectedRootLoad>>;
+type RootBindings = HashMap<usize, (Weak<Environment>, RootLoad)>;
 
 impl SelectedExecutorPluginMcpState {
-    fn root_load(
-        &self,
-        selected_root: &SelectedCapabilityRoot,
-        binding: Option<&ResolvedSelectedCapabilityRoot>,
-    ) -> Arc<AsyncMutex<SelectedRootLoad>> {
-        let binding = binding.map(|binding| Arc::downgrade(binding.environment()));
+    fn prune_retired_bindings(&self) {
         let mut cache = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.retain(|entry| {
-            entry
-                .binding
-                .as_ref()
-                .is_none_or(|binding| binding.strong_count() != 0)
+        cache.retain(|_, bindings| {
+            bindings.retain(|_, (binding, _)| {
+                binding.strong_count() != 0
+            });
+            !bindings.is_empty()
         });
-        if let Some(entry) = cache.iter().find(|entry| {
-            entry.root == *selected_root
-                && match (&entry.binding, &binding) {
-                    (Some(cached), Some(current)) => Weak::ptr_eq(cached, current),
-                    (None, None) => true,
-                    _ => false,
-                }
-        }) {
-            return Arc::clone(&entry.load);
+    }
+
+    fn root_load(
+        &self,
+        selected_root: &SelectedCapabilityRoot,
+        binding: &ResolvedSelectedCapabilityRoot,
+    ) -> RootLoad {
+        let environment = binding.environment();
+        // Keeping the Weak in the entry prevents the address from being reassigned while
+        // indexed, without keeping a retired connection alive.
+        let key = Arc::as_ptr(environment) as usize;
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, load)) = cache.get(selected_root).and_then(|bindings| bindings.get(&key)) {
+            return Arc::clone(load);
         }
         let load = Arc::new(AsyncMutex::new(SelectedRootLoad::default()));
-        cache.push(CachedSelectedRoot {
-            root: selected_root.clone(),
-            binding,
-            load: Arc::clone(&load),
-        });
+        cache.entry(selected_root.clone()).or_default()
+            .insert(key, (Arc::downgrade(environment), Arc::clone(&load)));
         load
     }
 }
@@ -145,6 +140,20 @@ impl SelectedExecutorPluginMcpContributor {
         selected_root: &SelectedCapabilityRoot,
         binding: Option<&ResolvedSelectedCapabilityRoot>,
     ) -> Option<SelectedPluginMetadata> {
+        let captured;
+        let binding = match binding {
+            Some(binding) => binding,
+            None => match self.plugin_provider.capture_binding(selected_root) {
+                Ok(binding) => {
+                    captured = binding;
+                    &captured
+                }
+                Err(error) => {
+                    tracing::debug!(selected_root = selected_root.id, %error, "selected plugin environment is unavailable");
+                    return None;
+                }
+            }
+        };
         let load = state.root_load(selected_root, binding);
         // Only this exact root and binding wait for its active attempt. Cancellation releases
         // the guard, so another projection can resume any components that did not finish.
@@ -158,10 +167,7 @@ impl SelectedExecutorPluginMcpContributor {
             return cached.metadata.clone();
         }
 
-        let resolved = match binding {
-            Some(binding) => self.plugin_provider.resolve_captured(binding).await,
-            None => self.plugin_provider.resolve_bound(selected_root).await,
-        };
+        let resolved = self.plugin_provider.resolve_captured(binding).await;
         let plugin = match resolved {
             Ok(plugin) => {
                 cached.resolution_retry_at = None;
@@ -300,7 +306,12 @@ impl McpServerContributor<Config> for SelectedExecutorPluginMcpContributor {
                 return Vec::new();
             };
             let state = thread_store.get_or_init(SelectedExecutorPluginMcpState::default);
+            state.prune_retired_bindings();
             let bound_roots = context.bound_roots();
+            let mut binding_indices = HashMap::with_capacity(bound_roots.len());
+            for (index, root) in bound_roots.iter().enumerate() {
+                binding_indices.entry(root.selected_root()).or_insert(index);
+            }
             // Keep stream items owned so the enclosing contributor future is Send.
             let eligible_roots = (0..selected_roots.len()).filter_map(|selection_order| {
                 let selected_root = &selected_roots[selection_order];
@@ -312,9 +323,7 @@ impl McpServerContributor<Config> for SelectedExecutorPluginMcpContributor {
                 {
                     return None;
                 }
-                let binding_index = bound_roots
-                    .iter()
-                    .position(|root| root.selected_root() == selected_root);
+                let binding_index = binding_indices.get(selected_root).copied();
                 if !bound_roots.is_empty() && binding_index.is_none() {
                     return None;
                 }

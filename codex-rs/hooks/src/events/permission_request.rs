@@ -243,7 +243,9 @@ fn parse_completed(
                             kind: HookOutputEntryKind::Error,
                             text: invalid_reason,
                         });
-                    } else if let Some(parsed_decision) = parsed.decision {
+                    }
+                    // Unsupported ancillary fields cannot erase an independent veto.
+                    if let Some(parsed_decision) = parsed.decision {
                         match parsed_decision {
                             output_parser::PermissionRequestDecision::Allow => {
                                 decision = Some(PermissionRequestDecision::Allow);

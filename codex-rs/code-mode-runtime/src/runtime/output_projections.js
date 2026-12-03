@@ -187,8 +187,24 @@
     return selected.map(p=>edges.get(p.id).map(row=>({...row})));
   }
 
+  // A command wrapper's exit code is not proof of a successful collection.
+  // Keep exceptional owner states intact in both command projections.
+  function requiresOriginalProcessReceipt(receipt) {
+    const pending = receipt.pending_deferred_completions;
+    return receipt.success === false || receipt.error != null || receipt.tool_failure != null ||
+      receipt.status_only || receipt.completion_recovered === true ||
+      receipt.compilation_evidence_reused === true || receipt.subscription_closed === true ||
+      receipt.terminal != null || receipt.observations != null ||
+      (pending != null && (!Array.isArray(pending) || pending.length > 0)) ||
+      receipt.session_capabilities?.shutdown === "shutdown_confirmed" ||
+      receipt.output_truncated || receipt.truncated || receipt.interaction_error;
+  }
+
   function repeatRuns(r) {
-    if (r?.exit_code !== 0 || r.session_id != null || r.error != null ||
+    if (r?.exit_code !== 0 || r.session_id != null || requiresOriginalProcessReceipt(r) ||
+        (r.execution_state != null && r.execution_state !== "exited") ||
+        (r.process_exited != null && r.process_exited !== true) ||
+        r.output_drained === false ||
         r.streams_complete !== true || r.retained_artifact_complete !== true ||
         !r.raw_output_artifact_id || typeof r.stdout !== "string" || r.stderr !== "") {
       return {kind: "unprojected", receipt: r};
@@ -218,16 +234,18 @@
     // No caching, polling, or launching; preserve the owner's identity and recovery.
     const {session_id, session_capabilities, output, stdout, stderr, streams_complete,
       stream_chunks_complete, raw_output_artifact_id, retained_artifact_complete,
-      exit_code, error, execution_state, process_exited, output_reference, recovery, chunk_id,
-      stream_ranges, current_chunk_display_complete, output_reduced} = receipt;
-    if (error != null || (exit_code != null && exit_code !== 0) || receipt.status_only ||
-        receipt.output_truncated || receipt.truncated || receipt.interaction_error || receipt.tool_failure) {
+      exit_code, execution_state, process_exited, output_reference, recovery, chunk_id,
+      stream_ranges, current_chunk_display_complete, output_reduced, success, output_drained,
+      pending_deferred_completions} = receipt;
+    if (requiresOriginalProcessReceipt(receipt) || (exit_code != null && exit_code !== 0) ||
+        !("exit_code" in receipt || "execution_state" in receipt || "process_exited" in receipt)) {
       return {kind:"unprojected", receipt};
     }
     return {kind:"delta", session_id, session_capabilities, output, stdout, stderr,
       streams_complete, stream_chunks_complete, raw_output_artifact_id, retained_artifact_complete,
       exit_code, execution_state, process_exited, output_reference, recovery, chunk_id, stream_ranges,
-      current_chunk_display_complete, output_reduced};
+      current_chunk_display_complete, output_reduced, success, output_drained,
+      pending_deferred_completions};
   }
 
   // Pack opt-in, string-or-null columns in a single projected page. Keep the

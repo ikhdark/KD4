@@ -8,13 +8,17 @@
     "ByteRange": {
       "properties": {
         "end": {
+          "description": "Exclusive UTF-8 byte offset into the parent text. Queue admission checks ordering, bounds and UTF-8 character boundaries; Draft-07 checks the shape only.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "start": {
+          "description": "Inclusive UTF-8 byte offset into the parent text.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -510,7 +514,8 @@
         "inputTokens": {
           "description": "Total image-model input tokens, not an uncached count. The cached/uncached split is unknown.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -534,7 +539,8 @@
         },
         "outputTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -556,7 +562,8 @@
         },
         "totalTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -572,7 +579,8 @@
       "properties": {
         "imageTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -580,7 +588,8 @@
         },
         "textTokens": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -648,6 +657,7 @@
       "properties": {
         "_meta": true,
         "content": {
+          "description": "Thread items may be reconstructed from older rollout records whose MCP result content was stored as arbitrary JSON. Preserve those records; the direct tool-call response has a separate live content-block contract.",
           "items": true,
           "type": "array"
         },
@@ -743,7 +753,19 @@
         },
         {
           "properties": {
+            "movePathUri": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/PathUri"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Lossless destination identity when `move_path` does not round-trip."
+            },
             "move_path": {
+              "description": "Legacy display spelling of the rename destination, or null for an in-place update.",
               "type": [
                 "string",
                 "null"
@@ -782,7 +804,7 @@
       "type": "string"
     },
     "SurfacedToolResult": {
-      "description": "Authoritative typed tool result surfaced as the terminal result of a turn. `canonical_message`, when present, is owner-authored and may be copied unchanged into legacy last-message consumers. `value` is never rendered into synthetic assistant prose by the host.",
+      "description": "Authoritative typed tool result surfaced as the terminal result of a turn. `canonicalMessage`, when present, is owner-authored and may be copied unchanged into legacy last-message consumers. `value` is never rendered into synthetic assistant prose by the host.",
       "properties": {
         "adapter": {
           "type": "string"
@@ -1023,6 +1045,8 @@
             "durationMs": {
               "description": "The duration of the command execution in milliseconds.",
               "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": 0.0,
               "type": [
                 "integer",
                 "null"
@@ -1048,6 +1072,8 @@
             "exitCode": {
               "description": "The command's exit code.",
               "format": "int32",
+              "maximum": 2147483647,
+              "minimum": -2147483648,
               "type": [
                 "integer",
                 "null"
@@ -1203,6 +1229,8 @@
             "durationMs": {
               "description": "The duration of the MCP tool call in milliseconds.",
               "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": 0.0,
               "type": [
                 "integer",
                 "null"
@@ -1287,6 +1315,8 @@
             "durationMs": {
               "description": "The duration of the dynamic tool call in milliseconds.",
               "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": 0.0,
               "type": [
                 "integer",
                 "null"
@@ -1539,7 +1569,8 @@
           "properties": {
             "durationMs": {
               "format": "uint64",
-              "minimum": 0.0,
+              "maximum": 18446744073709551615,
+              "minimum": 0,
               "type": "integer"
             },
             "id": {
@@ -1579,6 +1610,19 @@
               "description": "Separate image-model receipt; never add these tokens to text inference."
             },
             "result": {
+              "allOf": [
+                {
+                  "not": {
+                    "pattern": "[^A-Za-z0-9+/=]",
+                    "type": "string"
+                  },
+                  "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              ],
               "description": "Inline image data as base64, including when the consumer cannot open the saved path.",
               "type": [
                 "string",
@@ -1677,7 +1721,8 @@
             "omittedImageCount": {
               "description": "Images dropped from the retained task input.",
               "format": "uint",
-              "minimum": 0.0,
+              "maximum": 18446744073709551615,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -1693,7 +1738,8 @@
             "retainedImageCount": {
               "description": "Images kept in the retained task input.",
               "format": "uint",
-              "minimum": 0.0,
+              "maximum": 18446744073709551615,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -1702,6 +1748,8 @@
             "tokensAfter": {
               "description": "Active context tokens after the replacement.",
               "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": 0.0,
               "type": [
                 "integer",
                 "null"
@@ -1710,6 +1758,8 @@
             "tokensBefore": {
               "description": "Active context tokens before the replacement.",
               "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": 0.0,
               "type": [
                 "integer",
                 "null"
@@ -2006,6 +2056,16 @@
       ]
     }
   },
+  "if": {
+    "properties": {
+      "data": {
+        "maxItems": 0
+      }
+    },
+    "required": [
+      "data"
+    ]
+  },
   "properties": {
     "backwardsCursor": {
       "description": "Opaque cursor to pass as `cursor` when reversing `sortDirection`. This is only populated when the page contains at least one item.",
@@ -2031,6 +2091,13 @@
   "required": [
     "data"
   ],
+  "then": {
+    "properties": {
+      "backwardsCursor": {
+        "type": "null"
+      }
+    }
+  },
   "title": "ThreadItemsListResponse",
   "type": "object"
 }

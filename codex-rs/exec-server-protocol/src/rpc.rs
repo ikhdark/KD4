@@ -37,6 +37,8 @@ pub enum JSONRPCMessage {
     Notification(JSONRPCNotification),
     Response(JSONRPCResponse),
     Error(JSONRPCError),
+    /// A protocol error with no identifiable request; only this envelope accepts a null ID.
+    UncorrelatedError { id: (), error: JSONRPCErrorError },
 }
 
 impl<'de> Deserialize<'de> for JSONRPCMessage {
@@ -44,8 +46,8 @@ impl<'de> Deserialize<'de> for JSONRPCMessage {
     where
         D: serde::Deserializer<'de>,
     {
-        // Preserve field presence: a null id is invalid, while a null result is a
-        // successful response. Deriving this struct also rejects duplicate known
+        // Preserve field presence: only an uncorrelated error accepts a null id,
+        // while a null result is a successful response. This also rejects duplicate known
         // fields without discarding additive extension fields through a JSON map.
         fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
         where
@@ -74,7 +76,7 @@ impl<'de> Deserialize<'de> for JSONRPCMessage {
         #[derive(Deserialize)]
         struct Envelope {
             #[serde(default, deserialize_with = "present")]
-            id: Option<RequestId>,
+            id: Option<Option<RequestId>>,
             #[serde(default, deserialize_with = "present")]
             method: Option<String>,
             #[serde(default, deserialize_with = "present")]
@@ -113,7 +115,7 @@ impl<'de> Deserialize<'de> for JSONRPCMessage {
             envelope.result,
             envelope.error,
         ) {
-            (Some(method), Some(id), None, None) => Ok(Self::Request(JSONRPCRequest {
+            (Some(method), Some(Some(id)), None, None) => Ok(Self::Request(JSONRPCRequest {
                 id,
                 method,
                 params: envelope.params,
@@ -136,10 +138,11 @@ impl<'de> Deserialize<'de> for JSONRPCMessage {
                 method,
                 params: envelope.params,
             })),
-            (None, Some(id), Some(result), None) => {
+            (None, Some(Some(id)), Some(result), None) => {
                 Ok(Self::Response(JSONRPCResponse { id, result }))
             }
-            (None, Some(id), None, Some(error)) => Ok(Self::Error(JSONRPCError { id, error })),
+            (None, Some(Some(id)), None, Some(error)) => Ok(Self::Error(JSONRPCError { id, error })),
+            (None, Some(None), None, Some(error)) => Ok(Self::UncorrelatedError { id: (), error }),
             _ => Err(serde::de::Error::custom(
                 "expected a method with optional id, or an id with exactly one of result and error",
             )),
@@ -237,6 +240,11 @@ const FILE_SYSTEM_ERROR_KINDS: &[(&str, std::io::ErrorKind)] = &[
     ("networkDown", std::io::ErrorKind::NetworkDown),
     ("networkUnreachable", std::io::ErrorKind::NetworkUnreachable),
     ("hostUnreachable", std::io::ErrorKind::HostUnreachable),
+    ("notSeekable", std::io::ErrorKind::NotSeekable),
+    (
+        "staleNetworkFileHandle",
+        std::io::ErrorKind::StaleNetworkFileHandle,
+    ),
     ("other", std::io::ErrorKind::Other),
 ];
 

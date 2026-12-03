@@ -211,19 +211,24 @@ where
             ));
         }
 
-        // Reserve before allocating, and transfer both permits to the worker:
-        // cancelling this observer cannot admit replacement work ahead of it.
-        let admission = if length >= BLOCKING_DECODE_THRESHOLD {
-            let bytes = DECODE_BYTES.acquire_many(length as u32).await.map_err(io::Error::other)?;
-            let job = DECODE_JOBS.acquire().await.map_err(io::Error::other)?;
-            Some((bytes, job))
+        // Stalled bodies hold only payload bytes, never decoder job slots.
+        let bytes = if length >= BLOCKING_DECODE_THRESHOLD {
+            Some(DECODE_BYTES.acquire_many(length as u32).await.map_err(io::Error::other)?)
         } else {
             None
         };
         let mut payload = vec![0; length];
         self.reader.read_exact(&mut payload).await?;
+        let admission = if let Some(bytes) = bytes {
+            // The worker owns both permits even when its observer goes away.
+            let job = DECODE_JOBS.acquire().await.map_err(io::Error::other)?;
+            Some((bytes, job))
+        } else {
+            None
+        };
         let decode = move || {
             let _admission = admission;
+            let payload = payload;
             serde_json::from_slice(&payload).map(Some).map_err(|err| {
                 io::Error::new(io::ErrorKind::InvalidData,
                     format!("failed to decode code-mode IPC frame: {err}"))

@@ -2,6 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
     "contents": {
+      "description": "Complete skill contents when available. This read is not pinned to a release.",
       "type": [
         "string",
         "null"

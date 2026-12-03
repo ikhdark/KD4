@@ -159,7 +159,8 @@ pub(crate) fn matches_marked_text(start_marker: &str, end_marker: &str, text: &s
         "<task_capsule_v1>" | "<subagent_notification>" | "<codex_task_state>"
     ) && body.trim_start().starts_with('{')
     {
-        return !contains_marker_outside_json_string(body.as_bytes(), end_marker);
+        // Only valid JSON can make an internal marker part of a string.
+        return serde_json::from_str::<serde::de::IgnoredAny>(body.trim()).is_ok();
     }
     !body
         .as_bytes()
@@ -167,26 +168,3 @@ pub(crate) fn matches_marked_text(start_marker: &str, end_marker: &str, text: &s
         .any(|candidate| candidate.eq_ignore_ascii_case(end_marker))
 }
 
-fn contains_marker_outside_json_string(body: &[u8], marker: &[u8]) -> bool {
-    // These wrappers contain raw JSON, so a marker inside a quoted value
-    // (such as an agent's error or task objective) is not a closing delimiter.
-    let mut in_string = false;
-    let mut escaped = false;
-    for (index, &byte) in body.iter().enumerate() {
-        if escaped {
-            escaped = false;
-        } else if byte == b'\\' && in_string {
-            escaped = true;
-        } else if byte == b'"' {
-            in_string = !in_string;
-        } else if !in_string
-            && byte.eq_ignore_ascii_case(&marker[0])
-            && body[index..]
-                .get(..marker.len())
-                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(marker))
-        {
-            return true;
-        }
-    }
-    false
-}

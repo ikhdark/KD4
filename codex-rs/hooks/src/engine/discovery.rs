@@ -59,9 +59,11 @@ struct HookHandlerSource<'a> {
 struct PluginTrustSource {
     root: AbsolutePathBuf,
     legacy_baseline: Option<Arc<LegacyTrustBaseline>>,
+    #[cfg(windows)]
+    version_cache: Arc<super::plugin_trust::PluginVersionCache>,
 }
 
-/// Listing reports current plugin contents; runtime discovery verifies them per execution.
+/// Listing reports the live install; execution uses its own approved version.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DiscoveryMode {
     Runtime,
@@ -229,7 +231,7 @@ struct Discovery<'a> {
 
 #[derive(Default)]
 struct LegacyHookStates<'a> {
-    by_hash: HashMap<&'a str, &'a HookStateToml>,
+    by_hash: HashMap<&'a str, Option<&'a HookStateToml>>,
     ambiguous_disablement: bool,
 }
 
@@ -254,9 +256,11 @@ fn index_legacy_states<'a>(
         }
         let legacy = index.entry(source_event).or_default();
         if let Some(hash) = state.trusted_hash.as_deref() {
-            let preferred = legacy.by_hash.entry(hash).or_insert(state);
-            if preferred.enabled != Some(false) && state.enabled == Some(false) {
-                *preferred = state;
+            let selected = legacy.by_hash.entry(hash).or_insert(Some(state));
+            if selected.is_some_and(|previous| previous != state) {
+                // Conflicting positional entries cannot establish which
+                // scheduling or approval state moved with this declaration.
+                *selected = None;
             }
         } else if state.enabled == Some(false) {
             legacy.ambiguous_disablement = true;
@@ -302,6 +306,8 @@ fn append_plugin_hook_sources(
         return;
     }
     let mut baselines = HashMap::new();
+    #[cfg(windows)]
+    let mut version_caches = HashMap::<AbsolutePathBuf, Arc<super::plugin_trust::PluginVersionCache>>::new();
     for source in plugin_hook_sources {
         if (discovery.cancelled)() {
             break;
@@ -346,6 +352,8 @@ fn append_plugin_hook_sources(
                 env,
                 plugin_id: Some(plugin_id),
                 plugin: Some(PluginTrustSource {
+                    #[cfg(windows)]
+                    version_cache: version_caches.entry(plugin_root.clone()).or_default().clone(),
                     root: plugin_root,
                     legacy_baseline,
                 }),
@@ -411,8 +419,14 @@ fn load_hooks_json(
     warnings: &mut Vec<String>,
 ) -> Option<(AbsolutePathBuf, HookEventsToml)> {
     let source_path = config_folder?.join("hooks.json");
-    if !source_path.as_path().is_file() {
-        return None;
+    match fs::metadata(&source_path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            warnings.push(format!("failed to inspect hooks config {}: {error}", source_path.display()));
+            return None;
+        }
     }
 
     let contents = match fs::read_to_string(source_path.as_path()) {
@@ -565,10 +579,11 @@ impl<'a> Discovery<'a> {
         let Some(states) = states.get(source_event) else {
             return (None, false);
         };
-        (
-            states.by_hash.get(declaration_hash).copied(),
-            states.ambiguous_disablement,
-        )
+        match states.by_hash.get(declaration_hash) {
+            Some(Some(state)) => (Some(*state), false),
+            Some(None) => (None, true),
+            None => (None, states.ambiguous_disablement),
+        }
     }
 
     fn append_matcher_groups(
@@ -726,7 +741,7 @@ impl<'a> Discovery<'a> {
                 }
                 if unresolved_legacy_disablement && !warned_about_legacy_disablement {
                     self.result.warnings.push(format!(
-                        "legacy disabled {} hook state in {} has no identity hash; unresolved hooks are paused until their enabled state is saved again",
+                        "ambiguous legacy {} hook state in {}; unresolved hooks are paused until their enabled state is saved again",
                         crate::hook_event_key_label(event_name),
                         source.path.display(),
                     ));
@@ -858,6 +873,8 @@ fn plugin_trust_for(
         trusted_hash: state.trusted_hash.clone()?,
         trusted_content_hash: state.trusted_content_hash.clone(),
         legacy_baseline: plugin.legacy_baseline.clone(),
+        #[cfg(windows)]
+        version_cache: Arc::clone(&plugin.version_cache),
     })
 }
 

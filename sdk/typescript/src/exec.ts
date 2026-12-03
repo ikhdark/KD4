@@ -94,6 +94,7 @@ export class CodexExec {
   }
 
   async *run(args: CodexExecArgs): AsyncGenerator<string> {
+    throwIfAborted(args.signal);
     // thread.ts consumes item.progress for streaming and for partial text on failure.
     const commandArgs: string[] = ["exec", "--experimental-json", "--json-progress"];
 
@@ -168,7 +169,10 @@ export class CodexExec {
       );
     }
 
-    if (args.threadId) {
+    if (args.threadId != null) {
+      if (typeof args.threadId !== "string" || args.threadId.trim().length === 0) {
+        throw new Error("A nonblank thread ID is required to resume a conversation");
+      }
       commandArgs.push("resume", args.threadId);
     }
 
@@ -198,53 +202,33 @@ export class CodexExec {
       prependPathDirs(env, this.pathDirs);
     }
 
-    const child = spawn(this.executablePath, commandArgs, {
-      env,
-      signal: args.signal,
-    });
-
-    let spawnError: unknown | null = null;
+    const child = spawn(this.executablePath, commandArgs, { env, stdio: "pipe" });
+    const { stdin, stdout, stderr } = child;
     let processExited = false;
-    let processStarted = child.pid !== undefined;
-    child.once("spawn", () => {
-      processStarted = true;
-    });
-    child.once("error", (err) => (spawnError = err));
-
-    if (!child.stdin) {
-      child.kill();
-      throw new Error("Child process has no stdin");
-    }
-    let stdinError: Error | null = null;
-    child.stdin.on("error", (error) => {
-      stdinError = error;
-    });
-    child.stdin.write(args.input);
-    child.stdin.end();
-
-    if (!child.stdout) {
-      child.kill();
-      throw new Error("Child process has no stdout");
-    }
+    let failure: Error | undefined;
+    let cancelled: Error | undefined;
+    let termination: Promise<void> | undefined;
+    let stdinError: Error | undefined;
     const stderrTail = new StderrTail();
-    const stderr = child.stderr;
-    const stderrDrainedPromise = stderr
-      ? new Promise<void>((resolve) => {
-          stderr.once("end", resolve);
-          stderr.once("close", resolve);
-          stderr.once("error", resolve);
-        })
-      : Promise.resolve();
+    stderr.on("data", (data) => stderrTail.append(data));
+    const stderrDrained = new Promise<boolean>((resolve) => {
+      stderr.once("end", () => resolve(true));
+      stderr.once("close", () => resolve(false));
+    });
 
-    if (stderr) {
-      stderr.on("data", (data) => {
-        stderrTail.append(data);
-      });
-    }
-
-    let stdoutDrainTimer: ReturnType<typeof setTimeout> | undefined;
+    const rl = readline.createInterface({ input: stdout, crlfDelay: Infinity });
     let stdoutClosed = false;
     let stdoutDrainStopped = false;
+    let stdoutDrainTimer: ReturnType<typeof setTimeout> | undefined;
+    const closeReader = () => {
+      if (!stdoutClosed) rl.close();
+      stdout.destroy();
+    };
+    rl.once("close", () => {
+      stdoutClosed = true;
+      clearTimeout(stdoutDrainTimer);
+    });
+
     const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
       (resolve) => {
         child.once("exit", (code, signal) => {
@@ -252,56 +236,99 @@ export class CodexExec {
           if (!stdoutClosed) {
             stdoutDrainTimer = setTimeout(() => {
               stdoutDrainStopped = true;
-              rl.close();
-              child.stdout?.destroy();
+              closeReader();
             }, STDOUT_DRAIN_GRACE_MS);
           }
           resolve({ code, signal });
         });
       },
     );
-
-    const rl = readline.createInterface({
-      input: child.stdout,
-      crlfDelay: Infinity,
+    let interruptWait: () => void = () => {};
+    const interrupted = new Promise<undefined>((resolve) => {
+      interruptWait = () => resolve(undefined);
     });
-    rl.once("close", () => {
-      stdoutClosed = true;
+    const stop = () => {
+      interruptWait();
       clearTimeout(stdoutDrainTimer);
-    });
-    const abortReading = () => {
-      spawnError ??= Object.assign(new Error("The operation was aborted"), {
-        name: "AbortError",
-        code: "ABORT_ERR",
-        cause: args.signal?.reason,
+      closeReader();
+      // Start independently of iteration, including when the consumer is paused
+      // at yield. Defer the body so a synchronous kill error cannot reenter it.
+      termination ??= Promise.resolve().then(async () => {
+        stdin.destroy();
+        try {
+          if (!processExited && child.pid !== undefined) {
+            try {
+              child.kill("SIGTERM");
+            } catch {
+              // Still give the existing process a bounded chance to exit.
+            }
+            if (!(await resolvesBeforeDeadline(exitPromise, CHILD_TERMINATION_GRACE_MS))) {
+              if (!processExited) {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  // The process may have exited during escalation.
+                }
+                await resolvesBeforeDeadline(exitPromise, CHILD_TERMINATION_GRACE_MS);
+              }
+            }
+          }
+        } finally {
+          stderr.destroy();
+        }
       });
-      rl.close();
-      child.stdout?.destroy();
+      return termination;
     };
-    const stopOnSpawnError = () => {
-      rl.close();
-      child.stdout?.destroy();
+    const onFailure = (error: Error) => {
+      failure ??= error;
+      args.signal?.removeEventListener("abort", onAbort);
+      void stop();
     };
-    child.on("error", stopOnSpawnError);
-    args.signal?.addEventListener("abort", abortReading, { once: true });
-    if (args.signal?.aborted) abortReading();
+    const onAbort = () => {
+      cancelled ??= abortError(args.signal);
+      args.signal?.removeEventListener("abort", onAbort);
+      void stop();
+    };
+    const throwIfStopped = () => {
+      // The state check also handles a cancellation that wins just as the
+      // process exits or a buffered line becomes available.
+      if (cancelled) throw cancelled;
+      throwIfAborted(args.signal);
+      if (failure) throw failure;
+    };
+
+    child.on("error", onFailure);
+    rl.on("error", onFailure);
+    stderr.on("error", onFailure);
+    stdin.on("error", (error) => {
+      stdinError = error;
+    });
+    args.signal?.addEventListener("abort", onAbort, { once: true });
+    if (args.signal?.aborted) onAbort();
 
     try {
-      // A pre-aborted signal closes the interface before iteration starts, and
-      // async iteration over an already closed readline interface never ends.
+      throwIfStopped();
+      stdin.end(args.input);
       if (!stdoutClosed) {
         for await (const line of rl) {
-          // `line` is a string (Node sets default encoding to utf8 for readline)
+          throwIfStopped();
           yield line as string;
+          throwIfStopped();
         }
       }
 
-      if (spawnError) throw spawnError;
-      const { code, signal } = await exitPromise;
-      const stderrComplete = await resolvesBeforeDeadline(
-        stderrDrainedPromise,
+      throwIfStopped();
+      const exit = await Promise.race([exitPromise, interrupted]);
+      throwIfStopped();
+      if (!exit) throw new Error("Codex Exec was interrupted before exit");
+      const { code, signal } = exit;
+      let stderrComplete = false;
+      const stderrSettled = stderrDrained.then((complete) => { stderrComplete = complete; });
+      await resolvesBeforeDeadline(
+        Promise.race([stderrSettled, interrupted]),
         STDERR_DRAIN_GRACE_MS,
       );
+      throwIfStopped();
       if (code !== 0 || signal) {
         const detail = signal ? `signal ${signal}` : `code ${code ?? 1}`;
         throw new Error(`Codex Exec exited with ${detail}: ${stderrTail.render()}`);
@@ -313,40 +340,22 @@ export class CodexExec {
       }
       if (stdinError) throw stdinError;
     } finally {
-      args.signal?.removeEventListener("abort", abortReading);
-      child.off("error", stopOnSpawnError);
-      clearTimeout(stdoutDrainTimer);
-      rl.close();
-      try {
-        if (!processExited && (!spawnError || processStarted) && !child.killed)
-          child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-      // Abort emits an error even for an already spawned root. It still needs
-      // the same bounded escalation as iterator cancellation; only a genuine
-      // pre-spawn failure has no process to reap.
-      if ((!spawnError || processStarted) && !processExited) {
-        const exitedGracefully = await resolvesBeforeDeadline(
-          exitPromise,
-          CHILD_TERMINATION_GRACE_MS,
-        );
-        if (!exitedGracefully && !processExited) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-          if (!processExited) {
-            await resolvesBeforeDeadline(exitPromise, CHILD_TERMINATION_GRACE_MS);
-          }
-        }
-      }
-      child.stdout.destroy();
-      child.stderr?.destroy();
-      child.removeAllListeners();
+      args.signal?.removeEventListener("abort", onAbort);
+      await stop();
     }
+    throwIfAborted(args.signal);
   }
+}
+
+function abortError(signal?: AbortSignal): Error {
+  return Object.assign(new Error("The operation was aborted", { cause: signal?.reason }), {
+    name: "AbortError",
+    code: "ABORT_ERR",
+  });
+}
+
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal);
 }
 
 class StderrTail {
@@ -624,17 +633,19 @@ function existingDirs(...dirs: string[]): string[] {
 }
 
 export function prependPathDirs(env: Record<string, string>, pathDirs: string[]): void {
-  const pathKey = pathEnvKey(env);
-  for (const key of Object.keys(env)) {
-    if (key.toLowerCase() === "path" && key !== pathKey) {
-      delete env[key];
+  const windows = process.platform === "win32";
+  const pathKey = windows ? pathEnvKey(env) : "PATH";
+  if (windows) {
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === "path" && key !== pathKey) delete env[key];
     }
   }
 
-  const existingEntries = (env[pathKey] ?? "")
-    .split(path.delimiter)
-    .filter((entry) => entry.length > 0 && !pathDirs.includes(entry));
-  env[pathKey] = [...pathDirs, ...existingEntries].join(path.delimiter);
+  const prepend = [...new Set(pathDirs)];
+  const existing = env[pathKey];
+  const existingEntries = (existing === undefined ? [] : existing.split(path.delimiter))
+    .filter((entry) => (!windows || entry.length > 0) && !prepend.includes(entry));
+  env[pathKey] = [...prepend, ...existingEntries].join(path.delimiter);
 }
 
 function pathEnvKey(env: Record<string, string>): string {

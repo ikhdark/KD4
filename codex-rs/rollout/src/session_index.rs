@@ -300,7 +300,31 @@ pub async fn find_thread_meta_by_name_str(
         })?;
 
     let mut rollout_lookup = super::list::NameRolloutLookup::default();
-    while let Some(thread_id) = rx.recv().await {
+    let mut pending = std::collections::VecDeque::new();
+    loop {
+        if pending.is_empty() && matches!(rollout_lookup, super::list::NameRolloutLookup::Batch { .. }) {
+            rollout_lookup = super::list::NameRolloutLookup::TooLarge;
+        }
+        let thread_id = match pending.pop_front() {
+            Some(thread_id) => thread_id,
+            None => {
+                let Some(thread_id) = rx.recv().await else { break };
+                if matches!(rollout_lookup, super::list::NameRolloutLookup::TooLarge) {
+                    const NAME_LOOKUP_BATCH: usize = 64;
+                    while pending.len() + 1 < NAME_LOOKUP_BATCH {
+                        let Some(next) = rx.recv().await else { break };
+                        pending.push_back(next);
+                    }
+                    rollout_lookup = super::list::NameRolloutLookup::Batch {
+                        targets: std::iter::once(thread_id).chain(pending.iter().copied())
+                            .filter_map(|id| uuid::Uuid::parse_str(&id.to_string()).ok())
+                            .collect(),
+                        paths: None,
+                    };
+                }
+                thread_id
+            }
+        };
         // The index is a compatibility projection, not an alias registry. A committed
         // rename or clear revokes stale entries even when its index append failed.
         if let Some(state_db) = state_db_ctx

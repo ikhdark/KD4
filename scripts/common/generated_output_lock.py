@@ -19,16 +19,6 @@ class GenerationLockError(RuntimeError):
 
 
 def _acquire_nonblocking(handle: TextIO) -> None:
-    if os.name != "nt":
-        import fcntl
-
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            if error.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                raise BlockingIOError from error
-            raise
-        return
     import msvcrt
 
     # Windows can lock beyond EOF. Never write before acquiring ownership:
@@ -43,11 +33,6 @@ def _acquire_nonblocking(handle: TextIO) -> None:
 
 
 def _release(handle: TextIO) -> None:
-    if os.name != "nt":
-        import fcntl
-
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        return
     import msvcrt
 
     handle.seek(0)
@@ -64,6 +49,8 @@ def repository_lock(
     poll_seconds: float = 0.05,
     check_cancelled: Callable[[], None] | None = None,
 ) -> Iterator[Path]:
+    if os.name != "nt":
+        raise GenerationLockError("KD4 repository generation locks require Windows")
     owner = owner.strip()
     if not owner:
         raise GenerationLockError(f"{resource} owner cannot be empty")

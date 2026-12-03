@@ -306,6 +306,24 @@ pub struct RawMcpServerConfig {
     pub tools: Option<HashMap<String, McpServerToolConfig>>,
 }
 
+impl RawMcpServerConfig {
+    /// Validate settings whose meaning does not require an inherited transport.
+    pub(crate) fn validate_partial(&self) -> Result<(), String> {
+        if let Some(sec) = self.startup_timeout_sec {
+            Duration::try_from_secs_f64(sec).map_err(|err| err.to_string())?;
+        }
+        if let Some(env_vars) = &self.env_vars {
+            for env_var in env_vars {
+                env_var.validate_source()?;
+            }
+        }
+        if self.bearer_token.is_some() {
+            return Err("bearer_token is not supported; use bearer_token_env_var".to_string());
+        }
+        Ok(())
+    }
+}
+
 impl TryFrom<RawMcpServerConfig> for McpServerConfig {
     type Error = String;
 

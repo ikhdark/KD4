@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::io;
-use std::io::BufRead;
 use std::io::IsTerminal;
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -15,9 +15,15 @@ use anyhow::bail;
 use codex_app_server_protocol_types::ToolRequestUserInputAnswer;
 use codex_app_server_protocol_types::ToolRequestUserInputParams;
 use codex_app_server_protocol_types::ToolRequestUserInputResponse;
+use crossterm::event;
+use crossterm::event::Event;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
+use crossterm::terminal;
 
 pub(super) struct Prompt {
-    cancelled: Arc<AtomicBool>,
+    input: Arc<TerminalInput>,
     answers: mpsc::Receiver<Result<ToolRequestUserInputResponse>>,
 }
 
@@ -28,26 +34,26 @@ impl Prompt {
         }
         validate(&params)?;
         let (answer, answers) = mpsc::channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancellation = Arc::clone(&cancelled);
+        let input = Arc::new(TerminalInput::default());
+        let worker_input = Arc::clone(&input);
         thread::Builder::new()
             .name("app-server-terminal-input".to_string())
             .spawn(move || {
-                // Never hold the stdout lock across a native terminal read.
-                let result = prompt_for_answers_with(
-                    &mut io::stdin().lock(),
-                    &mut io::stdout(),
-                    &params,
-                    &worker_cancellation,
-                );
+                // The guard is dropped before publishing an answer or
+                // cancellation. The next prompt cannot race an old reader.
+                let result = (|| {
+                    let _raw = worker_input.open()?;
+                    worker_input.discard_queued_events()?;
+                    prompt_for_answers(&mut io::stdout(), &params, &worker_input)
+                })();
                 let _ = answer.send(result);
             })
             .context("start terminal input worker")?;
-        Ok(Self { cancelled, answers })
+        Ok(Self { input, answers })
     }
 
     pub(super) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.input.cancelled.store(true, Ordering::Release);
     }
 
     pub(super) fn poll(&self) -> Option<Result<ToolRequestUserInputResponse>> {
@@ -64,6 +70,120 @@ impl Prompt {
 impl Drop for Prompt {
     fn drop(&mut self) {
         self.cancel();
+        // If the whole client is exiting, do not leave the parent terminal
+        // raw while this worker is still waking from its bounded poll.
+        self.input.restore();
+    }
+}
+
+const INPUT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
+#[derive(Default)]
+struct TerminalInput {
+    cancelled: AtomicBool,
+    raw: Mutex<bool>,
+}
+
+impl TerminalInput {
+    fn open(&self) -> Result<RawMode<'_>> {
+        let mut raw = self.raw.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.check_cancelled()?;
+        terminal::enable_raw_mode().context("enable terminal input mode")?;
+        *raw = true;
+        Ok(RawMode(self))
+    }
+
+    fn restore(&self) {
+        let mut raw = self.raw.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *raw {
+            if let Err(error) = terminal::disable_raw_mode() {
+                tracing::warn!(%error, "failed to restore terminal input mode");
+            } else {
+                *raw = false;
+            }
+        }
+    }
+
+    fn check_cancelled(&self) -> Result<()> {
+        anyhow::ensure!(!self.cancelled.load(Ordering::Acquire), "terminal question retired");
+        Ok(())
+    }
+
+    fn discard_queued_events(&self) -> Result<()> {
+        // Clear both cooked input carried over into raw mode and parsed
+        // events left in crossterm's queue by a retired generation.
+        loop {
+            self.check_cancelled()?;
+            // Some platforms must skip uninteresting native records before
+            // seeing queued keys. Wait through a full quiet interval.
+            if !event::poll(INPUT_POLL_INTERVAL)? {
+                return Ok(());
+            }
+            event::read()?;
+        }
+    }
+
+    fn read_line(&self, output: &mut impl Write) -> Result<String> {
+        let mut line = String::new();
+        loop {
+            self.check_cancelled()?;
+            if !event::poll(INPUT_POLL_INTERVAL)? {
+                continue;
+            }
+            self.check_cancelled()?;
+            let event = event::read()?;
+            self.check_cancelled()?;
+            let Event::Key(key) = event else {
+                continue;
+            };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            match key.code {
+                KeyCode::Enter => {
+                    output.write_all(b"\r\n")?;
+                    output.flush()?;
+                    return Ok(line);
+                }
+                KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "terminal input interrupted",
+                    ).into());
+                }
+                KeyCode::Char('d' | 'D' | 'z' | 'Z')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && line.is_empty() =>
+                {
+                    bail!("stdin closed while waiting for request_user_input");
+                }
+                KeyCode::Backspace => {
+                    if line.pop().is_some() {
+                        output.write_all(b"\x08 \x08")?;
+                        output.flush()?;
+                    }
+                }
+                KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    while line.pop().is_some() {
+                        output.write_all(b"\x08 \x08")?;
+                    }
+                    output.flush()?;
+                }
+                KeyCode::Char(ch) if !ch.is_control() => {
+                    line.push(ch);
+                    write!(output, "{ch}")?;
+                    output.flush()?;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+struct RawMode<'a>(&'a TerminalInput);
+
+impl Drop for RawMode<'_> {
+    fn drop(&mut self) {
+        self.0.restore();
     }
 }
 
@@ -72,49 +192,42 @@ fn validate(params: &ToolRequestUserInputParams) -> Result<()> {
         bail!("request_user_input secret questions are unsupported by this terminal client");
     }
     if params.auto_resolution_ms.is_some() {
-        bail!(
-            "request_user_input timed questions require cancellable input, which this terminal client does not support"
-        );
+        bail!("request_user_input timed questions are unsupported by this terminal client");
     }
     Ok(())
 }
 
-fn prompt_for_answers_with(
-    input: &mut impl BufRead,
+fn prompt_for_answers(
     output: &mut impl Write,
     params: &ToolRequestUserInputParams,
-    cancelled: &AtomicBool,
+    input: &TerminalInput,
 ) -> Result<ToolRequestUserInputResponse> {
-    let check_cancelled = || {
-        anyhow::ensure!(!cancelled.load(Ordering::Acquire), "terminal question retired");
-        Ok::<(), anyhow::Error>(())
-    };
-    check_cancelled()?;
-    writeln!(
+    input.check_cancelled()?;
+    write!(
         output,
-        "\n[request_user_input for thread {}, turn {}]",
+        "\r\n[request_user_input for thread {}, turn {}]\r\n",
         params.thread_id, params.turn_id
     )?;
     let mut answers = HashMap::new();
     for question in &params.questions {
-        check_cancelled()?;
-        writeln!(output, "\n{}: {}", question.header, question.question)?;
+        input.check_cancelled()?;
+        write!(output, "\r\n{}: {}\r\n", question.header, question.question)?;
         let options = question
             .options
             .as_deref()
             .filter(|options| !options.is_empty());
         let answer_values = if let Some(options) = options {
             for (index, option) in options.iter().enumerate() {
-                writeln!(
+                write!(
                     output,
-                    "  {}. {} - {}",
+                    "  {}. {} - {}\r\n",
                     index + 1,
                     option.label,
                     option.description
                 )?;
             }
             if question.is_other {
-                writeln!(output, "  o. Other (free-form)")?;
+                output.write_all(b"  o. Other (free-form)\r\n")?;
             }
 
             loop {
@@ -124,17 +237,9 @@ fn prompt_for_answers_with(
                     write!(output, "Choose 1-{}: ", options.len())?;
                 }
                 output.flush()?;
-                check_cancelled()?;
+                input.check_cancelled()?;
 
-                let mut line = String::new();
-                if input
-                    .read_line(&mut line)
-                    .context("failed to read request_user_input selection")?
-                    == 0
-                {
-                    bail!("stdin closed while waiting for request_user_input selection");
-                }
-                check_cancelled()?;
+                let line = input.read_line(output).context("read request_user_input selection")?;
                 let selection = line.trim();
 
                 if let Ok(index) = selection.parse::<usize>()
@@ -143,54 +248,38 @@ fn prompt_for_answers_with(
                     break vec![option.label.clone()];
                 }
 
-                if let Some(option) = options
+                // Reserve the advertised token only when free-form Other is
+                // available. An option labelled O remains selectable by index.
+                if question.is_other && selection.eq_ignore_ascii_case("o") {
+                    write!(output, "Other: ")?;
+                    output.flush()?;
+                    input.check_cancelled()?;
+                    let note = input.read_line(output).context("read request_user_input free-form answer")?;
+                    let answer = note.trim();
+                    if !answer.is_empty() {
+                        break vec![format!("user_note: {answer}")];
+                    }
+                } else if let Some(option) = options
                     .iter()
                     .find(|option| option.label.eq_ignore_ascii_case(selection))
                 {
                     break vec![option.label.clone()];
                 }
 
-                if question.is_other && selection.eq_ignore_ascii_case("o") {
-                    write!(output, "Other: ")?;
-                    output.flush()?;
-                    check_cancelled()?;
-                    line.clear();
-                    if input
-                        .read_line(&mut line)
-                        .context("failed to read request_user_input free-form answer")?
-                        == 0
-                    {
-                        bail!("stdin closed while waiting for request_user_input free-form answer");
-                    }
-                    check_cancelled()?;
-                    let answer = line.trim();
-                    if !answer.is_empty() {
-                        break vec![format!("user_note: {answer}")];
-                    }
-                }
-
-                writeln!(output, "Invalid selection; try again.")?;
+                output.write_all(b"Invalid selection; try again.\r\n")?;
             }
         } else {
             loop {
                 write!(output, "Answer: ")?;
                 output.flush()?;
-                check_cancelled()?;
+                input.check_cancelled()?;
 
-                let mut line = String::new();
-                if input
-                    .read_line(&mut line)
-                    .context("failed to read request_user_input answer")?
-                    == 0
-                {
-                    bail!("stdin closed while waiting for request_user_input answer");
-                }
-                check_cancelled()?;
+                let line = input.read_line(output).context("read request_user_input answer")?;
                 let answer = line.trim();
                 if !answer.is_empty() {
                     break vec![format!("user_note: {answer}")];
                 }
-                writeln!(output, "Answer cannot be empty; try again.")?;
+                output.write_all(b"Answer cannot be empty; try again.\r\n")?;
             }
         };
 

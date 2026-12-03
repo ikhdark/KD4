@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use super::EnabledToolCatalog;
 use super::RuntimeState;
@@ -24,7 +25,96 @@ use super::value::throw_type_error;
 const EXEC_COMMAND_ALIASES: &[&str] = &["exec", "exec_command", "execTool", "shell"];
 const EXEC_COMMAND_GLOBAL_NAME: &str = "exec_command";
 const CONSOLE_METHODS: &[&str] = &["log", "info", "warn", "error", "debug"];
-pub(super) fn install_globals(scope: &mut v8::PinScope<'_, '_>) -> Result<(), String> {
+struct BootstrapScript {
+    source: &'static str,
+    label: &'static str,
+    cache: OnceLock<Option<Box<[u8]>>>,
+}
+
+impl BootstrapScript {
+    const fn new(source: &'static str, label: &'static str) -> Self {
+        Self { source, label, cache: OnceLock::new() }
+    }
+
+    fn prepare<'s>(&self, scope: &mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Script>, String> {
+        use v8::script_compiler::{self, CachedData, CompileOptions, NoCacheReason, Source};
+
+        let source = v8::String::new(scope, self.source)
+            .ok_or_else(|| format!("failed to allocate {}", self.label))?;
+        let script = if let Some(Some(cache)) = self.cache.get() {
+            // V8 validates these bytes against the exact source and can fall
+            // back to compiling the source if it rejects the cache.
+            script_compiler::compile(
+                scope,
+                &mut Source::new_with_cached_data(source, None, CachedData::new(cache)),
+                CompileOptions::ConsumeCodeCache,
+                NoCacheReason::NoReason,
+            )
+        } else {
+            v8::Script::compile(scope, source, None)
+        }
+        .ok_or_else(|| format!("failed to compile {}", self.label))?;
+        // Only immutable code data is shared between isolates. Do not hold
+        // other startups waiting for a compiler or cache producer.
+        if self.cache.get().is_none() {
+            let cache = script.get_unbound_script(scope).create_code_cache()
+                .map(|data| data.to_vec().into_boxed_slice());
+            let _ = self.cache.set(cache);
+        }
+        Ok(script)
+    }
+}
+
+static TEXT_ENCODING: BootstrapScript =
+    BootstrapScript::new(include_str!("text_encoding.js"), "text encoding helpers");
+static AGGREGATES: BootstrapScript =
+    BootstrapScript::new(include_str!("promise_aggregates.js"), "promise aggregate provenance");
+static GRAPH: BootstrapScript = BootstrapScript::new(
+    concat!(include_str!("dependency_graph.js"), "\n", include_str!("decision_frontier.js")),
+    "dependency graph helper",
+);
+static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
+    concat!(
+        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys) => {\n",
+        include_str!("search_pagination.js"), "\n",
+        include_str!("orchestration.js"), "\n",
+        include_str!("source_retrieval.js"), "\n",
+        include_str!("read_wave.js"), "\n",
+        include_str!("file_workflows.js"), "\n",
+        include_str!("context_evidence.js"), "\n",
+        include_str!("command_workflows.js"), "\n",
+        include_str!("engineering_diff.js"), "\n",
+        include_str!("diagnostic_inputs.js"), "\n",
+        include_str!("evidence_values.js"), "\n",
+        "})",
+    ),
+    "orchestration helpers",
+);
+
+// Prepared on the one-use isolate's thread beside the output projector. The
+// scripts are only run after admission, when cell-specific globals are bound.
+pub(super) struct PreparedHelpers<'s> {
+    text_encoding: v8::Local<'s, v8::Script>,
+    aggregates: v8::Local<'s, v8::Script>,
+    graph: v8::Local<'s, v8::Script>,
+    orchestration: v8::Local<'s, v8::Script>,
+}
+
+pub(super) fn prepare_helpers<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Result<PreparedHelpers<'s>, String> {
+    Ok(PreparedHelpers {
+        text_encoding: TEXT_ENCODING.prepare(scope)?,
+        aggregates: AGGREGATES.prepare(scope)?,
+        graph: GRAPH.prepare(scope)?,
+        orchestration: ORCHESTRATION.prepare(scope)?,
+    })
+}
+
+pub(super) fn install_globals<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    prepared: PreparedHelpers<'s>,
+) -> Result<(), String> {
     let global = scope.get_current_context().global(scope);
     delete_global(scope, global, "console")?;
     delete_global(scope, global, "Atomics")?;
@@ -128,49 +218,17 @@ pub(super) fn install_globals(scope: &mut v8::PinScope<'_, '_>) -> Result<(), St
     set_global(scope, global, "__codex_is_proxy", is_proxy.into())?;
     install_tool_aliases(scope, global, &enabled_tools)?;
     install_console_shim(scope, global)?;
-    let text_encoding = v8::String::new(scope, include_str!("text_encoding.js"))
-        .ok_or_else(|| "failed to allocate text encoding helpers".to_string())?;
-    v8::Script::compile(scope, text_encoding, None)
-        .and_then(|script| script.run(scope))
+    prepared.text_encoding.run(scope)
         .ok_or_else(|| "failed to install text encoding helpers".to_string())?;
     let observe_aggregate = helper_function(scope, "__codex_aggregate_observation",
         super::callbacks::aggregate_observation_callback)?;
     set_global(scope, global, "__codex_aggregate_observation", observe_aggregate.into())?;
-    let aggregates = v8::String::new(scope, include_str!("promise_aggregates.js"))
-        .ok_or_else(|| "failed to allocate promise aggregate provenance".to_string())?;
-    v8::Script::compile(scope, aggregates, None)
-        .and_then(|script| script.run(scope))
+    prepared.aggregates.run(scope)
         .ok_or_else(|| "failed to install promise aggregate provenance".to_string())?;
-    let graph_source = v8::String::new(
-        scope,
-        concat!(
-            include_str!("dependency_graph.js"),
-            "\n",
-            include_str!("decision_frontier.js")
-        ),
-    )
-        .ok_or_else(|| "failed to allocate dependency graph helper".to_string())?;
-    v8::Script::compile(scope, graph_source, None)
-        .and_then(|script| script.run(scope))
+    prepared.graph.run(scope)
         .ok_or_else(|| "failed to install dependency graph helper".to_string())?;
     // Keep helper registration capabilities private to the owned closures.
-    let helpers = format!(
-        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot) => {{\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n}})",
-        include_str!("search_pagination.js"),
-        include_str!("orchestration.js"),
-        include_str!("source_retrieval.js"),
-        include_str!("read_wave.js"),
-        include_str!("file_workflows.js"),
-        include_str!("context_evidence.js"),
-        include_str!("command_workflows.js"),
-        include_str!("engineering_diff.js"),
-        include_str!("diagnostic_inputs.js"),
-        include_str!("evidence_values.js"),
-    );
-    let orchestration = v8::String::new(scope, &helpers)
-        .ok_or_else(|| "failed to allocate orchestration helpers".to_string())?;
-    let factory = v8::Script::compile(scope, orchestration, None)
-        .and_then(|script| script.run(scope))
+    let factory = prepared.orchestration.run(scope)
         .ok_or_else(|| "failed to install orchestration helpers".to_string())?;
     let factory = v8::Local::<v8::Function>::try_from(factory)
         .map_err(|_| "invalid orchestration helper factory".to_string())?;
@@ -183,7 +241,14 @@ pub(super) fn install_globals(scope: &mut v8::PinScope<'_, '_>) -> Result<(), St
     let register_command = projector.call(scope, receiver, &[])
         .ok_or_else(|| "failed to initialize command evidence registration".to_string())?;
     let read_file_full_snapshot = v8::Boolean::new(scope, enabled_tools.read_file_full_snapshot);
-    factory.call(scope, receiver, &[register.into(), register_command, observe_graph.into(), read_file_full_snapshot.into()])
+    let callback_capacity = helper_function(scope, "canAdmitCallback",
+        super::callbacks::callback_capacity_available)?;
+    let expired_search_keys = helper_function(scope, "expiredSearchKeys",
+        super::callbacks::expired_search_keys_callback)?;
+    factory.call(scope, receiver, &[
+        register.into(), register_command, observe_graph.into(), read_file_full_snapshot.into(),
+        callback_capacity.into(), expired_search_keys.into(),
+    ])
         .ok_or_else(|| "failed to initialize orchestration helpers".to_string())?;
     Ok(())
 }

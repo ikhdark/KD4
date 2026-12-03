@@ -1,29 +1,35 @@
 //! Canonical source snapshot assembly and recovery recipes.
 use crate::exact_reuse::ExactResultCache;
 use crate::{ReadToolOutputResult, ReadToolOutputError, ToolOutputSelector, raw_json_pointer_index};
-use codex_tools::{CanonicalJsonPointer, CanonicalToolResult};
+use codex_tools::{CanonicalJsonIndex, CanonicalJsonPointer, CanonicalToolResult};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
-type JsonPointerIndex = BTreeMap<String, CanonicalJsonPointer>;
-static FILE_POINTERS: OnceLock<ExactResultCache<String, JsonPointerIndex>> = OnceLock::new();
+static FILE_POINTERS: OnceLock<ExactResultCache<String, CanonicalJsonIndex>> = OnceLock::new();
 
-fn file_pointer_index(canonical: &CanonicalToolResult) -> JsonPointerIndex {
+fn file_pointer_index(canonical: &CanonicalToolResult) -> CanonicalJsonIndex {
     if canonical.bytes.len() > 16 * 1024 {
-        return JsonPointerIndex::new();
+        return CanonicalJsonIndex::default();
     }
     let cache = FILE_POINTERS.get_or_init(|| ExactResultCache::new(16, 512 * 1024));
     if let Some(index) = cache.get(&canonical.sha256) {
         return (*index).clone();
     }
     let Some(index) = raw_json_pointer_index(&canonical.bytes) else {
-        return JsonPointerIndex::new();
+        return CanonicalJsonIndex::default();
     };
     use std::mem::size_of;
-    let charge = index.iter().map(|(key, _)| {
-        key.capacity() + size_of::<(String, CanonicalJsonPointer)>()
-    }).sum::<usize>() + 256;
+    // A child address has its own allocation even when the same address
+    // already exists as a map key. Include both directories and map storage.
+    let charge = index.iter().map(|(key, entry)| {
+        const MAP_SLOT: usize = 2 * size_of::<(String, CanonicalJsonPointer)>() + 32;
+        key.capacity()
+            .saturating_add(MAP_SLOT)
+            .saturating_add(entry.direct_children.capacity().saturating_mul(size_of::<String>()))
+            .saturating_add(entry.direct_children.iter().map(String::capacity).sum::<usize>())
+    }).sum::<usize>().saturating_add(256);
+    let index = CanonicalJsonIndex::from_wire_map(index);
     if charge <= 128 * 1024 {
         cache.insert(canonical.sha256.clone(), Arc::new(index.clone()), charge);
     }
@@ -142,8 +148,17 @@ fn visit_recovery_selectors(output: &Value, mut visit: impl FnMut(&Value)) {
         .filter(|result| result["complete"] == false)
     {
         let children = result["child_selectors"].as_array();
-        let missing_context = result["selector"]["kind"] == "search"
-            && result["status"] == "ok"
+        let is_search = result["selector"]["kind"] == "search" && result["status"] == "ok";
+        if is_search {
+            // Coordinates and earlier hydration may both fit while a later
+            // context range still needs an exact source-bound continuation.
+            result["value"]["missing_context"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .for_each(&mut visit);
+        }
+        let missing_context = is_search
             && result["value"]["hydrated_ranges"]
                 .as_array()
                 .is_some_and(Vec::is_empty);

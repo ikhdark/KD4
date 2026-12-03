@@ -17,14 +17,10 @@ pub type AgentGraphStoreFuture<'a, T> =
 pub trait AgentGraphStore: Send + Sync {
     /// Waits, within the owner's bound, for durable edges to cover rollouts written earlier, and
     /// returns whether they do. Call it before reading an absent edge as "no such descendant".
-    fn await_edge_coverage(&self) -> AgentGraphStoreFuture<'_, bool> {
-        Box::pin(async { Ok(true) })
-    }
+    fn await_edge_coverage(&self) -> AgentGraphStoreFuture<'_, bool>;
 
     /// Whether durable edges cover earlier rollouts right now, without waiting.
-    fn edge_coverage_certified(&self) -> AgentGraphStoreFuture<'_, bool> {
-        Box::pin(async { Ok(true) })
-    }
+    fn edge_coverage_certified(&self) -> AgentGraphStoreFuture<'_, bool>;
 
     /// Reconcile retained/live edges with current durable parent authority, then
     /// return reachable edges from the root. A durable incoming edge wins over
@@ -35,6 +31,21 @@ pub trait AgentGraphStore: Send + Sync {
         root_thread_id: ThreadId,
         live_edges: Vec<(ThreadId, ThreadId)>,
     ) -> AgentGraphStoreFuture<'_, Vec<(ThreadId, ThreadId)>>;
+
+    /// Reconcile using a parent-indexed overlay. The two maps jointly contain
+    /// at most one incoming overlay edge per child. Stores without indexed
+    /// traversal can use the same full-overlay path as existing callers.
+    fn list_indexed_reconciled_thread_spawn_edges<'a>(
+        &'a self,
+        root: ThreadId,
+        retained: &'a std::collections::HashMap<ThreadId, Vec<ThreadId>>,
+        extra: &'a std::collections::HashMap<ThreadId, Vec<ThreadId>>,
+    ) -> AgentGraphStoreFuture<'a, Vec<(ThreadId, ThreadId)>> {
+        let edges = retained.iter().chain(extra)
+            .flat_map(|(&parent, children)| children.iter().map(move |&child| (parent, child)))
+            .collect();
+        self.list_reconciled_thread_spawn_edges(root, edges)
+    }
 
     /// Insert or replace the directional parent/child edge for a spawned thread.
     ///
@@ -107,14 +118,7 @@ pub trait AgentGraphStore: Send + Sync {
         parent_thread_id: ThreadId,
         child_thread_id: ThreadId,
         status: ThreadSpawnEdgeStatus,
-    ) -> AgentGraphStoreFuture<'_, bool> {
-        Box::pin(async move {
-            Ok(self
-                .list_thread_spawn_children(parent_thread_id, Some(status))
-                .await?
-                .contains(&child_thread_id))
-        })
-    }
+    ) -> AgentGraphStoreFuture<'_, bool>;
 
     /// List spawned descendants breadth-first by depth, then by thread id.
     ///

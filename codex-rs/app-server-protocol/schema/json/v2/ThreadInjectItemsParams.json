@@ -165,7 +165,7 @@
       ]
     },
     "FunctionCallOutputContentItem": {
-      "description": "Responses API compatible content items that can be returned by a tool call. This is a subset of ContentItem with the types we support as function call outputs.",
+      "description": "Responses API compatible content items that can be returned by a tool call. `input_text` and `input_image` are also accepted as `ContentItem` variants. `encrypted_content` is specific to function-call output, so this is not a subset of `ContentItem`.",
       "oneOf": [
         {
           "properties": {
@@ -326,7 +326,8 @@
             },
             "timeout_ms": {
               "format": "uint64",
-              "minimum": 0.0,
+              "maximum": 18446744073709551615,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -774,6 +775,17 @@
           "type": "object"
         },
         {
+          "else": false,
+          "if": {
+            "properties": {
+              "type": {
+                "const": "function_call_output"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
           "properties": {
             "call_id": {
               "type": "string"
@@ -870,6 +882,17 @@
           "type": "object"
         },
         {
+          "else": false,
+          "if": {
+            "properties": {
+              "type": {
+                "const": "custom_tool_call_output"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
           "properties": {
             "call_id": {
               "type": "string"
@@ -944,7 +967,8 @@
             },
             "omitted_result_count": {
               "format": "uint",
-              "minimum": 0.0,
+              "maximum": 18446744073709551615,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"

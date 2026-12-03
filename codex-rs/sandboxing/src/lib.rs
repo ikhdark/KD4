@@ -23,7 +23,8 @@ impl From<SandboxTransformError> for CodexErr {
     fn from(err: SandboxTransformError) -> Self {
         match err {
             error @ SandboxTransformError::InvalidCommandCwd { .. }
-            | error @ SandboxTransformError::InvalidSandboxPolicyCwd { .. } => {
+            | error @ SandboxTransformError::InvalidSandboxPolicyCwd { .. }
+            | error @ SandboxTransformError::InvalidProgramEncoding => {
                 CodexErr::InvalidRequest(error.to_string())
             }
             SandboxTransformError::WindowsSandboxPreparation(message) => {

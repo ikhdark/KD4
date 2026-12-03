@@ -29,7 +29,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::WarningEvent;
 
 use crate::SkillsExtensionConfig;
-use crate::catalog::SkillCatalog;
+use crate::catalog::SharedSkillCatalog;
 use crate::catalog::SkillCatalogEntry;
 use crate::catalog::SkillReadResult;
 use crate::catalog::SkillSourceKind;
@@ -39,6 +39,7 @@ use crate::provider::SkillListQuery;
 use crate::provider::SkillReadRequest;
 use crate::render::MAX_SELECTED_PROMPT_BYTES;
 use crate::render::MAX_SELECTED_PROMPT_READ_BYTES;
+use crate::render::PreparedSkillPrompt;
 use crate::render::available_skills_fragment;
 use crate::render::main_prompt_fragment;
 use crate::render::minimum_selected_prompt_bytes;
@@ -215,7 +216,7 @@ where
             let config = thread_state.config();
             if !config.include_instructions {
                 return executor_skills_world_state_sections(
-                    &SkillCatalog::default(),
+                    &SharedSkillCatalog::default(),
                     false,
                 );
             }
@@ -256,7 +257,7 @@ where
             };
             let config = thread_state.config();
             if !config.include_instructions {
-                return executor_skills_world_state_sections(&SkillCatalog::default(), false);
+                return executor_skills_world_state_sections(&SharedSkillCatalog::default(), false);
             }
             let mut catalog = thread_state
                 .executor_catalog_snapshot(
@@ -335,7 +336,7 @@ fn recovery_aware_budgets(costs: &[usize], minimums: &[usize], cap: usize) -> Ve
     budgets
 }
 
-fn thread_skill_catalog_fragments(catalog: &SkillCatalog) -> Vec<PromptFragment> {
+fn thread_skill_catalog_fragments(catalog: &SharedSkillCatalog) -> Vec<PromptFragment> {
     if let Some(fragment) = available_skills_fragment(catalog) {
         return vec![PromptFragment::developer_capability(fragment.render())];
     }
@@ -485,7 +486,8 @@ where
             // Use unordered I/O completion and store results by selection priority.
             // Reads that cannot finish within this contribution do not erase their
             // siblings' completed results or leave detached work running.
-            let mut selected_reads = vec![None; selected_entries.len()];
+            let mut selected_reads = Vec::with_capacity(selected_entries.len());
+            selected_reads.resize_with(selected_entries.len(), || None);
             let planning_reads = turn_store.get_or_init(ExecutorSkillPlanningReads::default);
             {
                 let reads = futures::stream::iter((0..selected_entries.len()).filter(|&index| admitted_to_read[index]))
@@ -512,7 +514,9 @@ where
                     )));
                 let mut reads = std::pin::pin!(reads);
                 while let Some((index, read)) = reads.next().await {
-                    selected_reads[index] = Some(read);
+                    selected_reads[index] = Some(read.map(|read| {
+                        PreparedSkillPrompt::new(&read.contents, &selected_entries[index])
+                    }));
                 }
             }
             let selected_reads = selected_reads.into_iter().map(|result| {
@@ -522,13 +526,15 @@ where
                 if !*admitted {
                     return 0;
                 }
-                let contents = match read {
-                    Ok(read) => std::borrow::Cow::Borrowed(read.contents.as_str()),
-                    Err(message) => std::borrow::Cow::Owned(format!("Instructions were not loaded. {message}")),
-                };
-                SkillInstructions::rendered_len_parts(
-                    &entry.name, entry.main_prompt.as_str(), &[contents.as_ref()], entry.source_scope,
-                )
+                match read {
+                    Ok(prompt) => prompt.complete_cost(entry),
+                    Err(message) => {
+                        let contents = format!("Instructions were not loaded. {message}");
+                        SkillInstructions::rendered_len_parts(
+                            &entry.name, entry.main_prompt.as_str(), &[&contents], entry.source_scope,
+                        )
+                    }
+                }
             }).collect::<Vec<_>>();
             let over_budget = needs_preflight_omission
                 || complete_costs.iter().copied().try_fold(0usize, usize::checked_add)
@@ -556,14 +562,7 @@ where
                 let host_metadata = host_snapshot.as_ref().and_then(|snapshot| {
                     (entry.authority.kind == SkillSourceKind::Host)
                         .then(|| {
-                            snapshot
-                                .outcome()
-                                .skills
-                                .iter()
-                                .find(|skill| {
-                                    skill.path_to_skills_md.to_string_lossy().replace('\\', "/")
-                                        == entry.main_prompt.as_str().replace('\\', "/")
-                                })
+                            crate::provider::host_skill_metadata(snapshot, &entry.main_prompt)
                                 .cloned()
                         })
                         .flatten()
@@ -579,7 +578,11 @@ where
                 }
                 // This extension owns the selected load, including its failure
                 // and budget outcome. Legacy injection must not bypass it.
-                if entry.authority.kind == SkillSourceKind::Host {
+                if let Some(skill) = &host_metadata {
+                    injected_host_skill_prompts.suppress_skill(skill);
+                } else if entry.authority.kind == SkillSourceKind::Host
+                    && entry.main_prompt.host_catalog_locator().is_none()
+                {
                     injected_host_skill_prompts.suppress_path(entry.main_prompt.as_str());
                 }
                 if !admitted_to_read[index] {
@@ -589,7 +592,7 @@ where
                 match read {
                     Ok(read_result) => {
                         let Some((fragment, truncated)) =
-                            main_prompt_fragment(read_result.contents.as_str(), entry, budget)
+                            main_prompt_fragment(read_result, entry, budget)
                         else {
                             self.emit_turn_warning(
                                 thread_store,
@@ -627,9 +630,6 @@ where
                             );
                         }
                         fragments.push(Box::new(fragment));
-                        if entry.authority.kind == SkillSourceKind::Host {
-                            injected_host_skill_prompts.insert_path(entry.main_prompt.as_str());
-                        }
                     }
                     Err(message) => {
                         if let Some(skill) = host_metadata {
@@ -682,8 +682,7 @@ where
                         .iter()
                         .filter(|host_skill| host_skill.name == entry.name)
                     {
-                        injected_host_skill_prompts
-                            .suppress_path(host_skill.path_to_skills_md.to_string_lossy());
+                        injected_host_skill_prompts.suppress_skill(host_skill);
                     }
                 }
             }
@@ -703,13 +702,13 @@ impl<C> SkillsExtension<C> {
         thread_state: &SkillsThreadState,
         estimate: bool,
         settlement_deadline: Option<tokio::time::Instant>,
-    ) -> SkillCatalog {
+    ) -> SharedSkillCatalog {
         let orchestrator_query = query.include_orchestrator_skills.then(|| query.clone());
         query.include_orchestrator_skills = false;
 
         let orchestrator = async {
             let Some(orchestrator_query) = orchestrator_query else {
-                return SkillCatalog::default();
+                return SharedSkillCatalog::default();
             };
             if estimate {
                 thread_state

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codex_agent_identity::AgentIdentityKey;
+use codex_agent_identity::AgentIdentitySigner;
 use codex_agent_identity::ChatGptEnvironment;
 use codex_agent_identity::agent_identity_jwks_url;
 use codex_agent_identity::agent_registration_url;
@@ -115,12 +116,21 @@ struct RetryableAgentIdentityRegistrationError {
     retry_after: Option<Duration>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AgentIdentityAuth {
     record: Arc<AgentIdentityAuthRecord>,
+    signer: Arc<AgentIdentitySigner>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl std::fmt::Debug for AgentIdentityAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentIdentityAuth")
+            .field("record", &self.record)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct ManagedChatGptAgentIdentityBinding {
     pub(super) account_id: String,
     pub(super) chatgpt_user_id: String,
@@ -128,6 +138,14 @@ pub(super) struct ManagedChatGptAgentIdentityBinding {
     pub(super) plan_type: AccountPlanType,
     pub(super) chatgpt_account_is_fedramp: bool,
     pub(super) access_token: String,
+}
+
+impl std::fmt::Debug for ManagedChatGptAgentIdentityBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedChatGptAgentIdentityBinding")
+            .field("is_fedramp", &self.chatgpt_account_is_fedramp)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AgentIdentityAuth {
@@ -140,7 +158,7 @@ impl AgentIdentityAuth {
         {
             return Err(std::io::Error::other("agent identity belongs to a different auth-service origin"));
         }
-        public_key_ssh_from_private_key_pkcs8_base64(&record.agent_private_key)
+        let signer = AgentIdentitySigner::from_private_key_pkcs8_base64(&record.agent_private_key)
             .map_err(std::io::Error::other)?;
         if record_needs_task_registration(&record) {
             record.task_id = Some(
@@ -154,6 +172,7 @@ impl AgentIdentityAuth {
         }
         Ok(Self {
             record: Arc::new(record),
+            signer: Arc::new(signer),
         })
     }
 
@@ -166,6 +185,12 @@ impl AgentIdentityAuth {
         let mut record = verified_record_from_jwt(jwt, chatgpt_base_url, auth_route_config).await?;
         record.issuer_origin = Some(agent_identity_authapi_base_url.trim_end_matches('/').to_string());
         Self::from_record(record, agent_identity_authapi_base_url, auth_route_config).await
+    }
+
+    pub fn authorization_header(&self) -> Result<String, std::io::Error> {
+        self.signer
+            .authorization_header(&self.record.agent_runtime_id, self.run_task_id())
+            .map_err(std::io::Error::other)
     }
 
     pub fn record(&self) -> &AgentIdentityAuthRecord {
@@ -207,7 +232,8 @@ pub(super) async fn register_managed_chatgpt_agent_identity(
     auth_route_config: &AuthRouteConfig,
 ) -> std::io::Result<AgentIdentityAuthRecord> {
     let key_material = generate_agent_key_material().map_err(std::io::Error::other)?;
-    let registration_url = agent_registration_url(agent_identity_authapi_base_url);
+    let registration_url =
+        agent_registration_url(agent_identity_authapi_base_url).map_err(std::io::Error::other)?;
     let client = create_default_auth_client(&registration_url, auth_route_config).await?;
     let runtime_id = retry_registration("agent identity registration", || async {
         register_agent_identity(
@@ -265,7 +291,7 @@ pub(super) async fn verified_record_from_jwt(
             }
             None => chatgpt_base_url.to_string(),
         };
-    let jwks_url = agent_identity_jwks_url(&jwks_base_url);
+    let jwks_url = agent_identity_jwks_url(&jwks_base_url).map_err(std::io::Error::other)?;
     let client = create_default_auth_client(&jwks_url, auth_route_config).await?;
     let jwks = fetch_agent_identity_jwks(&client, &jwks_base_url)
         .await
@@ -351,7 +377,8 @@ async fn register_task_for_record_with_retries(
     auth_route_config: &AuthRouteConfig,
 ) -> std::io::Result<String> {
     let task_registration_url =
-        agent_task_registration_url(agent_identity_authapi_base_url, &record.agent_runtime_id);
+        agent_task_registration_url(agent_identity_authapi_base_url, &record.agent_runtime_id)
+            .map_err(std::io::Error::other)?;
     let client = create_default_auth_client(&task_registration_url, auth_route_config).await?;
     retry_registration("agent task registration", || {
         register_task_for_record(&client, record, agent_identity_authapi_base_url)

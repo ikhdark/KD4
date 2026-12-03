@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -10,6 +11,7 @@ use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::watch;
 
 pub mod accessible;
 mod app_info;
@@ -106,23 +108,111 @@ fn insert_directory_cache(
     cache.insert(key, entry).or(evicted)
 }
 
-type DirectoryRefresh = tokio::sync::Mutex<Option<Result<SharedConnectorDirectory, String>>>;
+/// A callback failure shared by the callers of one directory refresh.
+#[derive(Clone)]
+pub struct DirectoryRefreshError(Arc<anyhow::Error>);
 
-static DIRECTORY_REFRESH_LOCKS: LazyLock<
-    StdMutex<HashMap<ConnectorDirectoryCacheKey, Weak<DirectoryRefresh>>>,
+impl DirectoryRefreshError {
+    /// Access the original error, including its typed downcasts and contexts.
+    pub fn original(&self) -> &anyhow::Error {
+        &self.0
+    }
+}
+
+impl fmt::Debug for DirectoryRefreshError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.original(), formatter)
+    }
+}
+
+impl fmt::Display for DirectoryRefreshError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.original(), formatter)
+    }
+}
+
+impl std::error::Error for DirectoryRefreshError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // The wrapper already displays the top-level diagnostic.
+        self.original().chain().nth(1)
+    }
+}
+
+type DirectoryRefreshResult = Result<SharedConnectorDirectory, DirectoryRefreshError>;
+type DirectoryRefreshReceiver = watch::Receiver<Option<DirectoryRefreshResult>>;
+type DirectoryRefreshSender = watch::Sender<Option<DirectoryRefreshResult>>;
+
+static DIRECTORY_REFRESHES: LazyLock<
+    StdMutex<HashMap<ConnectorDirectoryCacheKey, DirectoryRefreshReceiver>>,
 > = LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-fn directory_refresh_lock(cache_key: &ConnectorDirectoryCacheKey) -> Arc<DirectoryRefresh> {
-    let mut locks = DIRECTORY_REFRESH_LOCKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(lock) = locks.get(cache_key).and_then(Weak::upgrade) {
-        return lock;
+enum DirectoryRefreshAdmission {
+    Cached(SharedConnectorDirectory),
+    Join(DirectoryRefreshReceiver),
+    Start(DirectoryRefresh),
+}
+
+struct DirectoryRefresh {
+    cache_key: ConnectorDirectoryCacheKey,
+    sender: Option<DirectoryRefreshSender>,
+}
+
+impl DirectoryRefresh {
+    fn admit(
+        cache_key: &ConnectorDirectoryCacheKey,
+        force_refetch: bool,
+    ) -> DirectoryRefreshAdmission {
+        let mut active = DIRECTORY_REFRESHES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Recheck after acquiring admission in case another refresh just completed.
+        if !force_refetch
+            && let Some(connectors) = unexpired_directory_connectors_in_memory(cache_key)
+        {
+            return DirectoryRefreshAdmission::Cached(connectors);
+        }
+        if let Some(receiver) = active.get(cache_key) {
+            return DirectoryRefreshAdmission::Join(receiver.clone());
+        }
+
+        let (sender, receiver) = watch::channel(None);
+        active.insert(cache_key.clone(), receiver);
+        DirectoryRefreshAdmission::Start(Self {
+            cache_key: cache_key.clone(),
+            sender: Some(sender),
+        })
     }
-    locks.retain(|_, lock| lock.strong_count() > 0);
-    let lock = Arc::new(tokio::sync::Mutex::new(None));
-    locks.insert(cache_key.clone(), Arc::downgrade(&lock));
-    lock
+
+    fn remove(&self) {
+        DIRECTORY_REFRESHES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.cache_key);
+    }
+
+    fn complete(mut self, result: DirectoryRefreshResult) {
+        if let Some(sender) = self.sender.take() {
+            // Close admission before handing the result to this refresh's subscribers.
+            self.remove();
+            let _ = sender.send_replace(Some(result));
+        }
+    }
+}
+
+impl Drop for DirectoryRefresh {
+    fn drop(&mut self) {
+        if self.sender.is_some() {
+            // Cancellation closes the channel without a result; subscribers may retry.
+            self.remove();
+        }
+    }
+}
+
+async fn wait_for_directory_refresh(
+    mut receiver: DirectoryRefreshReceiver,
+) -> Option<DirectoryRefreshResult> {
+    let result = receiver.wait_for(Option::is_some).await.ok()?;
+    (*result).clone()
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,13 +252,8 @@ pub fn cached_directory_connectors(
         return Some(cached_connectors.as_ref().clone());
     }
 
-    let directory_cache::CachedConnectorDirectoryDiskLoad::Hit { connectors } =
-        directory_cache::load_cached_directory_connectors_from_disk(cache_context)
-    else {
-        return None;
-    };
-    let connectors = promote_disk_directory_connectors(&cache_context.cache_key, connectors);
-    Some(connectors.as_ref().clone())
+    directory_cache::cached_directory_connectors(cache_context)
+        .map(|connectors| connectors.as_ref().clone())
 }
 
 /// Looks up the directory without doing cold cache I/O on an async worker.
@@ -178,15 +263,9 @@ pub async fn cached_directory_connectors_async(
     if let Some(connectors) = cached_directory_connectors_in_memory(&cache_context.cache_key) {
         return Some(connectors.as_ref().clone());
     }
-    // The blocking worker rechecks memory before reading disk; a concurrent
-    // refresh may have populated it since this caller observed a miss.
-    match tokio::task::spawn_blocking(move || cached_directory_connectors(&cache_context)).await {
-        Ok(connectors) => connectors,
-        Err(error) => {
-            tracing::warn!(%error, "connector directory cache lookup task failed");
-            None
-        }
-    }
+    directory_cache::cached_directory_connectors_async(cache_context)
+        .await
+        .map(|connectors| connectors.as_ref().clone())
 }
 
 fn promote_disk_directory_connectors(
@@ -234,13 +313,57 @@ fn unexpired_directory_connectors_in_memory(
     None
 }
 
+/// Identifies a published directory without retaining its connector list.
+pub struct DirectoryConnectorsGeneration(Weak<Vec<AppInfo>>);
+
+impl DirectoryConnectorsGeneration {
+    pub fn matches(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+/// Returns the live directory generation, never an advisory disk/expired entry.
+pub fn current_directory_connector_generation(
+    cache_context: &ConnectorDirectoryCacheContext,
+) -> Option<DirectoryConnectorsGeneration> {
+    unexpired_directory_connectors_in_memory(&cache_context.cache_key)
+        .map(|connectors| DirectoryConnectorsGeneration(Arc::downgrade(&connectors)))
+}
+
+fn directory_connectors_with_generation(
+    connectors: &SharedConnectorDirectory,
+) -> (Vec<AppInfo>, DirectoryConnectorsGeneration) {
+    (
+        connectors.as_ref().clone(),
+        DirectoryConnectorsGeneration(Arc::downgrade(connectors)),
+    )
+}
+
 /// Lists and caches the directory for the scope in `cache_context`.
 /// `fetch_page` must use the backend and authenticated identity represented by its key.
 pub async fn list_all_connectors_with_options<F, Fut>(
     cache_context: ConnectorDirectoryCacheContext,
     force_refetch: bool,
-    mut fetch_page: F,
+    fetch_page: F,
 ) -> anyhow::Result<Vec<AppInfo>>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = anyhow::Result<DirectoryListResponse>>,
+{
+    list_all_connectors_with_generation(cache_context, force_refetch, fetch_page)
+        .await
+        .map(|(connectors, _)| connectors)
+}
+
+/// Returns the exact directory generation used for this load.
+///
+/// A forced load bypasses completed generations but joins an active refresh for
+/// the same scope. Callback failures can be inspected via [DirectoryRefreshError].
+pub async fn list_all_connectors_with_generation<F, Fut>(
+    cache_context: ConnectorDirectoryCacheContext,
+    force_refetch: bool,
+    mut fetch_page: F,
+) -> anyhow::Result<(Vec<AppInfo>, DirectoryConnectorsGeneration)>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = anyhow::Result<DirectoryListResponse>>,
@@ -249,30 +372,24 @@ where
         && let Some(cached_connectors) =
             unexpired_directory_connectors_in_memory(&cache_context.cache_key)
     {
-        return Ok(cached_connectors.as_ref().clone());
+        return Ok(directory_connectors_with_generation(&cached_connectors));
     }
 
-    // Serialize refreshes for this identity through memory and disk publication.
-    let mut refresh_guard = directory_refresh_lock(&cache_context.cache_key)
-        .lock_owned()
-        .await;
-    if !force_refetch
-        && let Some(cached_connectors) =
-            unexpired_directory_connectors_in_memory(&cache_context.cache_key)
-    {
-        drop(refresh_guard);
-        return Ok(cached_connectors.as_ref().clone());
-    }
-
-    // Share only this active cohort's failure. Once its last waiter drops,
-    // the weak registry entry cannot suppress a later independent retry.
-    if !force_refetch && let Some(result) = refresh_guard.as_ref() {
-        let result = result.clone();
-        drop(refresh_guard);
-        return result
-            .map(|connectors| connectors.as_ref().clone())
-            .map_err(anyhow::Error::msg);
-    }
+    let refresh = loop {
+        match DirectoryRefresh::admit(&cache_context.cache_key, force_refetch) {
+            DirectoryRefreshAdmission::Cached(connectors) => {
+                return Ok(directory_connectors_with_generation(&connectors));
+            }
+            DirectoryRefreshAdmission::Join(receiver) => {
+                if let Some(result) = wait_for_directory_refresh(receiver).await {
+                    return result
+                        .map(|connectors| directory_connectors_with_generation(&connectors))
+                        .map_err(anyhow::Error::new);
+                }
+            }
+            DirectoryRefreshAdmission::Start(refresh) => break refresh,
+        }
+    };
     let apps: anyhow::Result<_> = async {
         if cache_context.cache_key.is_workspace_account {
             let workspace_page =
@@ -310,8 +427,9 @@ where
     let apps = match apps {
         Ok(apps) => apps,
         Err(error) => {
-            *refresh_guard = Some(Err(format!("{error:#}")));
-            return Err(error);
+            let error = DirectoryRefreshError(Arc::new(error));
+            refresh.complete(Err(error.clone()));
+            return Err(anyhow::Error::new(error));
         }
     };
 
@@ -334,28 +452,17 @@ where
             .cmp(&right.name)
             .then_with(|| left.id.cmp(&right.id))
     });
-    tokio::task::spawn_blocking(move || {
-        // A cancelled caller must not release refresh ownership while this worker writes.
-        let connectors = Arc::new(connectors);
-        write_cached_directory_connectors(&cache_context, &connectors);
-        *refresh_guard = Some(Ok(Arc::clone(&connectors)));
-        drop(refresh_guard);
-        connectors.as_ref().clone()
-    })
-    .await
-    .map_err(anyhow::Error::from)
-}
-
-fn write_cached_directory_connectors(
-    cache_context: &ConnectorDirectoryCacheContext,
-    connectors: &SharedConnectorDirectory,
-) {
+    let connectors = Arc::new(connectors);
     write_cached_directory_connectors_in_memory(
         cache_context.cache_key.clone(),
-        Arc::clone(connectors),
+        Arc::clone(&connectors),
         CONNECTORS_CACHE_TTL,
     );
-    directory_cache::write_cached_directory_connectors_to_disk(cache_context, connectors);
+    // Enqueue before releasing refresh admission. The writer owns persistence
+    // after this point, independently of the callers receiving this generation.
+    directory_cache::schedule_directory_write(cache_context, Arc::clone(&connectors));
+    refresh.complete(Ok(Arc::clone(&connectors)));
+    Ok(directory_connectors_with_generation(&connectors))
 }
 
 fn write_cached_directory_connectors_in_memory(
@@ -403,18 +510,15 @@ where
                 .into_iter()
                 .filter(|app| !is_hidden_directory_app(app)),
         );
-        let next_token = response
-            .next_token
-            .map(|token| token.trim().to_string())
-            .filter(|token| !token.is_empty());
-        let Some(token) = next_token.as_ref() else {
+        // Continuation tokens are opaque; only the absent or empty value ends listing.
+        let Some(token) = response.next_token.filter(|token| !token.is_empty()) else {
             break;
         };
         anyhow::ensure!(
             seen_tokens.insert(token.clone()),
             "connector directory returned a repeated pagination token"
         );
-        let encoded_token = urlencoding::encode(token);
+        let encoded_token = urlencoding::encode(&token);
         response = fetch_page(format!(
             "{directory_path}?token={encoded_token}&external_logos=true"
         ))

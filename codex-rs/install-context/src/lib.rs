@@ -74,7 +74,7 @@ impl UpdateAction {
     /// published to a registry, so no package-manager command can update them.
     pub fn from_install_context(context: &InstallContext) -> Option<Self> {
         match &context.method {
-            InstallMethod::Standalone { .. } => Some(Self::StandaloneWindows),
+            InstallMethod::Standalone { .. } => cfg!(windows).then_some(Self::StandaloneWindows),
             InstallMethod::Npm
             | InstallMethod::Bun
             | InstallMethod::Pnpm
@@ -201,6 +201,38 @@ impl InstallContext {
         default_rg_command()
     }
 
+    /// Native read-only search must not execute a PATH-resolved program.
+    /// Only the helper inside the running executable's own package or
+    /// managed release is eligible. Resolve links only within that layout.
+    pub fn trusted_bundled_rg(&self) -> Option<AbsolutePathBuf> {
+        let in_directory = |root: &AbsolutePathBuf, dir: &AbsolutePathBuf| {
+            let dir = canonical_absolute_path(dir.as_path())?;
+            if dir == *root || !dir.as_path().starts_with(root.as_path()) {
+                return None;
+            }
+            let helper = dir.join(default_rg_command());
+            let metadata = std::fs::symlink_metadata(helper.as_path()).ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let path = canonical_absolute_path(helper.as_path())?;
+            (path.parent().as_ref() == Some(&dir)).then_some(path)
+        };
+        if let Some(layout) = &self.package_layout
+            && let Some(dir) = &layout.path_dir
+            && let Some(helper) = in_directory(&layout.package_dir, dir)
+        {
+            return Some(helper);
+        }
+        if let InstallMethod::Standalone {
+            release_dir, resources_dir: Some(dir),
+        } = &self.method
+        {
+            return in_directory(release_dir, dir);
+        }
+        None
+    }
+
     pub fn bundled_resource(&self, file_name: impl AsRef<Path>) -> Option<AbsolutePathBuf> {
         if let Some(package_layout) = &self.package_layout
             && let Some(resources_dir) = &package_layout.resources_dir
@@ -303,6 +335,6 @@ fn existing_dir(path: AbsolutePathBuf) -> Option<AbsolutePathBuf> {
 }
 
 fn default_rg_command() -> PathBuf {
-    PathBuf::from("rg.exe")
+    PathBuf::from(if cfg!(windows) { "rg.exe" } else { "rg" })
 }
 

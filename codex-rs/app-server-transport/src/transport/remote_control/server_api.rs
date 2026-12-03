@@ -1,11 +1,12 @@
 use super::REMOTE_CONTROL_INSTALLATION_ID_HEADER;
 use super::RemoteControlServiceDeferred;
 use super::auth::RemoteControlConnectionAuth;
+use super::diagnostic_remote_control_url;
 use super::enroll::MissingRemoteAppServer;
 use super::enroll::RemoteControlEnrollment;
 use super::enroll::RemoteControlServerTokenRefreshRequirement;
 use super::enroll::format_headers;
-use super::enroll::preview_remote_control_response_body;
+use super::enroll::describe_remote_control_error_body;
 use super::enroll::response_reports_missing_remote_app_server;
 use super::protocol::EnrollRemoteServerRequest;
 use super::protocol::EnrollRemoteServerResponse;
@@ -179,7 +180,7 @@ pub(super) async fn refresh_remote_control_server_with_client(
             enrollment.next_refresh_at = Some(next_refresh_at);
             if refresh_is_required {
                 warn!(
-                    refresh_url,
+                    refresh_url = %diagnostic_remote_control_url(&refresh_url),
                     server_id = %enrollment.server_id,
                     environment_id = %enrollment.environment_id,
                     error = %err,
@@ -190,7 +191,7 @@ pub(super) async fn refresh_remote_control_server_with_client(
                 return Err(err);
             }
             warn!(
-                refresh_url,
+                refresh_url = %diagnostic_remote_control_url(&refresh_url),
                 server_id = %enrollment.server_id,
                 environment_id = %enrollment.environment_id,
                 error = %err,
@@ -238,6 +239,7 @@ where
     Request: Serialize,
     Response: DeserializeOwned,
 {
+    let url_for_log = diagnostic_remote_control_url(url);
     let auth_headers = auth.request_headers()?;
     request_state.admit_request()?;
     let request = client
@@ -253,7 +255,10 @@ where
         .map_err(|err| {
             let timed_out = err.is_timeout();
             RemoteControlServerRequestError::io_error(
-                format!("failed to {action} remote control server at `{url}`: {err}"),
+                format!(
+                    "failed to {action} remote control server at `{url_for_log}`: {}",
+                    err.without_url()
+                ),
                 /*status*/ None,
                 /*retry_at*/ None,
                 timed_out,
@@ -268,18 +273,18 @@ where
             let timed_out = err.kind() == ErrorKind::TimedOut;
             RemoteControlServerRequestError::io_error(
                 format!(
-                    "failed to read remote control {response_kind} response from `{url}`: {err}"
+                    "failed to read remote control {response_kind} response from `{url_for_log}`: {err}"
                 ),
                 Some(status),
                 retry_at,
                 timed_out,
             )
         })?;
-    let body_preview = || preview_remote_control_response_body(&body);
+    let body_preview = || describe_remote_control_error_body(&body);
     if !status.is_success() {
         let headers_str = format_headers(&headers);
         let diagnostic = format!(
-            "remote control {response_kind} failed at `{url}`: HTTP {status}, {headers_str}, body: {}",
+            "remote control {response_kind} failed at `{url_for_log}`: HTTP {status}, {headers_str}, body: {}",
             body_preview()
         );
         if response_reports_missing_remote_app_server(status, &body) {
@@ -297,7 +302,7 @@ where
         let err = super::enroll::format_remote_control_decode_error(&err);
         let headers_str = format_headers(&headers);
         io::Error::other(format!(
-            "failed to parse remote control {response_kind} response from `{url}`: HTTP {status}, {headers_str}, body: {}, decode error: {err}",
+            "failed to parse remote control {response_kind} response from `{url_for_log}`: HTTP {status}, {headers_str}, body: {}, decode error: {err}",
             body_preview()
         ))
     })
@@ -309,6 +314,7 @@ fn update_remote_control_server_token(
     token: String,
     expires_at: String,
 ) -> io::Result<()> {
+    let url = diagnostic_remote_control_url(url);
     let expires_at = OffsetDateTime::parse(&expires_at, &Rfc3339).map_err(|err| {
         io::Error::other(format!(
             "failed to parse remote control server token expiry from `{url}`: {err}"

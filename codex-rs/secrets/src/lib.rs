@@ -161,40 +161,49 @@ impl SecretsManager {
     }
 }
 
+/// Implicit scopes follow the canonical checkout location, not its basename.
+/// Legacy basename scopes remain available by their exact stored ID; never
+/// guess which of multiple same-name checkouts owned such a credential.
 pub fn environment_id_from_cwd(cwd: &Path) -> String {
-    if let Some(repo_root) = get_git_repo_root(cwd)
-        && let Some(name) = repo_root.file_name()
-    {
-        let name = name.to_string_lossy().trim().to_string();
-        if !name.is_empty() {
-            return name;
-        }
-    }
-
-    let canonical = cwd
-        .canonicalize()
-        .unwrap_or_else(|_| cwd.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
-    let mut hasher = Sha256::new();
-    hasher.update(canonical.as_bytes());
-    let hex = hex::encode(hasher.finalize());
-    let short = hex.get(..12).unwrap_or(hex.as_str());
-    format!("cwd-{short}")
+    let root = get_git_repo_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let canonical = canonical_identity_path(&root);
+    format!("checkout-v2-{}", native_path_digest(&canonical))
 }
 
-/// Computes the OS keyring account name used to store the local secrets passphrase.
-pub fn compute_keyring_account(codex_home: &Path) -> String {
-    let canonical = codex_home
-        .canonicalize()
-        .unwrap_or_else(|_| codex_home.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
+fn canonical_identity_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn native_path_digest(path: &Path) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(canonical.as_bytes());
-    let hex = hex::encode(hasher.finalize());
-    let short = hex.get(..16).unwrap_or(hex.as_str());
-    format!("secrets|{short}")
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        hasher.update(b"native-path-v1:unix\0");
+        hasher.update(path.as_os_str().as_bytes());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        hasher.update(b"native-path-v1:windows-utf16le\0");
+        for unit in path.as_os_str().encode_wide() {
+            hasher.update(unit.to_le_bytes());
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        hasher.update(b"native-path-v1:target\0");
+        hasher.update(path.as_os_str().as_encoded_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Computes the OS keyring account used by every version sharing this vault.
+/// Its spelling is part of the older-reader compatibility contract.
+pub fn compute_keyring_account(codex_home: &Path) -> String {
+    let canonical = canonical_identity_path(codex_home);
+    let digest = hex::encode(Sha256::digest(canonical.to_string_lossy().as_bytes()));
+    format!("secrets|{}", &digest[..16])
 }
 
 pub(crate) fn keyring_service() -> &'static str {

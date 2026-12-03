@@ -40,6 +40,9 @@ pub(crate) type PatchParts = (Vec<Hunk>, Option<String>, Vec<FileRevisionGuard>)
 #[derive(Debug, Default, Clone)]
 pub struct StreamingPatchParser {
     line_buffer: String,
+    // An indented end marker in an update is also valid context. Retain it
+    // and any following whitespace until more content disambiguates it.
+    pending_end_marker: Option<String>,
     state: StreamingParserState,
     line_number: usize,
     input_bytes: usize,
@@ -197,9 +200,7 @@ impl StreamingPatchParser {
             if let Some(segment) = segment.strip_suffix('\n') {
                 self.line_buffer.push_str(segment);
                 let mut line = std::mem::take(&mut self.line_buffer);
-                line.truncate(line.strip_suffix('\r').map_or(line.len(), str::len));
-                self.line_number += 1;
-                let result = self.process_line(&line);
+                let result = self.accept_line(&line);
                 line.clear();
                 self.line_buffer = line;
                 result?;
@@ -221,15 +222,11 @@ impl StreamingPatchParser {
     pub fn finish_in_place(&mut self) -> Result<(), ParseError> {
         if !self.line_buffer.is_empty() {
             let line = std::mem::take(&mut self.line_buffer);
+            self.accept_line(&line)?;
+        }
+        if self.pending_end_marker.take().is_some() {
             self.line_number += 1;
-            if line.trim() == END_PATCH_MARKER
-                && matches!(self.state.mode, StreamingParserMode::StartedPatch | StreamingParserMode::AddFile | StreamingParserMode::HeaderOnly | StreamingParserMode::UpdateFile { .. })
-            {
-                self.ensure_update_hunk_is_not_empty(line.trim())?;
-                self.state.mode = StreamingParserMode::EndedPatch;
-            } else {
-                self.process_line(&line)?;
-            }
+            self.handle_hunk_headers_and_end_patch(END_PATCH_MARKER)?;
         }
 
         if !matches!(self.state.mode, StreamingParserMode::EndedPatch) {
@@ -252,6 +249,37 @@ impl StreamingPatchParser {
     pub(crate) fn into_parts(mut self) -> Result<PatchParts, ParseError> {
         self.finish_in_place()?;
         Ok((self.state.hunks, self.state.environment_id, self.state.revision_guards))
+    }
+
+    fn accept_line(&mut self, line: &str) -> Result<(), ParseError> {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(pending) = &mut self.pending_end_marker
+            && line.trim().is_empty()
+        {
+            pending.push_str(line);
+            pending.push('\n');
+            return Ok(());
+        }
+        if let Some(pending) = self.pending_end_marker.take() {
+            // A later nonblank line means the pending line was not the patch
+            // boundary. Replay the context and whitespace with their original
+            // contents and line numbers before considering the current line.
+            for deferred in pending.split_terminator('\n') {
+                self.line_number += 1;
+                self.process_line(deferred)?;
+            }
+        }
+        if matches!(self.state.mode, StreamingParserMode::UpdateFile { .. })
+            && line.trim_end() != END_PATCH_MARKER
+            && line.trim() == END_PATCH_MARKER
+        {
+            let mut pending = line.to_owned();
+            pending.push('\n');
+            self.pending_end_marker = Some(pending);
+            return Ok(());
+        }
+        self.line_number += 1;
+        self.process_line(line)
     }
 
     fn process_line(&mut self, line: &str) -> Result<(), ParseError> {
@@ -409,17 +437,15 @@ impl StreamingPatchParser {
                     }
 
                     if update_line == EOF_MARKER {
-                        if chunks.last().is_some_and(|chunk| {
-                            chunk.old_lines.is_empty() && chunk.new_lines.is_empty()
-                        }) {
+                        let Some(chunk) = chunks.last_mut().filter(|chunk| {
+                            !chunk.old_lines.is_empty() || !chunk.new_lines.is_empty()
+                        }) else {
                             return Err(InvalidHunkError {
-                                message: "Update hunk does not contain any lines".to_string(),
+                                message: "'*** End of File' requires a preceding nonempty update chunk".to_string(),
                                 line_number: self.line_number,
                             });
-                        }
-                        if let Some(chunk) = chunks.last_mut() {
-                            chunk.is_end_of_file = true;
-                        }
+                        };
+                        chunk.is_end_of_file = true;
                         return Ok(());
                     }
 

@@ -168,6 +168,7 @@ pub struct Turn {
     #[ts(type = "number | null")]
     pub completed_at: Option<i64>,
     /// Duration between turn start and completion in milliseconds, if known.
+    #[schemars(range(min = 0))]
     #[ts(type = "number | null")]
     pub duration_ms: Option<i64>,
     /// Immutable wall-clock profile persisted at the terminal turn boundary.

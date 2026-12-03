@@ -241,6 +241,14 @@ pub(crate) fn is_safe_ripgrep(words: &[String]) -> bool {
 }
 
 fn safe_ripgrep_args(args: &[String]) -> bool {
+    // Require the configuration guard in the first option position: no
+    // preceding switch can consume it as its value.
+    let Some((guard, args)) = args.split_first() else {
+        return false;
+    };
+    if guard != "--no-config" {
+        return false;
+    }
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--" {
@@ -327,7 +335,10 @@ fn safe_git_args(args: &[String]) -> bool {
     };
 
     let global_args = &args[..subcommand_idx];
-    if git_has_unsafe_global_option(global_args) {
+    let Some(global) = GitSafetyOptions::parse(global_args) else {
+        return false;
+    };
+    if !global.no_pager {
         return false;
     }
 
@@ -337,26 +348,15 @@ fn safe_git_args(args: &[String]) -> bool {
         // log/show can invoke configured signature verifiers through defaults,
         // pretty formats, and abbreviated flags. They require normal approval.
         "diff" => {
-            let mut options = subcommand_args
-                .iter()
-                .take_while(|arg| arg.as_str() != "--");
-            let checked = proven_option_prefix(subcommand_args, |arg| {
-                matches!(
-                    arg,
-                    "--no-ext-diff" | "--no-textconv" | "--stat" | "--name-only" | "--name-status"
-                )
-            });
-            git_subcommand_args_are_read_only(checked)
-                && git_fsmonitor_disabled(global_args)
-                && options.clone().any(|arg| arg == "--no-ext-diff")
-                && options.any(|arg| arg == "--no-textconv")
+            global.fsmonitor_disabled
+                && global.auto_refresh_disabled
+                && git_diff_disables_helpers(subcommand_args)
         }
         "branch" => {
-            git_subcommand_args_are_read_only(subcommand_args)
-                && git_branch_is_read_only(subcommand_args)
+            git_branch_is_read_only(subcommand_args)
         }
         "status" => {
-            git_status_disables_optional_locks(global_args) && git_fsmonitor_disabled(global_args)
+            global.no_optional_locks && global.fsmonitor_disabled
         }
         other => {
             debug_assert!(false, "unexpected git subcommand from matcher: {other}");
@@ -388,7 +388,9 @@ fn is_version_switch(executable: &str, flag: &str) -> bool {
     match executable {
         "cargo" => matches!(flag, "--version" | "-V"),
         "rustc" => matches!(flag, "--version" | "-V" | "-vV"),
-        "node" | "npm" | "pnpm" | "yarn" => matches!(flag, "--version" | "-v"),
+        // Package managers may execute delegated project code or Node preloads
+        // before handling even a version-only invocation.
+        "node" => matches!(flag, "--version" | "-v"),
         "python" | "python3" | "py" => matches!(flag, "--version" | "-V"),
         "rg" | "fd" | "jq" | "yq" | "delta" | "ast-grep" | "sg" | "just" | "rustfmt"
         | "cargo-clippy" | "taplo" | "dprint" | "hyperfine" | "tokei" => flag == "--version",
@@ -396,20 +398,56 @@ fn is_version_switch(executable: &str, flag: &str) -> bool {
     }
 }
 
-// `git status` ordinarily refreshes the index and therefore needs mutation
-// authority. Git's global `--no-optional-locks` flag disables that refresh,
-// making status safe to run concurrently with another workspace writer.
-fn git_status_disables_optional_locks(global_args: &[String]) -> bool {
-    global_args.iter().any(|arg| arg == "--no-optional-locks")
+#[derive(Default)]
+struct GitSafetyOptions {
+    no_optional_locks: bool,
+    no_pager: bool,
+    fsmonitor_disabled: bool,
+    auto_refresh_disabled: bool,
 }
 
-fn git_fsmonitor_disabled(global_args: &[String]) -> bool {
-    global_args
-        .iter()
-        .any(|arg| arg == "-ccore.fsmonitor=false")
-        || global_args
-            .windows(2)
-            .any(|args| args[0] == "-c" && args[1] == "core.fsmonitor=false")
+impl GitSafetyOptions {
+    fn parse(args: &[String]) -> Option<Self> {
+        let mut parsed = Self::default();
+        let mut args = args.iter().map(String::as_str);
+        while let Some(arg) = args.next() {
+            match arg {
+                "--no-optional-locks" => parsed.no_optional_locks = true,
+                "--no-pager" | "-P" => parsed.no_pager = true,
+                "-c" => parsed.set_config(args.next()?)?,
+                inline if inline.starts_with("-c") => parsed.set_config(&inline[2..])?,
+                _ => return None,
+            }
+        }
+        Some(parsed)
+    }
+
+    fn set_config(&mut self, config: &str) -> Option<()> {
+        match config {
+            "core.fsmonitor=false" => self.fsmonitor_disabled = true,
+            "diff.autoRefreshIndex=false" => self.auto_refresh_disabled = true,
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+fn git_diff_disables_helpers(args: &[String]) -> bool {
+    let (mut no_ext_diff, mut no_textconv) = (false, false);
+    for arg in args.iter().map(String::as_str) {
+        match arg {
+            "--" => break,
+            "--no-ext-diff" => no_ext_diff = true,
+            "--no-textconv" => no_textconv = true,
+            "--cached" | "--staged" | "--stat" | "--name-only" | "--name-status"
+            | "--patch" | "-p" | "--numstat" | "--shortstat" | "--summary" => {}
+            arg if !arg.starts_with('-') => {}
+            // The arity of other options is unproven. In particular a
+            // disabling flag could be the value of the preceding option.
+            _ => return false,
+        }
+    }
+    no_ext_diff && no_textconv
 }
 
 // Treat `git branch` as safe only when the arguments clearly indicate
@@ -440,84 +478,8 @@ fn git_branch_is_read_only(branch_args: &[String]) -> bool {
     saw_read_only_flag
 }
 
-#[derive(Clone, Copy)]
-enum GitOptionPattern {
-    Exact(&'static str),
-    ShortWithInlineValue(&'static str),
-    Prefix(&'static str),
-    LongWithAbbreviation(&'static str),
-}
-
-const UNSAFE_GIT_GLOBAL_OPTIONS: &[GitOptionPattern] = &[
-    GitOptionPattern::Exact("-C"),
-    GitOptionPattern::ShortWithInlineValue("-C"),
-    GitOptionPattern::Exact("-c"),
-    GitOptionPattern::ShortWithInlineValue("-c"),
-    GitOptionPattern::Exact("-p"),
-    GitOptionPattern::Exact("--config-env"),
-    GitOptionPattern::Prefix("--config-env="),
-    GitOptionPattern::Exact("--exec-path"),
-    GitOptionPattern::Prefix("--exec-path="),
-    GitOptionPattern::Exact("--git-dir"),
-    GitOptionPattern::Prefix("--git-dir="),
-    GitOptionPattern::Exact("--namespace"),
-    GitOptionPattern::Prefix("--namespace="),
-    GitOptionPattern::Exact("--paginate"),
-    GitOptionPattern::Exact("--super-prefix"),
-    GitOptionPattern::Prefix("--super-prefix="),
-    GitOptionPattern::Exact("--work-tree"),
-    GitOptionPattern::Prefix("--work-tree="),
-];
-
-const UNSAFE_GIT_SUBCOMMAND_OPTIONS: &[GitOptionPattern] = &[
-    GitOptionPattern::LongWithAbbreviation("--output"),
-    GitOptionPattern::LongWithAbbreviation("--ext-diff"),
-    GitOptionPattern::LongWithAbbreviation("--textconv"),
-    GitOptionPattern::LongWithAbbreviation("--exec"),
-];
-
-impl GitOptionPattern {
-    fn matches(self, arg: &str) -> bool {
-        match self {
-            GitOptionPattern::Exact(option) => arg == option,
-            GitOptionPattern::ShortWithInlineValue(option) => {
-                arg.starts_with(option) && arg.len() > option.len()
-            }
-            GitOptionPattern::Prefix(prefix) => arg.starts_with(prefix),
-            GitOptionPattern::LongWithAbbreviation(option) => {
-                // Git's subcommand parser accepts unique long-option prefixes.
-                // Conservatively reject ambiguous prefixes too, rather than
-                // depending on the installed Git version's other option names.
-                let name = arg.split_once('=').map_or(arg, |(name, _)| name);
-                name.starts_with("--") && name.len() > 2 && option.starts_with(name)
-            }
-        }
-    }
-}
-
-fn git_matches_option_pattern(arg: &str, patterns: &[GitOptionPattern]) -> bool {
-    patterns.iter().any(|pattern| pattern.matches(arg))
-}
-
-fn git_has_unsafe_global_option(global_args: &[String]) -> bool {
-    let mut args = global_args.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
-        if arg == "-ccore.fsmonitor=false" {
-            continue;
-        }
-        if arg == "-c" {
-            if args.next() != Some("core.fsmonitor=false") {
-                return true;
-            }
-        } else if git_matches_option_pattern(arg, UNSAFE_GIT_GLOBAL_OPTIONS) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Honor a separator only when no preceding switch could have consumed it
-/// as a value. Unknown option arities retain the existing conservative scan.
+/// as a value. Unknown option arities retain the conservative scan.
 fn proven_option_prefix(args: &[String], no_detached_value: impl Fn(&str) -> bool) -> &[String] {
     for (index, arg) in args.iter().enumerate() {
         if arg == "--" {
@@ -528,13 +490,6 @@ fn proven_option_prefix(args: &[String], no_detached_value: impl Fn(&str) -> boo
         }
     }
     args
-}
-
-fn git_subcommand_args_are_read_only(args: &[String]) -> bool {
-    !args
-        .iter()
-        .map(String::as_str)
-        .any(|arg| git_matches_option_pattern(arg, UNSAFE_GIT_SUBCOMMAND_OPTIONS))
 }
 
 // (bash parsing helpers implemented in crate::bash)

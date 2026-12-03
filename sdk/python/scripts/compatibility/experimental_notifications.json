@@ -1,5 +1,25 @@
 {
   "definitions": {
+    "ProcessExitUnconfirmedNotification": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Terminal observation failure for `process/spawn`. No exit code or successful descendant shutdown is asserted.",
+      "properties": {
+        "cleanupPending": {
+          "description": "Whether server-side process and cleanup ownership is still retained. The handle cannot be reused while that ownership remains active.",
+          "type": "boolean"
+        },
+        "processHandle": {
+          "description": "Client-supplied, connection-scoped `processHandle` from `process/spawn`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cleanupPending",
+        "processHandle"
+      ],
+      "title": "ProcessExitUnconfirmedNotification",
+      "type": "object"
+    },
     "ProcessExitedNotification": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "description": "Final process exit notification for `process/spawn`.",
@@ -232,6 +252,27 @@
           "params"
         ],
         "title": "Process/exitedNotification",
+        "type": "object"
+      },
+      {
+        "description": "Terminal observation failure; no status or cleanup success was confirmed.",
+        "properties": {
+          "method": {
+            "enum": [
+              "process/exitUnconfirmed"
+            ],
+            "title": "Process/exitUnconfirmedNotificationMethod",
+            "type": "string"
+          },
+          "params": {
+            "$ref": "#/definitions/ProcessExitUnconfirmedNotification"
+          }
+        },
+        "required": [
+          "method",
+          "params"
+        ],
+        "title": "Process/exitUnconfirmedNotification",
         "type": "object"
       }
     ],

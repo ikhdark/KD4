@@ -3,16 +3,12 @@ use super::RemotePluginServiceConfig;
 use codex_login::CodexAuth;
 use serde::Deserialize;
 use serde::Serialize;
-use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use tracing::warn;
 
 const REMOTE_PLUGIN_CATALOG_DISK_CACHE_SCHEMA_VERSION: u8 = 1;
 const REMOTE_PLUGIN_CATALOG_DISK_CACHE_DIR: &str = "cache/remote_plugin_catalog";
-// The persisted encoding can be larger than the wire aggregate. Bound both
-// legacy cache files and new publications without tying the cache to whitespace.
-const MAX_REMOTE_PLUGIN_CATALOG_DISK_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct RemotePluginCatalogCacheKey {
@@ -116,24 +112,7 @@ pub(crate) async fn observe_cached_global_directory_plugins_async(
 fn load_cached_global_directory_plugins_at_path(
     cache_path: PathBuf,
 ) -> Option<Vec<RemotePluginDirectoryItem>> {
-    let read = || -> std::io::Result<Vec<u8>> {
-        let file = std::fs::File::open(&cache_path)?;
-        if file.metadata()?.len() > MAX_REMOTE_PLUGIN_CATALOG_DISK_CACHE_BYTES as u64 {
-            return Err(std::io::Error::other(
-                "remote plugin catalog disk cache exceeds its size budget",
-            ));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_REMOTE_PLUGIN_CATALOG_DISK_CACHE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_REMOTE_PLUGIN_CATALOG_DISK_CACHE_BYTES {
-            return Err(std::io::Error::other(
-                "remote plugin catalog disk cache exceeds its size budget",
-            ));
-        }
-        Ok(bytes)
-    };
-    let bytes = match read() {
+    let bytes = match super::cache_io::read(&cache_path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(err) => {
@@ -172,17 +151,14 @@ pub(crate) async fn write_cached_global_directory_plugins(
         &RemotePluginCatalogCacheKey::global(config, auth),
     );
     match tokio::task::spawn_blocking(move || {
-        let contents = serde_json::to_vec(&RemotePluginCatalogDiskCache {
-            schema_version: REMOTE_PLUGIN_CATALOG_DISK_CACHE_SCHEMA_VERSION,
-            plugins,
-        })
-        .map_err(std::io::Error::other)?;
-        if contents.len() > MAX_REMOTE_PLUGIN_CATALOG_DISK_CACHE_BYTES {
-            return Err(std::io::Error::other(
-                "remote plugin catalog disk cache exceeds its size budget",
-            ));
-        }
-        codex_file_system::write_bytes_atomically(&cache_path, &contents)
+        super::cache_io::write(
+            &cache_path,
+            &RemotePluginCatalogDiskCache {
+                schema_version: REMOTE_PLUGIN_CATALOG_DISK_CACHE_SCHEMA_VERSION,
+                plugins,
+            },
+            /*pretty*/ false,
+        )
     })
     .await
     {

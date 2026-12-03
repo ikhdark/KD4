@@ -16,6 +16,12 @@ pub(crate) fn reject_paginated_history_mode(
     Ok(())
 }
 
+pub(crate) fn thread_store_io_error(err: std::io::Error) -> ThreadStoreError {
+    ThreadStoreError::Internal {
+        message: err.to_string(),
+    }
+}
+
 /// Error type shared by thread-store implementations.
 #[derive(Debug, thiserror::Error)]
 pub enum ThreadStoreError {

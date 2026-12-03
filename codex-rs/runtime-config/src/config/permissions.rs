@@ -440,6 +440,13 @@ fn visit_filesystem_permission(
         }
         FilesystemPermissionToml::Scoped(scoped_entries) => {
             for (subpath, access) in scoped_entries {
+                if matches!(parse_special_path(path), Some(FileSystemSpecialPath::Unknown { .. })) {
+                    add_entry(
+                        compile_scoped_filesystem_path(path, subpath, startup_warnings.as_deref_mut())?,
+                        *access,
+                    );
+                    continue;
+                }
                 let has_glob = contains_glob_chars(subpath);
                 let can_compile_as_pattern = match parse_special_path(path) {
                     Some(FileSystemSpecialPath::ProjectRoots { .. }) | None => true,
@@ -621,7 +628,7 @@ fn validate_glob_scan_max_depth(max_depth: Option<usize>) -> io::Result<Option<u
 }
 
 fn contains_glob_chars(path: &str) -> bool {
-    contains_glob_chars_for_platform(path, true)
+    contains_glob_chars_for_platform(path, cfg!(windows))
 }
 
 fn contains_glob_chars_for_platform(path: &str, is_windows: bool) -> bool {
@@ -642,11 +649,21 @@ fn contains_glob_chars_for_platform(path: &str, is_windows: bool) -> bool {
     } else {
         path
     };
-    path.chars().any(|ch| matches!(ch, '*' | '?' | '[' | ']'))
+    path.chars().any(|ch| matches!(ch, '*' | '?' | '['))
 }
 
 fn remove_trailing_glob_suffix(path: &str) -> &str {
-    path.strip_suffix("/**").unwrap_or(path)
+    let Some(root) = path.strip_suffix("/**") else {
+        return path;
+    };
+    if root.is_empty() || (root.ends_with(':') && root.as_bytes().iter().rev().nth(1)
+        .is_some_and(u8::is_ascii_alphabetic) && (root.len() == 2 || (root.starts_with(r"\\?\") || root.starts_with(r"\\.\"))))
+    {
+        // Keep the slash belonging to / or to a drive root, not the glob.
+        &path[..path.len() - 2]
+    } else {
+        root
+    }
 }
 
 // WARNING: keep this parser forward-compatible.
@@ -669,7 +686,7 @@ fn parse_special_path(path: &str) -> Option<FileSystemSpecialPath> {
 }
 
 fn parse_absolute_path(path: &str) -> io::Result<AbsolutePathBuf> {
-    parse_absolute_path_for_platform(path, true)
+    parse_absolute_path_for_platform(path, cfg!(windows))
 }
 
 fn parse_absolute_path_for_platform(path: &str, is_windows: bool) -> io::Result<AbsolutePathBuf> {

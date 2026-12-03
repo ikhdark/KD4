@@ -407,6 +407,18 @@ impl ClientBuilder {
     /// This method fails if a TLS backend cannot be initialized, or the resolver
     /// cannot load the system configuration.
     pub fn build(self) -> crate::Result<Client> {
+        self.finish(true)
+            .map(|client| client.expect("client assembly was requested"))
+    }
+
+    /// Checks the fallible part of client construction without creating an HTTP
+    /// connection pool. This still resolves proxy and TLS configuration and
+    /// does not cache validation across changes to process or system settings.
+    pub fn validate_configuration(self) -> crate::Result<()> {
+        self.finish(false).map(|_| ())
+    }
+
+    fn finish(self, assemble_client: bool) -> crate::Result<Option<Client>> {
         let config = self.config;
 
         if let Some(err) = config.error {
@@ -938,6 +950,12 @@ impl ClientBuilder {
         #[cfg(target_os = "windows")]
         connector_builder.set_windows_named_pipe(config.windows_named_pipe.clone());
 
+        // Keep fallible configuration and connector initialization above this
+        // boundary so validation and build observe the same construction errors.
+        if !assemble_client {
+            return Ok(None);
+        }
+
         let mut builder =
             hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
         #[cfg(feature = "http2")]
@@ -1055,7 +1073,7 @@ impl ClientBuilder {
         #[cfg(feature = "deflate")]
         let hyper = hyper.deflate(config.accepts.deflate);
 
-        Ok(Client {
+        Ok(Some(Client {
             inner: Arc::new(ClientRef {
                 accepts: config.accepts,
                 #[cfg(feature = "cookies")]
@@ -1106,7 +1124,7 @@ impl ClientBuilder {
                 https_only: config.https_only,
                 redirect_policy_desc,
             }),
-        })
+        }))
     }
 
     // Higher-level options

@@ -10,21 +10,23 @@ Examples:
     init_skill.py my-new-skill --path skills/public --resources scripts,references
     init_skill.py my-api-helper --path skills/private --resources scripts --examples
     init_skill.py custom-skill --path /custom/location
-    init_skill.py my-skill --path skills/public --interface short_description="Short UI label"
+    init_skill.py my-skill --path skills/public --interface short_description="Help manage custom skill workflows"
 """
 
 import argparse
 import re
 import sys
+import tempfile
 from pathlib import Path
 
-from generate_openai_yaml import parse_interface_overrides, write_openai_yaml
+from generate_openai_yaml import parse_interface_overrides, write_openai_yaml, yaml_quote
+from publish_directory import publish_directory
 
 MAX_SKILL_NAME_LENGTH = 64
 ALLOWED_RESOURCES = {"scripts", "references", "assets"}
 
 SKILL_TEMPLATE = """---
-name: {skill_name}
+name: {skill_name_yaml}
 description: [TODO: Complete and informative explanation of what the skill does and when to use it. Include WHEN to use this skill - specific scenarios, file types, or tasks that trigger it.]
 ---
 
@@ -282,54 +284,31 @@ def init_skill(skill_name, path, resources, include_examples, interface_override
         print(f"[ERROR] short_description must be 25-64 characters (got {len(description)}).")
         return None
 
-    # Determine skill directory path
-    skill_dir = Path(path).resolve() / skill_name
-
-    # Check if directory already exists
-    if skill_dir.exists():
-        print(f"[ERROR] Skill directory already exists: {skill_dir}")
-        return None
-
-    # Create skill directory
     try:
-        skill_dir.mkdir(parents=True, exist_ok=False)
-        print(f"[OK] Created skill directory: {skill_dir}")
-    except Exception as e:
-        print(f"[ERROR] Error creating directory: {e}")
-        return None
-
-    # Create SKILL.md from template
-    skill_title = title_case_skill_name(skill_name)
-    skill_content = SKILL_TEMPLATE.format(
-        skill_name=skill_name, skill_title=skill_title
-    )
-
-    skill_md_path = skill_dir / "SKILL.md"
-    try:
-        skill_md_path.write_text(skill_content, encoding="utf-8")
-        print("[OK] Created SKILL.md")
-    except Exception as e:
-        print(f"[ERROR] Error creating SKILL.md: {e}")
-        return None
-
-    # Create agents/openai.yaml
-    try:
-        result = write_openai_yaml(skill_dir, skill_name, interface_overrides)
-        if not result:
+        parent = Path(path).resolve()
+        skill_dir = parent / skill_name
+        if skill_dir.exists() or skill_dir.is_symlink():
+            print(f"[ERROR] Skill directory already exists: {skill_dir}")
             return None
-    except Exception as e:
-        print(f"[ERROR] Error creating agents/openai.yaml: {e}")
-        return None
-
-    # Create resource directories if requested
-    if resources:
-        try:
-            create_resource_dirs(
-                skill_dir, skill_name, skill_title, resources, include_examples
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".skill-init-", dir=parent) as scratch:
+            staged = Path(scratch) / skill_name
+            staged.mkdir()
+            skill_title = title_case_skill_name(skill_name)
+            skill_content = SKILL_TEMPLATE.format(
+                skill_name_yaml=yaml_quote(skill_name), skill_title=skill_title
             )
-        except Exception as e:
-            print(f"[ERROR] Error creating resource directories: {e}")
-            return None
+            (staged / "SKILL.md").write_text(skill_content, encoding="utf-8")
+            if not write_openai_yaml(staged, skill_name, interface_overrides):
+                return None
+            if resources:
+                create_resource_dirs(
+                    staged, skill_name, skill_title, resources, include_examples
+                )
+            publish_directory(staged, skill_dir)
+    except (OSError, UnicodeError) as exc:
+        print(f"[ERROR] Could not initialize skill: {exc}")
+        return None
 
     # Print next steps
     print(f"\n[OK] Skill '{skill_name}' initialized successfully at {skill_dir}")

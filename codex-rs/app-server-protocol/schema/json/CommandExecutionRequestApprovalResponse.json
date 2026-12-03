@@ -24,10 +24,7 @@
             "acceptWithExecpolicyAmendment": {
               "properties": {
                 "execpolicy_amendment": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "$ref": "#/definitions/ExecPolicyAmendment"
                 }
               },
               "required": [
@@ -79,6 +76,13 @@
           "type": "string"
         }
       ]
+    },
+    "ExecPolicyAmendment": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
     },
     "NetworkPolicyAmendment": {
       "properties": {

@@ -138,6 +138,10 @@ impl ThreadHistoryBuilder {
         &mut self,
         payload: &codex_protocol::protocol::SubAgentActivityEvent,
     ) {
+        if self.omit_page_payloads {
+            self.upsert_item_in_current_turn(Self::omitted_tool_item(payload.event_id.clone()));
+            return;
+        }
         self.upsert_item_in_current_turn(ThreadItem::SubAgentActivity {
             id: payload.event_id.clone(),
             kind: payload.kind.into(),

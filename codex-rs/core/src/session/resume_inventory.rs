@@ -1,5 +1,7 @@
 //! On-demand reconciliation. Durable observations are not current control grants.
 use super::Session;
+use super::rollout_reconstruction::PendingToolRecovery;
+use super::rollout_reconstruction::recovery_item_turn;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
@@ -95,7 +97,23 @@ impl ResumeInventoryFilter {
     }
 }
 
-fn checkpoint_records(item: &ResponseItem, index: usize, records: &mut BTreeMap<String, Value>) {
+type ProcessHandles = std::collections::HashSet<(u32, uuid::Uuid)>;
+
+fn is_requested_process(
+    handles: &ProcessHandles,
+    id: Option<u32>,
+    incarnation: Option<&str>,
+) -> bool {
+    id.zip(incarnation.and_then(|value| uuid::Uuid::parse_str(value).ok()))
+        .is_some_and(|key| handles.contains(&key))
+}
+
+fn checkpoint_records(
+    item: &ResponseItem,
+    index: usize,
+    records: &mut BTreeMap<String, Value>,
+    terminal_handles: Option<&ProcessHandles>,
+) {
     let Some(inventory) = crate::unified_exec::process_inventory::recorded_inventory(item) else {
         return;
     };
@@ -103,6 +121,14 @@ fn checkpoint_records(item: &ResponseItem, index: usize, records: &mut BTreeMap<
         let Some(id) = entry["session_id"].as_u64() else {
             continue;
         };
+        if let Some(handles) = terminal_handles
+            && (entry["status"] != "exited"
+                || !is_requested_process(
+                    handles, u32::try_from(id).ok(), entry["incarnation"].as_str(),
+                ))
+        {
+            continue;
+        }
         let incarnation = entry["incarnation"].as_str().unwrap_or("unknown");
         let key = format!("checkpoint:{id}:{incarnation}");
         if entry["status"] != "exited"
@@ -123,14 +149,17 @@ fn checkpoint_records(item: &ResponseItem, index: usize, records: &mut BTreeMap<
     }
 }
 
-fn command_records(items: &[RolloutItem]) -> BTreeMap<String, Value> {
-    let mut records = BTreeMap::new();
-    for (index, item) in items.iter().enumerate() {
+fn observe_command_record(
+    index: usize,
+    item: &RolloutItem,
+    records: &mut BTreeMap<String, Value>,
+    terminal_handles: Option<&ProcessHandles>,
+) {
         match item {
-            RolloutItem::ResponseItem(item) => checkpoint_records(item, index, &mut records),
+            RolloutItem::ResponseItem(item) => checkpoint_records(item, index, records, terminal_handles),
             RolloutItem::Compacted(item) => {
                 for item in item.replacement_history.iter().flatten() {
-                    checkpoint_records(item, index, &mut records);
+                    checkpoint_records(item, index, records, terminal_handles);
                 }
             }
             _ => {}
@@ -138,12 +167,24 @@ fn command_records(items: &[RolloutItem]) -> BTreeMap<String, Value> {
         let item = match item {
             RolloutItem::EventMsg(EventMsg::ItemStarted(event)) => &event.item,
             RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => &event.item,
-            _ => continue,
+            _ => return,
         };
         let TurnItem::CommandExecution(command) = item else {
-            continue;
+            return;
         };
         let metadata = command.output_metadata.as_ref();
+        if let Some(handles) = terminal_handles
+            && (metadata.is_none_or(|metadata| !metadata.process_exited)
+                || !is_requested_process(
+                    handles,
+                    command.process_id.as_deref().and_then(|id| id.parse().ok()),
+                    metadata.and_then(|metadata| metadata.incarnation.as_deref()),
+                ))
+        {
+            // Non-terminal rows cannot replace a terminal row of the same
+            // command key. They are still collected by the full inventory.
+            return;
+        }
         let key = format!("command:{}:{}:{}", command.id,
             command.process_id.as_deref().unwrap_or("unknown"),
             metadata.and_then(|metadata| metadata.incarnation.as_deref()).unwrap_or("unknown"));
@@ -162,7 +203,7 @@ fn command_records(items: &[RolloutItem]) -> BTreeMap<String, Value> {
         let previous = records.get(&key).and_then(|record: &Value| record.get("terminal_receipt"))
             .filter(|receipt| receipt.is_object()).cloned();
         if previous.is_some() && metadata.is_none_or(|metadata| !metadata.process_exited) {
-            continue;
+            return;
         }
         records.insert(key, json!({
             "kind": "durable_command", "call_id": command.id,
@@ -181,13 +222,39 @@ fn command_records(items: &[RolloutItem]) -> BTreeMap<String, Value> {
                     "raw_output_artifact_id": metadata.raw_output_artifact_id})).or(previous),
             "raw_output_artifact_id": metadata.and_then(|metadata| metadata.raw_output_artifact_id.as_deref()),
         }));
+}
+
+struct RecordedArgument {
+    index: usize,
+    turn_id: Option<String>,
+    kind: &'static str,
+    name: String,
+    text: String,
+}
+
+impl RecordedArgument {
+    fn for_item(index: usize, item: &ResponseItem, call_id: &str, context: Option<&str>) -> Option<Self> {
+        let (kind, name, text) = match item {
+            ResponseItem::FunctionCall { call_id: id, name, arguments, .. } if id == call_id =>
+                ("function_call", name, arguments),
+            ResponseItem::CustomToolCall { call_id: id, name, input, .. } if id == call_id =>
+                ("custom_tool_call", name, input),
+            _ => return None,
+        };
+        Some(Self {
+            index,
+            turn_id: item.turn_id().or(context).map(str::to_owned),
+            kind,
+            name: name.clone(),
+            text: text.clone(),
+        })
     }
-    records
 }
 
 /// Exact recorded arguments of the named call (function or custom tool). Read-only; no control grant.
 fn recorded_call_arguments(
-    items: &[RolloutItem],
+    mut found: Vec<RecordedArgument>,
+    operation_turns: &BTreeMap<usize, String>,
     filter: &ResumeInventoryFilter,
     operations: &BTreeMap<String, Value>,
     unresolved_invocations: &[Value],
@@ -197,26 +264,6 @@ fn recorded_call_arguments(
     let Some(call_id) = filter.call_id.as_deref() else {
         return Ok(Vec::new());
     };
-    let mut found = Vec::new();
-    let mut turn_id = None;
-    for (index, item) in items.iter().enumerate() {
-        let item = match item {
-            RolloutItem::TurnContext(context) => {
-                turn_id = context.turn_id.as_deref();
-                continue;
-            }
-            RolloutItem::ResponseItem(item) => item,
-            _ => continue,
-        };
-        let (kind, name, text) = match item {
-            ResponseItem::FunctionCall { call_id: id, name, arguments, .. } if id == call_id =>
-                ("function_call", name, arguments),
-            ResponseItem::CustomToolCall { call_id: id, name, input, .. } if id == call_id =>
-                ("custom_tool_call", name, input),
-            _ => continue,
-        };
-        found.push((index, turn_id, kind, name, text));
-    }
 
     // A bare call ID is the exact recovery path even without an inventory row.
     // Additional selectors require a surviving operation or invocation to bind
@@ -233,26 +280,18 @@ fn recorded_call_arguments(
             .collect::<BTreeSet<_>>();
         for record in operations.values() {
             let Some(index) = rollout_index(record) else { continue };
-            let operation_turn = match items.get(index) {
-                Some(RolloutItem::EventMsg(EventMsg::ItemStarted(event))) =>
-                    Some(event.turn_id.as_str()),
-                Some(RolloutItem::EventMsg(EventMsg::ItemCompleted(event))) =>
-                    Some(event.turn_id.as_str()),
-                // Process checkpoints lack an authoritative originating turn.
-                Some(RolloutItem::ResponseItem(_) | RolloutItem::Compacted(_)) => None,
-                _ => continue,
-            };
-            let mut candidates = found.iter().filter(|(call_index, call_turn, ..)| {
-                *call_index < index
-                    && operation_turn.is_none_or(|turn| *call_turn == Some(turn))
+            // Process checkpoints lack an authoritative originating turn.
+            let operation_turn = operation_turns.get(&index).map(String::as_str);
+            let mut candidates = found.iter().filter(|call| {
+                call.index < index && operation_turn.is_none_or(|turn| call.turn_id.as_deref() == Some(turn))
             });
-            if let Some((call_index, ..)) = candidates.next()
+            if let Some(call) = candidates.next()
                 && candidates.next().is_none()
             {
-                selected.insert(*call_index);
+                selected.insert(call.index);
             }
         }
-        found.retain(|(index, ..)| selected.contains(index));
+        found.retain(|call| selected.contains(&call.index));
     }
 
     #[derive(serde::Serialize)]
@@ -266,11 +305,11 @@ fn recorded_call_arguments(
         arguments: &'a str,
     }
 
-    found.into_iter().map(|(index, _, kind, name, text)| {
+    found.into_iter().map(|RecordedArgument { index, kind, name, text, .. }| {
         let record = RecordedCallArguments {
-            kind, rollout_item_index: index, call_id, name, bytes: text.len(),
+            kind, rollout_item_index: index, call_id, name: &name, bytes: text.len(),
             sha256: hex::encode(sha2::Sha256::digest(text.as_bytes())),
-            arguments: text,
+            arguments: &text,
         };
         budget.write_json(&record)?;
         serde_json::to_value(record).map_err(|error| error.to_string())
@@ -315,8 +354,32 @@ fn reconcile(record: &mut Value, owners: &[Value]) {
     .into();
 }
 
+fn durable_process_key(record: &Value) -> Option<(u32, uuid::Uuid)> {
+    if !record["terminal_receipt"].is_object() {
+        return None;
+    }
+    Some((
+        u32::try_from(record["session_id"].as_u64()?).ok()?,
+        uuid::Uuid::parse_str(record["incarnation"].as_str()?).ok()?,
+    ))
+}
+
+fn durable_process_order(record: &Value) -> (bool, Option<u64>) {
+    (
+        record["terminal_receipt"]["source"] == "durable_command_lifecycle",
+        record["rollout_item_index"].as_u64(),
+    )
+}
+
+pub(super) struct DurableProcessCache {
+    source: codex_rollout::RolloutHistoryVersion,
+    dependencies: Arc<[codex_rollout::PayloadDependencyVersion]>,
+    handles: ProcessHandles,
+    records: Arc<DurableProcessRecords>,
+}
+
 pub(crate) struct DurableProcessRecords {
-    terminal_records: Vec<Value>,
+    terminal_records: BTreeMap<(u32, uuid::Uuid), Value>,
     incomplete_history: Option<String>,
 }
 
@@ -344,66 +407,139 @@ impl Session {
         process_id: u32,
         incarnation: uuid::Uuid,
     ) -> Result<Option<Value>, String> {
+        self.retained_process_result_with_streams(process_id, incarnation, false).await
+    }
+
+    pub(crate) async fn retained_process_result_with_streams(
+        &self,
+        process_id: u32,
+        incarnation: uuid::Uuid,
+        recover_streams: bool,
+    ) -> Result<Option<Value>, String> {
         if let Some(result) = self.services.command_execution
-            .completed_process_result(process_id, incarnation).await
+            .completed_process_result_with_streams(process_id, incarnation, recover_streams).await
         {
             return Ok(Some(result));
         }
-        let Some(records) = self.durable_process_records().await? else {
+        let handles = ProcessHandles::from([(process_id, incarnation)]);
+        let Some(records) = self.durable_process_records(&handles).await? else {
             return Ok(None);
         };
         records.lookup(process_id, incarnation)
     }
 
     /// A grouped wait shares this single read/parse instead of reloading the
-    /// same durable rollout once for every retired handle. `Ok(None)` means
+    /// same durable rollout once for every retired handle. Retain only exact
+    /// requested terminal histories, but keep diagnostics from the full scan.
+    /// `Ok(None)` means
     /// there is no durable rollout (or none materialized yet); `Err` names the
     /// path, reader or worker failure. A partially parsed snapshot preserves
     /// exact positive receipts, but its lookup cannot establish a clean miss.
     pub(crate) async fn durable_process_records(
         &self,
+        terminal_handles: &ProcessHandles,
     ) -> Result<Option<Arc<DurableProcessRecords>>, String> {
         let Some(path) = self.current_rollout_path().await
             .map_err(|error| format!("durable rollout path unavailable: {error}"))?
         else {
             return Ok(None);
         };
-        let (items, parse_errors) = match codex_rollout::RolloutRecorder::load_rollout_items(&path).await {
-            Ok((items, _, parse_errors)) => (items, parse_errors),
-            // A rollout path can be reserved before its file is materialized.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(format!(
-                    "durable rollout {} could not be read: {error}",
-                    path.display()
-                ));
+        const MAX_CACHED_HANDLES: usize = 128;
+        const MAX_CACHED_DEPENDENCIES: usize = 512;
+        let source = if terminal_handles.len() <= MAX_CACHED_HANDLES {
+            codex_rollout::RolloutHistoryVersion::read(&path).await
+        } else {
+            None
+        };
+        if let Some(source) = source.as_ref() {
+            let candidate = {
+                let cache = self.durable_process_cache.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.as_ref().and_then(|cache| {
+                    (cache.source == *source && terminal_handles.is_subset(&cache.handles))
+                        .then(|| (Arc::clone(&cache.dependencies), Arc::clone(&cache.records)))
+                })
+            };
+            if let Some((dependencies, records)) = candidate
+                && (dependencies.is_empty()
+                    || codex_rollout::payload_dependencies_unchanged(&dependencies).await)
+                && codex_rollout::RolloutHistoryVersion::read(&path).await.as_ref() == Some(source)
+            {
+                return Ok(Some(records));
             }
+        }
+
+        let mut history_records = BTreeMap::new();
+        let observe = |index, item| {
+            observe_command_record(index, &item, &mut history_records, Some(terminal_handles));
+        };
+        let scanned = if source.is_some() {
+            codex_rollout::RolloutRecorder::visit_rollout_history_with_dependencies(&path, observe).await
+        } else {
+            codex_rollout::RolloutRecorder::visit_rollout_history(&path, observe).await
+                .map(|errors| (errors, Vec::new()))
+        };
+        let (parse_errors, dependencies) = match scanned {
+            Ok(result) => result,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!(
+                "durable rollout {} could not be read: {error}", path.display()
+            )),
         };
         let incomplete_history = (parse_errors != 0).then(|| format!(
             "durable rollout {} is incomplete ({parse_errors} skipped records); no matching receipt was found in readable evidence",
             path.display(),
         ));
-        tokio::task::spawn_blocking(move || Arc::new(DurableProcessRecords {
-            terminal_records: command_records(&items).into_values()
-                .filter(|record| record["terminal_receipt"].is_object()).collect(),
+        let records = tokio::task::spawn_blocking(move || Arc::new(DurableProcessRecords {
+            terminal_records: {
+                let mut records = BTreeMap::new();
+                for record in history_records.into_values() {
+                    let Some(key) = durable_process_key(&record) else { continue };
+                    let entry = records.entry(key);
+                    match entry {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert(record);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                            if durable_process_order(&record) >= durable_process_order(entry.get()) {
+                                entry.insert(record);
+                            }
+                        }
+                    }
+                }
+                records
+            },
             incomplete_history,
         })).await
-            .map(Some)
-            .map_err(|error| format!("durable receipt reader task failed: {error}"))
+            .map_err(|error| format!("durable receipt reader task failed: {error}"))?;
+        if let Some(source) = source
+            && parse_errors == 0
+            && dependencies.len() <= MAX_CACHED_DEPENDENCIES
+            && (dependencies.is_empty()
+                || codex_rollout::payload_dependencies_unchanged(&dependencies).await)
+            && codex_rollout::RolloutHistoryVersion::read(&path).await.as_ref() == Some(&source)
+        {
+            let stale = {
+                let mut cache = self.durable_process_cache.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.replace(DurableProcessCache {
+                    source,
+                    dependencies: dependencies.into(),
+                    handles: terminal_handles.clone(),
+                    records: Arc::clone(&records),
+                })
+            };
+            drop(stale);
+        }
+        Ok(Some(records))
     }
 
     fn durable_process_result(
-        records: &[Value],
+        records: &BTreeMap<(u32, uuid::Uuid), Value>,
         process_id: u32,
         incarnation: uuid::Uuid,
     ) -> Option<Value> {
-        let record = records.iter().filter(|record| {
-            record["session_id"].as_u64() == Some(u64::from(process_id))
-                && record["incarnation"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) == Some(incarnation)
-        }).max_by_key(|record| (
-            record["terminal_receipt"]["source"] == "durable_command_lifecycle",
-            record["rollout_item_index"].as_u64(),
-        ))?;
+        let record = records.get(&(process_id, incarnation))?;
         let receipt = &record["terminal_receipt"];
         let detailed = receipt["source"] == "durable_command_lifecycle";
         let sandbox_denied = receipt["sandbox_denied"] == true;
@@ -462,27 +598,52 @@ impl Session {
             .await
             .map_err(|error| error.to_string())?
             .ok_or("resume inventory requires a durable session rollout")?;
-        let (items, _, parse_errors) = codex_rollout::RolloutRecorder::load_rollout_items(&path)
-            .await
-            .map_err(|error| error.to_string())?;
-        let active_turn = active_turn.to_string();
-        let invocation_filter = filter.cloned();
-        let recover_arguments = filter.is_some_and(|filter| filter.call_id.is_some());
-        let (mut records, unresolved_invocations, argument_items, mut budget) = tokio::task::spawn_blocking(move || {
-            let records = command_records(&items);
-            // In-flight calls in this turn still have their original owner.
-            // Do not classify the inventory call itself as a lost result.
-            let history = super::rollout_reconstruction::history_before_active_turn(&items, &active_turn);
-            let mut budget = InventoryWriter::new(io::sink());
-            let unresolved = super::rollout_reconstruction::unsettled_tool_recovery_entries(history)
-                .filter(|record| invocation_filter.as_ref().is_none_or(|filter| filter.matches(record)))
-                .map(|record| {
-                    budget.write_json(&record)?;
-                    Ok(record)
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            Ok::<_, String>((records, unresolved, recover_arguments.then_some(items), budget))
-        }).await.map_err(|error| error.to_string())??;
+        let mut records = BTreeMap::new();
+        let mut pending = PendingToolRecovery::default();
+        // Pending call rows have none of these identities; no invocation can
+        // match a filter that requests one.
+        let mut prior_history = filter.is_none_or(|filter| filter.parent_cell_id.is_none()
+            && filter.artifact_id.is_none() && filter.session_id.is_none());
+        let call_filter = filter.and_then(|filter| filter.call_id.as_deref());
+        let mut argument_items = Vec::new();
+        let mut operation_turns = BTreeMap::new();
+        let mut context_turn = None::<String>;
+        let parse_errors = codex_rollout::RolloutRecorder::visit_rollout_history(&path, |index, item| {
+            observe_command_record(index, &item, &mut records, None);
+            if prior_history {
+                prior_history = recovery_item_turn(&item) != Some(active_turn);
+                if prior_history {
+                    pending.observe(index, &item, call_filter, ResponseItem::clone);
+                }
+            }
+            if let Some(call_id) = call_filter {
+                match &item {
+                    RolloutItem::TurnContext(context) => context_turn.clone_from(&context.turn_id),
+                    RolloutItem::ResponseItem(item) => {
+                        if let Some(argument) = RecordedArgument::for_item(index, item, call_id, context_turn.as_deref()) {
+                            argument_items.push(argument);
+                        }
+                    }
+                    RolloutItem::EventMsg(EventMsg::ItemStarted(event))
+                        if matches!(&event.item, TurnItem::CommandExecution(_)) => {
+                            operation_turns.insert(index, event.turn_id.clone());
+                        }
+                    RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+                        if matches!(&event.item, TurnItem::CommandExecution(_)) => {
+                            operation_turns.insert(index, event.turn_id.clone());
+                        }
+                    _ => {}
+                }
+            }
+        }).await.map_err(|error| error.to_string())?;
+        let mut budget = InventoryWriter::new(io::sink());
+        let unresolved_invocations = pending.into_entries()
+            .filter(|record| filter.is_none_or(|filter| filter.matches(record)))
+            .map(|record| {
+                budget.write_json(&record)?;
+                Ok::<_, String>(record)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         // Release each owner before consulting the next. This is explicitly a
         // series of point-in-time observations, not a cross-owner transaction.
@@ -521,9 +682,8 @@ impl Session {
         }
         // S16/AT03: recover the exact original arguments, scoped to the selected rows.
         let call_arguments = filter
-            .zip(argument_items)
-            .map(|(filter, items)| {
-                recorded_call_arguments(&items, filter, &records, &unresolved_invocations, &mut budget)
+            .map(|filter| {
+                recorded_call_arguments(argument_items, &operation_turns, filter, &records, &unresolved_invocations, &mut budget)
             })
             .transpose()?
             .unwrap_or_default();
@@ -539,7 +699,7 @@ impl Session {
                 references.entry(id.to_string()).or_insert(None);
             }
         }
-        if let Some(filter) = filter {
+        if let Some(filter) = filter.filter(|filter| filter.has_identity() || filter.unresolved_only) {
             references.retain(|id, _| {
                 filter.artifact_id.as_deref().is_none_or(|expected| id == expected)
                     && (filter.artifact_id.is_some() && filter.parent_cell_id.is_none()

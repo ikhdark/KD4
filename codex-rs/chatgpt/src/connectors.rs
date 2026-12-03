@@ -9,6 +9,7 @@ use codex_backend_client::backend_request_url;
 use codex_connectors::AppInfo;
 use codex_connectors::ConnectorDirectoryCacheContext;
 use codex_connectors::ConnectorDirectoryCacheKey;
+pub use codex_connectors::DirectoryConnectorsGeneration;
 use codex_connectors::DirectoryListResponse;
 use codex_connectors::merge::merge_connectors;
 use codex_connectors::merge::merge_plugin_connectors;
@@ -68,17 +69,39 @@ pub async fn list_all_connectors_with_options(
     force_refetch: bool,
     plugin_apps: &[AppConnectorId],
 ) -> anyhow::Result<Vec<AppInfo>> {
+    list_all_connectors_with_generation(config, force_refetch, plugin_apps)
+        .await
+        .map(|(connectors, _)| connectors)
+}
+
+pub fn current_directory_connector_generation(
+    config: &Config,
+    auth: &CodexAuth,
+) -> Option<DirectoryConnectorsGeneration> {
+    if !apps_enabled(config, Some(auth)) || !auth.uses_codex_backend() {
+        return None;
+    }
+    codex_connectors::current_directory_connector_generation(
+        &connector_directory_cache_context(config, auth),
+    )
+}
+
+pub async fn list_all_connectors_with_generation(
+    config: &Config,
+    force_refetch: bool,
+    plugin_apps: &[AppConnectorId],
+) -> anyhow::Result<(Vec<AppInfo>, Option<DirectoryConnectorsGeneration>)> {
     let auth_manager =
         AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await;
     let auth = auth_manager.auth().await;
     if !apps_enabled(config, auth.as_ref()) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let auth = connector_auth(auth)?;
     let http_clients = chatgpt_http_clients(config);
     let chatgpt_base_url = config.chatgpt_base_url.clone();
     let cache_context = connector_directory_cache_context(config, &auth);
-    let connectors = codex_connectors::list_all_connectors_with_options(
+    let (connectors, generation) = codex_connectors::list_all_connectors_with_generation(
         cache_context,
         force_refetch,
         move |path| {
@@ -100,9 +123,9 @@ pub async fn list_all_connectors_with_options(
         },
     )
     .await?;
-    Ok(merge_directory_and_plugin_connectors(
-        connectors,
-        plugin_apps,
+    Ok((
+        merge_directory_and_plugin_connectors(connectors, plugin_apps),
+        Some(generation),
     ))
 }
 

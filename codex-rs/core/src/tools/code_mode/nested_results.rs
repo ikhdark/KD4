@@ -213,13 +213,20 @@ fn compact_emitted_source_text(row: &mut JsonValue, emitted: &[&str]) -> bool {
 /// such read_file bodies verbatim. Any other result is referenced only when
 /// its exact JSON was printed; that output remains in the canonical cell artifact.
 pub(super) fn compact_emitted_packet_recovery(mut entry: JsonValue, emitted: &str) -> JsonValue {
+    // This bit is attached to the owner envelope, never read from tool JSON.
+    let native_artifact_read = entry
+        .as_object_mut()
+        .and_then(|entry| entry.remove("native_artifact_read"))
+        .is_some_and(|value| value == true);
     if entry["failed"] != false {
         return entry;
     }
     let Some(result) = entry.pointer("/outcome/result") else {
         return entry;
     };
-    if let Some(reference) = retained_artifact_reference(result) {
+    if native_artifact_read
+        && let Some(reference) = retained_artifact_reference(result)
+    {
         entry["outcome"] = reference;
         return entry;
     }
@@ -544,7 +551,7 @@ fn retained_artifact_reference(result: &JsonValue) -> Option<JsonValue> {
         .get("artifact_id")
         .and_then(JsonValue::as_str)
         .filter(|id| !id.is_empty())?;
-    if result.get("retained_artifact_complete") == Some(&JsonValue::Bool(false)) {
+    if result["retained_artifact_complete"] != true {
         return None;
     }
     // A locator alone is not a callable recovery recipe. Reuse the producer's
@@ -586,16 +593,24 @@ fn retained_artifact_reference(result: &JsonValue) -> Option<JsonValue> {
     Some(reference)
 }
 
+pub(super) const MAX_INLINE_RUNTIME_RESULT_BYTES: usize = 32 * 1024 * 1024;
+
+pub(super) struct FailedDispatchRetention {
+    pub(super) work: futures::future::BoxFuture<'static, ()>,
+    pub(super) exact: Option<super::operation_evidence::ExactResultArtifact>,
+    pub(super) transport_receipt: Option<JsonValue>,
+}
+
 pub(super) fn retain_failed_dispatch_result(
     exec: &ExecContext,
     cell_id: &CellId,
     packet_ordinal: usize,
     nested_call_id: &str,
     tool_name: &ToolName,
-    result: JsonValue,
+    result: std::sync::Arc<JsonValue>,
     message: &str,
-) -> Option<futures::future::BoxFuture<'static, ()>> {
-    let canonical = codex_tools::CanonicalToolResult::json(result.clone());
+) -> Option<FailedDispatchRetention> {
+    let canonical = codex_tools::CanonicalToolResult::json_bytes(&result);
     let service = &exec.session.services.code_mode_service;
     let result_bytes = usize::try_from(canonical.exact_bytes).unwrap_or(usize::MAX);
     let failure = &result["tool_failure"];
@@ -613,7 +628,7 @@ pub(super) fn retain_failed_dispatch_result(
     let exact_recovery_for_compact_display = syntax_refusal || settled_plan_refusal;
     let inline = || serde_json::json!({
         "call_id":nested_call_id, "tool_name":tool_name.to_string(),
-        "failed":true, "outcome":{"result":result},
+        "failed":true, "outcome":{"result":result.as_ref()},
     });
     // A compact script error does not carry the exact structured receipt.
     // Use the existing full-result owner rather than substituting the summary
@@ -628,6 +643,17 @@ pub(super) fn retain_failed_dispatch_result(
         &exec.turn.config.codex_home, &exec.session.thread_id.to_string(), id,
     );
     let bytes = canonical.exact_bytes;
+    let exact: Option<super::operation_evidence::ExactResultArtifact> =
+        (result_bytes >= super::operation_evidence::MAX_INLINE_RECEIPT_BYTES)
+            .then(|| std::sync::Arc::new(std::sync::OnceLock::new()));
+    let exact_owner = exact.clone();
+    let transport_receipt = (result_bytes > MAX_INLINE_RUNTIME_RESULT_BYTES).then(|| {
+        serde_json::json!({"result_retained":true, "failed":true, "call_id":nested_call_id,
+            "outcome":{"artifact_id":id.to_string(),"canonical_bytes":bytes,
+                "canonical_retention":"pending","retry_safe":false,
+                "recovery":{"tool":"read_tool_output","arguments":{"artifact_id":id.to_string(),
+                    "selectors":[{"kind":"bytes","start":0,"end":bytes}]}}}})
+    });
     service.record_packet_recovery(cell_id, packet_ordinal, serde_json::json!({
         "call_id":nested_call_id, "tool_name":tool_name.to_string(), "failed":true,
         "outcome":{"artifact_id":id.to_string(), "canonical_retention":"pending", "retry_safe":false,
@@ -650,6 +676,9 @@ pub(super) fn retain_failed_dispatch_result(
             retention_exec.session.register_tool_artifact_origin(
                 id.clone(), nested_call_id.clone(), canonical.exact_bytes, canonical.sha256.clone(),
             ).await;
+            if let Some(slot) = exact_owner {
+                let _ = slot.set((id.clone(), canonical.sha256.clone(), canonical.exact_bytes));
+            }
             serde_json::json!({"artifact_id":id, "canonical_sha256":canonical.sha256,
                 "canonical_bytes":canonical.exact_bytes, "recovery":{"tool":"read_tool_output",
                     "arguments":{"artifact_id":id, "selectors":[{"kind":"bytes", "start":0,
@@ -658,7 +687,7 @@ pub(super) fn retain_failed_dispatch_result(
             && retention_exec.session.services.code_mode_service.try_record_inline_packet_recovery(
                 &retention_cell, packet_ordinal, result_bytes,
                 || serde_json::json!({"call_id":nested_call_id, "tool_name":tool_name,
-                    "failed":true, "outcome":{"result":result}}),
+                    "failed":true, "outcome":{"result":result.as_ref()}}),
             )
         {
             return;
@@ -678,7 +707,11 @@ pub(super) fn retain_failed_dispatch_result(
                 })).await;
         }
     };
-    Some(retention.boxed())
+    Some(FailedDispatchRetention {
+        work: retention.boxed(),
+        exact,
+        transport_receipt,
+    })
 }
 
 /// Retained evidence of a completed nested call: a command's exit code and

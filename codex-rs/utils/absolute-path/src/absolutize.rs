@@ -16,7 +16,7 @@ pub(super) fn absolutize(path: &Path) -> std::io::Result<PathBuf> {
         return Ok(normalize_path(path));
     }
 
-    Ok(absolutize_from(path, &std::env::current_dir()?))
+    Ok(normalize_path(&path_with_process_base(path, &std::env::current_dir()?)?))
 }
 
 pub(super) fn absolutize_from(path: &Path, base_path: &Path) -> PathBuf {
@@ -79,22 +79,47 @@ pub(super) fn path_with_base(path: &Path, base_path: &Path) -> PathBuf {
         return base_path.join(path);
     };
 
-    let mut path = PathBuf::new();
-    path.push(prefix.as_os_str());
-
-    if components.clone().next().is_none() {
-        path.push(std::path::MAIN_SEPARATOR_STR);
-        return path;
-    }
-
-    let skip_base_prefix = matches!(base_path.components().next(), Some(Component::Prefix(_)));
-    for component in base_path
-        .components()
-        .skip(usize::from(skip_base_prefix))
-        .chain(components)
-    {
+    let mut path = if drive_letter(base_path).is_some_and(|base| Some(base) == drive_letter(path)) {
+        base_path.to_path_buf()
+    } else {
+        // The infallible explicit-base APIs do not consult per-drive process
+        // state. For a different drive their deterministic base is its root,
+        // never the unrelated drive's directory tail.
+        PathBuf::from(prefix.as_os_str()).join(std::path::MAIN_SEPARATOR_STR)
+    };
+    for component in components {
         path.push(component.as_os_str());
     }
     path
+}
+
+#[cfg(windows)]
+fn drive_letter(path: &Path) -> Option<u8> {
+    use std::path::Prefix;
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(drive.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn drive_letter(_path: &Path) -> Option<u8> {
+    None
+}
+
+pub(super) fn drive_relative_without_base(path: &Path, base: &Path) -> bool {
+    !path.has_root() && drive_letter(path).is_some_and(|drive| drive_letter(base) != Some(drive))
+}
+
+/// Use the native per-drive directory when the process context is authoritative.
+pub(super) fn path_with_process_base(path: &Path, cwd: &Path) -> std::io::Result<PathBuf> {
+    if drive_relative_without_base(path, cwd) {
+        std::path::absolute(path)
+    } else {
+        Ok(path_with_base(path, cwd))
+    }
 }
 

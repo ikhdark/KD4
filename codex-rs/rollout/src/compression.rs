@@ -11,6 +11,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use codex_protocol::protocol::CURRENT_ROLLOUT_FORMAT_VERSION;
+use codex_protocol::protocol::RolloutLine;
+use codex_protocol::protocol::TYPED_ROLLOUT_FORMAT_VERSION;
+use codex_protocol::protocol::normalize_rollout_v2;
 use tokio::io::AsyncBufReadExt;
 
 use crate::payload_artifact::HydratedRecord;
@@ -380,6 +384,38 @@ fn rollouts_have_identical_bytes(
     }
 }
 
+/// Open only a regular, non-indirect identity file for storage maintenance.
+pub fn open_regular_rollout_identity_file(path: &Path) -> io::Result<File> {
+    open_regular_identity_file(path)
+}
+
+/// Restore a validated stage without clobbering another copy. An interrupted
+/// older hard-link restore may leave both names bound to the same file.
+pub fn restore_staged_rollout_no_replace(stage: &Path, original: &Path) -> io::Result<()> {
+    if !rollout_files_same_identity(stage, stage)? {
+        return Err(io::Error::other("staged rollout identity changed; evidence retained"));
+    }
+    #[cfg(windows)]
+    let result = move_rollout_no_replace(stage, original);
+    #[cfg(not(windows))]
+    let result = std::fs::hard_link(stage, original);
+    match result {
+        #[cfg(windows)]
+        Ok(()) => return Ok(()),
+        #[cfg(not(windows))]
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if !rollout_files_same_identity(stage, original)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "rollout restore conflict; both files retained",
+        ));
+    }
+    std::fs::remove_file(stage)
+}
+
 /// Identity, not equal content, makes an interrupted hard-link restore safe.
 pub fn rollout_files_same_identity(first: &Path, second: &Path) -> io::Result<bool> {
     let first = open_regular_identity_file(first)?;
@@ -664,11 +700,12 @@ fn rollout_write_lock_path(path: &Path) -> PathBuf {
 
 pub(crate) fn materialize_rollout_for_append_locked(path: &Path) -> io::Result<PathBuf> {
     let plain_path = plain_rollout_path(path);
+    let compressed_path = path::compressed_rollout_path(&plain_path);
     if plain_path.try_exists()? {
+        reconcile_append_representations(&plain_path, &compressed_path)?;
         metrics::materialize("plain_exists");
         return Ok(plain_path);
     }
-    let compressed_path = path::compressed_rollout_path(plain_path.as_path());
     if !compressed_path.try_exists()? {
         metrics::materialize("missing");
         return Ok(plain_path);
@@ -691,26 +728,22 @@ pub(crate) fn materialize_rollout_for_append_locked(path: &Path) -> io::Result<P
             output.set_times(FileTimes::new().set_modified(modified))?;
             output.sync_all()?;
         }
-        match std::fs::hard_link(temp_path.as_path(), plain_path.as_path()) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(_) => persist_temp_file_noclobber(temp_path.as_path(), plain_path.as_path())?,
+        let published_plain = match std::fs::hard_link(&temp_path, &plain_path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(_) => persist_temp_file_noclobber(&temp_path, &plain_path)?,
+        };
+        let _ = std::fs::remove_file(&temp_path);
+        if published_plain {
+            remove_compressed_append_source(&compressed_path)
+        } else {
+            reconcile_append_representations(&plain_path, &compressed_path)
         }
-        let _ = std::fs::remove_file(temp_path.as_path());
-        match std::fs::remove_file(compressed_path.as_path()) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => tracing::warn!(
-                path = %compressed_path.display(),
-                error = %err,
-                "rollout materialized but compressed source cleanup failed"
-            ),
-        }
-        Ok(())
     })();
     if let Err(err) = result {
         let _ = std::fs::remove_file(temp_path.as_path());
         if err.kind() == io::ErrorKind::NotFound && plain_path.exists() {
+            reconcile_append_representations(&plain_path, &compressed_path)?;
             metrics::materialize("materialized_concurrently");
             return Ok(plain_path);
         }
@@ -722,11 +755,50 @@ pub(crate) fn materialize_rollout_for_append_locked(path: &Path) -> io::Result<P
     Ok(plain_path)
 }
 
-fn persist_temp_file_noclobber(temp_path: &Path, destination: &Path) -> io::Result<()> {
+// The append owner already holds the representation and byte-write locks.
+// An interrupted cleanup can leave an identical pair. Never make an
+// ambiguous pair diverge, and never discard bytes from a conflicting pair.
+fn reconcile_append_representations(plain: &Path, compressed: &Path) -> io::Result<()> {
+    let compressed_file = match codex_file_system::open_regular_file_for_read(compressed) {
+        Ok((file, _)) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let (plain_file, _) = codex_file_system::open_regular_file_for_read(plain)?;
+    let mut plain_reader = io::BufReader::new(plain_file);
+    let mut decoder = io::BufReader::new(zstd::stream::read::Decoder::new(compressed_file)?);
+    loop {
+        let left = io::BufRead::fill_buf(&mut plain_reader)?;
+        let right = io::BufRead::fill_buf(&mut decoder)?;
+        let count = left.len().min(right.len());
+        if left[..count] != right[..count] || (left.is_empty() != right.is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "conflicting rollout representations; both copies retained",
+            ));
+        }
+        if count == 0 {
+            break;
+        }
+        io::BufRead::consume(&mut plain_reader, count);
+        io::BufRead::consume(&mut decoder, count);
+    }
+    drop(decoder);
+    remove_compressed_append_source(compressed)
+}
+
+fn remove_compressed_append_source(compressed: &Path) -> io::Result<()> {
+    match std::fs::remove_file(compressed) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn persist_temp_file_noclobber(temp_path: &Path, destination: &Path) -> io::Result<bool> {
     let temp_path = tempfile::TempPath::try_from_path(temp_path)?;
     match temp_path.persist_noclobber(destination) {
-        Ok(()) => Ok(()),
-        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Ok(()) => Ok(true),
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(err) => Err(err.error),
     }
 }
@@ -795,11 +867,166 @@ impl RolloutFile {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RolloutWireRow {
+    Legacy,
+    Typed,
+    DetachedMarker,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum RolloutWireField {
+    FormatVersion,
+    #[serde(rename = "type")]
+    Kind,
+    #[serde(other)]
+    Ignore,
+}
+
+#[derive(Default)]
+struct RolloutWireHeader {
+    version: Option<serde_json::Value>,
+    kind: Option<serde_json::Value>,
+    saw_non_legacy_version: bool,
+    duplicate: bool,
+}
+
+impl<'de> serde::de::Visitor<'de> for &mut RolloutWireHeader {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a rollout record object")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+        while let Some(field) = map.next_key()? {
+            match field {
+                RolloutWireField::FormatVersion => {
+                    let value: serde_json::Value = map.next_value()?;
+                    self.saw_non_legacy_version |= value.as_u64().is_none_or(|version| {
+                        version != 0 && version != u64::from(CURRENT_ROLLOUT_FORMAT_VERSION)
+                    });
+                    self.duplicate |= self.version.replace(value).is_some();
+                }
+                RolloutWireField::Kind => {
+                    self.duplicate |= self.kind.replace(map.next_value()?).is_some();
+                }
+                RolloutWireField::Ignore => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Tracks the wire format before a caller can skip or hydrate a physical row.
+#[derive(Default)]
+pub(crate) struct RolloutWireFormat {
+    records: usize,
+    typed: bool,
+}
+
+impl RolloutWireFormat {
+    pub(crate) fn advance_record(&mut self) {
+        self.records = self.records.saturating_add(1);
+    }
+
+    /// A full-history decoder consumes every typed row, so the bounded
+    /// writer prefix only dispatches to that decoder; it cannot certify a row.
+    pub(crate) fn observe_history_line(&mut self, line: &str) -> io::Result<RolloutWireRow> {
+        if self.typed && RolloutLine::is_typed_json_prefix(line) {
+            self.advance_record();
+            Ok(RolloutWireRow::Typed)
+        } else {
+            self.observe_line(line)
+        }
+    }
+
+    /// Identifies the row before a detached body is read. Canonical legacy
+    /// envelopes stay on the prefix-only path, including detached references.
+    pub(crate) fn observe_line(&mut self, line: &str) -> io::Result<RolloutWireRow> {
+        self.advance_record();
+        if crate::metadata::rollout_record_tag(line.as_bytes()).is_some() {
+            return Ok(RolloutWireRow::Legacy);
+        }
+
+        if line.trim().is_empty() {
+            return Ok(RolloutWireRow::Legacy);
+        }
+        let mut header = RolloutWireHeader::default();
+        let mut parser = serde_json::Deserializer::from_str(line);
+        let parsed = serde::Deserializer::deserialize_map(&mut parser, &mut header)
+            .and_then(|()| parser.end());
+        if let Err(error) = parsed {
+            // A torn legacy row remains a recoverable gap. If the parser
+            // already encountered a new version, never discard its frame.
+            if self.typed || header.saw_non_legacy_version {
+                return Err(self.invalid_record(error));
+            }
+            return Ok(RolloutWireRow::Legacy);
+        }
+        if header.saw_non_legacy_version && header.duplicate {
+            return Err(self.invalid_record("ambiguous format_version or record type"));
+        }
+        let Some(version) = header.version else {
+            return Ok(RolloutWireRow::Legacy);
+        };
+        let kind = header.kind.as_ref().and_then(serde_json::Value::as_str);
+        match version.as_u64() {
+            Some(0) => Ok(RolloutWireRow::Legacy),
+            Some(version) if version == u64::from(CURRENT_ROLLOUT_FORMAT_VERSION) => {
+                Ok(RolloutWireRow::Legacy)
+            }
+            Some(version) if version == u64::from(TYPED_ROLLOUT_FORMAT_VERSION) => {
+                let row = if kind == Some(crate::payload_artifact::KIND) {
+                    let reference: serde_json::Value = serde_json::from_str(line)
+                        .map_err(|error| self.invalid_record(error))?;
+                    if !crate::payload_artifact::may_be_reference(line)
+                        || !crate::payload_artifact::is_detached_session_meta_marker(&reference)
+                    {
+                        return Err(self.invalid_record(
+                            "version 2 permits only a session_meta reference as a detached marker",
+                        ));
+                    }
+                    RolloutWireRow::DetachedMarker
+                } else {
+                    RolloutWireRow::Typed
+                };
+                let is_marker = row == RolloutWireRow::DetachedMarker
+                    || kind == Some("session_meta");
+                if self.records == 1 && is_marker {
+                    self.typed = true;
+                } else if !self.typed || is_marker {
+                    return Err(self.invalid_record(
+                        "version 2 requires exactly one version-2 session_meta marker as the first row",
+                    ));
+                }
+                Ok(row)
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported rollout format version {version} at record {}", self.records),
+            )),
+        }
+    }
+
+    pub(crate) fn invalid_record(&self, cause: impl std::fmt::Display) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid rollout record {}: {cause}", self.records),
+        )
+    }
+}
+
 /// Line-oriented rollout reader returned by [`open_rollout_line_reader`].
 pub struct RolloutLineReader {
     inner: RolloutLineReaderInner,
     path: PathBuf,
     last_line_terminated: bool,
+    last_line_typed: bool,
+    wire_format: RolloutWireFormat,
     source_revision: Option<crate::diagnostic_revision::Revision>,
     source_only: bool,
     exclude_context_replay: bool,
@@ -994,8 +1221,15 @@ impl RolloutLineReader {
 
     /// Reads the next JSONL record from the rollout.
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
-        match self.next_record(false, None).await? {
-            Some(HydratedRecord::Text(line)) => Ok(Some(line)),
+        match self.next_record_inner(false, None, /*full_history*/ false).await? {
+            Some(HydratedRecord::Text(line)) => {
+                if self.last_line_typed {
+                    RolloutLine::try_decode_typed_json(&line)
+                        .unwrap_or_else(|| serde_json::from_str(&line))
+                        .map_err(|error| self.wire_format.invalid_record(error))?;
+                }
+                Ok(Some(line))
+            }
             None => Ok(None),
             Some(HydratedRecord::Parsed(_)) => unreachable!("text-only rollout reader"),
         }
@@ -1005,6 +1239,16 @@ impl RolloutLineReader {
         &mut self,
         decode_value: bool,
         timing: Option<&mut crate::payload_artifact::AppendPayloadTiming>,
+    ) -> io::Result<Option<HydratedRecord>> {
+        self.next_record_inner(decode_value, timing, /*full_history*/ true)
+            .await
+    }
+
+    async fn next_record_inner(
+        &mut self,
+        decode_value: bool,
+        timing: Option<&mut crate::payload_artifact::AppendPayloadTiming>,
+        full_history: bool,
     ) -> io::Result<Option<HydratedRecord>> {
         let line = match &mut self.inner {
             RolloutLineReaderInner::Plain { reader, partial } => next_plain_raw_record(reader, partial)
@@ -1017,7 +1261,19 @@ impl RolloutLineReader {
         };
         self.last_line_terminated = terminated;
         if let Some(revision) = self.source_revision.as_mut() { revision.push(&line, terminated); }
-        if self.source_only || !crate::payload_artifact::may_be_reference(&line) {
+        if self.source_only {
+            self.last_line_typed = false;
+            return Ok(Some(HydratedRecord::Text(line)));
+        }
+        let row = if full_history {
+            self.wire_format.observe_history_line(&line)?
+        } else {
+            self.wire_format.observe_line(&line)?
+        };
+        self.last_line_typed = row != RolloutWireRow::Legacy;
+        if row == RolloutWireRow::Typed
+            || (row == RolloutWireRow::Legacy && !crate::payload_artifact::may_be_reference(&line))
+        {
             return Ok(Some(HydratedRecord::Text(line)));
         }
         if self.exclude_context_replay
@@ -1036,14 +1292,23 @@ impl RolloutLineReader {
             let path = self.path.clone();
             let payload_sync_owner = crate::payload_artifact::PayloadSyncOwner::new(&path);
             let measure = timing.is_some();
-            let (line, result, elapsed) = tokio::task::spawn_blocking(move || {
+            let capture_versions = self.payload_versions.is_some();
+            let (line, result, elapsed, dependencies) = tokio::task::spawn_blocking(move || {
                 let started = measure.then(std::time::Instant::now);
+                let dependencies = capture_versions
+                    .then(|| crate::payload_artifact::named_payload_version(&path, &line))
+                    .unwrap_or_default();
                 let result = crate::payload_artifact::enroll_replay_reference(&path, &line);
                 drop(payload_sync_owner);
-                (line, result, started.map(|started| started.elapsed()))
+                (line, result, started.map(|started| started.elapsed()), dependencies)
             })
             .await
             .map_err(io::Error::other)?;
+            if let Some(versions) = &mut self.payload_versions {
+                for dependency in dependencies {
+                    versions.entry(dependency.path.clone()).or_insert(dependency);
+                }
+            }
             if let Some(timing) = timing {
                 timing.candidates += 1;
                 timing.replay_size_checked += 1;
@@ -1094,6 +1359,9 @@ impl RolloutLineReader {
         }
         match result {
             Ok(line) => Ok(Some(line)),
+            Err(error) if row == RolloutWireRow::DetachedMarker => {
+                Err(self.wire_format.invalid_record(error))
+            }
             Err(error) => {
                 self.unresolved_payloads = self.unresolved_payloads.saturating_add(1);
                 tracing::warn!(path = %self.path.display(), %error, "skipping unreadable rollout payload");
@@ -1157,7 +1425,8 @@ fn open_rollout_file_with(
 /// Hydrates a selected rollout for feedback on a blocking thread. Both raw
 /// records and referenced bodies are bounded before allocation. On any gap the
 /// caller omits this attachment with the record-specific error, never silently
-/// uploads a smaller stub-only history. The source and sidecars are read-only.
+/// uploads a smaller stub-only history. Version-2 rows are projected to v1;
+/// the source and sidecars are read-only.
 pub fn read_rollout_for_feedback(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
     use std::io::BufRead;
     use std::io::Read;
@@ -1173,6 +1442,7 @@ pub fn read_rollout_for_feedback(path: &Path, max_bytes: usize) -> io::Result<Ve
     let mut reader = io::BufReader::new(input);
     let mut output = Vec::new();
     let mut record = 0_u64;
+    let mut wire_format = RolloutWireFormat::default();
     loop {
         let remaining = max_bytes.saturating_sub(output.len());
         let mut line = Vec::new();
@@ -1191,8 +1461,22 @@ pub fn read_rollout_for_feedback(path: &Path, max_bytes: usize) -> io::Result<Ve
         }
         let line = String::from_utf8(line)
             .map_err(|_| io::Error::other(format!("rollout record {record} has invalid UTF-8")))?;
-        let line = crate::payload_artifact::hydrate_line_bounded(&physical, line, remaining as u64)
-            .map_err(|error| io::Error::other(format!("rollout record {record}: {error}")))?;
+        let row = wire_format.observe_line(&line)?;
+        let line = if row == RolloutWireRow::Typed {
+            line
+        } else {
+            crate::payload_artifact::hydrate_line_bounded(&physical, line, remaining as u64)
+                .map_err(|error| io::Error::other(format!("rollout record {record}: {error}")))?
+        };
+        let line = if row == RolloutWireRow::Legacy {
+            line
+        } else {
+            let value = serde_json::from_str(&line)
+                .map_err(|error| wire_format.invalid_record(error))?;
+            let value = normalize_rollout_v2(value)
+                .map_err(|error| wire_format.invalid_record(error))?;
+            serde_json::to_string(&value).map_err(io::Error::other)?
+        };
         let needs_newline = !line.ends_with('\n');
         if line.len().saturating_add(usize::from(needs_newline)) > remaining {
             return Err(io::Error::other(format!(
@@ -2205,6 +2489,8 @@ mod reader {
             return Ok(RolloutLineReader {
                 path: source_path,
                 last_line_terminated: true,
+                last_line_typed: false,
+                wire_format: Default::default(),
                 source_revision: None,
                 source_only: false,
                 exclude_context_replay: false,
@@ -2227,6 +2513,8 @@ mod reader {
         Ok(RolloutLineReader {
             path: source_path,
             last_line_terminated: true,
+            last_line_typed: false,
+            wire_format: Default::default(),
             source_revision: None,
             source_only: false,
             exclude_context_replay: false,

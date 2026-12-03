@@ -463,7 +463,7 @@ function Resolve-SourceBundleManifest {
     $root = Split-Path -Parent $resolvedManifest
     $metadata = Get-Content -LiteralPath $resolvedManifest -Raw | ConvertFrom-Json
     if (
-        [string]$metadata.layoutVersion -cne "2" -or
+        [string]$metadata.layoutVersion -cnotin @("2", "3") -or
         [string]::IsNullOrWhiteSpace([string]$metadata.version) -or
         [string]$metadata.bundleId -cnotmatch "^[0-9a-f]{64}$" -or
         $null -eq $metadata.buildIdentity -or

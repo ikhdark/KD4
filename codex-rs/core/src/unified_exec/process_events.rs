@@ -124,12 +124,11 @@ impl ProcessEventFilter {
             !self.contains.is_empty(), exited,
             receipt["exit_code"].as_i64().and_then(|code| i32::try_from(code).ok()),
             receipt["error"].as_str().or_else(|| (!exited).then_some("retained process outcome is unresolved")),
-            None,
+            receipt["output_drained"].as_bool(),
         );
         let mut result = matcher.finish(process_id, incarnation);
         result["completion_provenance"] = receipt["completion_provenance"].clone();
         result["output_reference"] = receipt["output_reference"].clone();
-        result["output_drained"] = receipt["output_drained"].clone();
         Ok(result)
     }
 

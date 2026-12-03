@@ -100,6 +100,7 @@ pub enum SandboxTransformError {
     InvalidCommandCwd { cwd: PathUri, source: io::Error },
     InvalidSandboxPolicyCwd { cwd: PathUri, source: io::Error },
     WindowsSandboxPreparation(String),
+    InvalidProgramEncoding,
 }
 
 impl std::fmt::Display for SandboxTransformError {
@@ -115,6 +116,7 @@ impl std::fmt::Display for SandboxTransformError {
                 f,
                 "sandbox policy cwd URI `{cwd}` is not valid on this host: {source}"
             ),
+            Self::InvalidProgramEncoding => f.write_str("executable path cannot be represented in UTF-8"),
             Self::WindowsSandboxPreparation(err) => {
                 write!(f, "failed to prepare windows sandbox wrapper: {err}")
             }
@@ -127,7 +129,7 @@ impl std::error::Error for SandboxTransformError {
         match self {
             Self::InvalidCommandCwd { source, .. }
             | Self::InvalidSandboxPolicyCwd { source, .. } => Some(source),
-            Self::WindowsSandboxPreparation(_) => None,
+            Self::InvalidProgramEncoding | Self::WindowsSandboxPreparation(_) => None,
         }
     }
 }
@@ -157,7 +159,7 @@ pub fn transform(
 ) -> Result<SandboxExecRequest, SandboxTransformError> {
     let command = request.command;
     let mut argv = Vec::with_capacity(1 + command.args.len());
-    argv.push(os_string_to_command_component(command.program));
+    argv.push(command.program.into_string().map_err(|_| SandboxTransformError::InvalidProgramEncoding)?);
     argv.extend(command.args);
 
     // Keep transport URIs intact until the direct executor materializes them.
@@ -198,8 +200,3 @@ pub fn compatibility_sandbox_policy_for_permission_profile(
     SandboxPolicy::DangerFullAccess
 }
 
-fn os_string_to_command_component(value: OsString) -> String {
-    value
-        .into_string()
-        .unwrap_or_else(|value| value.to_string_lossy().into_owned())
-}

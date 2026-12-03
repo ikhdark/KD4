@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 
@@ -89,33 +90,64 @@ pub fn require_write_contract(assignment: &Assignment, amendment: Option<&Attemp
     Ok(())
 }
 
-pub fn authorize_source_write(assignment: &Assignment, amendment: Option<&AttemptAmendment>,
+/// Authorize a normalized repository-relative endpoint against the actual
+/// directory lookup policy. Absolute paths and traversal are never authority.
+pub fn authorize_source_write(root: &Path, assignment: &Assignment, amendment: Option<&AttemptAmendment>,
     path: &str, operation: SourceWriteOperation) -> StoreResult<()>
 {
-    require_write_contract(assignment, amendment)?;
-
-    if !matches!(assignment.capability_profile,
-        CapabilityProfile::ScopedSourceWrite | CapabilityProfile::IntegratorSourceWrite)
-        || !assignment.write_scope.iter().any(|scope| scope.covers_path(path))
-        || path.split('/').any(|part| part.eq_ignore_ascii_case(".git"))
-    {
+    let mut authorizer = SourceWriteAuthorizer::new(root, assignment, amendment)?;
+    crate::scope::require_normalized_write_path(path)?;
+    if path.split('/').any(|part| part.eq_ignore_ascii_case(".git")) {
         return Err(StoreError::InvalidScope(format!("source write outside declared authority: {path}")));
     }
-    for prohibition in &assignment.prohibited_changes {
-        let denied = match prohibition {
-            WriteProhibition::Typed(WriteProhibitionKind::Paths { scopes }) =>
-                scopes.iter().any(|scope| scope.covers_path(path)),
-            WriteProhibition::Typed(WriteProhibitionKind::Create) => operation == SourceWriteOperation::Create,
-            WriteProhibition::Typed(WriteProhibitionKind::Delete) => operation == SourceWriteOperation::Delete,
-            WriteProhibition::Typed(WriteProhibitionKind::Move) => operation == SourceWriteOperation::Move,
-            // Historical prose is evidence, not a mechanically enforced policy.
-            WriteProhibition::Legacy(_) => true,
-        };
-        if denied {
-            return Err(StoreError::InvalidScope(format!("declared prohibition rejects {operation:?}: {path}")));
-        }
+    let canonical = crate::scope::normalize_endpoint_path(root, path)?;
+    authorizer.authorize(&canonical, operation)
+}
+
+/// A validated contract can authorize multiple manifest operations without
+/// reparsing its evidence policy for each path.
+pub(crate) struct SourceWriteAuthorizer<'a> {
+    assignment: &'a Assignment,
+    paths: crate::scope::CaseObserver,
+}
+
+impl<'a> SourceWriteAuthorizer<'a> {
+    pub(crate) fn new(root: &Path, assignment: &'a Assignment, amendment: Option<&AttemptAmendment>)
+        -> StoreResult<Self>
+    {
+        require_write_contract(assignment, amendment)?;
+        Ok(Self {
+            assignment,
+            paths: crate::scope::CaseObserver::new(root)?,
+        })
     }
-    Ok(())
+
+    pub(crate) fn authorize(&mut self, path: &str, operation: SourceWriteOperation) -> StoreResult<()> {
+        crate::scope::require_normalized_write_path(path)?;
+        let assignment = self.assignment;
+        if !matches!(assignment.capability_profile,
+            CapabilityProfile::ScopedSourceWrite | CapabilityProfile::IntegratorSourceWrite)
+            || path.split('/').any(|part| part.eq_ignore_ascii_case(".git"))
+            || !assignment.write_scope.iter().any(|scope| self.paths.covers(scope, path, false))
+        {
+            return Err(StoreError::InvalidScope(format!("source write outside declared authority: {path}")));
+        }
+        for prohibition in &assignment.prohibited_changes {
+            let denied = match prohibition {
+                WriteProhibition::Typed(WriteProhibitionKind::Paths { scopes }) =>
+                    scopes.iter().any(|scope| self.paths.covers(scope, path, true)),
+                WriteProhibition::Typed(WriteProhibitionKind::Create) => operation == SourceWriteOperation::Create,
+                WriteProhibition::Typed(WriteProhibitionKind::Delete) => operation == SourceWriteOperation::Delete,
+                WriteProhibition::Typed(WriteProhibitionKind::Move) => operation == SourceWriteOperation::Move,
+                // Historical prose is evidence, not a mechanically enforced policy.
+                WriteProhibition::Legacy(_) => true,
+            };
+            if denied {
+                return Err(StoreError::InvalidScope(format!("declared prohibition rejects {operation:?}: {path}")));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -141,14 +173,27 @@ impl SourceManifest {
 }
 
 /// Complete within the declared scopes or an error; never a partial manifest.
-/// File count, file size and cumulative bytes bound both capture and memory.
+/// File count, file size, cumulative bytes and cumulative discovered nodes
+/// bound both capture and memory.
 pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult<SourceManifest> {
     const FILE_LIMIT: usize = 4096;
+    const NODE_LIMIT: usize = 8192;
     const FILE_BYTES: u64 = 8 * 1024 * 1024;
     const TOTAL_BYTES: u64 = 64 * 1024 * 1024;
     let root = std::fs::canonicalize(root)?;
+    let identity = crate::scope::repository_identity(&root)?;
+    if scopes.len() > FILE_LIMIT {
+        return Err(StoreError::InvalidScope("source manifest exceeds bounded file count".into()));
+    }
     let scopes = crate::normalize_repo_scopes(&root, scopes)?;
     let mut pending = scopes.iter().map(|scope| (scope.path.clone(), scope.recursive, 0_usize)).collect::<Vec<_>>();
+    // DFS from the shallowest roots first: if a narrower recursive scope
+    // overlaps one, the wider traversal applies its depth limit before reuse.
+    pending.sort_by_key(|(path, _, _)| std::cmp::Reverse(
+        if path == "." { 0 } else { path.split('/').count() }
+    ));
+    let mut discovered = pending.len();
+    let mut scanned = HashSet::new();
     let mut entries = BTreeMap::new();
     let mut total = 0_u64;
     let mut buffer = [0_u8; 65536];
@@ -162,7 +207,7 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
         if path.split('/').any(|part| part.eq_ignore_ascii_case(".git")) {
             return Err(StoreError::InvalidScope("source manifest includes a repository administration directory (.git); declare scopes that exclude it".into()));
         }
-        if entries.contains_key(&path) { continue; }
+        if entries.contains_key(&path) || recursive && scanned.contains(&path) { continue; }
         let target = root.join(&path);
         let metadata = match std::fs::symlink_metadata(&target) {
             Ok(metadata) => metadata,
@@ -177,13 +222,21 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
         }
         if metadata.is_dir() {
             if !recursive { return Err(StoreError::InvalidScope(format!("directory source scope must be recursive: {path}"))); }
+            scanned.insert(path);
             for child in std::fs::read_dir(&target)? {
                 let child = child?;
+                discovered += 1;
+                if discovered > NODE_LIMIT {
+                    return Err(StoreError::InvalidScope("source manifest exceeds cumulative traversal budget; declare narrower scopes".into()));
+                }
                 if child.file_type()?.is_symlink() {
                     return Err(StoreError::InvalidScope("source manifest encountered a symlink entry".into()));
                 }
-                let child = crate::normalize_repo_path(&root, &child.path().strip_prefix(&root)
-                    .map_err(|error| StoreError::InvalidScope(error.to_string()))?.to_string_lossy())?;
+                let native = child.path();
+                let relative = native.strip_prefix(&root)
+                    .map_err(|error| StoreError::InvalidScope(error.to_string()))?;
+                let child = crate::scope::native_relative_path(relative)?;
+                let child = crate::normalize_repo_path(&root, &child)?;
                 pending.push((child, true, depth + 1));
                 if pending.len() + entries.len() >= FILE_LIMIT {
                     return Err(StoreError::InvalidScope("source manifest exceeds bounded file count".into()));
@@ -195,6 +248,7 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
         if !before.is_file() || before.len() > FILE_BYTES {
             return Err(StoreError::InvalidScope(format!("source manifest file unsupported or exceeds 8 MiB: {path}")));
         }
+        let file_id = codex_file_system::file_identity(&file)?;
         let mut digest = Sha256::new();
         let mut count = 0_u64;
         loop {
@@ -208,8 +262,9 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
             digest.update(&buffer[..n]);
         }
         let after = file.metadata()?;
-        let named = std::fs::metadata(&target)?;
-        if before.len() != count || after.len() != count || named.len() != count
+        let (named_file, named) = codex_file_system::open_confined_file_with_metadata(&root, &target)?;
+        if codex_file_system::file_identity(&named_file)? != file_id
+            || before.len() != count || after.len() != count || named.len() != count
             || before.modified()? != after.modified()? || named.modified()? != after.modified()?
             || crate::normalize_repo_path(&root, &path)? != path
         {
@@ -220,8 +275,8 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
         });
     }
     let mut manifest = SourceManifest { schema_version: 1,
-        repository_id: crate::repository_lineage_id(&root)?,
-        workspace_id: crate::repository_workspace_id(&root)?,
+        repository_id: identity.id,
+        workspace_id: identity.workspace_id,
         scopes, entries: entries.into_values().collect(), sha256: String::new(), captured_at: Utc::now() };
     manifest.sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&(manifest.schema_version,
         &manifest.repository_id, &manifest.workspace_id, &manifest.scopes, &manifest.entries))?));
@@ -274,5 +329,9 @@ pub fn normalize_absolute_source_path(root: &Path, path: &Path) -> StoreResult<S
         .map_err(|_| StoreError::InvalidScope("patch endpoint is outside its assigned repository".into()))?;
     // An endpoint whose existing ancestor cannot be resolved (a dangling link, an
     // unreadable directory) is an I/O failure here, not a scope outcome.
-    crate::scope::normalize_endpoint_path(&root, &relative.to_string_lossy())
+    let relative = crate::scope::native_relative_path(relative)?;
+    if relative == "." {
+        return Err(StoreError::InvalidScope("patch endpoint must name a path below its repository root".into()));
+    }
+    crate::scope::normalize_endpoint_path(&root, &relative)
 }

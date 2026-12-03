@@ -211,14 +211,26 @@
         if (needsSetup) {
           const setupBox = document.getElementById("setup-box");
           const countdownNode = document.getElementById("countdown");
+          let redirectUrlObj;
+          try {
+            const platform = new URL(platformUrl);
+            if (platform.username || platform.password || ![
+              "https://platform.openai.com",
+              "https://platform.api.openai.org",
+            ].includes(platform.origin) || platform.protocol !== "https:" || !idToken) {
+              throw new Error("Invalid setup information");
+            }
+            redirectUrlObj = new URL("/org-setup", platform.origin);
+            for (const [key, value] of [["p", planType], ["t", idToken], ["with_org", orgId], ["project_id", projectId]]) {
+              if (value) redirectUrlObj.searchParams.set(key, value);
+            }
+          } catch {
+            setupBox.querySelector(".setup-description").textContent =
+              "Automatic setup could not start. Open the OpenAI Platform directly to finish setup.";
+            setupBox.style.display = "block";
+            return;
+          }
           setupBox.style.display = "block";
-          const redirectUrlObj = new URL("/org-setup", platformUrl);
-          redirectUrlObj.search = new URLSearchParams({
-            p: planType,
-            t: idToken,
-            with_org: orgId,
-            project_id: projectId,
-          }).toString();
           let countdown = 3;
           function tick() {
             countdownNode.textContent = String(countdown);

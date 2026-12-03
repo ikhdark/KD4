@@ -2,6 +2,7 @@ use codex_features::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
 use codex_features::MIN_EMPTY_YIELD_TIME_MS;
 use crate::windows_sandbox::resolve_windows_sandbox_private_desktop;
 use codex_config::CloudConfigBundleLoader;
+use codex_config::ConfigLayerEntry;
 use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
 use codex_config::ConfigLayerStackOrdering;
@@ -795,6 +796,7 @@ pub struct Config {
 
     /// Effective config lock used for strict replay validation.
     pub config_lock_toml: Option<Arc<ConfigLockfileToml>>,
+    pub(crate) config_lock_user_config_file: Option<AbsolutePathBuf>,
 
     /// Settings that govern if and what will be written to `~/.codex/history.jsonl`.
     pub history: History,
@@ -1186,6 +1188,7 @@ impl ConfigBuilder {
                 ignore_project_config,
             )
             .await?;
+            config.config_lock_user_config_file = config_layer_stack.get_user_config_file().cloned();
             config.config_lock_toml = Some(Arc::new(expected_lock_config));
             config.config_lock_allow_codex_version_mismatch = allow_codex_version_mismatch;
             config.config_lock_save_fields_resolved_from_model_catalog =
@@ -1312,6 +1315,38 @@ impl Config {
         )
     }
 
+    /// Re-read the user MCP layer while retaining the admitted system,
+    /// project, profile and CLI layers and their existing precedence.
+    pub async fn reload_user_mcp_configuration(&self) -> std::io::Result<Self> {
+        let path = self.codex_home.join(codex_config::CONFIG_TOML_FILE);
+        let stack = &self.config_layer_stack;
+        if stack.get_layers(codex_config::ConfigLayerStackOrdering::LowestPrecedenceFirst, true)
+            .iter().any(|layer| matches!(&layer.name, codex_config::ConfigLayerSource::User { file, .. }
+                if file == &path && layer.is_disabled()))
+        {
+            return Ok(self.clone());
+        }
+        let raw = match tokio::fs::read_to_string(&path).await {
+            Ok(raw) => raw.parse::<toml::Value>()
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                toml::Value::Table(Default::default())
+            }
+            Err(error) => return Err(error),
+        };
+        let raw = codex_config::loader::resolve_relative_paths_in_config_toml(
+            raw,
+            self.codex_home.as_path(),
+        )?;
+        let layers = stack.with_user_config(&path, raw);
+        let effective: ConfigToml = layers.deserialize_effective_config()?;
+        let mut config = self.clone();
+        config.mcp_servers.set(effective.mcp_servers)
+            .map_err(std::io::Error::other)?;
+        config.config_layer_stack = layers.into();
+        Ok(config)
+    }
+
     /// Applies managed MCP requirements to servers supplied by one plugin.
     pub fn apply_plugin_mcp_server_requirements(
         &self,
@@ -1380,7 +1415,20 @@ impl Config {
                 ));
             }
         }
-        for registration in additional_plugin_registrations {
+        for mut registration in additional_plugin_registrations {
+            registration.edit_plugin_config(|plugin, name, server| {
+                apply_plugin_mcp_requirement(
+                    plugin, name, server, self.config_layer_stack.requirements().plugins.as_ref(),
+                );
+                if let Some(requirements) = self.config_layer_stack.requirements()
+                    .mcp_servers.as_ref().filter(|requirements| requirements.value.is_empty())
+                {
+                    server.enabled = false;
+                    server.disabled_reason = Some(McpServerDisabledReason::Requirements {
+                        source: requirements.source.clone(),
+                    });
+                }
+            });
             catalog.register(registration);
         }
         for (name, server) in self.mcp_servers.get() {
@@ -1425,7 +1473,8 @@ impl Config {
         &self,
         refreshed_config: &Config,
     ) -> std::io::Result<Self> {
-        let mut layers = refreshed_config
+        let baseline = if self.config_lock_toml.is_some() { self } else { refreshed_config };
+        let mut layers = baseline
             .config_layer_stack
             .get_layers(
                 ConfigLayerStackOrdering::LowestPrecedenceFirst,
@@ -1465,7 +1514,7 @@ impl Config {
             .effective_config()
             .try_into()
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        Self::load_config_with_layer_stack(
+        let mut rebuilt = Self::load_config_with_layer_stack(
             LOCAL_FS.as_ref(),
             cfg,
             ConfigOverrides {
@@ -1476,7 +1525,27 @@ impl Config {
             config_layer_stack,
             /*ignore_project_config*/ false,
         )
-        .await
+        .await?;
+        if self.config_lock_toml.is_some() {
+            rebuilt.config_lock_toml = self.config_lock_toml.clone();
+            rebuilt.config_lock_allow_codex_version_mismatch =
+                self.config_lock_allow_codex_version_mismatch;
+            rebuilt.config_lock_save_fields_resolved_from_model_catalog =
+                self.config_lock_save_fields_resolved_from_model_catalog;
+            rebuilt.config_lock_user_config_file = refreshed_config
+                .writable_user_config_file()
+                .or(self.config_lock_user_config_file.as_ref())
+                .cloned();
+        }
+        Ok(rebuilt)
+    }
+
+    pub(crate) fn writable_user_config_file(&self) -> Option<&AbsolutePathBuf> {
+        if self.config_lock_toml.is_some() {
+            self.config_lock_user_config_file.as_ref()
+        } else {
+            self.config_layer_stack.get_user_config_file()
+        }
     }
 
     /// This is the preferred way to create an instance of [Config].
@@ -1513,16 +1582,28 @@ impl Config {
                 format!("failed to serialize default config: {e}"),
             )
         })?;
-        let cli_layer = codex_config::build_cli_overrides_layer(&cli_overrides)?;
-        codex_config::merge_toml_values(&mut merged, &cli_layer);
         let codex_home = AbsolutePathBuf::from_absolute_path_checked(codex_home)?;
+        let cli_layer = codex_config::loader::resolve_relative_paths_in_config_toml(
+            codex_config::build_cli_overrides_layer(&cli_overrides)?,
+            codex_home.as_path(),
+        )?;
+        codex_config::merge_toml_values(&mut merged, &cli_layer);
         let config_toml = deserialize_config_toml_with_base(merged, &codex_home)?;
+        let stack = if cli_overrides.is_empty() {
+            ConfigLayerStack::default()
+        } else {
+            ConfigLayerStack::new(
+                vec![ConfigLayerEntry::new(ConfigLayerSource::SessionFlags, cli_layer)],
+                Default::default(),
+                Default::default(),
+            )?
+        };
         Self::load_config_with_layer_stack(
             LOCAL_FS.as_ref(),
             config_toml,
             ConfigOverrides::default(),
             codex_home,
-            ConfigLayerStack::default(),
+            stack,
             /*ignore_project_config*/ false,
         )
         .await
@@ -1697,27 +1778,33 @@ fn filter_plugin_mcp_servers_by_requirements(
     mcp_servers: &mut HashMap<String, McpServerConfig>,
     plugin_requirements: Option<&Sourced<BTreeMap<String, PluginRequirementsToml>>>,
 ) {
+    for (name, server) in mcp_servers.iter_mut() {
+        apply_plugin_mcp_requirement(plugin_config_name, name, server, plugin_requirements);
+    }
+}
+
+fn apply_plugin_mcp_requirement(
+    plugin_config_name: &str,
+    name: &str,
+    server: &mut McpServerConfig,
+    plugin_requirements: Option<&Sourced<BTreeMap<String, PluginRequirementsToml>>>,
+) {
     let Some(requirements) = plugin_requirements else {
         return;
     };
-    let source = requirements.source.clone();
-    let plugin_mcp_requirements = requirements
+    let allowed = requirements
         .value
         .get(plugin_config_name)
-        .and_then(|plugin| plugin.mcp_servers.as_ref());
-
-    for (name, server) in mcp_servers.iter_mut() {
-        let allowed = plugin_mcp_requirements
-            .and_then(|mcp_requirements| mcp_requirements.get(name))
-            .is_some_and(|requirement| requirement.matches(server));
-        if allowed {
-            server.disabled_reason = None;
-        } else {
-            server.enabled = false;
-            server.disabled_reason = Some(McpServerDisabledReason::Requirements {
-                source: source.clone(),
-            });
-        }
+        .and_then(|plugin| plugin.mcp_servers.as_ref())
+        .and_then(|mcp_requirements| mcp_requirements.get(name))
+        .is_some_and(|requirement| requirement.matches(server));
+    if allowed {
+        server.disabled_reason = None;
+    } else {
+        server.enabled = false;
+        server.disabled_reason = Some(McpServerDisabledReason::Requirements {
+            source: requirements.source.clone(),
+        });
     }
 }
 
@@ -2651,7 +2738,8 @@ impl Config {
             requirements_toml,
             &mut startup_warnings,
         )?;
-        if effective_permission_selection.has_profiles()
+        if permission_profile.is_none()
+            && effective_permission_selection.has_profiles()
             && !matches!(
                 permission_config_syntax,
                 Some(PermissionConfigSyntax::Legacy)
@@ -2815,7 +2903,7 @@ impl Config {
                     Some(&active_project),
                     None,
                 )
-                .await;
+                .await?;
             // The legacy-derived profiles above are expected to be
             // representable as `SandboxPolicy`. This guard keeps the old safe
             // fallback behavior if future changes make this branch derive a
@@ -3253,6 +3341,7 @@ impl Config {
                 .and_then(|config_lock| config_lock.save_fields_resolved_from_model_catalog)
                 .unwrap_or(true),
             config_lock_toml: None,
+            config_lock_user_config_file: None,
             config_layer_stack: Arc::new(config_layer_stack),
             session_config_overrides,
             history,
@@ -3417,7 +3506,7 @@ impl Config {
 
 
     pub fn bundled_skills_enabled(&self) -> bool {
-        codex_core_skills::service::bundled_skills_enabled_from_stack(&self.config_layer_stack)
+        true
     }
 
     /// Returns whether effective requirements allow selecting a concrete profile.

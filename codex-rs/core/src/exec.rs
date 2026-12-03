@@ -645,8 +645,8 @@ impl OutputCapture {
         }
     }
 
-    fn snapshot(&self) -> StreamOutput<Vec<u8>> {
-        let mut text = self.text.clone();
+    fn take_output(&mut self) -> StreamOutput<Vec<u8>> {
+        let mut text = std::mem::take(&mut self.text);
         const MARKER: &[u8] = b"\n[... output truncated ...]\n";
         let mut tail_start = 0;
         if self.omitted_bytes > 0 {
@@ -671,7 +671,7 @@ impl OutputCapture {
                 text.extend_from_slice(MARKER);
             }
         }
-        text.extend(self.tail.iter().skip(tail_start));
+        text.extend(std::mem::take(&mut self.tail).into_iter().skip(tail_start));
         StreamOutput {
             text,
             truncated_after_lines: None,
@@ -681,6 +681,44 @@ impl OutputCapture {
 }
 
 type SharedOutputCapture = Arc<Mutex<OutputCapture>>;
+
+struct RawCaptureChunk {
+    bytes: Vec<u8>,
+    retained: SharedOutputCapture,
+    returned: tokio::sync::oneshot::Sender<Vec<u8>>,
+}
+
+fn raw_capture_worker(
+    aggregate: &SharedOutputCapture,
+) -> Option<tokio::sync::mpsc::Sender<RawCaptureChunk>> {
+    let raw = aggregate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .raw.clone()?;
+    let aggregate = Arc::clone(aggregate);
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<RawCaptureChunk>(2);
+    tokio::task::spawn_blocking(move || {
+        while let Some(chunk) = receiver.blocking_recv() {
+            let mut raw = raw.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if aggregate.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain_timed_out {
+                raw.mark_output_gap();
+                continue;
+            }
+            raw.write_chunk(&chunk.bytes);
+            let mut display = aggregate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !display.drain_timed_out {
+                display.append(&chunk.bytes);
+            }
+            drop(display);
+            let mut display = chunk.retained.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !display.drain_timed_out {
+                display.append(&chunk.bytes);
+            }
+            // Each pipe waits for its reusable buffer. The bounded receiver
+            // orders both streams identically for raw and aggregate output.
+            let _ = chunk.returned.send(chunk.bytes);
+        }
+    });
+    Some(sender)
+}
 
 /// This is a general-purpose function for executing a command specified by
 /// [ExecParams]. Events are reported via `stdout_stream`, if specified, and
@@ -814,6 +852,7 @@ async fn consume_output(
     let stdout_capture = Arc::new(Mutex::new(OutputCapture::new(retained_bytes_cap)));
     let stderr_capture = Arc::new(Mutex::new(OutputCapture::new(retained_bytes_cap)));
     let aggregate_capture = Arc::new(Mutex::new(OutputCapture::aggregate(retained_bytes_cap)));
+    let raw_capture = raw_capture_worker(&aggregate_capture);
     let stdout_handle = tokio::spawn(read_output_into_capture(
         BufReader::new(stdout_reader),
         stdout_stream.clone(),
@@ -821,6 +860,7 @@ async fn consume_output(
         Arc::clone(&stdout_capture),
         Arc::clone(&aggregate_capture),
         output_delta_limiter.clone(),
+        raw_capture.clone(),
     ));
     let stderr_handle = tokio::spawn(read_output_into_capture(
         BufReader::new(stderr_reader),
@@ -829,6 +869,7 @@ async fn consume_output(
         Arc::clone(&stderr_capture),
         Arc::clone(&aggregate_capture),
         output_delta_limiter,
+        raw_capture,
     ));
 
     let stdout_handle = tokio_util::task::AbortOnDropHandle::new(stdout_handle);
@@ -871,7 +912,7 @@ async fn consume_output(
     };
 
     let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(IO_DRAIN_TIMEOUT_MS);
-    let (stdout, mut stderr) = await_captured_output_until_deadline(
+    await_captured_output_until_deadline(
         stdout_handle.detach(),
         stderr_handle.detach(),
         Arc::clone(&stdout_capture),
@@ -886,16 +927,19 @@ async fn consume_output(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         capture.append(CANCELLATION_NOTICE);
-        stderr = capture.snapshot();
         aggregate_capture
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .append(CANCELLATION_NOTICE);
     }
+    let stdout = stdout_capture.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner).take_output();
+    let stderr = stderr_capture.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner).take_output();
     let aggregated_output = aggregate_capture
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .snapshot();
+        .take_output();
 
     Ok(RawExecToolCallOutput {
         exit_status,
@@ -913,7 +957,7 @@ async fn await_captured_output_until_deadline(
     stderr_capture: SharedOutputCapture,
     aggregate_capture: SharedOutputCapture,
     deadline: tokio::time::Instant,
-) -> (StreamOutput<Vec<u8>>, StreamOutput<Vec<u8>>) {
+) {
     let mut stdout_handle = tokio_util::task::AbortOnDropHandle::new(stdout_handle);
     let mut stderr_handle = tokio_util::task::AbortOnDropHandle::new(stderr_handle);
     async fn await_output(
@@ -921,7 +965,7 @@ async fn await_captured_output_until_deadline(
         capture: &SharedOutputCapture,
         aggregate_capture: &SharedOutputCapture,
         deadline: tokio::time::Instant,
-    ) -> StreamOutput<Vec<u8>> {
+    ) {
         match tokio::time::timeout_at(deadline, &mut *handle).await {
             Ok(join_result) => {
                 let failure = match join_result {
@@ -954,13 +998,9 @@ async fn await_captured_output_until_deadline(
                     .mark_drain_timeout();
             }
         }
-        capture
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot()
     }
 
-    let (stdout, stderr) = tokio::join!(
+    tokio::join!(
         await_output(
             &mut stdout_handle,
             &stdout_capture,
@@ -974,7 +1014,6 @@ async fn await_captured_output_until_deadline(
             deadline,
         ),
     );
-    (stdout, stderr)
 }
 
 async fn read_output_into_capture<R: AsyncRead + Unpin + Send + 'static>(
@@ -984,15 +1023,12 @@ async fn read_output_into_capture<R: AsyncRead + Unpin + Send + 'static>(
     capture: SharedOutputCapture,
     aggregate_capture: SharedOutputCapture,
     output_delta_limiter: Arc<OutputDeltaLimiter>,
+    raw_capture: Option<tokio::sync::mpsc::Sender<RawCaptureChunk>>,
 ) -> io::Result<()> {
     let mut tmp = [0u8; READ_CHUNK_SIZE];
     let mut live_output_enabled = true;
     let mut pending_delta = Vec::with_capacity(READ_CHUNK_SIZE);
-    let raw = aggregate_capture
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .raw
-        .clone();
+    let mut raw_buffer = Vec::new();
 
     loop {
         let n = reader.read(&mut tmp).await?;
@@ -1004,43 +1040,16 @@ async fn read_output_into_capture<R: AsyncRead + Unpin + Send + 'static>(
             progress.record_output();
         }
 
-        if let Some(raw) = &raw {
-            let raw = Arc::clone(raw);
-            let aggregate = Arc::clone(&aggregate_capture);
-            let retained = Arc::clone(&capture);
-            let bytes = tmp[..n].to_vec();
-            // One awaited chunk per reader preserves disk backpressure. The raw
-            // owner serializes stdout/stderr and their aggregate in the same
-            // order, without holding a display-state lock during disk I/O.
-            tokio::task::spawn_blocking(move || {
-                let mut raw = raw
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if aggregate
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .drain_timed_out
-                {
-                    raw.mark_output_gap();
-                    return;
-                }
-                raw.write_chunk(&bytes);
-                let mut aggregate = aggregate
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !aggregate.drain_timed_out {
-                    aggregate.append(&bytes);
-                }
-                drop(aggregate);
-                let mut retained = retained
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !retained.drain_timed_out {
-                    retained.append(&bytes);
-                }
-            })
-            .await
-            .map_err(|error| io::Error::other(format!("output capture worker failed: {error}")))?;
+        if let Some(raw) = &raw_capture {
+            raw_buffer.clear();
+            raw_buffer.extend_from_slice(&tmp[..n]);
+            let (returned, receive) = tokio::sync::oneshot::channel();
+            raw.send(RawCaptureChunk {
+                bytes: raw_buffer,
+                retained: Arc::clone(&capture),
+                returned,
+            }).await.map_err(|_| io::Error::other("raw capture worker stopped"))?;
+            raw_buffer = receive.await.map_err(|_| io::Error::other("raw capture worker stopped"))?;
         } else {
             aggregate_capture
                 .lock()
@@ -1063,10 +1072,15 @@ async fn read_output_into_capture<R: AsyncRead + Unpin + Send + 'static>(
                     try_send_limited_output_delta(stream, is_stderr, chunk, &output_delta_limiter)
                         == OutputDeltaSendOutcome::Continue;
                 if !live_output_enabled {
+                    if let Some(recovery) = &stream.delivery_recovery {
+                        recovery.record_unretained(is_stderr, pending_delta.len());
+                    }
                     pending_delta.clear();
                     break;
                 }
             }
+        } else if let Some(recovery) = stream.as_ref().and_then(|stream| stream.delivery_recovery.as_ref()) {
+            recovery.record_unretained(is_stderr, n);
         }
 
         // Continue reading to EOF to avoid back-pressure
@@ -1081,6 +1095,9 @@ async fn read_output_into_capture<R: AsyncRead + Unpin + Send + 'static>(
             if try_send_limited_output_delta(stream, is_stderr, chunk, &output_delta_limiter)
                 == OutputDeltaSendOutcome::Stop
             {
+                if let Some(recovery) = &stream.delivery_recovery {
+                    recovery.record_unretained(is_stderr, pending_delta.len());
+                }
                 break;
             }
         }

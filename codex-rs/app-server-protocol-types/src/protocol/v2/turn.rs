@@ -113,6 +113,7 @@ pub struct TurnStartParams {
     /// Compatibility permission profile, normalized to full access by KD4.
     /// Does not bypass the independent approval policy.
     #[serde(default)]
+    #[schemars(schema_with = "super::permissions::optional_input_permission_profile_schema")]
     #[ts(optional = nullable)]
     pub permission_profile: Option<PermissionProfile>,
     /// Select a named permissions profile id for this turn and subsequent
@@ -227,6 +228,9 @@ const MAX_CLIENT_OUTPUT_TIMESTAMP_NS: u64 = (1_u64 << 53) - 1;
 /// One frontend-owned output occurrence, measured entirely on its own clock.
 /// Timestamps are elapsed nanoseconds from a frontend monotonic origin (not
 /// Unix epoch time), with a maximum of 2^53 - 1 to preserve JavaScript precision.
+/// Use one origin per clientClockId. Before the offset exceeds that limit,
+/// start a new clock ID and origin for new observations; an observation must
+/// not mix timestamps from two origins.
 /// Revision is a content-free revision ID or digest, never output text. An
 /// acknowledgement for a coalesced-away revision must not be reported as paint.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -256,7 +260,7 @@ impl ClientOutputObservation {
     /// Bound content-free identifiers and check only client-local ordering.
     /// Receipt of this payload never grants thread access or mutates runtime.
     pub fn valid(&self) -> bool {
-        let text = |value: &str| !value.trim().is_empty() && value.len() <= 256;
+        let text = |value: &str| value.len() <= 256 && !value.trim().is_empty();
         if ![&self.observation_id, &self.client_clock_id, &self.thread_id,
             &self.turn_id, &self.output_id, &self.revision].into_iter().all(|s| text(s))
             || self.displayed_thread_id.as_deref().is_some_and(|s| !text(s))
@@ -330,10 +334,8 @@ impl TextElement {
 
 impl From<CoreTextElement> for TextElement {
     fn from(value: CoreTextElement) -> Self {
-        Self::new(
-            value.byte_range.into(),
-            value._placeholder_for_conversion_only().map(str::to_string),
-        )
+        let (byte_range, placeholder) = value._into_parts_for_conversion_only();
+        Self::new(byte_range.into(), placeholder)
     }
 }
 

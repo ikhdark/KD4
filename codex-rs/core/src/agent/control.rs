@@ -256,9 +256,38 @@ impl SubtreeUsage {
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub(crate) struct ListedAgent {
     pub(crate) agent_name: String,
-    pub(crate) agent_status: AgentStatus,
+    pub(crate) agent_status: Arc<AgentStatus>,
+    #[serde(skip)]
+    pub(crate) cold_report_revision: Option<super::status::ColdAgentReportRevision>,
     pub(crate) last_task_message: Option<String>,
     pub(crate) runtime_loaded: bool,
+}
+
+pub(crate) enum AgentReportIdentity {
+    // Loaded actors already own their immutable status snapshots.
+    Loaded(std::sync::Weak<AgentStatus>),
+    // Store the sealed outcome inputs, not the reconstructed report body.
+    Cold(super::status::ColdAgentReportRevision),
+}
+
+impl AgentReportIdentity {
+    pub(crate) fn matches(
+        &self,
+        current: &Arc<AgentStatus>,
+        cold_revision: Option<&super::status::ColdAgentReportRevision>,
+    ) -> bool {
+        match self {
+            Self::Loaded(previous) => previous.as_ptr() == Arc::as_ptr(current),
+            Self::Cold(previous) => cold_revision == Some(previous),
+        }
+    }
+}
+
+pub(crate) struct AgentReportSnapshot {
+    pub(crate) reports: Vec<(String, AgentReportIdentity)>,
+    pub(crate) call_id: String,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: String,
 }
 
 
@@ -459,9 +488,19 @@ impl MailboxTaskMessage {
 impl AgentControl {
     /// Construct a new `AgentControl` that can spawn/message agents via the given manager state.
     pub(crate) fn new(manager: Weak<ThreadManagerState>) -> Self {
+        let revision = manager.upgrade().map(|state| Arc::clone(&state.spawn_graph_revision));
         Self {
             manager,
-            ..Default::default()
+            state: Arc::new(AgentRegistry::with_spawn_graph_revision(revision)),
+            session_id: Default::default(),
+            root_service_tier: Default::default(),
+            v2_residency: Default::default(),
+            v2_load_flights: Default::default(),
+            shutdowns: Default::default(),
+            cold_recovery_targets: Default::default(),
+            agent_execution_limiter: Default::default(),
+            task_coordinator: Default::default(),
+            inherited_validation_context: None,
         }
     }
 
@@ -1281,7 +1320,7 @@ impl AgentControl {
         let state = self.upgrade()?;
         let mut usage = SubtreeUsage::default();
         let thread_ids = state
-            .reconciled_agent_subtree(agent_id, self.state.known_spawn_edges())
+            .reconciled_agent_subtree(agent_id, Some(&self.state))
             .await?;
         for thread_id in thread_ids {
             // Membership is structural; a member without readable usage is still
@@ -2036,7 +2075,8 @@ impl AgentControl {
         {
             agents.push(ListedAgent {
                 agent_name: root_path.to_string(),
-                agent_status: root_thread.agent_status().await,
+                agent_status: root_thread.listed_agent_status(),
+                cold_report_revision: None,
                 runtime_loaded: true,
                 last_task_message: Some(ROOT_LAST_TASK_MESSAGE.to_string()),
             });
@@ -2055,16 +2095,17 @@ impl AgentControl {
 
             let runtime = state.get_thread(thread_id).await.ok();
             let runtime_loaded = runtime.is_some();
-            let status = if let Some(thread) = runtime {
-                thread.agent_status().await
+            let (status, cold_report_revision) = if let Some(thread) = runtime {
+                (thread.listed_agent_status(), None)
             } else if let Some(path) = metadata.agent_path.as_ref()
                 && let Some(task) = self.cold_agent_task(path, thread_id).await
             {
                 let status = cold_agent_status_from_task(&task).unwrap_or(AgentStatus::NotFound);
+                let revision = super::status::cold_agent_report_revision(&task);
                 task_snapshots.insert(task.assignment.assignment_id, task);
-                status
+                (Arc::new(status), revision)
             } else {
-                AgentStatus::NotFound
+                (Arc::new(AgentStatus::NotFound), None)
             };
             let agent_name = metadata
                 .agent_path
@@ -2075,6 +2116,7 @@ impl AgentControl {
             agents.push(ListedAgent {
                 agent_name,
                 agent_status: status,
+                cold_report_revision,
                 runtime_loaded,
                 last_task_message,
             });
@@ -2143,7 +2185,7 @@ impl AgentControl {
                     Some(state) => state
                         .loaded_agent_subtree_snapshot(
                             child_thread_id,
-                            control.state.known_spawn_edges(),
+                            Some(&control.state),
                         )
                         .await
                         .unwrap_or_else(|error| {
@@ -2526,7 +2568,7 @@ impl AgentControl {
     ) -> CodexResult<Vec<ThreadId>> {
         Ok(self
             .upgrade()?
-            .reconciled_agent_subtree(root_thread_id, self.state.known_spawn_edges())
+            .reconciled_agent_subtree(root_thread_id, Some(&self.state))
             .await?
             .into_iter()
             .skip(1)

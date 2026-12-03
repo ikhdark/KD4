@@ -41,7 +41,11 @@ use super::read_mcp_resource_without_thread;
 use super::resolve_oauth_scopes;
 use codex_app_server_protocol_types::MCP_OAUTH_MAX_TIMEOUT_SECS;
 use codex_app_server_protocol_types::MCP_STATUS_MAX_PAGE_SIZE;
+use codex_mcp::McpResourceReadResult;
+use codex_mcp::McpStatusSessionCache;
+use codex_mcp::McpStatusSessionRequest;
 use std::future::Future;
+use tokio_util::sync::CancellationToken;
 
 async fn await_mcp_response<F, T>(
     response: F,
@@ -59,6 +63,7 @@ pub(crate) struct McpRequestProcessor {
     thread_manager: Arc<ThreadManager>,
     outgoing: Arc<OutgoingMessageSender>,
     config_manager: ConfigManager,
+    status_sessions: McpStatusSessionCache,
 }
 
 impl McpRequestProcessor {
@@ -73,6 +78,7 @@ impl McpRequestProcessor {
             thread_manager,
             outgoing,
             config_manager,
+            status_sessions: McpStatusSessionCache::default(),
         }
     }
 
@@ -97,13 +103,14 @@ impl McpRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         params: ListMcpServerStatusParams,
+        cancellation: CancellationToken,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         if params.limit.is_some_and(|limit| limit > MCP_STATUS_MAX_PAGE_SIZE) {
             return Err(invalid_request(format!(
                 "limit must be between 0 and {MCP_STATUS_MAX_PAGE_SIZE}"
             )));
         }
-        await_mcp_response(self.list_mcp_server_status(request_id, params)).await
+        await_mcp_response(self.list_mcp_server_status(request_id, params, cancellation)).await
     }
 
     pub(crate) async fn mcp_resource_read(
@@ -286,6 +293,7 @@ impl McpRequestProcessor {
         &self,
         request_id: &ConnectionRequestId,
         params: ListMcpServerStatusParams,
+        cancellation: CancellationToken,
     ) -> Result<ListMcpServerStatusResponse, JSONRPCErrorError> {
         let (config, thread) = match params.thread_id.as_deref() {
             Some(thread_id) => {
@@ -298,11 +306,25 @@ impl McpRequestProcessor {
                     .map_config_load_error()?;
                 (config, Some(thread))
             }
-            None => (self.load_latest_config(/*fallback_cwd*/ None).await?, None),
+            None => {
+                // A retained catalog cannot rely on the short config cache:
+                // the next status request must see edits even inside its TTL.
+                let config = self
+                    .config_manager
+                    .load_non_project_config()
+                    .await
+                    .map_config_load_error()?;
+                (config, None)
+            }
         };
         let mcp_manager = self.thread_manager.mcp_manager();
         let codex_apps_tools_cache = mcp_manager.codex_apps_tools_cache();
+        let auth_changes = self.auth_manager.auth_change_receiver();
         let auth = self.auth_manager.auth().await;
+        // Reuse is limited to an anonymous, live status channel with no credential
+        // load error. The authenticated path keeps per-request startup.
+        let status_request = (thread.is_none() && auth.is_none() && self.auth_manager.check_auth_load().is_ok())
+            .then(|| McpStatusSessionRequest::new(request_id.connection_id.0, cancellation, auth_changes));
         let (mcp_config, runtime_context) = match thread {
             Some(thread) => {
                 let mcp_config = thread.runtime_mcp_config(&config).await;
@@ -319,24 +341,27 @@ impl McpRequestProcessor {
             }
         };
 
-        Self::list_mcp_server_status_response(
+        self.list_mcp_server_status_response(
             request_id.request_id.to_string(),
             params,
             mcp_config,
             auth,
             runtime_context,
             codex_apps_tools_cache,
+            status_request,
         )
         .await
     }
 
     async fn list_mcp_server_status_response(
+        &self,
         request_id: String,
         params: ListMcpServerStatusParams,
         mcp_config: codex_mcp::McpConfig,
         auth: Option<CodexAuth>,
         runtime_context: McpRuntimeContext,
         codex_apps_tools_cache: codex_mcp::CodexAppsToolsCache,
+        status_request: Option<McpStatusSessionRequest>,
     ) -> Result<ListMcpServerStatusResponse, JSONRPCErrorError> {
         let detail = match params.detail.unwrap_or(McpServerStatusDetail::Full) {
             McpServerStatusDetail::Full => McpSnapshotDetail::Full,
@@ -367,16 +392,26 @@ impl McpRequestProcessor {
         let end = start.saturating_add(limit).min(total);
         let selected_server_names = server_names[start..end].to_vec();
 
-        let snapshot = collect_mcp_server_status_snapshot_for_servers_with_detail(
-            &mcp_config,
-            auth.as_ref(),
-            request_id,
-            runtime_context,
-            codex_apps_tools_cache,
-            detail,
-            &selected_server_names,
-        )
-        .await;
+        let snapshot = match status_request {
+            Some(request) => self.status_sessions.collect(
+                &mcp_config,
+                request_id,
+                runtime_context,
+                codex_apps_tools_cache,
+                detail,
+                &selected_server_names,
+                request,
+            ).await,
+            None => collect_mcp_server_status_snapshot_for_servers_with_detail(
+                &mcp_config,
+                auth.as_ref(),
+                request_id,
+                runtime_context,
+                codex_apps_tools_cache,
+                detail,
+                &selected_server_names,
+            ).await,
+        };
 
         let McpServerStatusSnapshot {
             mut server_infos,
@@ -470,8 +505,11 @@ impl McpRequestProcessor {
             &uri,
         )
         .await
-        .and_then(|result| serde_json::to_value(result).map_err(anyhow::Error::from));
-        Self::mcp_resource_read_response(result)
+        .map_err(|error| internal_error(format!("{error:#}")))?;
+        let McpResourceReadResult { contents } = result.try_into().map_err(|error| {
+            internal_error(format!("failed to convert MCP resource read response: {error}"))
+        })?;
+        Ok(McpResourceReadResponse { contents })
     }
 
     fn mcp_resource_read_response(

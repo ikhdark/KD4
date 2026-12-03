@@ -20,6 +20,7 @@ use crate::digest_writer::DigestWriter;
 use crate::tools::command_output_artifact::RawOutputArtifact;
 
 const MAX_TRACKED_COMMANDS: usize = 128;
+const MAX_RETAINED_STREAM_BYTES: usize = 4 * crate::unified_exec::UNIFIED_EXEC_OUTPUT_MAX_BYTES;
 const COMMAND_EXECUTION_CACHE_SCHEMA_VERSION: u32 = 6;
 const COMMAND_FINGERPRINT_VERSION: &str = "v3";
 static NEXT_COMMAND_EXECUTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -334,6 +335,33 @@ struct CommandProcessState {
     pending_by_execution_id: HashMap<CommandExecutionId, PendingCommandCompletion>,
     completion_receipts: HashMap<CommandExecutionId, CommandCompletionReceipt>,
     completion_receipt_order: VecDeque<CommandExecutionId>,
+    terminal_streams: HashMap<CommandExecutionId, Arc<[String; 2]>>,
+    terminal_stream_order: VecDeque<CommandExecutionId>,
+    terminal_stream_bytes: usize,
+}
+
+impl CommandProcessState {
+    fn retain_exact_streams(&mut self, execution_id: CommandExecutionId, streams: [String; 2]) {
+        let bytes = streams[0].len() + streams[1].len();
+        if self.terminal_streams.contains_key(&execution_id) || bytes > MAX_RETAINED_STREAM_BYTES {
+            return;
+        }
+        while self.terminal_stream_bytes + bytes > MAX_RETAINED_STREAM_BYTES
+            || self.terminal_stream_order.len() >= MAX_TRACKED_COMMANDS
+        {
+            let Some(oldest) = self.terminal_stream_order.pop_front() else { break };
+            self.remove_exact_streams(oldest);
+        }
+        self.terminal_stream_bytes += bytes;
+        self.terminal_streams.insert(execution_id, Arc::new(streams));
+        self.terminal_stream_order.push_back(execution_id);
+    }
+
+    fn remove_exact_streams(&mut self, execution_id: CommandExecutionId) {
+        if let Some(streams) = self.terminal_streams.remove(&execution_id) {
+            self.terminal_stream_bytes -= streams[0].len() + streams[1].len();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -627,6 +655,7 @@ impl CommandExecutionLedger {
         search_no_match: bool,
         process_exited: bool,
         output_drained: bool,
+        exact_streams: Option<[String; 2]>,
     ) {
         let mut facts = CommandTerminalFacts {
             process_exited,
@@ -643,7 +672,7 @@ impl CommandExecutionLedger {
         let slot = if let Some(running) = process.running.get_mut(&process_id).filter(|command| {
             command.parent_tool_execution_id.0 == parent && command.incarnation == incarnation
         }) {
-            Some(&mut running.terminal_facts)
+            Some((running.execution_id, &mut running.terminal_facts))
         } else if let Some(pending) = process
             .pending_by_execution_id
             .values_mut()
@@ -653,19 +682,19 @@ impl CommandExecutionLedger {
                     && pending.command.incarnation == incarnation
             })
         {
-            Some(&mut pending.command.terminal_facts)
+            Some((pending.command.execution_id, &mut pending.command.terminal_facts))
         } else {
             process
                 .completion_receipts
-                .values_mut()
-                .find(|receipt| {
+                .iter_mut()
+                .find(|(_, receipt)| {
                     receipt.process_id == process_id
                         && receipt.parent_tool_execution_id.0 == parent
                         && receipt.incarnation == incarnation
                 })
-                .map(|receipt| &mut receipt.terminal_facts)
+                .map(|(id, receipt)| (*id, &mut receipt.terminal_facts))
         };
-        if let Some(slot) = slot {
+        if let Some((execution_id, slot)) = slot {
             if let Some(previous) = slot.as_ref() {
                 facts.process_exited |= previous.process_exited;
                 facts.output_drained |= previous.output_drained;
@@ -682,9 +711,15 @@ impl CommandExecutionLedger {
                     facts.success.or(previous.success)
                 };
                 facts.search_no_match |= previous.search_no_match;
-                facts.search_no_match &= facts.success == Some(true);
             }
+            if facts.sandbox_denied || facts.failure_cause.is_some() {
+                facts.success = Some(false);
+            }
+            facts.search_no_match &= facts.success == Some(true);
             *slot = Some(facts);
+            if process_exited && output_drained && let Some(streams) = exact_streams {
+                process.retain_exact_streams(execution_id, streams);
+            }
         }
     }
 
@@ -822,6 +857,15 @@ impl CommandExecutionLedger {
         process_id: u32,
         incarnation: uuid::Uuid,
     ) -> Option<serde_json::Value> {
+        self.completed_process_result_with_streams(process_id, incarnation, false).await
+    }
+
+    pub(crate) async fn completed_process_result_with_streams(
+        &self,
+        process_id: u32,
+        incarnation: uuid::Uuid,
+        recover_streams: bool,
+    ) -> Option<serde_json::Value> {
         let state = self.state.lock().await;
         if state.process.running.get(&process_id).is_some_and(|command| command.incarnation == incarnation) {
             return None;
@@ -905,6 +949,23 @@ impl CommandExecutionLedger {
             result["recovery"] = serde_json::json!({"tool":"read_tool_output", "arguments": {
                 "artifact_id":id.to_string(), "selectors":[{"kind":"bytes", "start":0, "end":bytes.min(4096)}]
             }});
+        }
+        let streams = if recover_streams && process_exited
+            && facts.is_some_and(|facts| facts.output_drained)
+        {
+            state.process.terminal_streams.get(&execution_id).cloned()
+        } else {
+            None
+        };
+        // Copy into the response after releasing the command ledger lock.
+        drop(state);
+        if let Some(streams) = streams {
+            let [stdout, stderr] = streams.as_ref();
+            result["stdout"] = serde_json::json!(stdout);
+            result["stderr"] = serde_json::json!(stderr);
+            result["stream_ranges"] = serde_json::json!([0..stdout.len(), 0..stderr.len()]);
+            result["stream_chunks_complete"] = true.into();
+            result["streams_complete"] = true.into();
         }
         Some(result)
     }
@@ -1034,34 +1095,27 @@ impl CommandExecutionLedger {
     pub(crate) async fn update_running_artifact(
         &self,
         process_id: u32,
+        incarnation: uuid::Uuid,
         artifact: RawOutputArtifact,
     ) {
+        let mut state = self.state.lock().await;
+        debug_assert_command_execution_invariants(&state);
+        let process = &mut state.process;
+        if let Some(running) = process.running.get_mut(&process_id)
+            .filter(|running| running.incarnation == incarnation)
         {
-            let mut state = self.state.lock().await;
-            debug_assert_command_execution_invariants(&state);
-            if let Some(running) = state.process.running.get_mut(&process_id) {
-                running.artifact = artifact.clone();
-            } else {
-                if let Some(pending) = state
-                    .process
-                    .pending_by_execution_id
-                    .values_mut()
-                    .find(|pending| pending.process_id == process_id)
-                {
-                    pending.command.artifact = artifact;
-                } else if let Some(receipt) = state
-                    .process
-                    .completion_receipts
-                    .values_mut()
-                    .find(|receipt| receipt.process_id == process_id)
-                {
-                    receipt.artifact = artifact;
-                }
-            }
-            debug_assert_command_execution_invariants(&state);
+            running.artifact = artifact;
+        } else if let Some(pending) = process.pending_by_execution_id.values_mut()
+            .find(|pending| pending.process_id == process_id && pending.command.incarnation == incarnation)
+        {
+            pending.command.artifact = artifact;
+        } else if let Some(receipt) = process.completion_receipts.values_mut()
+            .find(|receipt| receipt.process_id == process_id && receipt.incarnation == incarnation)
+        {
+            receipt.artifact = artifact;
         }
+        debug_assert_command_execution_invariants(&state);
     }
-
 
     pub(crate) async fn mark_process_exited(
         &self,
@@ -1074,30 +1128,34 @@ impl CommandExecutionLedger {
         {
             let mut state = self.state.lock().await;
             debug_assert_command_execution_invariants(&state);
-            if state
-                .process
-                .running
-                .get(&process_id)
-                .is_some_and(|running| {
-                    running.execution_id != execution_id
-                        || &running.parent_tool_execution_id != parent_tool_execution_id
-                })
-            {
-                return CompletionApplyResult::Stale;
+            if let Some(receipt) = state.process.completion_receipts.get_mut(&execution_id) {
+                if receipt.process_id != process_id
+                    || &receipt.parent_tool_execution_id != parent_tool_execution_id
+                {
+                    return CompletionApplyResult::Stale;
+                }
+                receipt.exit_observed = true;
+                if receipt.exit_code.is_none() && exit_code.is_some() {
+                    receipt.exit_code = exit_code;
+                    return CompletionApplyResult::Applied;
+                }
+                return CompletionApplyResult::AlreadyApplied;
             }
-            if let Some(receipt) = state.process.completion_receipts.get(&execution_id) {
-                return if &receipt.parent_tool_execution_id == parent_tool_execution_id {
-                    CompletionApplyResult::AlreadyApplied
-                } else {
-                    CompletionApplyResult::Stale
-                };
-            }
-            if let Some(pending) = state.process.pending_by_execution_id.get(&execution_id) {
-                return if &pending.command.parent_tool_execution_id == parent_tool_execution_id {
-                    CompletionApplyResult::AlreadyApplied
-                } else {
-                    CompletionApplyResult::Stale
-                };
+            if let Some(pending) = state.process.pending_by_execution_id.get_mut(&execution_id) {
+                if pending.process_id != process_id
+                    || &pending.command.parent_tool_execution_id != parent_tool_execution_id
+                {
+                    return CompletionApplyResult::Stale;
+                }
+                if pending.command.completed_exit_code.is_none()
+                    && let Some(code) = exit_code
+                {
+                    pending.command.completed_exit_code = Some(code);
+                    let key = pending.command.key.clone();
+                    record_exit_locked(&mut state, &key, code);
+                    return CompletionApplyResult::Applied;
+                }
+                return CompletionApplyResult::AlreadyApplied;
             }
             let Some(live) = state.process.running.get(&process_id) else {
                 return if state
@@ -1182,12 +1240,18 @@ impl CommandExecutionLedger {
     ) -> CompletionApplyResult {
         let mut state = self.state.lock().await;
         debug_assert_command_execution_invariants(&state);
-        if let Some(receipt) = state.process.completion_receipts.get(&execution_id) {
-            return if &receipt.parent_tool_execution_id == parent_tool_execution_id {
-                CompletionApplyResult::AlreadyApplied
-            } else {
-                CompletionApplyResult::Stale
-            };
+        if let Some(receipt) = state.process.completion_receipts.get_mut(&execution_id) {
+            if receipt.process_id != process_id
+                || &receipt.parent_tool_execution_id != parent_tool_execution_id
+            {
+                return CompletionApplyResult::Stale;
+            }
+            if receipt.exit_code.is_none() && exit_code.is_some() {
+                receipt.exit_code = exit_code;
+                receipt.exit_observed = true;
+                return CompletionApplyResult::Applied;
+            }
+            return CompletionApplyResult::AlreadyApplied;
         }
         if state
             .process
@@ -1215,9 +1279,16 @@ impl CommandExecutionLedger {
             {
                 return CompletionApplyResult::Stale;
             }
-            let Some(pending) = state.process.pending_by_execution_id.remove(&execution_id) else {
+            let Some(mut pending) = state.process.pending_by_execution_id.remove(&execution_id) else {
                 return CompletionApplyResult::Missing;
             };
+            if pending.command.completed_exit_code.is_none()
+                && let Some(code) = exit_code
+            {
+                pending.command.completed_exit_code = Some(code);
+                pending.command.exit_observed = true;
+                record_running_exit_locked(&mut state, &pending.command, code);
+            }
             insert_completion_receipt(
                 &mut state,
                 execution_id,
@@ -1271,6 +1342,8 @@ fn insert_completion_receipt(
     while state.process.completion_receipt_order.len() > MAX_TRACKED_COMMANDS {
         if let Some(oldest) = state.process.completion_receipt_order.pop_front() {
             state.process.completion_receipts.remove(&oldest);
+            state.process.remove_exact_streams(oldest);
+            state.process.terminal_stream_order.retain(|id| *id != oldest);
         }
     }
 }

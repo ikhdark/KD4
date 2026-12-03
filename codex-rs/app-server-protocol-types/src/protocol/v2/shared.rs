@@ -8,7 +8,10 @@ use codex_protocol::protocol::NonSteerableTurnKind as CoreNonSteerableTurnKind;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Value as JsonValue;
+use serde::de::IgnoredAny;
+use serde::de::MapAccess;
+use serde::de::Visitor;
+use std::fmt;
 use std::path::Path;
 use ts_rs::TS;
 
@@ -170,22 +173,50 @@ fn deserialize_other_codex_error_info<'de, D>(deserializer: D) -> Result<(), D::
 where
     D: serde::Deserializer<'de>,
 {
-    let value = JsonValue::deserialize(deserializer)?;
-    // Serde retries untagged variants after a known tagged payload fails too.
-    // Only additive unknown variants may fall back; malformed known errors stay errors.
-    match &value {
-        JsonValue::String(tag) if tag == "other" || !is_known_codex_error_info_tag(tag) => Ok(()),
-        JsonValue::Object(fields)
-            if fields.len() == 1
-                && !fields.keys().any(|tag| is_known_codex_error_info_tag(tag)) => Ok(()),
-        JsonValue::Object(fields) if fields.len() != 1 => {
-            Err(serde::de::Error::custom("expected a single externally tagged error variant"))
+    struct OtherError;
+
+    impl<'de> Visitor<'de> for OtherError {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an error string or object")
         }
-        JsonValue::String(_) | JsonValue::Object(_) => {
-            Err(serde::de::Error::custom("invalid payload for known error variant"))
+
+        fn visit_str<E: serde::de::Error>(self, tag: &str) -> Result<(), E> {
+            if tag == "other" || !is_known_codex_error_info_tag(tag) {
+                Ok(())
+            } else {
+                Err(E::custom("invalid payload for known error variant"))
+            }
         }
-        _ => Err(serde::de::Error::custom("expected an error string or object")),
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let Some(first) = map.next_key::<String>()? else {
+                return Err(serde::de::Error::custom(
+                    "expected a single externally tagged error variant",
+                ));
+            };
+            map.next_value::<IgnoredAny>()?;
+            while let Some(key) = map.next_key::<String>()? {
+                // Preserve the distinct-key count of the previous JSON map.
+                if key != first {
+                    return Err(serde::de::Error::custom(
+                        "expected a single externally tagged error variant",
+                    ));
+                }
+                map.next_value::<IgnoredAny>()?;
+            }
+
+            // A failed known tagged variant must not fall back to Other.
+            if is_known_codex_error_info_tag(&first) {
+                Err(serde::de::Error::custom("invalid payload for known error variant"))
+            } else {
+                Ok(())
+            }
+        }
     }
+
+    deserializer.deserialize_any(OtherError)
 }
 
 fn is_known_codex_error_info_tag(tag: &str) -> bool {

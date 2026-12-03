@@ -17,129 +17,6 @@
       },
       "type": "object"
     },
-    "AppConfig": {
-      "properties": {
-        "default_tools_approval_mode": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AppToolApproval"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "default_tools_enabled": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "destructive_enabled": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "enabled": {
-          "default": true,
-          "type": "boolean"
-        },
-        "open_world_enabled": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "tools": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AppToolsConfig"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "AppToolApproval": {
-      "enum": [
-        "auto",
-        "prompt",
-        "writes",
-        "approve"
-      ],
-      "type": "string"
-    },
-    "AppToolConfig": {
-      "properties": {
-        "approval_mode": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AppToolApproval"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "enabled": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "AppToolsConfig": {
-      "type": "object"
-    },
-    "AppsConfig": {
-      "properties": {
-        "_default": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AppsDefaultConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        }
-      },
-      "type": "object"
-    },
-    "AppsDefaultConfig": {
-      "properties": {
-        "default_tools_approval_mode": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AppToolApproval"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "destructive_enabled": {
-          "default": true,
-          "type": "boolean"
-        },
-        "enabled": {
-          "default": true,
-          "type": "boolean"
-        },
-        "open_world_enabled": {
-          "default": true,
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
     "AskForApproval": {
       "oneOf": [
         {
@@ -284,6 +161,8 @@
         },
         "model_auto_compact_token_limit": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"
@@ -301,6 +180,8 @@
         },
         "model_context_window": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"
@@ -827,6 +708,7 @@
       "additionalProperties": {
         "$ref": "#/definitions/ConfigLayerMetadata"
       },
+      "description": "Origin metadata for each effective configuration path. Entries can share the same layer. For selected-path diagnostics, request `explainPaths` instead.",
       "type": "object"
     },
     "provenance": {

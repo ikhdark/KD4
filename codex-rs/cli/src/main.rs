@@ -6,6 +6,7 @@ use clap_complete::Shell;
 use clap_complete::generate;
 use codex_arg0::Arg0DispatchPaths;
 use codex_arg0::arg0_dispatch_or_else_with_pre_runtime;
+use codex_arg0::exit_on_runtime_retirement_failure;
 use codex_chatgpt::apply_command::ApplyCommand;
 use codex_chatgpt::apply_command::run_apply_command;
 use codex_cli::read_access_token_from_stdin;
@@ -887,14 +888,20 @@ fn without_config_flags(
 }
 
 fn main() -> anyhow::Result<()> {
-    let remote_control_disabled = codex_app_server::take_remote_control_disabled_env();
-    arg0_dispatch_or_else_with_pre_runtime(move || {
+    // SAFETY: This binary has not started any threads or invoked runtime code.
+    let remote_control_disabled = unsafe { codex_app_server::take_remote_control_disabled_env() };
+    let prepare_main = move || {
         // SAFETY: dotenv loading has finished and no runtime threads exist yet.
         unsafe { codex_process_hardening::pre_main_hardening() };
         let cli = parse_multitool_cli(std::env::args_os());
         move |arg0_paths: Arg0DispatchPaths| async move {
             cli_main(cli, arg0_paths, remote_control_disabled).await
         }
+    };
+    // SAFETY: Process startup is single-threaded. The callback only hardens the
+    // process and parses the CLI synchronously before PATH aliases are installed.
+    exit_on_runtime_retirement_failure(unsafe {
+        arg0_dispatch_or_else_with_pre_runtime(prepare_main)
     })
 }
 

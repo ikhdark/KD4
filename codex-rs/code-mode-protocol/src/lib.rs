@@ -43,6 +43,9 @@ pub const MCP_RESULT_SCHEMA_MARKER: &str = "x-codex-mcp-result";
 pub use response::DEFAULT_IMAGE_DETAIL;
 pub use response::FunctionCallOutputContentItem;
 pub use response::ImageDetail;
+pub use response::OutputAttribution;
+pub use response::SearchRecord;
+pub use response::SourceFrame;
 pub use runtime::CodeModeNestedToolCall;
 pub use runtime::DEFAULT_EXEC_YIELD_TIME_MS;
 pub use runtime::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
@@ -75,6 +78,9 @@ pub use shared_clock::shared_monotonic_now;
 
 pub const PUBLIC_TOOL_NAME: &str = "exec";
 pub const WAIT_TOOL_NAME: &str = "wait";
+
+/// Optional host capability for producer-attributed text response items.
+pub const OUTPUT_ATTRIBUTION_CAPABILITY: &str = "output-attribution-v1";
 
 /// Leave dispatch/transport time around a deadline owned by the invoked tool.
 pub const NESTED_TOOL_TIMEOUT_GRACE_MS: u64 = 15_000;

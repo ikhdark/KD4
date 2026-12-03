@@ -301,26 +301,14 @@ async fn install_planned_mcp_dependencies(
 
     // OAuth can be interactive. Re-read after it completes so runtime refresh
     // observes concurrent config edits instead of the stale snapshot.
-    let servers = tokio::select! {
+    let refresh_config = tokio::select! {
         _ = cancellation_token.cancelled() => {
             return Err("MCP dependency installation was cancelled".to_string());
         }
-        result = load_global_mcp_servers(&codex_home) => result.map_err(|err| {
+        result = config.reload_user_mcp_configuration() => result.map_err(|err| {
             format!("failed to reload MCP servers after installing dependencies: {err}")
         })?,
     };
-
-    let mut refresh_config = config.clone();
-    let mut configured_servers = config.mcp_servers.get().clone();
-    for (name, server_config) in &servers {
-        configured_servers
-            .entry(name.clone())
-            .or_insert_with(|| server_config.clone());
-    }
-    refresh_config
-        .mcp_servers
-        .set(configured_servers)
-        .map_err(|err| format!("failed to prepare refreshed MCP dependency inventory: {err}"))?;
     tokio::select! {
         _ = cancellation_token.cancelled() => {
             return Err("MCP dependency installation was cancelled".to_string());

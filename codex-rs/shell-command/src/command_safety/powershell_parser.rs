@@ -860,11 +860,9 @@ fn encode_powershell_base64(script: &str) -> String {
 
 const PARSER_SOURCE_ENV: &str = "CODEX_INTERNAL_POWERSHELL_PARSER_SOURCE";
 const PARSER_BOOTSTRAP: &str = concat!(
-    "$s=$env:",
+    "Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:",
     "CODEX_INTERNAL_POWERSHELL_PARSER_SOURCE",
-    ";Remove-Item Env:",
-    "CODEX_INTERNAL_POWERSHELL_PARSER_SOURCE",
-    ";Invoke-Expression ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($s)))"
+    ")))"
 );
 
 fn encoded_parser_source() -> &'static str {
@@ -881,7 +879,7 @@ fn encoded_parser_bootstrap() -> &'static str {
 struct PowershellParserProcess {
     host_path: PathBuf,
     observation: codex_utils_pty::process_observation::ObservedProcess,
-    child: Option<Child>,
+    child: Option<ManagedParserChild>,
     requests: mpsc::Sender<ParserIoRequest>,
     // Syntax is deterministic within this host. Keep just the latest bounded result so
     // consecutive safety consumers do not repeat the same AST parse and IPC round trip.
@@ -899,6 +897,7 @@ impl PowershellParserProcess {
                 "trusted PowerShell parser host has no parent directory",
             )
         })?;
+        let slot = ParserChildSlot::try_acquire()?;
         #[cfg(windows)]
         let child = windows_process::spawn(&trusted_executable, trusted_working_directory)?;
         #[cfg(not(windows))]
@@ -925,7 +924,7 @@ impl PowershellParserProcess {
             Some(child.id()),
             None,
         );
-        let mut child = Some(child);
+        let mut child = Some(ManagedParserChild { child, _slot: slot });
         let stdin_result = child
             .as_mut()
             .ok_or_else(|| {
@@ -934,7 +933,7 @@ impl PowershellParserProcess {
                     "PowerShell parser child was unavailable",
                 )
             })
-            .and_then(take_child_stdin);
+            .and_then(|process| take_child_stdin(&mut process.child));
         let stdin = match stdin_result {
             Ok(stdin) => stdin,
             Err(error) => {
@@ -950,7 +949,7 @@ impl PowershellParserProcess {
                     "PowerShell parser child was unavailable",
                 )
             })
-            .and_then(take_child_stdout);
+            .and_then(|process| take_child_stdout(&mut process.child));
         let stdout = match stdout_result {
             Ok(stdout) => stdout,
             Err(error) => {
@@ -1189,16 +1188,7 @@ fn windows_explicit_path_matches_trusted(requested: &Path, trusted: &Path) -> bo
         };
         current_dir.join(requested)
     };
-    let trusted_key = windows_path_lookup_key(trusted);
-    if windows_path_lookup_key(&requested) == trusted_key {
-        return true;
-    }
-    if requested.extension().is_none() {
-        let mut with_exe = requested;
-        with_exe.set_extension("exe");
-        return windows_path_lookup_key(&with_exe) == trusted_key;
-    }
-    false
+    existing_path_matches_trusted(&requested, trusted).unwrap_or(false)
 }
 
 fn windows_path_is_remote_or_device(path: &Path) -> bool {
@@ -1213,14 +1203,6 @@ fn windows_path_is_remote_or_device(path: &Path) -> bool {
         matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
             && !path.contains('/')
     })
-}
-
-fn windows_path_lookup_key(path: &Path) -> String {
-    let text = path.as_os_str().to_string_lossy().replace('/', "\\");
-    text.strip_prefix(r"\\?\")
-        .unwrap_or(&text)
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
 }
 
 fn existing_path_matches_trusted(path: &Path, trusted: &Path) -> Option<bool> {
@@ -1443,19 +1425,64 @@ impl PowershellParserResponse {
     }
 }
 
-fn kill_child(child: &mut Option<Child>) {
-    let Some(mut child) = child.take() else {
+// Bound the sum of live, launching and retired children. A killed child
+// keeps its slot until an exit observation, so repeated timeouts cannot create
+// an unbounded number of process handles or blocked pipe workers.
+const MAX_PARSER_CHILDREN: usize = 2 * (MAX_SPARE_PARSERS + 1) + 2;
+static PARSER_CHILDREN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RETIRED_PARSER_CHILDREN: Mutex<Vec<ManagedParserChild>> = Mutex::new(Vec::new());
+
+struct ParserChildSlot;
+
+impl ParserChildSlot {
+    fn try_acquire() -> std::io::Result<Self> {
+        let mut retired = RETIRED_PARSER_CHILDREN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        retired.retain_mut(|process| !matches!(process.child.try_wait(), Ok(Some(_))));
+        use std::sync::atomic::Ordering::Relaxed;
+        PARSER_CHILDREN
+            .try_update(Relaxed, Relaxed, |active| {
+                (active < MAX_PARSER_CHILDREN).then_some(active + 1)
+            })
+            .map(|_| Self)
+            .map_err(|_| {
+                std::io::Error::new(
+                    ErrorKind::WouldBlock,
+                    "PowerShell parser child capacity is exhausted",
+                )
+            })
+    }
+}
+
+impl Drop for ParserChildSlot {
+    fn drop(&mut self) {
+        PARSER_CHILDREN.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct ManagedParserChild {
+    child: Child,
+    // Dropped only when spawning fails or exit has been observed.
+    _slot: ParserChildSlot,
+}
+
+fn kill_child(child: &mut Option<ManagedParserChild>) {
+    let Some(mut process) = child.take() else {
         return;
     };
-    if child.try_wait().ok().flatten().is_some() {
+    if matches!(process.child.try_wait(), Ok(Some(_))) {
         return;
     }
-    let _ = child.kill();
-    // Waiting synchronously here would defeat the parser response deadline if termination itself
-    // stalls. Reap in the background so the caller can immediately discard and replace this host.
-    let _ = std::thread::Builder::new()
-        .name("powershell-parser-reaper".to_string())
-        .spawn(move || {
-            let _ = child.wait();
-        });
+    drop(process.child.stdin.take());
+    drop(process.child.stdout.take());
+    let _ = process.child.kill();
+    if !matches!(process.child.try_wait(), Ok(Some(_))) {
+        // Do not wait or create a reaper thread on the request path. New
+        // admitted launches collect exited children with nonblocking waits.
+        RETIRED_PARSER_CHILDREN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(process);
+    }
 }

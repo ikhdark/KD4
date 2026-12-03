@@ -283,7 +283,7 @@ fn top_level_value_for_keys<'a>(value: &'a TomlValue, keys: &[&str]) -> Option<&
 
 pub(super) fn merge_output_source(existing: &mut RequirementSource, incoming: &RequirementSource) {
     if existing != incoming {
-        *existing = RequirementSource::composite([existing.clone(), incoming.clone()]);
+        existing.merge_lower_priority(incoming.clone());
     }
 }
 

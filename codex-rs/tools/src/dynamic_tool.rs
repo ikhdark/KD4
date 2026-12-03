@@ -37,7 +37,11 @@ fn validate_dynamic_tools_with_seen(
     ];
 
     fn escape_identifier_for_error(value: &str) -> String {
-        value.escape_default().to_string()
+        let mut excerpt: String = value.chars().take(64).flat_map(char::escape_default).collect();
+        if value.chars().nth(64).is_some() {
+            excerpt.push('…');
+        }
+        format!("{excerpt} ({} UTF-8 bytes)", value.len())
     }
 
     fn validate_dynamic_tool_identifier(
@@ -45,19 +49,19 @@ fn validate_dynamic_tools_with_seen(
         label: &str,
         max_len: usize,
     ) -> Result<(), String> {
+        // Valid identifiers are ASCII, so oversized byte lengths cannot pass.
+        if value.len() > max_len {
+            return Err(format!(
+                "{label} must be at most {max_len} characters to match Responses API: {}",
+                escape_identifier_for_error(value),
+            ));
+        }
         if !value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
         {
             return Err(format!(
                 "{label} must match {DYNAMIC_TOOL_IDENTIFIER_PATTERN} to match Responses API: {}",
-                escape_identifier_for_error(value),
-            ));
-        }
-        // The identifier check above already guarantees ASCII.
-        if value.len() > max_len {
-            return Err(format!(
-                "{label} must be at most {max_len} characters to match Responses API: {}",
                 escape_identifier_for_error(value),
             ));
         }
@@ -127,7 +131,7 @@ fn validate_dynamic_tools_with_seen(
                     "dynamic tool namespace",
                     DYNAMIC_TOOL_NAMESPACE_MAX_LEN,
                 )?;
-                if namespace.description.chars().count()
+                if namespace.description.chars().take(DYNAMIC_TOOL_NAMESPACE_DESCRIPTION_MAX_LEN + 1).count()
                     > DYNAMIC_TOOL_NAMESPACE_DESCRIPTION_MAX_LEN
                 {
                     return Err(format!(

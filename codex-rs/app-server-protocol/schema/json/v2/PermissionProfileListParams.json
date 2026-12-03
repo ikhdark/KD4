@@ -16,9 +16,10 @@
       ]
     },
     "limit": {
-      "description": "Optional page size; defaults to the full result set.",
+      "description": "Page size. Omitted or null means 100, zero means one, and larger values are capped at 1,000. Follow `nextCursor` for additional pages.",
       "format": "uint32",
-      "minimum": 0.0,
+      "maximum": 4294967295,
+      "minimum": 0,
       "type": [
         "integer",
         "null"

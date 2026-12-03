@@ -11,6 +11,7 @@ use chardetng::Iso2022JpDetection;
 use chardetng::Utf8Detection;
 use encoding_rs::Encoding;
 use encoding_rs::IBM866;
+use encoding_rs::ISO_2022_JP;
 use encoding_rs::UTF_8;
 use encoding_rs::WINDOWS_1252;
 use std::time::Duration;
@@ -75,7 +76,21 @@ pub fn bytes_to_string_smart(bytes: &[u8]) -> String {
 /// final code point as evidence against the encoding of the retained prefix.
 pub fn bytes_to_string_smart_with_truncation(bytes: &[u8], truncated: bool) -> String {
     let utf8_error = match std::str::from_utf8(bytes) {
-        Ok(utf8) => return utf8.to_owned(),
+        Ok(utf8) => {
+            // ISO-2022-JP designates Japanese character sets using only ASCII
+            // bytes. Ordinary ANSI controls and an ASCII reset alone do not
+            // justify treating otherwise valid UTF-8 as a legacy encoding.
+            if bytes.contains(&0x1B)
+                && bytes.is_ascii()
+                && bytes.windows(3).any(|escape| {
+                    matches!(escape, b"\x1B$@" | b"\x1B$B" | b"\x1B(J" | b"\x1B(I")
+                })
+                && detect_encoding(bytes, truncated) == ISO_2022_JP
+            {
+                return decode_bytes(bytes, ISO_2022_JP);
+            }
+            return utf8.to_owned();
+        }
         Err(error) => error,
     };
 

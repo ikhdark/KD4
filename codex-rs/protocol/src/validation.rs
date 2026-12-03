@@ -5,7 +5,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
-/// Serialized identity of the fixed Full .5 validation policy.
+/// Serialized identity of the fixed Full .5 validation policy, which permits
+/// correctness verification, including tests and controlled fault injection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[ts(export_to = "v2/")]
 pub enum ValidationMode {

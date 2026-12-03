@@ -291,7 +291,7 @@ impl AgentControl {
                 Ok(ids) => ids,
                 Err(error) => {
                     topology_error = Some(error);
-                    state.retained_agent_subtree(agent_id, self.state.known_spawn_edges()).await?
+                    state.retained_agent_subtree(agent_id, Some(&self.state)).await?
                 }
             };
             let discovered = snapshot.into_iter().filter(|id| seen.insert(*id)).collect::<Vec<_>>();

@@ -258,6 +258,7 @@ async fn plan(
         .cwd()
         .to_abs_path()
         .map_err(|_| "local environment working directory unavailable")?;
+    let write_access = policy.prepare_access_with_cwd(permission_cwd.as_path());
     let fs = environment.environment.get_filesystem();
     let mut seen = excluded
         .iter()
@@ -281,10 +282,10 @@ async fn plan(
             codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(root.join(&edit.path))
                 .map_err(|_| "invalid KDR repair endpoint")?;
         let target_uri = PathUri::from_abs_path(&target);
-        if !policy.can_write_path_with_cwd(target.as_path(), permission_cwd.as_path())
-            || target.parent().is_none_or(|parent| {
-                !policy.can_write_path_with_cwd(parent.as_path(), permission_cwd.as_path())
-            })
+        if !write_access.can_write_path(target.as_path())
+            || target
+                .parent()
+                .is_none_or(|parent| !write_access.can_write_path(parent.as_path()))
             || fs
                 .canonicalize(&target_uri, Some(&sandbox))
                 .await
@@ -389,7 +390,7 @@ fn installed_launcher(checkout: &Path) -> Option<PathBuf> {
     let install = bin.and_then(Path::parent);
     let install_parent = install.and_then(Path::parent);
     let source_parent = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3);
-    let name = if cfg!(windows) { "kdr.cmd" } else { "kdr.sh" };
+    let name = "kdr.cmd";
     [bin, install, install_parent, source_parent]
         .into_iter()
         .flatten()
@@ -399,7 +400,8 @@ fn installed_launcher(checkout: &Path) -> Option<PathBuf> {
             if root.starts_with(checkout) {
                 return None;
             }
-            // Do not accept an installation made up of links into the checkout.
+            // A recognized installation may be an ancestor of the selected
+            // checkout. Check each resolved executable/module against both roots.
             let launcher = root.join(name);
             for path in [
                 launcher.clone(),
@@ -408,7 +410,8 @@ fn installed_launcher(checkout: &Path) -> Option<PathBuf> {
                 root.join("rolloutdetect/__init__.py"),
                 root.join("rolloutdetect/source_path_repair.py"),
             ] {
-                if !path.is_file() || !path.canonicalize().ok()?.starts_with(&root) {
+                let resolved = path.canonicalize().ok()?;
+                if !resolved.is_file() || !resolved.starts_with(&root) || resolved.starts_with(checkout) {
                     return None;
                 }
             }

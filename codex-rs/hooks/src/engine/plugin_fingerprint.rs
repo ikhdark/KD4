@@ -8,6 +8,8 @@
 use std::fs;
 use std::io;
 use std::io::Read;
+use std::io::Write;
+use std::path::Path;
 
 use codex_utils_absolute_path::AbsolutePathBuf;
 use sha2::Digest;
@@ -17,6 +19,25 @@ pub(super) fn plugin_content_hash(
     root: &AbsolutePathBuf,
     cancelled: &dyn Fn() -> bool,
 ) -> io::Result<String> {
+    walk_bundle(root, None, cancelled)?
+        .ok_or_else(|| io::Error::other("plugin digest was unavailable"))
+}
+
+/// Stage bytes before fingerprinting the read-only copy itself.
+#[cfg(windows)]
+pub(super) fn copy_bundle(
+    root: &AbsolutePathBuf,
+    destination: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    walk_bundle(root, Some(destination), cancelled).map(|_| ())
+}
+
+fn walk_bundle(
+    root: &AbsolutePathBuf,
+    destination: Option<&Path>,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Option<String>> {
     let check_cancelled = || {
         if cancelled() {
             Err(io::Error::from(io::ErrorKind::Interrupted))
@@ -30,8 +51,11 @@ pub(super) fn plugin_content_hash(
         return Err(io::Error::other("plugin root is not a directory"));
     }
     let mut pending = vec![root.to_path_buf()];
-    let mut hash = Sha256::new();
-    hash.update(b"codex-plugin-bundle-v1");
+    let mut hash = destination.is_none().then(|| {
+        let mut hash = Sha256::new();
+        hash.update(b"codex-plugin-bundle-v1");
+        hash
+    });
     let mut buffer = [0_u8; 64 * 1024];
     while let Some(path) = pending.pop() {
         check_cancelled()?;
@@ -48,11 +72,32 @@ pub(super) fn plugin_content_hash(
             continue;
         }
         let name = relative_path.as_os_str().as_encoded_bytes();
-        hash.update((name.len() as u64).to_le_bytes());
-        hash.update(name);
+        if let Some(hash) = &mut hash {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name);
+        }
         let metadata = fs::symlink_metadata(&path)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(io::Error::other(format!(
+                    "plugin bundle contains a reparse point: {}",
+                    path.display()
+                )));
+            }
+        }
+        let target = destination
+            .filter(|_| !relative_path.as_os_str().is_empty())
+            .map(|root| root.join(relative_path));
         if metadata.is_dir() {
-            hash.update(b"directory");
+            if let Some(target) = target {
+                fs::create_dir(target)?;
+            }
+            if let Some(hash) = &mut hash {
+                hash.update(b"directory");
+            }
             let mut entries = Vec::new();
             for entry in fs::read_dir(&path)? {
                 check_cancelled()?;
@@ -61,13 +106,39 @@ pub(super) fn plugin_content_hash(
             entries.sort_by_key(fs::DirEntry::file_name);
             pending.extend(entries.iter().rev().map(fs::DirEntry::path));
         } else if metadata.is_file() {
-            hash.update(b"file");
-            let length = metadata.len();
-            hash.update(length.to_le_bytes());
-            // Bound each read to the observed size, detecting growth or truncation
-            // instead of trusting a partial fingerprint of a changing file.
             check_cancelled()?;
-            let mut file = fs::File::open(&path)?.take(length.saturating_add(1));
+            let mut open_source = fs::OpenOptions::new();
+            open_source.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+                };
+                open_source.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).share_mode(FILE_SHARE_READ);
+            }
+            let source = open_source.open(&path)?;
+            let opened = source.metadata()?;
+            if !opened.is_file() {
+                return Err(io::Error::other("plugin entry changed while opening"));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io::Error::other("plugin entry changed into a reparse point"));
+                }
+            }
+            let length = opened.len();
+            if let Some(hash) = &mut hash {
+                hash.update(b"file");
+                hash.update(length.to_le_bytes());
+            }
+            let mut output = target.map(fs::File::create_new).transpose()?;
+            // Bound each read to the actual open source, detecting growth or
+            // truncation instead of accepting a partial fingerprint.
+            let mut file = source.take(length.saturating_add(1));
             let mut bytes_read = 0_u64;
             loop {
                 check_cancelled()?;
@@ -76,7 +147,12 @@ pub(super) fn plugin_content_hash(
                     break;
                 }
                 bytes_read += count as u64;
-                hash.update(&buffer[..count]);
+                if let Some(hash) = &mut hash {
+                    hash.update(&buffer[..count]);
+                }
+                if let Some(output) = &mut output {
+                    output.write_all(&buffer[..count])?;
+                }
             }
             if bytes_read != length {
                 return Err(io::Error::other("plugin file changed while fingerprinting"));
@@ -89,8 +165,7 @@ pub(super) fn plugin_content_hash(
         }
     }
     check_cancelled()?;
-    let digest = hash.finalize();
-    Ok(format!("sha256:{}", lower_hex(&digest)))
+    Ok(hash.map(|hash| format!("sha256:{}", lower_hex(&hash.finalize()))))
 }
 
 pub(super) fn lower_hex(bytes: &[u8]) -> String {

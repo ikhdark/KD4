@@ -19,10 +19,15 @@ mod sqlite_metrics;
 mod staging;
 pub mod state_integration;
 mod tool_manifest;
+#[cfg(windows)]
+mod windows_append_file;
 mod writer_lock;
+pub use compression::open_regular_rollout_identity_file;
+pub use compression::restore_staged_rollout_no_replace;
 pub use compression::rollout_files_same_identity;
 pub use compression::try_lock_rollout_for_maintenance;
 pub use payload_artifact::PayloadDependencyVersion;
+pub use payload_artifact::RolloutHistoryVersion;
 pub use payload_artifact::named_payload_versions;
 pub use payload_artifact::payload_dependencies_unchanged;
 pub use payload_artifact::payload_dependency_versions;

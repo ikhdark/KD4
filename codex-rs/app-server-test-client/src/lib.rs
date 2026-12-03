@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
+#[cfg(windows)]
 use std::fs;
+#[cfg(windows)]
 use std::fs::OpenOptions;
 use std::io::BufRead;
 use std::io::BufReader;
@@ -68,6 +70,7 @@ use codex_app_server_protocol_types::TurnStartResponse;
 use codex_app_server_protocol_types::TurnStatus;
 use codex_app_server_protocol_types::UserInput as V2UserInput;
 use codex_app_server_protocol_types::ToolRequestUserInputParams;
+#[cfg(windows)]
 use codex_app_server_transport::AppServerTransport;
 use codex_core::config::Config;
 use codex_otel::OtelProvider;
@@ -91,12 +94,19 @@ mod process;
 mod request_user_input;
 
 use process::add_codex_parent_to_path;
+#[cfg(windows)]
 use process::build_serve_command;
+#[cfg(windows)]
 use process::listener_pids_on_port;
+#[cfg(windows)]
 use process::listeners_after_grace;
+#[cfg(windows)]
 use process::preflight_serve_restart;
+#[cfg(windows)]
 use process::runtime_dir;
+#[cfg(windows)]
 use process::start_prepared_serve;
+#[cfg(windows)]
 use process::terminate_process;
 
 const NOTIFICATIONS_TO_OPT_OUT: &[&str] = &[
@@ -110,6 +120,7 @@ const NOTIFICATIONS_TO_OPT_OUT: &[&str] = &[
 ];
 const APP_SERVER_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const APP_SERVER_FORCED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(windows)]
 const APP_SERVER_RESTART_TIMEOUT: Duration = Duration::from_secs(30);
 const APP_SERVER_GRACEFUL_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -172,7 +183,8 @@ struct Cli {
     dynamic_tools: Option<String>,
 
     /// Bound setup, connection, and execution (including turn completion).
-    /// Forced cleanup can add up to 250 ms. This noninteractive mode rejects
+    /// Transport and telemetry cleanup share an additional allowance of up to 250 ms.
+    /// This noninteractive mode rejects
     /// terminal input; watch and login remain unbounded.
     #[arg(long, value_name = "seconds", value_parser = clap::value_parser!(u64).range(1..), global = true)]
     command_timeout_seconds: Option<u64>,
@@ -183,7 +195,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum CliCommand {
-    /// Start `codex app-server` on a websocket endpoint in the background.
+    /// Start `codex app-server` on a websocket endpoint in the background (Windows only).
     ///
     /// Logs are written under the platform's temporary directory in
     /// `codex-app-server-test-client/`.
@@ -217,14 +229,16 @@ enum CliCommand {
     },
     /// Resume a V2 thread and continuously stream notifications/events.
     ///
-    /// This command does not auto-exit; stop it with Ctrl+C or terminate the process.
+    /// This command only observes server requests without answering them.
+    /// It does not auto-exit; stop it with Ctrl+C or terminate the process.
     ThreadResume {
         /// Existing thread id to resume.
         thread_id: String,
     },
     /// Initialize the app-server and dump all inbound messages until interrupted.
     ///
-    /// This command does not auto-exit; stop it with Ctrl+C or terminate the process.
+    /// This command only observes server requests without answering them.
+    /// It does not auto-exit; stop it with Ctrl+C or terminate the process.
     Watch,
     /// Trigger the ChatGPT login flow and wait for completion.
     TestLogin {
@@ -279,9 +293,11 @@ pub async fn run() -> Result<()> {
     let Some(deadline) = deadline else {
         return run_command(cli, None).await;
     };
-    let cleanup_deadline = deadline
-        .checked_add(FINITE_CLEANUP_TIMEOUT)
-        .unwrap_or(deadline);
+    let budget = FiniteCommand {
+        deadline,
+        confirmed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let observer = budget.clone();
     let (completed, result) = futures::channel::oneshot::channel();
     // Config and native process startup can enter blocking OS code. Keep the
     // finite command and its runtime teardown outside the observing runtime.
@@ -292,17 +308,47 @@ pub async fn run() -> Result<()> {
                 .enable_all()
                 .build()
                 .context("start finite command runtime")
-                .and_then(|runtime| runtime.block_on(run_command(cli, Some(deadline))));
+                .and_then(|runtime| {
+                    let result = runtime.block_on(run_command(cli, Some(budget)));
+                    // An in-flight native setup lookup must not delay the report.
+                    runtime.shutdown_timeout(Duration::ZERO);
+                    result
+                });
             let _ = completed.send(result);
         })
         .context("start finite command worker")?;
-    tokio::time::timeout_at(cleanup_deadline.into(), result)
-        .await
-        .context("finite command deadline and cleanup allowance expired; remote turn cancellation was not confirmed; do not automatically resubmit")?
-        .context("finite command worker stopped")?
+    match tokio::time::timeout_at(observer.cleanup_limit().into(), result).await {
+        Ok(result) => result.context("finite command worker stopped")?,
+        Err(_) if observer.is_confirmed() => {
+            tracing::warn!("finite command succeeded; cleanup not confirmed by its deadline");
+            Ok(())
+        }
+        Err(_) => bail!("finite command deadline and cleanup allowance expired; remote turn cancellation was not confirmed; do not automatically resubmit"),
+    }
 }
 
-async fn run_command(cli: Cli, deadline: Option<Instant>) -> Result<()> {
+#[derive(Clone)]
+struct FiniteCommand {
+    deadline: Instant,
+    confirmed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FiniteCommand {
+    fn cleanup_limit(&self) -> Instant {
+        self.deadline.checked_add(FINITE_CLEANUP_TIMEOUT).unwrap_or(self.deadline)
+    }
+
+    fn confirm(&self) {
+        self.confirmed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_confirmed(&self) -> bool {
+        self.confirmed.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+async fn run_command(cli: Cli, budget: Option<FiniteCommand>) -> Result<()> {
+    let deadline = budget.as_ref().map(|budget| budget.deadline);
     anyhow::ensure!(
         deadline.is_none_or(|deadline| Instant::now() < deadline),
         "finite command deadline expired before setup"
@@ -318,8 +364,8 @@ async fn run_command(cli: Cli, deadline: Option<Instant>) -> Result<()> {
 
     let resolve_endpoint = |codex_bin, url| {
         let endpoint = resolve_endpoint(codex_bin, url)?;
-        Ok::<_, anyhow::Error>(match deadline {
-            Some(deadline) => Endpoint::Budgeted(Box::new(endpoint), deadline),
+        Ok::<_, anyhow::Error>(match &budget {
+            Some(budget) => Endpoint::Budgeted(Box::new(endpoint), budget.clone()),
             None => endpoint,
         })
     };
@@ -414,13 +460,13 @@ async fn run_command(cli: Cli, deadline: Option<Instant>) -> Result<()> {
 enum Endpoint {
     SpawnCodex(PathBuf),
     ConnectWs(String),
-    Budgeted(Box<Endpoint>, Instant),
+    Budgeted(Box<Endpoint>, FiniteCommand),
 }
 
 impl Endpoint {
     fn deadline(&self) -> Option<Instant> {
         match self {
-            Self::Budgeted(_, deadline) => Some(*deadline),
+            Self::Budgeted(_, budget) => Some(budget.deadline),
             _ => None,
         }
     }
@@ -510,6 +556,12 @@ fn resolve_shared_websocket_url(
 
 
 
+#[cfg(not(windows))]
+fn serve(_codex_bin: &Path, _config_overrides: &[String], _listen: &str, _kill: bool) -> Result<()> {
+    bail!("serve is only supported on Windows; connect to an existing server with --url")
+}
+
+#[cfg(windows)]
 fn serve(codex_bin: &Path, config_overrides: &[String], listen: &str, kill: bool) -> Result<()> {
     let restart_port = if kill {
         let transport = AppServerTransport::from_listen_url(listen)
@@ -582,6 +634,7 @@ fn serve(codex_bin: &Path, config_overrides: &[String], listen: &str, kill: bool
     Ok(())
 }
 
+#[cfg(windows)]
 fn kill_listeners_on_same_port(port: u16, deadline: Instant) -> Result<()> {
     let pids = listener_pids_on_port(port, deadline)?;
     if pids.is_empty() {
@@ -709,6 +762,7 @@ async fn thread_resume_follow(
     thread_id: String,
 ) -> Result<()> {
     with_client("thread-resume", endpoint, config_overrides, |client| {
+        client.observe_only = true;
         let initialize = client.initialize()?;
         client.output.line(format_args!("< initialize response: {initialize:?}"))?;
 
@@ -726,6 +780,7 @@ async fn thread_resume_follow(
 
 async fn watch(endpoint: &Endpoint, config_overrides: &[String]) -> Result<()> {
     with_client("watch", endpoint, config_overrides, |client| {
+        client.observe_only = true;
         let initialize = client.initialize()?;
         client.output.line(format_args!("< initialize response: {initialize:?}"))?;
         client.output.line(format_args!("< streaming inbound messages until process is terminated"))?;
@@ -908,21 +963,42 @@ async fn with_client<T>(
     );
     let trace_summary = command_span.in_scope(|| TraceSummary::capture(tracing.traces_enabled));
     let output = CommandOutput::new(deadline);
+    let mut client = None;
     let result = command_span.in_scope(|| {
-        let mut client = CodexClient::connect(endpoint, config_overrides)?;
-        client.output = output.clone();
+        let mut connected = CodexClient::connect(endpoint, config_overrides)?;
+        connected.output = output.clone();
+        let client = client.insert(connected);
         match deadline {
             Some(deadline) => client.with_operation_deadline(deadline, f)
                 .context("finite command failed; remote turn cancellation was not confirmed and it may still be running; do not automatically resubmit"),
-            None => f(&mut client),
+            None => f(client),
         }
     });
-    let summary = print_trace_summary(&output, &trace_summary);
+    // A successful operation and its required stdout are settled before any
+    // transport or telemetry teardown can consume time.
     let displayed = output.finish();
+    let settled = result.is_ok() && displayed.is_ok();
+    let cleanup_deadline = match endpoint {
+        Endpoint::Budgeted(_, budget) => {
+            if settled {
+                budget.confirm();
+            }
+            Some((Instant::now() + FINITE_CLEANUP_TIMEOUT).min(budget.cleanup_limit()))
+        }
+        _ if !settled => Some(Instant::now() + FINITE_CLEANUP_TIMEOUT),
+        _ => None,
+    };
+    if let Some(client) = &mut client {
+        client.shutdown_deadline = cleanup_deadline;
+    }
+    drop(client);
+    let diagnostic_output = output.with_deadline(cleanup_deadline);
+    let diagnostics = print_trace_summary(&diagnostic_output, &trace_summary)
+        .and_then(|()| diagnostic_output.finish());
     drop(command_span);
     if let Some(otel) = tracing.otel_provider {
         // Telemetry must not turn an already settled finite operation into a timeout.
-        match until(deadline, async { Ok(otel.shutdown().await) }).await {
+        match until(cleanup_deadline, async { Ok(otel.shutdown().await) }).await {
             Ok(report) if !report.is_complete() => {
                 tracing::warn!(target: "otel_shutdown", ?report, "OpenTelemetry shutdown incomplete");
             }
@@ -934,8 +1010,14 @@ async fn with_client<T>(
     }
     // Don't obscure the operation error with an additional display failure.
     let value = result?;
-    summary?;
     displayed?;
+    if deadline.is_some() {
+        if let Err(error) = diagnostics {
+            tracing::warn!(%error, "finite command diagnostic output incomplete");
+        }
+    } else {
+        diagnostics?;
+    }
     Ok(value)
 }
 
@@ -974,15 +1056,21 @@ fn thread_decrement_elicitation(url: &str, thread_id: String, lease_id: String) 
 fn thread_hold_elicitation(url: &str, thread_id: String, hold_seconds: u64) -> Result<()> {
     let endpoint = Endpoint::ConnectWs(url.to_string());
     let mut client = CodexClient::connect(&endpoint, &[])?;
+    client.observe_only = true;
 
     let initialize = client.initialize()?;
     println!("< initialize response: {initialize:?}");
+    let hold_duration = Duration::from_secs(hold_seconds);
+    // Check before acquiring a lease that could not be held as requested.
+    Instant::now()
+        .checked_add(hold_duration)
+        .context("hold duration is too large")?;
     let response = client.thread_increment_elicitation(ThreadIncrementElicitationParams {
         thread_id: thread_id.clone(),
         hold_dispatch: false,
     })?;
     println!("< thread/incrementElicitation response: {response:?}");
-    std::thread::sleep(Duration::from_secs(hold_seconds));
+    client.service_lease_connection(hold_duration)?;
     let response = client.thread_decrement_elicitation(ThreadDecrementElicitationParams {
         thread_id,
         lease_id: response.lease_id,
@@ -1137,19 +1225,38 @@ impl BlockingWebSocket {
                 match operation {
                     WebSocketOperation::Read(deadline, poll, response) => {
                         let result = runtime.block_on(async {
+                            let now = Instant::now();
+                            if deadline.is_some_and(|deadline| now >= deadline) {
+                                if poll {
+                                    return Ok(None);
+                                }
+                                bail!("websocket read deadline expired");
+                            }
                             let next = async {
-                                socket.next().await.context("websocket stream ended")?
-                                    .map(Some).map_err(anyhow::Error::from)
+                                let message = socket.next().await.context("websocket stream ended")??;
+                                if matches!(message, Message::Ping(_)) {
+                                    // Tungstenite queues the Pong on read. Flush it
+                                    // even if the peer sends no further frames.
+                                    socket.flush().await?;
+                                }
+                                Ok(Some(message))
                             };
                             if poll {
-                                // Lack of a frame during terminal polling is
-                                // not a transport failure or reconnect trigger.
-                                return match tokio::time::timeout(PROMPT_POLL_INTERVAL, next).await {
+                                // An idle poll is not a transport failure. Also
+                                // cap it by the caller's remaining operation budget.
+                                let poll_deadline = now + PROMPT_POLL_INTERVAL;
+                                let poll_deadline = deadline.map_or(poll_deadline, |limit| limit.min(poll_deadline));
+                                return match tokio::time::timeout_at(poll_deadline.into(), next).await {
                                     Ok(result) => result,
                                     Err(_) => Ok(None),
                                 };
                             }
-                            until(deadline, next).await
+                            let result = until(deadline, next).await?;
+                            anyhow::ensure!(
+                                deadline.is_none_or(|deadline| Instant::now() < deadline),
+                                "websocket read deadline expired"
+                            );
+                            Ok(result)
                         });
                         let failed = result.is_err();
                         if response.send(result).is_err() || failed {
@@ -1157,9 +1264,15 @@ impl BlockingWebSocket {
                         }
                     }
                     WebSocketOperation::Send(message, deadline, response) => {
-                        let result = runtime.block_on(until(deadline, async {
-                            socket.send(message).await.map_err(anyhow::Error::from)
-                        }));
+                        let result = runtime.block_on(async {
+                            anyhow::ensure!(
+                                deadline.is_none_or(|deadline| Instant::now() < deadline),
+                                "websocket write deadline expired before IO"
+                            );
+                            until(deadline, async {
+                                socket.send(message).await.map_err(anyhow::Error::from)
+                            }).await
+                        });
                         let failed = result.is_err();
                         if response.send(result).is_err() || failed {
                             break;
@@ -1356,14 +1469,15 @@ fn wait_for_write(receipt: WriteReceipt, deadline: Instant) -> Result<()> {
 const DISPLAY_CHUNK_BYTES: usize = 16 * 1024;
 const DISPLAY_QUEUE_CHUNKS: usize = 8;
 
+#[derive(Default)]
 struct BufferedOutput {
-    writer: WriteWorker,
-    deadline: Instant,
+    writer: std::cell::OnceCell<WriteWorker>,
     pending: std::cell::RefCell<VecDeque<WriteReceipt>>,
+    failed: std::cell::Cell<bool>,
 }
 
 impl BufferedOutput {
-    fn enqueue(&self, text: String) -> Result<()> {
+    fn enqueue(&self, text: String, deadline: Instant) -> Result<()> {
         let mut pending = self.pending.borrow_mut();
         while let Some(receipt) = pending.front() {
             match receipt.try_recv() {
@@ -1377,22 +1491,39 @@ impl BufferedOutput {
         }
         if pending.len() == DISPLAY_QUEUE_CHUNKS {
             let receipt = pending.pop_front().expect("the display queue is full");
-            wait_for_write(receipt, self.deadline)?;
+            wait_for_write(receipt, deadline)?;
         }
-        pending.push_back(self.writer.submit(text.into_bytes(), self.deadline)?);
+        let writer = self.writer.get_or_init(|| WriteWorker::new(std::io::stdout(), DISPLAY_QUEUE_CHUNKS));
+        pending.push_back(writer.submit(text.into_bytes(), deadline)?);
         Ok(())
     }
 
-    fn finish(&self) -> Result<()> {
+    fn finish(&self, deadline: Option<Instant>) -> Result<()> {
         for receipt in self.pending.borrow_mut().drain(..) {
-            wait_for_write(receipt, self.deadline)?;
+            match deadline {
+                Some(deadline) => wait_for_write(receipt, deadline)?,
+                None => receipt.recv().context("command display worker stopped")?
+                    .context("write or flush failed")?,
+            }
         }
         Ok(())
+    }
+
+    fn guard(&self, operation: impl FnOnce() -> Result<()>) -> Result<()> {
+        anyhow::ensure!(!self.failed.get(), "command display failed; not retrying stdout");
+        let result = operation();
+        if result.is_err() {
+            // An uncertain native write must not be followed by a new writer
+            // or a synchronous fallback on the same stream.
+            self.failed.set(true);
+        }
+        result
     }
 }
 
 struct DisplayChunk<'a> {
     output: &'a BufferedOutput,
+    deadline: Instant,
     text: String,
     error: Option<anyhow::Error>,
 }
@@ -1400,7 +1531,7 @@ struct DisplayChunk<'a> {
 impl DisplayChunk<'_> {
     fn enqueue(&mut self) -> Result<()> {
         if !self.text.is_empty() {
-            self.output.enqueue(std::mem::take(&mut self.text))?;
+            self.output.enqueue(std::mem::take(&mut self.text), self.deadline)?;
         }
         Ok(())
     }
@@ -1427,43 +1558,39 @@ impl std::fmt::Write for DisplayChunk<'_> {
 
 #[derive(Clone, Default)]
 struct CommandOutput {
-    buffered: Option<std::rc::Rc<BufferedOutput>>,
+    buffered: std::rc::Rc<BufferedOutput>,
+    deadline: Option<Instant>,
 }
 
 impl CommandOutput {
     fn new(deadline: Option<Instant>) -> Self {
-        Self {
-            buffered: deadline.map(|deadline| {
-                std::rc::Rc::new(BufferedOutput {
-                    writer: WriteWorker::new(std::io::stdout(), DISPLAY_QUEUE_CHUNKS),
-                    deadline,
-                    pending: std::cell::RefCell::new(VecDeque::new()),
-                })
-            }),
-        }
+        Self { deadline, ..Self::default() }
     }
 
-    fn deadline(&self) -> Option<Instant> {
-        self.buffered.as_ref().map(|output| output.deadline)
+    fn with_deadline(&self, deadline: Option<Instant>) -> Self {
+        Self { buffered: self.buffered.clone(), deadline }
     }
 
     fn write(&self, args: std::fmt::Arguments<'_>) -> Result<()> {
-        if let Some(output) = self.buffered.as_deref() {
-            // Render without waiting for each native write. Once bounded
-            // staging is full, backpressure lasts at most until the deadline.
-            let mut chunk = DisplayChunk {
-                output,
-                text: String::new(),
-                error: None,
-            };
-            std::fmt::Write::write_fmt(&mut chunk, args)
-                .map_err(|error| chunk.error.take().unwrap_or_else(|| error.into()))?;
-            return chunk.enqueue().context("write command display to stdout");
-        }
-        let mut stdout = std::io::stdout().lock();
-        stdout.write_fmt(args)?;
-        stdout.flush()?;
-        Ok(())
+        self.buffered.guard(|| {
+            if let Some(deadline) = self.deadline {
+                // Render without waiting for each native write. Once bounded
+                // staging is full, backpressure lasts at most until the deadline.
+                let mut chunk = DisplayChunk {
+                    output: &self.buffered,
+                    deadline,
+                    text: String::new(),
+                    error: None,
+                };
+                std::fmt::Write::write_fmt(&mut chunk, args)
+                    .map_err(|error| chunk.error.take().unwrap_or_else(|| error.into()))?;
+                return chunk.enqueue().context("write command display to stdout");
+            }
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_fmt(args)?;
+            stdout.flush()?;
+            Ok(())
+        })
     }
 
     fn line(&self, args: std::fmt::Arguments<'_>) -> Result<()> {
@@ -1478,10 +1605,8 @@ impl CommandOutput {
     }
 
     fn finish(&self) -> Result<()> {
-        if let Some(output) = &self.buffered {
-            output.finish().context("finish command display to stdout")?;
-        }
-        Ok(())
+        self.buffered.guard(|| self.buffered.finish(self.deadline))
+            .context("finish command display to stdout")
     }
 }
 
@@ -1574,8 +1699,10 @@ struct ActiveTerminalPrompt {
 struct CodexClient {
     transport: ClientTransport,
     shutdown_grace: Duration,
+    shutdown_deadline: Option<Instant>,
     operation_deadline: Option<Instant>,
     noninteractive: bool,
+    observe_only: bool,
     output: CommandOutput,
     pending_prompts: VecDeque<PendingTerminalPrompt>,
     pending_prompt_wire_bytes: usize,
@@ -1590,10 +1717,11 @@ struct CodexClient {
 
 impl CodexClient {
     fn connect(endpoint: &Endpoint, config_overrides: &[String]) -> Result<Self> {
-        let (endpoint, deadline) = match endpoint {
-            Endpoint::Budgeted(endpoint, deadline) => (endpoint.as_ref(), Some(*deadline)),
+        let (endpoint, budget) = match endpoint {
+            Endpoint::Budgeted(endpoint, budget) => (endpoint.as_ref(), Some(budget)),
             endpoint => (endpoint, None),
         };
+        let deadline = budget.map(|budget| budget.deadline);
         if let Some(deadline) = deadline {
             anyhow::ensure!(Instant::now() < deadline, "finite command deadline expired before connection");
         }
@@ -1605,6 +1733,7 @@ impl CodexClient {
             Endpoint::Budgeted(..) => unreachable!("budget is attached at endpoint resolution"),
         }?;
         client.noninteractive = deadline.is_some();
+        client.shutdown_deadline = budget.map(FiniteCommand::cleanup_limit);
         if let Some(deadline) = deadline
             && Instant::now() >= deadline
         {
@@ -1671,8 +1800,10 @@ impl CodexClient {
         Self {
             transport,
             shutdown_grace: APP_SERVER_GRACEFUL_SHUTDOWN_TIMEOUT,
+            shutdown_deadline: None,
             operation_deadline: None,
             noninteractive: false,
+            observe_only: false,
             output: CommandOutput::default(),
             pending_prompts: VecDeque::new(),
             pending_prompt_wire_bytes: 0,
@@ -1705,6 +1836,22 @@ impl CodexClient {
         {
             return operation(self);
         }
+        let previous_output = self.output.clone();
+        self.output.deadline = Some(deadline);
+        let result = self.with_new_operation_deadline(deadline, |client| {
+            let result = operation(client);
+            let displayed = client.output.finish();
+            result.and_then(|value| displayed.map(|()| value))
+        });
+        self.output = previous_output;
+        result
+    }
+
+    fn with_new_operation_deadline<T>(
+        &mut self,
+        deadline: Instant,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         let ClientTransport::Stdio { child, .. } = &self.transport else {
             let previous = self.operation_deadline.replace(deadline);
             let result = operation(self);
@@ -1713,29 +1860,36 @@ impl CodexClient {
             return result;
         };
         let child = std::sync::Arc::clone(child);
+        let cleanup_limit = self.shutdown_deadline;
         let previous = self.operation_deadline.replace(deadline);
         let result = thread::scope(|scope| {
-            let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel::<bool>();
             let watchdog = scope.spawn(move || -> Result<()> {
                 if matches!(
                     stop_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) || Instant::now() >= deadline
-                {
+                    Ok(true) | Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
                     let mut child = child
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    stop_owned_stdio_child(&mut child)
+                    let force_limit = Instant::now() + APP_SERVER_FORCED_SHUTDOWN_TIMEOUT;
+                    let force_limit = cleanup_limit.map_or(force_limit, |limit| limit.min(force_limit));
+                    stop_owned_stdio_child(&mut child, force_limit)
                         .context("stop timed-out smoke app-server")?;
                 }
                 Ok(())
             });
             let result = operation(self);
-            let _ = stop_tx.send(());
-            watchdog
+            let expired = Instant::now() >= deadline;
+            let _ = stop_tx.send(expired);
+            let cleanup = watchdog
                 .join()
-                .map_err(|_| anyhow::anyhow!("smoke deadline watchdog panicked"))??;
-            if Instant::now() >= deadline {
+                .map_err(|_| anyhow::anyhow!("smoke deadline watchdog panicked"))
+                .and_then(|result| result);
+            if let Err(error) = cleanup {
+                tracing::warn!(%error, "operation watchdog cleanup incomplete");
+            }
+            if expired {
                 bail!("smoke operation deadline expired; app-server state may be unknown");
             }
             result
@@ -2223,11 +2377,37 @@ impl CodexClient {
         }
     }
 
+    fn service_lease_connection(&self, duration: Duration) -> Result<()> {
+        let deadline = Instant::now()
+            .checked_add(duration)
+            .context("hold duration is too large")?;
+        let ClientTransport::WebSocket { socket, url } = &self.transport else {
+            bail!("holding an elicitation lease requires a websocket connection");
+        };
+
+        while Instant::now() < deadline {
+            // No application consumer is active during the hold. Drain in
+            // wire order without retaining messages or answering server requests.
+            if let Some(Message::Close(_)) = socket.read(Some(deadline), true)? {
+                bail!("websocket app-server at `{url}` closed the connection during the lease hold");
+            }
+        }
+        Ok(())
+    }
+
     fn request_id(&self) -> RequestId {
         RequestId::String(Uuid::new_v4().to_string())
     }
 
     fn handle_server_request(&mut self, request: JSONRPCRequest, wire_bytes: usize) -> Result<()> {
+        // An observer must not settle another client's request, even with an
+        // error or decline. Do this before parsing typed request parameters.
+        if self.observe_only {
+            return self.output.line(format_args!(
+                "< observing server request {}; not sending a response",
+                request.method
+            ));
+        }
         let request_id = request.id.clone();
         let method = request.method.clone();
         let server_request = match ServerRequest::try_from(request) {
@@ -2313,6 +2493,13 @@ impl CodexClient {
             if !active.retired {
                 match response {
                     Ok(response) => self.send_server_request_response(active.request_id, &response)?,
+                    Err(error)
+                        if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                            error.kind() == std::io::ErrorKind::Interrupted
+                        }) =>
+                    {
+                        return Err(error);
+                    }
                     Err(error) => self.reject_server_request(active.request_id, -32600, &error.to_string())?,
                 }
             }
@@ -2372,8 +2559,6 @@ impl CodexClient {
             && !active.retired
             && retired(&active.request_id, &active.thread_id, &active.turn_id)
         {
-            // The native cooked terminal read may still need an Enter. Its
-            // line is discarded and cannot answer the next prompt.
             active.retired = true;
             active.prompt.cancel();
             self.output.line(format_args!("\n[terminal question closed; any pending input will be discarded]"))?;
@@ -2443,6 +2628,16 @@ impl CodexClient {
         }
 
         let decision = CommandExecutionApprovalDecision::Accept;
+        if available_decisions
+            .as_ref()
+            .is_some_and(|decisions| !decisions.contains(&decision))
+        {
+            // Neither a broader approval nor a veto is a substitute for the
+            // legacy one-shot policy. Leave another eligible client to decide.
+            return self.output.line(format_args!(
+                "< commandExecution request for item {item_id} offers no one-shot Accept; left unanswered"
+            ));
+        }
         let response = CommandExecutionRequestApprovalResponse {
             decision: decision.clone(),
         };
@@ -2539,11 +2734,18 @@ impl CodexClient {
 
     fn read_payload(&mut self, poll: bool) -> Result<Option<String>> {
         self.check_operation_deadline()?;
+        let deadline = self.operation_deadline;
         match &mut self.transport {
-            ClientTransport::Stdio { stdout, .. } => stdout.read(self.operation_deadline, poll),
+            ClientTransport::Stdio { stdout, .. } => stdout.read(deadline, poll),
             ClientTransport::WebSocket { socket, url } => loop {
+                // A continuously ready stream of non-text frames cannot bypass
+                // the RPC deadline even if the async timeout polls IO first.
+                anyhow::ensure!(
+                    deadline.is_none_or(|deadline| Instant::now() < deadline),
+                    "websocket read deadline expired"
+                );
                 let Some(frame) = socket
-                    .read(self.operation_deadline, poll)
+                    .read(deadline, poll)
                     .with_context(|| format!("failed to read websocket message from `{url}`"))?
                 else {
                     return Ok(None);
@@ -2671,37 +2873,40 @@ impl Drop for CodexClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if let Ok(Some(status)) = child.try_wait() {
-            let _ = self.output.write(format_args!("[codex app-server exited: {status}]\n"));
-            return;
-        }
-
-        let grace = Instant::now() + self.shutdown_grace;
-        let deadline = self
-            .output
-            .deadline()
-            .map_or(grace, |limit| limit.min(grace));
+        // Give a normal child EOF first. A finite command reserves time for
+        // forced termination within the same absolute cleanup allowance.
+        let now = Instant::now();
+        let grace = if self.shutdown_deadline.is_some() {
+            self.shutdown_grace.min(APP_SERVER_GRACEFUL_SHUTDOWN_POLL_INTERVAL)
+        } else {
+            self.shutdown_grace
+        };
+        let cleanup_limit = self.shutdown_deadline.unwrap_or(
+            now + grace + APP_SERVER_FORCED_SHUTDOWN_TIMEOUT,
+        );
+        let grace_limit = (now + grace).min(cleanup_limit);
         loop {
             if let Ok(Some(status)) = child.try_wait() {
-                let _ = self.output.write(format_args!("[codex app-server exited: {status}]\n"));
+                let output = self.output.with_deadline(Some(cleanup_limit));
+                let _ = output.write(format_args!("[codex app-server exited: {status}]\n"));
+                let _ = output.finish();
                 return;
             }
 
-            if Instant::now() >= deadline {
+            let remaining = grace_limit.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 break;
             }
-
-            thread::sleep(
-                APP_SERVER_GRACEFUL_SHUTDOWN_POLL_INTERVAL
-                    .min(deadline.saturating_duration_since(Instant::now())),
-            );
+            thread::sleep(APP_SERVER_GRACEFUL_SHUTDOWN_POLL_INTERVAL.min(remaining));
         }
 
-        let _ = stop_owned_stdio_child(&mut child);
+        if let Err(error) = stop_owned_stdio_child(&mut child, cleanup_limit) {
+            tracing::warn!(%error, "owned app-server cleanup not confirmed");
+        }
     }
 }
 
-fn stop_owned_stdio_child(child: &mut Child) -> Result<()> {
+fn stop_owned_stdio_child(child: &mut Child, deadline: Instant) -> Result<()> {
     if child.try_wait()?.is_some() {
         return Ok(());
     }
@@ -2710,7 +2915,6 @@ fn stop_owned_stdio_child(child: &mut Child) -> Result<()> {
     {
         return Err(error).context("terminate owned app-server child");
     }
-    let deadline = Instant::now() + APP_SERVER_FORCED_SHUTDOWN_TIMEOUT;
     loop {
         if child.try_wait()?.is_some() {
             return Ok(());

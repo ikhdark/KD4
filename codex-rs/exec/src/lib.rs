@@ -10,6 +10,7 @@ mod event_processor;
 mod event_processor_with_human_output;
 pub(crate) mod event_processor_with_jsonl_output;
 pub(crate) mod exec_events;
+mod output;
 mod recovery;
 mod strict_output_schema;
 
@@ -95,7 +96,6 @@ use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::models::ActivePermissionProfile;
-use codex_protocol::models::MessagePhase;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SessionConfiguredEvent;
@@ -171,6 +171,8 @@ use uuid::Uuid;
 
 use crate::cli::Command as ExecCommand;
 use crate::event_processor::EventProcessor;
+use crate::event_processor::final_message_candidate;
+use crate::output::ExecOutput;
 
 // The exit flush uploads metrics before the process can end, adding the network
 // round trip to every run. As for app-server, `[analytics] enabled = true` opts in.
@@ -361,11 +363,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         cli::Color::Never => false,
         cli::Color::Auto => supports_color::on_cached(Stream::Stderr).is_some(),
     };
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_ansi(stderr_with_ansi)
-        .with_writer(std::io::stderr)
-        .with_filter(exec_stderr_env_filter());
-
     let sandbox_mode = if dangerously_bypass_approvals_and_sandbox {
         Some(SandboxMode::DangerFullAccess)
     } else {
@@ -577,6 +574,11 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
 
     let otel_tracing_layer = otel.as_ref().and_then(|o| o.tracing_layer());
 
+    let (trace_writer, trace_stop) = output::TraceWriter::start();
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_ansi(stderr_with_ansi)
+        .with_writer(trace_writer)
+        .with_filter(exec_stderr_env_filter());
     let _ = tracing_subscriber::registry()
         .with(fmt_layer)
         .with(otel_tracing_layer)
@@ -609,6 +611,12 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     })
     .instrument(exec_span)
     .await;
+    if turn_result.as_ref().is_err_and(|error| error.is::<ExecForcedShutdown>()) {
+        // A forced session exit must not start a second unbounded observer
+        // wait. The runtime still owns any native I/O already admitted.
+        let _ = trace_stop.send(());
+        return turn_result.map(|_| ());
+    }
     // Drain the last attempt and root span before returning or exiting.
     if let Some(otel) = otel {
         let report = otel.shutdown().await;
@@ -616,6 +624,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             warn!(target: "otel_shutdown", ?report, "OpenTelemetry shutdown incomplete");
         }
     }
+    let _ = trace_stop.send(());
     if turn_result? {
         std::process::exit(1);
     }
@@ -666,31 +675,66 @@ type PendingInterrupt = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<TurnInterruptResponse, String>> + Send>,
 >;
 
+#[derive(Debug)]
+struct ExecForcedShutdown(String);
+
+impl std::fmt::Display for ExecForcedShutdown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ExecForcedShutdown {}
+
 #[derive(Default)]
 struct ExecInterrupts {
     requested: bool,
     channel_closed: bool,
+    interrupt_dispatched: bool,
     pending: Option<PendingInterrupt>,
     deadline: Option<tokio::time::Instant>,
+    forced: Option<String>,
 }
 
 impl ExecInterrupts {
-    /// Poll one operation without restarting it when interruption makes progress.
+    /// All post-listener waits share the same deadline. If the first signal
+    /// arrives during turn/start, arm the deadline immediately; dispatch
+    /// turn/interrupt once the newly reserved ID is known.
     async fn wait_for<T>(
         &mut self,
         operation: impl std::future::Future<Output = T>,
         interrupt_rx: &mut mpsc::Receiver<()>,
-        mut request_interrupt: impl FnMut() -> PendingInterrupt,
+        mut request_interrupt: impl FnMut() -> Option<PendingInterrupt>,
     ) -> Result<T, String> {
+        if let Some(reason) = &self.forced {
+            return Err(reason.clone());
+        }
         tokio::pin!(operation);
-        loop {
+        let reason = loop {
+            if self.requested && !self.interrupt_dispatched
+                && let Some(request) = request_interrupt()
+            {
+                self.interrupt_dispatched = true;
+                self.pending = Some(request);
+            }
             tokio::select! {
+                biased;
                 _ = async {
                     match self.deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
-                } => return Err("turn interruption deadline expired; shutdown remains unconfirmed".into()),
+                } => break "interruption deadline expired; turn or shutdown settlement remains unconfirmed",
+                signal = interrupt_rx.recv(), if !self.channel_closed => {
+                    if signal.is_none() {
+                        self.channel_closed = true;
+                    } else if self.requested {
+                        break "second interrupt requested forced shutdown; turn or shutdown settlement remains unconfirmed";
+                    } else {
+                        self.requested = true;
+                        self.deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(10));
+                    }
+                }
                 result = async {
                     match self.pending.as_mut() {
                         Some(interrupt) => interrupt.await,
@@ -700,20 +744,11 @@ impl ExecInterrupts {
                     self.pending = None;
                     if let Err(error) = result { warn!("turn/interrupt failed: {error}"); }
                 }
-                signal = interrupt_rx.recv(), if !self.channel_closed => {
-                    if signal.is_none() {
-                        self.channel_closed = true;
-                    } else if self.requested {
-                        return Err("second interrupt requested forced shutdown; turn settlement is unconfirmed".into());
-                    } else {
-                        self.requested = true;
-                        self.deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(10));
-                        self.pending = Some(request_interrupt());
-                    }
-                }
                 result = &mut operation => return Ok(result),
             }
-        }
+        };
+        self.forced = Some(reason.to_owned());
+        Err(reason.to_owned())
     }
 }
 
@@ -741,7 +776,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
         stderr_with_ansi,
     } = args;
 
-    let mut event_processor: Box<dyn EventProcessor> = match json_mode {
+    let event_processor: Box<dyn EventProcessor> = match json_mode {
         true => Box::new(EventProcessorWithJsonOutput::new(last_message_file.clone())),
         _ => Box::new(EventProcessorWithHumanOutput::create_with_ansi(
             stderr_with_ansi,
@@ -899,15 +934,6 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
 
     exec_span.record("thread.id", primary_thread_id_for_span.as_str());
 
-    // Print the effective configuration and initial request so users can see what Codex
-    // is using.
-    event_processor.print_config_summary(&config, &prompt_summary, &session_configured);
-    if let Some(error) = event_processor.take_output_error() {
-        let _ = client.shutdown_until_complete().await;
-        return Err(error.into());
-    }
-    info!("Codex initialized with event: {session_configured:?}");
-
     // Only the first and second pending signals change shutdown behavior.
     let (interrupt_tx, mut interrupt_rx) = mpsc::channel::<()>(2);
     tokio::spawn(
@@ -923,281 +949,324 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
         .in_current_span(),
     );
 
-    let task_id = {
-        let InitialOperation {
-            items,
-            mut output_schema,
-            allow_no_prose,
-        } = initial_operation;
-        if config.model_provider_id == OPENAI_PROVIDER_ID
-            && let Some(schema) = &mut output_schema
-        {
-            strict_output_schema::lower_disjoint_output_records(schema);
-        }
-            event_processor.record_turn_submission();
-            let response: TurnStartResponse = send_request_with_response(
-                &client,
-                ClientRequest::TurnStart {
-                    request_id: request_ids.next(),
-                    params: TurnStartParams {
-                        thread_id: primary_thread_id_for_span.clone(),
-                        client_user_message_id: None,
-                        input: items.into_iter().map(Into::into).collect(),
-                        responsesapi_client_metadata: None,
-                        additional_context: None,
-                        environments: None,
-                        // Preserve the authoritative launch cwd after contention isolation.
-                        cwd: Some(session_configured.cwd.to_path_buf()),
-                        runtime_workspace_roots: None,
-                        approval_policy: Some(default_approval_policy.into()),
-                        sandbox_policy: None,
-                        permission_profile: None,
-                        permissions: None,
-                        model: None,
-                        service_tier: None,
-                        effort: default_effort,
-                        summary: None,
-                        personality: None,
-                        output_schema,
-                        allow_no_prose: allow_no_prose.then_some(true),
-                        collaboration_mode: None,
-                    },
-                },
-                "turn/start",
-            )
-            .await
-            .map_err(anyhow::Error::msg)?;
-            let task_id = response.turn.id;
-            info!("Sent prompt with event ID: {task_id}");
-            task_id
-    };
-    exec_span.record("turn.id", task_id.as_str());
+    let output = ExecOutput::start(event_processor);
+    let mut interrupts = ExecInterrupts::default();
+    macro_rules! wait_for {
+        ($operation:expr, $interrupt:expr) => {
+            interrupts.wait_for($operation, &mut interrupt_rx, $interrupt).await
+        };
+    }
 
-    // Run the loop until the task is complete.
-    // Track whether a fatal error was reported by the server so we can
-    // exit with a non-zero status for automation-friendly signaling.
+    let InitialOperation {
+        items,
+        mut output_schema,
+        allow_no_prose,
+    } = initial_operation;
+    if config.model_provider_id == OPENAI_PROVIDER_ID
+        && let Some(schema) = &mut output_schema
+    {
+        strict_output_schema::lower_disjoint_output_records(schema);
+    }
+    let turn_cwd = session_configured.cwd.to_path_buf();
+    info!("Codex initialized with event: {session_configured:?}");
+    let mut output_errors = Vec::new();
+    let start_ready = wait_for!(
+        output.run(move |processor| {
+            processor.print_config_summary(&config, &prompt_summary, &session_configured);
+            processor.record_turn_submission();
+        }),
+        || None
+    ).and_then(std::convert::identity);
+    let task_id = match start_ready {
+        Ok(((), error)) => {
+            let output_failed = error.is_some();
+            output_errors.extend(error);
+            if output_failed && json_mode {
+                Err("failed to deliver the exec stream header".to_owned())
+            } else if interrupts.requested {
+                Err("interrupted before submitting the turn".to_owned())
+            } else {
+                wait_for!(
+                    send_request_with_response::<TurnStartResponse>(
+                        &client,
+                        ClientRequest::TurnStart {
+                            request_id: request_ids.next(),
+                            params: TurnStartParams {
+                                thread_id: primary_thread_id_for_span.clone(),
+                                client_user_message_id: None,
+                                input: items.into_iter().map(Into::into).collect(),
+                                responsesapi_client_metadata: None,
+                                additional_context: None,
+                                environments: None,
+                                // Preserve the launch cwd after contention isolation.
+                                cwd: Some(turn_cwd),
+                                runtime_workspace_roots: None,
+                                approval_policy: Some(default_approval_policy.into()),
+                                sandbox_policy: None,
+                                permission_profile: None,
+                                permissions: None,
+                                model: None,
+                                service_tier: None,
+                                effort: default_effort,
+                                summary: None,
+                                personality: None,
+                                output_schema,
+                                allow_no_prose: allow_no_prose.then_some(true),
+                                collaboration_mode: None,
+                            },
+                        },
+                        "turn/start",
+                    ),
+                    || None
+                )
+                .and_then(std::convert::identity)
+                .map(|response| response.turn.id)
+            }
+        }
+        Err(message) => Err(message),
+    };
+
+    // Track whether a fatal turn error was reported for automation-friendly
+    // exit status. A human stderr delivery error does not revoke an
+    // independent accepted stdout or last-message destination.
     let mut error_seen = false;
     let mut terminal_notification_seen = false;
-    let mut streamed_final_message_seen = false;
     let mut recovery_state = recovery::ExecRecoveryState::default();
-    let mut delivery_error = None;
-    let primary_thread_id_for_requests = primary_thread_id.to_string();
-    let mut interrupts = ExecInterrupts::default();
-    loop {
-        let request_handle = client.request_handle();
-        let mut request_interrupt = || {
-            let handle = request_handle.clone();
-            let request = ClientRequest::TurnInterrupt {
-                request_id: request_ids.next(),
-                params: TurnInterruptParams {
-                    thread_id: primary_thread_id_for_requests.clone(),
-                    turn_id: task_id.clone(),
-                },
-            };
-            Box::pin(async move {
-                handle
-                    .request_typed::<TurnInterruptResponse>(request)
-                    .await
-                    .map_err(|error| error.to_string())
-            }) as PendingInterrupt
-        };
-        let server_event = match interrupts
-            .wait_for(
-                async {
-                    match bootstrap_events.pop_front() {
-                        Some(event) => Some(event),
-                        None => client.next_event().await,
-                    }
-                },
-                &mut interrupt_rx,
-                &mut request_interrupt,
-            )
-            .await
-        {
-            Ok(event) => event,
-            Err(message) => {
-                delivery_error = Some(message);
-                break;
-            }
-        };
-
-        let Some(server_event) = server_event else {
-            break;
-        };
-
-        match server_event {
-            InProcessServerEvent::ServerRequest(request) => {
-                handle_server_request(&client, request, &mut error_seen).await;
-            }
-            InProcessServerEvent::ServerNotification(mut notification) => {
-                if !should_process_notification(
-                    &notification,
-                    &primary_thread_id_for_requests,
-                    &task_id,
-                ) {
-                    continue;
-                }
-                event_processor.record_server_notification_received();
-                recovery_state.backfill_complete_stream(&mut notification);
-                if should_backfill_turn_completed_items(thread_ephemeral, &notification) {
-                    let page_request_id = request_ids.next();
-                    let read_request_id = request_ids.next();
-                    let read_handle = client.request_handle();
-                    // Keep the recovery future alive while polling the same interrupt
-                    // state as the event loop. Dropping it on forced shutdown cancels
-                    // this local wait; it does not claim server settlement.
-                    let preparation = prepare_server_notification(
-                        thread_ephemeral,
-                        &primary_thread_id_for_requests,
-                        &task_id,
-                        streamed_final_message_seen,
-                        &mut notification,
-                        async |completion| {
-                            recover_completed_turn_items(
-                                &read_handle,
-                                page_request_id,
-                                read_request_id,
-                                completion,
-                            )
-                            .await
-                        },
-                    );
-                    let request_handle = client.request_handle();
-                    match interrupts
-                        .wait_for(preparation, &mut interrupt_rx, || {
-                            let handle = request_handle.clone();
-                            let request = ClientRequest::TurnInterrupt {
-                                request_id: request_ids.next(),
-                                params: TurnInterruptParams {
-                                    thread_id: primary_thread_id_for_requests.clone(),
-                                    turn_id: task_id.clone(),
-                                },
-                            };
-                            Box::pin(async move {
-                                handle
-                                    .request_typed::<TurnInterruptResponse>(request)
-                                    .await
-                                    .map_err(|error| error.to_string())
-                            }) as PendingInterrupt
-                        })
+    let mut stream_error = None;
+    let mut unsubscribe = false;
+    match task_id {
+        Ok(task_id) => {
+            info!("Sent prompt with event ID: {task_id}");
+            exec_span.record("turn.id", task_id.as_str());
+            let mut streamed_final_message_seen = false;
+            let interrupt_handle = client.request_handle();
+            let interrupt_id = request_ids.next();
+            let request_interrupt = || {
+                let handle = interrupt_handle.clone();
+                let request = ClientRequest::TurnInterrupt {
+                    request_id: interrupt_id.clone(),
+                    params: TurnInterruptParams {
+                        thread_id: primary_thread_id_for_span.clone(),
+                        turn_id: task_id.clone(),
+                    },
+                };
+                Some(Box::pin(async move {
+                    handle
+                        .request_typed::<TurnInterruptResponse>(request)
                         .await
-                        .and_then(std::convert::identity)
-                    {
-                        Ok(false) => continue,
-                        Ok(true) => {}
-                        Err(message) => {
-                            delivery_error = Some(message);
+                        .map_err(|error| error.to_string())
+                }) as PendingInterrupt)
+            };
+            loop {
+                let server_event = match wait_for!(
+                    async {
+                        match bootstrap_events.pop_front() {
+                            Some(event) => Some(event),
+                            None => client.next_event().await,
+                        }
+                    },
+                    &request_interrupt
+                ) {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break,
+                    Err(message) => {
+                        stream_error = Some(message);
+                        break;
+                    }
+                };
+                let render_result = match server_event {
+                    InProcessServerEvent::ServerRequest(request) => {
+                        if let Err(message) = wait_for!(
+                            handle_server_request(&client, request, &mut error_seen),
+                            &request_interrupt
+                        ) {
+                            stream_error = Some(message);
                             break;
                         }
+                        continue;
                     }
-                }
-                recovery_state.observe(&notification);
-                if let ServerNotification::ItemCompleted(payload) = &notification {
-                    streamed_final_message_seen |= matches!(
-                        &payload.item,
-                        AppServerThreadItem::AgentMessage {
-                            phase: Some(MessagePhase::FinalAnswer),
-                            ..
-                        } | AppServerThreadItem::Plan { .. }
-                    );
-                }
-                if let ServerNotification::Error(payload) = &notification {
-                    if payload.thread_id == primary_thread_id_for_requests
-                        && payload.turn_id == task_id
-                        && !payload.will_retry
-                    {
-                        error_seen = true;
-                    }
-                } else if let ServerNotification::TurnCompleted(payload) = &notification
-                    && payload.thread_id == primary_thread_id_for_requests
-                    && payload.turn.id == task_id
-                {
-                    if matches!(
-                        payload.turn.status,
-                        codex_app_server_protocol::TurnStatus::Completed
-                            | codex_app_server_protocol::TurnStatus::Failed
-                            | codex_app_server_protocol::TurnStatus::Interrupted
-                    ) {
-                        terminal_notification_seen = true;
-                    }
-                    if matches!(
-                        payload.turn.status,
-                        codex_app_server_protocol::TurnStatus::Failed
-                            | codex_app_server_protocol::TurnStatus::Interrupted
-                    ) {
-                        error_seen = true;
-                    }
-                }
-
-                {
-                    match event_processor.process_server_notification(notification) {
-                        CodexStatus::Running => {}
-                        CodexStatus::InitiateShutdown => {
-                            if let Err(err) = request_shutdown(
-                                &client,
-                                &mut request_ids,
-                                &primary_thread_id_for_requests,
-                            )
-                            .await
-                            {
-                                warn!("thread/unsubscribe failed during shutdown: {err}");
+                    InProcessServerEvent::ServerNotification(mut notification) => {
+                        if !should_process_notification(
+                            &notification,
+                            &primary_thread_id_for_span,
+                            &task_id,
+                        ) {
+                            continue;
+                        }
+                        let received_at = u64::try_from(codex_protocol::timing::process_monotonic_ns()).ok();
+                        recovery_state.backfill_complete_stream(&mut notification);
+                        if should_backfill_turn_completed_items(thread_ephemeral, &notification) {
+                            let read_handle = client.request_handle();
+                            let preparation = prepare_server_notification(
+                                thread_ephemeral,
+                                &primary_thread_id_for_span,
+                                &task_id,
+                                streamed_final_message_seen,
+                                &mut notification,
+                                async |completion| {
+                                    recover_completed_turn_items(&read_handle, &mut request_ids, completion).await
+                                },
+                            );
+                            match wait_for!(preparation, &request_interrupt).and_then(std::convert::identity) {
+                                Ok(false) => continue,
+                                Ok(true) => {}
+                                Err(message) => {
+                                    stream_error = Some(message);
+                                    break;
+                                }
                             }
+                        }
+                        recovery_state.observe(&notification);
+                        let terminal = match &notification {
+                            ServerNotification::Error(payload) if !payload.will_retry => {
+                                error_seen = true;
+                                None
+                            }
+                            ServerNotification::TurnCompleted(payload) =>
+                                Some(payload.turn.status.clone()).filter(|status| *status != TurnStatus::InProgress),
+                            _ => None,
+                        };
+                        error_seen |= matches!(&terminal, Some(TurnStatus::Failed | TurnStatus::Interrupted));
+                        // Once terminal is known, the local deadline/second signal
+                        // still bounds delivery, but no new turn/interrupt is needed.
+                        let request_if_active = || {
+                            if terminal.is_none() { request_interrupt() } else { None }
+                        };
+                        let rendered = wait_for!(
+                            output.run(move |processor| {
+                                processor.record_server_notification_received(received_at);
+                                let status = processor.process_server_notification(notification);
+                                (status, processor.has_streamed_final_message())
+                            }),
+                            request_if_active
+                        ).and_then(std::convert::identity);
+                        terminal_notification_seen |= terminal.is_some() && rendered.is_ok();
+                        rendered
+                    }
+                    InProcessServerEvent::Lagged { skipped } => {
+                        recovery_state.mark_gap();
+                        let message = lagged_event_warning_message(skipped);
+                        warn!("{message}");
+                        wait_for!(
+                            output.run(move |processor| {
+                                let status = processor.process_warning(message);
+                                (status, processor.has_streamed_final_message())
+                            }),
+                            &request_interrupt
+                        ).and_then(std::convert::identity)
+                    }
+                };
+                match render_result {
+                    Ok(((status, has_final), error)) => {
+                        streamed_final_message_seen = has_final;
+                        let output_failed = error.is_some();
+                        output_errors.extend(error);
+                        unsubscribe = status == CodexStatus::InitiateShutdown;
+                        if unsubscribe || (json_mode && output_failed) {
                             break;
                         }
                     }
+                    Err(message) => {
+                        stream_error = Some(message);
+                        break;
+                    }
                 }
             }
-            InProcessServerEvent::Lagged { skipped } => {
-                recovery_state.mark_gap();
-                let message = lagged_event_warning_message(skipped);
-                warn!("{message}");
-                event_processor.process_warning(message);
+        }
+        Err(message) => stream_error = Some(message),
+    }
+
+    if !terminal_notification_seen && stream_error.is_none() {
+        stream_error = Some(
+            "in-process app-server event stream closed before the turn reached a terminal state"
+                .to_owned(),
+        );
+    }
+    if let Some(message) = stream_error.clone() {
+        if let Ok(((), error)) = wait_for!(
+            output.run(move |processor| processor.process_event_stream_error(message)),
+            || None
+        ).and_then(std::convert::identity) {
+            output_errors.extend(error);
+        }
+    }
+
+    // Canonical stdout does not depend on unsubscribe or persistence cleanup.
+    // Keep the bound artifact behind client shutdown so surviving tool work
+    // does not get an earlier opportunity to overwrite the published file.
+    match wait_for!(output.run(|processor| processor.print_final_stdout()), || None)
+        .and_then(std::convert::identity)
+    {
+        Ok((result, error)) => {
+            output_errors.extend(result.err());
+            output_errors.extend(error);
+        }
+        Err(message) => {
+            stream_error.get_or_insert(message);
+        }
+    }
+    if unsubscribe && let Err(error) = wait_for!(
+        request_shutdown(&client, &mut request_ids, &primary_thread_id_for_span),
+        || None
+    ).and_then(std::convert::identity) {
+        warn!("thread/unsubscribe failed during shutdown: {error}");
+    }
+
+    // Submit cleanup exactly once and retain its owner even if observation
+    // expires. Dropping the observer never claims server or DB settlement.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let cleanup = tokio::spawn(async move {
+        let result = client.shutdown_until_complete().await;
+        let _ = shutdown_tx.send(result);
+        if let Some(state_db) = state_db {
+            state_db.stop_backfill_worker().await;
+        }
+    });
+    let shutdown_error = match wait_for!(shutdown_rx, || None) {
+        Ok(Ok(result)) => result.err().map(|error| error.to_string()),
+        Ok(Err(error)) => Some(format!("session cleanup owner stopped early: {error}")),
+        Err(_) => None,
+    };
+    match wait_for!(
+        output.run(move |processor| processor.print_final_output(last_message_output)),
+        || None
+    ).and_then(std::convert::identity) {
+        Ok((result, error)) => {
+            output_errors.extend(result.err());
+            output_errors.extend(error);
+        }
+        Err(message) => {
+            stream_error.get_or_insert(message);
+        }
+    }
+    let shutdown_error = match wait_for!(cleanup, || None) {
+        Ok(Err(error)) => shutdown_error.or_else(|| Some(format!("session cleanup failed: {error}"))),
+        _ => shutdown_error,
+    };
+    if let Some(error) = shutdown_error.clone() {
+        error_seen = true;
+        match wait_for!(
+            output.run(move |processor| processor.process_invocation_error(error)),
+            || None
+        ).and_then(std::convert::identity) {
+            Ok(((), error)) => output_errors.extend(error),
+            Err(message) => {
+                stream_error.get_or_insert(message);
             }
         }
-        if let Some(error) = event_processor.take_output_error() {
-            delivery_error = Some(format!("failed to deliver exec output: {error}"));
-            break;
-        }
     }
-
-    let event_stream_error = delivery_error.or_else(|| {
-        (!terminal_notification_seen).then(|| {
-            "in-process app-server event stream closed before the turn reached a terminal state"
-                .to_string()
-        })
-    });
-    if let Some(message) = event_stream_error.as_ref() {
-        event_processor.process_event_stream_error(message.clone());
+    if let Some(reason) = interrupts.forced {
+        return Err(ExecForcedShutdown(reason).into());
     }
-
-    let shutdown_error = client.shutdown_until_complete().await.err();
-    if let Some(state_db) = state_db.as_ref() {
-        state_db.stop_backfill_worker().await;
+    if !output_errors.is_empty() {
+        let mut errors = output_errors.into_iter().map(|error| error.to_string()).collect::<Vec<_>>();
+        errors.extend(shutdown_error);
+        errors.extend(stream_error);
+        anyhow::bail!("failed to deliver exec output: {}", errors.join("; "));
     }
-    // Publish accepted content before fatal diagnostics start the SDK's bounded
-    // failure drain, including when artifact publication uses slow storage.
-    let output_error = event_processor
-        .print_final_output(last_message_output)
-        .err();
-    if let Some(error) = shutdown_error.as_ref() {
-        event_processor.process_invocation_error(error.to_string());
-        error_seen = true;
-    }
-    if let Some(error) = output_error {
-        if let Some(shutdown_error) = shutdown_error {
-            anyhow::bail!(
-                "failed to deliver final output: {error}; session finalization: {shutdown_error}"
-            );
-        }
-        return Err(error.into());
-    }
-    if let Some(error) = event_processor.take_output_error() {
-        return Err(error.into());
-    }
-    if let Some(message) = event_stream_error {
+    if let Some(message) = stream_error {
         anyhow::bail!(message);
     }
-
     Ok(error_seen)
 }
 
@@ -1490,10 +1559,10 @@ async fn prepare_server_notification(
 
 async fn recover_completed_turn_items(
     handle: &InProcessAppServerRequestHandle,
-    page_request_id: RequestId,
-    read_request_id: RequestId,
+    request_ids: &mut RequestIdSequencer,
     completion: &TurnCompletedNotification,
 ) -> Result<Vec<AppServerThreadItem>, String> {
+    const MAX_TURN_PAGES: usize = 4;
     let terminal = &completion.turn;
     let timing = completion.timing.as_ref().or(terminal.timing.as_ref());
     let surfaced_result = completion
@@ -1501,69 +1570,73 @@ async fn recover_completed_turn_items(
         .as_ref()
         .or(terminal.surfaced_result.as_ref());
 
-    // Exec's in-process turn/start has no caller-supplied turn ID or replay key,
-    // so this is a freshly reserved core ID, not a historical explicit turn ID.
-    // Item pages alone cannot distinguish attempts or prove terminal settlement.
-    // Accept one complete turn page only when it matches the terminal receipt.
-    if let Some(timing) = timing
-        && matches!(
-            terminal.status,
-            TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
-        )
-        && terminal.completed_at.is_some()
+    // thread/items/list has a turn ID filter, but item pages alone cannot
+    // prove terminal settlement or distinguish same-ID attempts. Use bounded
+    // full turn pages from the real history API and validate its turn receipt.
+    // The in-process turn/start reserves a fresh v7 ID (no caller-supplied
+    // turn ID or replay key). Older IDs retain the compatibility path.
+    if matches!(
+        terminal.status,
+        TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
+    ) && terminal.completed_at.is_some()
         && Uuid::parse_str(&terminal.id).is_ok_and(|id| id.get_version_num() == 7)
-        && event_processor::authoritative_final_message(completion).is_some()
-        && let Ok(mut page) = handle
-            .request_typed::<ThreadTurnsListResponse>(ClientRequest::ThreadTurnsList {
-                request_id: page_request_id,
-                params: ThreadTurnsListParams {
-                    thread_id: completion.thread_id.clone(),
-                    cursor: None,
-                    limit: Some(1),
-                    sort_direction: Some(SortDirection::Desc),
-                    items_view: Some(TurnItemsView::Full),
-                },
-            })
-            .await
-        && page.data.len() == 1
-        && let Some(turn) = page.data.pop()
-        && turn.id == terminal.id
-        && turn.items_view == TurnItemsView::Full
-        && !turn.items.is_empty()
-        && turn.status == terminal.status
-        && turn.error == terminal.error
-        && turn.started_at == terminal.started_at
-        && turn.completed_at == terminal.completed_at
-        && turn.duration_ms == terminal.duration_ms
-        && turn.timing.as_ref() == Some(timing)
-        && turn.surfaced_result.as_ref() == surfaced_result
-        && timing
-            .final_answer
-            .as_ref()
-            .and_then(|answer| answer.message.as_ref())
-            .is_none_or(|message| {
-                turn.items.iter().any(|item| {
-                    matches!(
-                        item,
-                        AppServerThreadItem::AgentMessage {
-                            id,
-                            text,
-                            interruption: None,
-                            ..
-                        } | AppServerThreadItem::Plan { id, text, .. }
-                            if id == &message.item_id && text == &message.text
-                    )
-                })
-            })
     {
-        return Ok(turn.items);
+        let mut cursor = None;
+        for _ in 0..MAX_TURN_PAGES {
+            let Ok(page) = handle
+                .request_typed::<ThreadTurnsListResponse>(ClientRequest::ThreadTurnsList {
+                    request_id: request_ids.next(),
+                    params: ThreadTurnsListParams {
+                        thread_id: completion.thread_id.clone(),
+                        cursor: cursor.clone(),
+                        limit: Some(1),
+                        sort_direction: Some(SortDirection::Desc),
+                        items_view: Some(TurnItemsView::Full),
+                    },
+                })
+                .await
+            else {
+                break;
+            };
+            if page.data.len() > 1 {
+                break;
+            }
+            if let Some(turn) = page.data.into_iter().find(|turn| turn.id == terminal.id) {
+                if turn.items_view == TurnItemsView::Full
+                    && !turn.items.is_empty()
+                    && turn.status == terminal.status
+                    && turn.error == terminal.error
+                    && turn.started_at == terminal.started_at
+                    && turn.completed_at == terminal.completed_at
+                    && turn.duration_ms == terminal.duration_ms
+                    && turn.timing.as_ref() == timing
+                    && turn.surfaced_result.as_ref() == surfaced_result
+                    && timing
+                        .and_then(|timing| timing.final_answer.as_ref())
+                        .and_then(|answer| answer.message.as_ref())
+                        .is_none_or(|message| turn.items.iter().any(|item| {
+                            item.id() == message.item_id
+                                && final_message_candidate(item)
+                                    .is_some_and(|(text, _)| text == message.text)
+                        }))
+                {
+                    return Ok(turn.items);
+                }
+                // An older page cannot make a mismatched target authoritative.
+                break;
+            }
+            if page.next_cursor.is_none() || page.next_cursor == cursor {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
     }
 
-    // Keep the established lookup for legacy output without a final receipt
-    // and when the bounded page is missing, stale, or unavailable.
+    // Keep the legacy compatibility read when the bounded API is unavailable,
+    // lacks matching terminal metadata, or did not reach the target in budget.
     let response = handle
         .request_typed::<ThreadReadResponse>(ClientRequest::ThreadRead {
-            request_id: read_request_id,
+            request_id: request_ids.next(),
             params: ThreadReadParams {
                 thread_id: completion.thread_id.clone(),
                 include_turns: true,

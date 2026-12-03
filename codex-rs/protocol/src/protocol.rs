@@ -6,6 +6,7 @@
 use indexmap::IndexMap;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::Mul;
 use std::path::Path;
@@ -61,7 +62,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
-use serde::de::Error as _;
 use serde_json::Value;
 use serde_with::serde_as;
 use strum_macros::Display;
@@ -92,7 +92,7 @@ pub use crate::permissions::FileSystemSandboxKind;
 pub use crate::permissions::FileSystemSandboxPolicy;
 pub use crate::permissions::FileSystemSpecialPath;
 pub use crate::permissions::NetworkSandboxPolicy;
-use crate::permissions::default_read_only_subpaths_for_writable_root;
+use crate::permissions::GitdirCache;
 pub use crate::request_permissions::RequestPermissionsArgs;
 pub use crate::request_user_input::RequestUserInputEvent;
 
@@ -824,7 +824,17 @@ pub struct WritableRoot {
 }
 
 impl WritableRoot {
+    /// Checks lexical membership and read-only carveouts of a normalized path.
+    /// This does not resolve symlinks or authorize access to a filesystem object.
     pub fn is_path_writable(&self, path: &Path) -> bool {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| component == std::path::Component::ParentDir)
+        {
+            return false;
+        }
+
         // Check if the path is under the root.
         if !path.starts_with(&self.root) {
             return false;
@@ -932,6 +942,14 @@ impl SandboxPolicy {
     /// directory) together with subpaths that should remain read‑only under
     /// each writable root.
     pub fn get_writable_roots_with_cwd(&self, cwd: &Path) -> Vec<WritableRoot> {
+        self.get_writable_roots_with_gitdirs(cwd, &mut GitdirCache::default())
+    }
+
+    pub(crate) fn get_writable_roots_with_gitdirs(
+        &self,
+        cwd: &Path,
+        gitdirs: &mut GitdirCache,
+    ) -> Vec<WritableRoot> {
         match self {
             SandboxPolicy::DangerFullAccess => Vec::new(),
             SandboxPolicy::ExternalSandbox { .. } => Vec::new(),
@@ -991,7 +1009,7 @@ impl SandboxPolicy {
                             .as_ref()
                             .is_some_and(|cwd_root| cwd_root == &writable_root);
                         WritableRoot {
-                            read_only_subpaths: default_read_only_subpaths_for_writable_root(
+                            read_only_subpaths: gitdirs.default_read_only_subpaths(
                                 &writable_root,
                                 protect_missing_dot_codex,
                             ),
@@ -2057,7 +2075,10 @@ pub struct TurnTiming {
     /// Exact accepted-call closure ledger. A terminal event is publishable only
     /// when every accepted direct and nested execution has timing, a terminal
     /// outcome, and exactly one persisted projection.
-    #[serde(default = "TurnTimingToolClosure::unmeasured")]
+    #[serde(
+        default = "TurnTimingToolClosure::unmeasured",
+        deserialize_with = "TurnTimingToolClosure::deserialize_ledger"
+    )]
     pub tool_closure: TurnTimingToolClosure,
     /// Provider usage observed on generations with no recorded progress kinds
     /// and unchanged relevant state. A changed next action alone is not progress
@@ -2171,41 +2192,73 @@ impl TurnCompletionAssessment {
         let mut result = format!(
             "Host completion observations for turn {turn_id} (not acceptance or test authorization). Missing attribution does not require tests; follow applicable user instructions, including intentional omission. Input attribution is not proof that changed behavior was exercised. Saved process identities are not live or callable handles."
         );
-        let mut failed_checks = self.failed_checks.as_slice();
+        let mut additional_failures = Vec::new();
         let mut pending_checks = &[][..];
         if let Some(evidence) = uncertainty {
             result.push_str("\nNative validation uncertainty at turn settlement:");
             if evidence.capture_incomplete {
                 result.push_str("\n- At least one validation command log capture was incomplete; this does not change the observed check exit status.");
             }
-            // Keep legacy detail and counts when present, without listing the same failure twice.
-            if failed_checks.is_empty() {
-                failed_checks = &evidence.failed_checks;
+            // The native producer can store a bounded projection of the legacy list.
+            // Recognize that exact projection; otherwise only exact text identifies a
+            // duplicate. The persisted lists carry no per-entry check identity.
+            let is_legacy_projection = evidence.failed_checks.len()
+                == self.failed_checks.len().min(4)
+                && self
+                    .failed_checks
+                    .iter()
+                    .zip(&evidence.failed_checks)
+                    .all(|(legacy, native)| legacy.chars().take(192).eq(native.chars()));
+            if !evidence.failed_checks.is_empty() && !is_legacy_projection {
+                let mut seen: HashSet<_> = self.failed_checks.iter().map(String::as_str).collect();
+                additional_failures.extend(
+                    evidence
+                        .failed_checks
+                        .iter()
+                        .filter(|check| seen.insert(check.as_str())),
+                );
             }
             pending_checks = &evidence.pending_checks;
         }
-        for (label, entries) in [
-            ("failed checks", failed_checks),
-            ("pending checks (terminal result not observed)", pending_checks),
-            ("verification gaps", self.verification_gaps.as_slice()),
-            ("advisories", self.advisories.as_slice()),
-        ] {
-            if entries.is_empty() {
-                continue;
-            }
-            result.push_str(&format!("\n{label} ({}):", entries.len()));
-            for entry in entries.iter().take(4) {
-                let text = entry.chars().take(192).collect::<String>();
-                result.push_str(&format!("\n- {text}"));
-                if text.len() < entry.len() {
-                    result.push_str(" [truncated]");
-                }
-            }
-            if entries.len() > 4 {
-                result.push_str("\n[additional observations omitted; see the turn timing record]");
+
+        Self::append_observations(
+            &mut result,
+            "failed checks",
+            &self.failed_checks,
+            &additional_failures,
+        );
+        Self::append_observations(
+            &mut result,
+            "pending checks (terminal result not observed)",
+            pending_checks,
+            &[],
+        );
+        Self::append_observations(&mut result, "verification gaps", &self.verification_gaps, &[]);
+        Self::append_observations(&mut result, "advisories", &self.advisories, &[]);
+        Some(result)
+    }
+
+    fn append_observations(
+        result: &mut String,
+        label: &str,
+        entries: &[String],
+        additional: &[&String],
+    ) {
+        let count = entries.len() + additional.len();
+        if count == 0 {
+            return;
+        }
+        result.push_str(&format!("\n{label} ({count}):"));
+        for entry in entries.iter().chain(additional.iter().copied()).take(4) {
+            let text = entry.chars().take(192).collect::<String>();
+            result.push_str(&format!("\n- {text}"));
+            if text.len() < entry.len() {
+                result.push_str(" [truncated]");
             }
         }
-        Some(result)
+        if count > 4 {
+            result.push_str("\n[additional observations omitted; see the turn timing record]");
+        }
     }
 }
 
@@ -2325,6 +2378,50 @@ fn closure_measurement_available() -> bool {
 }
 
 impl TurnTimingToolClosure {
+    /// A reported complete ledger is usable only when its supporting counts
+    /// and lifecycle records agree. An unmeasured ledger is never evidence.
+    pub fn has_complete_coverage(&self) -> bool {
+        self.complete && self.measurement_available && self.accepted_calls_covered()
+    }
+
+    fn accepted_calls_covered(&self) -> bool {
+        self.accepted_count == 0
+            || (self.timing_paired_count == self.accepted_count
+                && self.terminal_count == self.accepted_count
+                && self.persisted_count == self.accepted_count
+                && self.duplicate_call_id_count == 0
+                && self.duplicate_acceptance_count == 0
+                && self.duplicate_timing_count == 0
+                && self.duplicate_persistence_count == 0
+                && self.orphan_timing_count == 0
+                && self.orphan_persistence_count == 0
+                && self.overflow_count == 0
+                && self.unresolved_calls.is_empty()
+                && self.orphan_calls.is_empty())
+    }
+
+    fn deserialize_ledger<'de, D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let ledger = Self::deserialize(deserializer)?;
+        if !ledger.complete {
+            return Ok(ledger);
+        }
+        if !ledger.measurement_available {
+            return Err(serde::de::Error::custom(
+                "an unmeasured tool closure cannot be complete",
+            ));
+        }
+        // A measured turn without accepted calls needs no accepted-call coverage.
+        if !ledger.accepted_calls_covered() {
+            return Err(serde::de::Error::custom(
+                "complete tool closure requires full accepted-call coverage and no ledger errors",
+            ));
+        }
+        Ok(ledger)
+    }
+
     fn unmeasured() -> Self {
         Self {
             measurement_available: false,
@@ -3917,7 +4014,7 @@ pub struct TurnCompleteEvent {
     pub time_to_first_token_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub timing: Option<TurnTiming>,
+    pub timing: Option<Box<TurnTiming>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
@@ -4106,8 +4203,23 @@ pub struct TokenUsageCoverage {
 }
 
 impl TokenUsageCoverage {
+    fn discard_negative_cache_write(&mut self) {
+        if self.cache_write_input_tokens < 0 {
+            self.cache_write_input_tokens = 0;
+            self.cache_write_receipts = 0;
+            self.invalid_receipts = self.invalid_receipts.max(1);
+        }
+    }
 
     pub fn add_assign(&mut self, other: &Self) {
+        // Coverage also has callers that combine receipts independently of TokenUsage.
+        self.discard_negative_cache_write();
+        let normalized_other = (other.cache_write_input_tokens < 0).then(|| {
+            let mut normalized = *other;
+            normalized.discard_negative_cache_write();
+            normalized
+        });
+        let other = normalized_other.as_ref().unwrap_or(other);
         macro_rules! add { ($($field:ident),*) => { $(
             if self.$field.checked_add(other.$field).is_none() { self.saturated = true; }
             self.$field = self.$field.saturating_add(other.$field);
@@ -4140,6 +4252,9 @@ impl TokenUsageCoverage {
     }
 
     fn difference(&self, before: &Self) -> Option<Self> {
+        if self.cache_write_input_tokens < 0 || before.cache_write_input_tokens < 0 {
+            return None;
+        }
         let reported_receipts = match self.reported_receipts.zip(before.reported_receipts) {
             Some((after, before)) => Some(after.checked_sub(before)?),
             None => None,
@@ -4212,19 +4327,22 @@ impl TokenUsageInfo {
     }
 
     pub fn append_last_usage(&mut self, last: &TokenUsage) {
-        self.total_token_usage.add_assign(last);
-        if Self::reported_context_tokens(last).is_some() {
-            self.last_token_usage = last.clone();
-            self.estimated_context_tokens = None;
+        let mut last = last.clone();
+        last.discard_negative_counts();
+        self.total_token_usage.add_assign(&last);
+        self.estimated_context_tokens = if Self::reported_context_tokens(&last).is_some() {
+            None
         } else {
-            self.replace_last_usage_preserving_context(last);
-        }
+            self.context_baseline()
+        };
+        self.last_token_usage = last;
     }
 
     /// Publish a receipt that cannot describe the current conversation context.
     pub fn replace_last_usage_preserving_context(&mut self, last: &TokenUsage) {
         self.estimated_context_tokens = self.context_baseline();
         self.last_token_usage = last.clone();
+        self.last_token_usage.discard_negative_counts();
     }
 
     pub fn fill_to_context_window(&mut self, context_window: i64) {
@@ -4394,12 +4512,8 @@ impl TokenUsage {
             total_tokens,
         );
         for coverage in coverage.into_iter().chain(tracked) {
-            let invalid_cache_write = coverage.cache_write_input_tokens < 0;
-            if invalid_cache_write {
-                coverage.cache_write_input_tokens = 0;
-                coverage.cache_write_receipts = 0;
-            }
-            if invalid || invalid_cache_write {
+            coverage.discard_negative_cache_write();
+            if invalid {
                 coverage.invalid_receipts = coverage.invalid_receipts.max(1);
             }
         }
@@ -4576,11 +4690,23 @@ impl TokenUsage {
 
     /// In-place nonnegative, saturating element-wise sum, including restored DTOs.
     pub fn add_assign(&mut self, other: &TokenUsage) {
+        self.discard_negative_counts();
+        // Only malformed operands need an owned copy of their interval bookkeeping.
+        let normalized_other = other
+            .token_totals()
+            .into_iter()
+            .any(|count| count < 0)
+            .then(|| {
+                let mut normalized = other.clone();
+                normalized.discard_negative_counts();
+                normalized
+            });
+        let other = normalized_other.as_ref().unwrap_or(other);
         let saturated = self
             .token_totals()
             .into_iter()
             .zip(other.token_totals())
-            .any(|(left, right)| left.max(0).checked_add(right.max(0)).is_none());
+            .any(|(left, right)| left.checked_add(right).is_none());
         if let (Some(coverage), None, Some(other_coverage), None) = (
             self.coverage.as_mut(),
             &self.interval_coverage,
@@ -4609,26 +4735,15 @@ impl TokenUsage {
                 }
             }
         }
-        self.input_tokens = self
-            .input_tokens
-            .max(0)
-            .saturating_add(other.input_tokens.max(0));
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.cached_input_tokens = self
             .cached_input_tokens
-            .max(0)
-            .saturating_add(other.cached_input_tokens.max(0));
-        self.output_tokens = self
-            .output_tokens
-            .max(0)
-            .saturating_add(other.output_tokens.max(0));
+            .saturating_add(other.cached_input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.reasoning_output_tokens = self
             .reasoning_output_tokens
-            .max(0)
-            .saturating_add(other.reasoning_output_tokens.max(0));
-        self.total_tokens = self
-            .total_tokens
-            .max(0)
-            .saturating_add(other.total_tokens.max(0));
+            .saturating_add(other.reasoning_output_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
     }
 }
 
@@ -5598,7 +5713,7 @@ pub struct SamplingTimingCheckpoint {
     pub observed_at_unix_ms: i64,
     /// All time and effects after this observation are unknown after process loss.
     pub tail_unknown: bool,
-    pub timing: TurnTiming,
+    pub timing: Box<TurnTiming>,
     /// Versioned SHA-256 identities of captured config layers, effective turn
     /// settings, selected model metadata, and the dispatched tool manifest.
     /// These describe runtime inputs, not the repository being edited. Missing
@@ -5998,6 +6113,45 @@ impl RolloutItem {
 }
 
 pub const CURRENT_ROLLOUT_FORMAT_VERSION: u32 = 1;
+/// Disk-only typed format. Legacy records and detached references still use v1.
+pub const TYPED_ROLLOUT_FORMAT_VERSION: u32 = 2;
+
+mod rollout_v2;
+
+/// Project a validated typed disk record into the v1 logical JSON shape.
+/// Source readers retain the physical bytes and version separately.
+pub fn normalize_rollout_v2(mut value: Value) -> serde_json::Result<Value> {
+    use serde::de::Error as _;
+    rollout_v2::read_value(value.clone())?;
+    value["format_version"] = CURRENT_ROLLOUT_FORMAT_VERSION.into();
+    if value.get("type").and_then(Value::as_str) == Some("session_meta") {
+        return Ok(value);
+    }
+    // Work on the wire object after validation. A typed serialize roundtrip
+    // could omit valid persisted fields or expand the stdout alias.
+    let root = value.as_object_mut().ok_or_else(|| serde_json::Error::custom("typed rollout envelope is not an object"))?;
+    let frame = root.remove("typed").and_then(|value| match value {
+        Value::Object(fields) => fields.into_iter().next(),
+        _ => None,
+    }).ok_or_else(|| serde_json::Error::custom("typed rollout body is missing"))?;
+    let (tag, mut payload) = frame;
+    if tag == "command_completed" {
+        let event = payload.as_object_mut().ok_or_else(|| serde_json::Error::custom("typed command event is not an object"))?;
+        let alias = event.remove("stdout_from_aggregate").and_then(|value| value.as_bool()) == Some(true);
+        let command = event.get_mut("item").and_then(Value::as_object_mut)
+            .ok_or_else(|| serde_json::Error::custom("typed rollout command projection missing item"))?;
+        command.insert("type".into(), "CommandExecution".into());
+        if alias {
+            command.insert("stdout_from_aggregated_output".into(), true.into());
+        }
+        event.entry("completed_at_ms".to_owned()).or_insert_with(|| 0.into());
+        event.insert("type".into(), "item_completed".into());
+    } else {
+        payload["type"] = tag.into();
+    }
+    root.insert("payload".into(), payload);
+    Ok(value)
+}
 
 #[derive(Clone)]
 pub struct RolloutLine {
@@ -6045,25 +6199,63 @@ impl<'de> Deserialize<'de> for RolloutLine {
     where
         D: Deserializer<'de>,
     {
-        let mut value = Value::deserialize(deserializer)?;
+        Self::decode_json_value(Value::deserialize(deserializer)?)
+    }
+}
+
+impl RolloutLine {
+    /// Decode a JSON value that the caller already owns, without rebuilding
+    /// the JSON tree through another serde deserialization.
+    pub fn from_json_value(value: Value) -> Result<Self, serde_json::Error> {
+        Self::decode_json_value(value)
+    }
+
+    /// Bounded classifier for the native typed envelope. A match still
+    /// requires full validation and an admitted v2 session marker.
+    pub fn is_typed_json_prefix(line: &str) -> bool {
+        rollout_v2::has_typed_prefix(line)
+    }
+
+    /// Try streaming the writer's typed disk envelope without a JSON value tree.
+    /// Other lines still use the compatibility decoder.
+    pub fn try_decode_typed_json(line: &str) -> Option<serde_json::Result<Self>> {
+        rollout_v2::has_typed_prefix(line).then(|| rollout_v2::read_str(line))
+    }
+
+    /// Write an inline response in the typed disk format, if it has a typed
+    /// representation. Does not write a record terminator.
+    pub fn write_typed_response_json(
+        writer: impl std::io::Write,
+        timestamp: &str,
+        item: &ResponseItem,
+    ) -> serde_json::Result<bool> {
+        rollout_v2::write_response(writer, timestamp, item)
+    }
+
+    fn decode_json_value<E: serde::de::Error>(mut value: Value) -> Result<Self, E> {
+        if value.get("format_version").and_then(Value::as_u64)
+            == Some(u64::from(TYPED_ROLLOUT_FORMAT_VERSION))
+        {
+            return rollout_v2::read_value(value).map_err(E::custom);
+        }
         let fields = value
             .as_object_mut()
-            .ok_or_else(|| D::Error::custom("rollout line must be an object"))?;
+            .ok_or_else(|| E::custom("rollout line must be an object"))?;
         let timestamp = fields
             .remove("timestamp")
-            .ok_or_else(|| D::Error::missing_field("timestamp"))?;
-        let timestamp = serde_json::from_value(timestamp).map_err(D::Error::custom)?;
+            .ok_or_else(|| E::missing_field("timestamp"))?;
+        let timestamp = serde_json::from_value(timestamp).map_err(E::custom)?;
         let version = fields
             .remove("format_version")
             .map(serde_json::from_value::<u32>)
             .transpose()
-            .map_err(D::Error::custom)?
+            .map_err(E::custom)?
             .unwrap_or(0);
 
         match version {
-            0 => migrate_rollout_v0(fields).map_err(D::Error::custom)?,
+            0 => migrate_rollout_v0(fields).map_err(E::custom)?,
             CURRENT_ROLLOUT_FORMAT_VERSION => {
-                reject_v0_fields_in_current_rollout(fields).map_err(D::Error::custom)?;
+                reject_v0_fields_in_current_rollout(fields).map_err(E::custom)?;
                 if let Some(item) = fields.get_mut("payload")
                     .and_then(Value::as_object_mut)
                     .filter(|payload| payload.get("type").and_then(Value::as_str) == Some("item_completed"))
@@ -6075,23 +6267,23 @@ impl<'de> Deserialize<'de> for RolloutLine {
                         || item.get("type").and_then(Value::as_str) != Some("CommandExecution")
                         || item.contains_key("stdout")
                     {
-                        return Err(D::Error::custom("invalid command stdout alias"));
+                        return Err(E::custom("invalid command stdout alias"));
                     }
                     let output = item.get("aggregated_output").and_then(Value::as_str)
-                        .ok_or_else(|| D::Error::custom("missing command stdout alias target"))?;
+                        .ok_or_else(|| E::custom("missing command stdout alias target"))?;
                     item.insert("stdout".into(), Value::String(output.to_owned()));
                 }
-                migrate_v1_collab_agent_completion(fields).map_err(D::Error::custom)?;
+                migrate_v1_collab_agent_completion(fields).map_err(E::custom)?;
             }
             _ => {
-                return Err(D::Error::custom(format!(
+                return Err(E::custom(format!(
                     "unsupported rollout format version {version}; this build supports version {CURRENT_ROLLOUT_FORMAT_VERSION}"
                 )));
             }
         }
 
         let item = serde_json::from_value(Value::Object(std::mem::take(fields)))
-            .map_err(D::Error::custom)?;
+            .map_err(E::custom)?;
         Ok(Self { timestamp, item })
     }
 }
@@ -7046,7 +7238,7 @@ pub struct TurnAbortedEvent {
     pub duration_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub timing: Option<TurnTiming>,
+    pub timing: Option<Box<TurnTiming>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Eq, PartialEq, JsonSchema, TS)]

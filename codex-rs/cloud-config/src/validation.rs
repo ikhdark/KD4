@@ -10,7 +10,7 @@ pub(crate) fn validate_bundle(
     base_dir: &AbsolutePathBuf,
 ) -> Result<(), CloudConfigBundleLoadError> {
     let bundle_layers =
-        CloudConfigBundleLayers::from_bundle(bundle.clone(), base_dir).map_err(|err| {
+        CloudConfigBundleLayers::from_borrowed_bundle(bundle, base_dir).map_err(|err| {
             CloudConfigBundleLoadError::new(
                 CloudConfigBundleLoadErrorCode::InvalidBundle,
                 /*status_code*/ None,

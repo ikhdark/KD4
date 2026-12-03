@@ -1,6 +1,10 @@
 //! Completed-tool history disk compatibility, replay, load/write admission and durability.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::BufWriter;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -15,14 +19,19 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::digest_writer::DigestWriter;
+use crate::operation_history::{ArchivedOperationAttempt, OperationAttempt};
 
 use super::ArtifactOrigin;
 use super::ToolHistoryMutation;
 use super::ToolHistoryState;
 use super::sha256;
 
-const JOURNAL_VERSION: u8 = 1;
-const LEDGER_VERSION: u8 = 1;
+const JOURNAL_VERSION: u8 = 2;
+const LEDGER_VERSION: u8 = 2;
+
+fn supported_history_version(version: u64, current: u8) -> bool {
+    (1..=u64::from(current)).contains(&version)
+}
 
 #[derive(Deserialize, Serialize)]
 struct ToolHistoryLedgerFile {
@@ -106,13 +115,13 @@ fn decode_tool_history_version<T: serde::de::DeserializeOwned + ToolHistoryVersi
     supported: u8,
 ) -> Result<T, ToolHistoryJournalLoadError> {
     match serde_json::from_slice::<T>(bytes) {
-        Ok(value) if value.history_version() == u64::from(supported) => Ok(value),
+        Ok(value) if supported_history_version(value.history_version(), supported) => Ok(value),
         Ok(value) => Err(ToolHistoryJournalLoadError::UnsupportedVersion(value.history_version())),
         Err(error) => {
             // Future schemas and versions outside u8 still need the explicit
             // unsupported outcome. Only failed typed decodes traverse twice.
             if let Ok(header) = serde_json::from_slice::<ToolHistoryVersionHeader>(bytes)
-                && header.version != u64::from(supported)
+                && !supported_history_version(header.version, supported)
             {
                 return Err(ToolHistoryJournalLoadError::UnsupportedVersion(header.version));
             }
@@ -203,11 +212,13 @@ impl ToolHistoryLoadOutcome {
     }
 }
 
+type ToolHistorySourceDigest = [u8; 32];
+
 enum ToolHistoryRecoverySource {
-    CorruptLedger(Option<Vec<u8>>),
+    CorruptLedger(ToolHistorySourceDigest),
     JournalPrefix {
-        ledger: Option<Vec<u8>>,
-        journal: Vec<u8>,
+        ledger: Option<ToolHistorySourceDigest>,
+        journal: ToolHistorySourceDigest,
         sequences: BTreeMap<String, u64>,
     },
 }
@@ -256,7 +267,7 @@ async fn load_tool_history_state(
             let journal_path = journal_path.clone();
             move || {
                 let mut recovery = None;
-                let outcome = load_tool_history_snapshot(path, journal_path, &mut recovery);
+                let outcome = load_tool_history_snapshot(path, journal_path, repair, &mut recovery);
                 (outcome, recovery)
             }
         })
@@ -270,17 +281,31 @@ async fn load_tool_history_state(
                 };
             }
         };
-        let recovery = recovery.filter(|_| repair);
         match &mut outcome {
             ToolHistoryLoadOutcome::Loaded(state)
             | ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, .. } => {
                 hydrate_legacy_artifact_directories(codex_home, thread_id, state).await;
+                if repair && !state.operation_attempts.is_empty() {
+                    let original = state.clone();
+                    let home = codex_home.to_path_buf();
+                    let id = thread_id.to_owned();
+                    match tokio::task::spawn_blocking(move || migrate_operation_attempts(&home, &id, original)).await {
+                        Ok(Ok(migrated)) => *state = migrated,
+                        Ok(Err(error)) => tracing::warn!(%error, "retaining inline legacy operation attempts"),
+                        Err(error) => tracing::warn!(%error, "legacy operation attempt migration interrupted"),
+                    }
+                }
             }
             _ => {}
         }
         let Some(source) = recovery else {
             return outcome;
         };
+        if let ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, .. } = &outcome
+            && let Err(error) = validate_operation_archive_extent(codex_home, thread_id, state).await
+        {
+            return repair_failure(outcome, error);
+        }
         if let ToolHistoryRecoverySource::JournalPrefix { .. } = &source
             && let Err(error) =
                 codex_tool_artifacts::sync_tool_output_artifacts(codex_home, thread_id).await
@@ -325,32 +350,42 @@ fn repair_tool_history_snapshot(
         (
             ToolHistoryLoadOutcome::Corrupt { path, error, source_retired },
             ToolHistoryRecoverySource::CorruptLedger(ledger),
-        ) => match read_tool_history_source(ledger_path) {
-            Ok(current) if current == ledger => {
-                let quarantine_path = corrupt_ledger_quarantine_path(path);
-                std::fs::rename(&*path, &quarantine_path).map(|()| {
-                    *error = format!(
-                        "{error}; quarantined from {} to {}",
-                        path.display(),
-                        quarantine_path.display()
-                    );
-                    *path = quarantine_path;
-                    *source_retired = true;
-                })
+        ) => {
+            match read_tool_history_source_digest(ledger_path) {
+                Ok(current) if current == Some(ledger) => {
+                    let quarantine_path = corrupt_ledger_quarantine_path(path);
+                    rename_tool_history_for_quarantine(path, &quarantine_path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|()| {
+                            let original = std::mem::replace(path, quarantine_path);
+                            let directory = path.parent().ok_or_else(|| {
+                                "tool-history ledger has no parent directory".to_string()
+                            })?;
+                            sync_tool_history_ledger_directory(directory)?;
+                            *error = format!(
+                                "{error}; quarantined from {} to {}",
+                                original.display(),
+                                path.display()
+                            );
+                            *source_retired = true;
+                            Ok(())
+                        })
+                }
+                Ok(_) => return None,
+                Err(error) => Err(error.to_string()),
             }
-            Ok(_) => return None,
-            Err(error) => Err(error),
-        }.map_err(|error| error.to_string()),
+        }
         (
             ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, error, source_retired, .. },
             ToolHistoryRecoverySource::JournalPrefix { ledger, journal, sequences },
         ) => {
-            let current = read_tool_history_source(ledger_path)
+            let current = read_tool_history_source_digest(ledger_path)
                 .and_then(|current_ledger| {
                     if current_ledger != ledger {
                         return Ok(false);
                     }
-                    read_tool_history_source(journal_path).map(|current| current == Some(journal))
+                    read_tool_history_source_digest(journal_path)
+                        .map(|current| current == Some(journal))
                 });
             match current {
                 Ok(false) => return None,
@@ -386,6 +421,7 @@ fn repair_failure(mut outcome: ToolHistoryLoadOutcome, failure: String) -> ToolH
 fn load_tool_history_snapshot(
     path: std::path::PathBuf,
     journal_path: std::path::PathBuf,
+    repair: bool,
     recovery: &mut Option<ToolHistoryRecoverySource>,
 ) -> ToolHistoryLoadOutcome {
     let transaction = match codex_file_system::acquire_atomic_write_lock(&path) {
@@ -397,109 +433,209 @@ fn load_tool_history_snapshot(
             };
         }
     };
-    let ledger = match read_tool_history_source(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return ToolHistoryLoadOutcome::IoFailure {
+    // Ledger replacement, journal append and torn-tail truncation use this
+    // lock. Keep it through streaming replay rather than replay a mutable file
+    // after unlocking. Derived-state refresh and artifact I/O do not need it.
+    let mut ledger_digest = None;
+    let checkpoint = match read_tool_history_checkpoint::<ToolHistoryLedgerFile>(
+        &path,
+        repair.then_some(&mut ledger_digest),
+    ) {
+        Ok(checkpoint) => checkpoint,
+        Err(ToolHistoryJournalLoadError::UnsupportedVersion(found)) => {
+            return ToolHistoryLoadOutcome::UnsupportedVersion {
                 path,
-                error: error.to_string(),
+                found,
+                supported: LEDGER_VERSION,
+            };
+        }
+        Err(ToolHistoryJournalLoadError::Io(error)) => {
+            return ToolHistoryLoadOutcome::IoFailure { path, error };
+        }
+        Err(error @ ToolHistoryJournalLoadError::Corrupt(_)) => {
+            *recovery = ledger_digest.map(ToolHistoryRecoverySource::CorruptLedger);
+            return ToolHistoryLoadOutcome::Corrupt {
+                path,
+                error: format!("{error:?}"),
+                source_retired: false,
             };
         }
     };
-    // Ledger replacement and journal append/retirement share this transaction.
-    // Capture both inputs before releasing it; the child can replay the immutable
-    // bytes and read artifacts (which have their own verification) independently.
-    let journal = read_tool_history_source(&journal_path);
-    drop(transaction);
-    let checkpoint_exists = ledger.is_some();
-    let (mut state, mut journal_sequences) = match ledger.as_deref() {
-        Some(bytes) => {
-            match decode_tool_history_version::<ToolHistoryLedgerFile>(bytes, LEDGER_VERSION) {
-                Ok(mut file) => {
-                    // Ordered recovery mutations need origins, not expensive
-                    // receipt derivation. Derive final candidates after replay.
-                    file.state.rebuild_artifact_index();
-                    (file.state, file.journal_sequences)
-                }
-                Err(ToolHistoryJournalLoadError::UnsupportedVersion(found)) => {
-                    return ToolHistoryLoadOutcome::UnsupportedVersion {
-                        path,
-                        found,
-                        supported: LEDGER_VERSION,
-                    };
-                }
-                Err(error) => {
-                    *recovery = Some(ToolHistoryRecoverySource::CorruptLedger(ledger));
-                    return ToolHistoryLoadOutcome::Corrupt {
-                        path,
-                        error: format!("{error:?}"),
-                        source_retired: false,
-                    };
-                }
-            }
+    let checkpoint_exists = checkpoint.is_some();
+    let (mut state, mut journal_sequences) = match checkpoint {
+        Some(mut file) => {
+            // Ordered recovery mutations need origins, not expensive
+            // receipt derivation. Derive final candidates after replay.
+            file.state.rebuild_artifact_index();
+            (file.state, file.journal_sequences)
         }
         None => (ToolHistoryState::default(), BTreeMap::new()),
     };
-    match journal {
-        Ok(Some(bytes)) => {
-            match replay_tool_history_journal_bytes(
-                &journal_path,
-                &bytes,
-                &mut state,
-                &mut journal_sequences,
-                true,
-                |_, _, _| {},
-            ) {
-                Ok(()) => {}
-                Err(ToolHistoryJournalLoadError::Corrupt(error)) => {
-                    // Replay applied each checksummed record before the invalid
-                    // one, a state that was durably reached, as with a torn tail.
-                    state.refresh_derived_and_indexes();
-                    *recovery = Some(ToolHistoryRecoverySource::JournalPrefix {
-                        ledger,
-                        journal: bytes,
-                        sequences: journal_sequences,
-                    });
-                    return ToolHistoryLoadOutcome::RecoveredJournalPrefix {
-                        state,
-                        path: journal_path,
-                        error,
-                        source_retired: false,
-                    };
-                }
-                Err(ToolHistoryJournalLoadError::UnsupportedVersion(found)) => {
-                    return ToolHistoryLoadOutcome::UnsupportedVersion {
-                        path: journal_path,
-                        found,
-                        supported: JOURNAL_VERSION,
-                    };
-                }
-                Err(ToolHistoryJournalLoadError::Io(error)) => {
-                    return ToolHistoryLoadOutcome::IoFailure {
-                        path: journal_path,
-                        error,
-                    };
-                }
-            }
-        }
-        Ok(None) if !checkpoint_exists => return ToolHistoryLoadOutcome::Missing,
-        Ok(None) => {}
+    let journal = match open_tool_history_source(&journal_path, repair) {
+        Ok(journal) => journal,
         Err(error) => {
             return ToolHistoryLoadOutcome::IoFailure {
                 path: journal_path,
                 error: error.to_string(),
             };
         }
+    };
+    if let Some(mut journal) = journal {
+        match replay_tool_history_journal_records(
+            &journal_path,
+            &mut journal,
+            &mut state,
+            &mut journal_sequences,
+            true,
+            |_, _, _| {},
+        ) {
+            Ok(()) => {}
+            Err(ToolHistoryJournalLoadError::Corrupt(error)) => {
+                // Include the invalid record and the entire remaining suffix
+                // in the guard, not just the records applied to the prefix.
+                let journal_digest = match finish_tool_history_source(&mut journal) {
+                    Ok(digest) => digest,
+                    Err(error) => {
+                        return ToolHistoryLoadOutcome::IoFailure {
+                            path: journal_path,
+                            error: error.to_string(),
+                        };
+                    }
+                };
+                drop(transaction);
+                state.refresh_derived_and_indexes();
+                *recovery = journal_digest.map(|journal| ToolHistoryRecoverySource::JournalPrefix {
+                    ledger: ledger_digest,
+                    journal,
+                    sequences: journal_sequences,
+                });
+                return ToolHistoryLoadOutcome::RecoveredJournalPrefix {
+                    state,
+                    path: journal_path,
+                    error,
+                    source_retired: false,
+                };
+            }
+            Err(ToolHistoryJournalLoadError::UnsupportedVersion(found)) => {
+                return ToolHistoryLoadOutcome::UnsupportedVersion {
+                    path: journal_path,
+                    found,
+                    supported: JOURNAL_VERSION,
+                };
+            }
+            Err(ToolHistoryJournalLoadError::Io(error)) => {
+                return ToolHistoryLoadOutcome::IoFailure {
+                    path: journal_path,
+                    error,
+                };
+            }
+        }
+    } else if !checkpoint_exists {
+        return ToolHistoryLoadOutcome::Missing;
     }
+    drop(transaction);
     state.refresh_derived_and_indexes();
     ToolHistoryLoadOutcome::Loaded(state)
 }
 
-fn read_tool_history_source(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
+struct ToolHistorySourceReader {
+    file: std::fs::File,
+    hasher: Option<Sha256>,
+}
+
+impl Read for ToolHistorySourceReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.file.read(buffer)?;
+        if let Some(hasher) = &mut self.hasher {
+            hasher.update(&buffer[..count]);
+        }
+        Ok(count)
+    }
+}
+
+fn open_tool_history_source(
+    path: &Path,
+    hash: bool,
+) -> std::io::Result<Option<BufReader<ToolHistorySourceReader>>> {
+    match std::fs::File::open(path) {
+        Ok(file) => Ok(Some(BufReader::new(ToolHistorySourceReader {
+            file,
+            hasher: hash.then(Sha256::new),
+        }))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+fn finish_tool_history_source(
+    reader: &mut BufReader<ToolHistorySourceReader>,
+) -> std::io::Result<Option<ToolHistorySourceDigest>> {
+    std::io::copy(reader, &mut std::io::sink())?;
+    Ok(reader
+        .get_mut()
+        .hasher
+        .take()
+        .map(|hasher| hasher.finalize().into()))
+}
+
+fn read_tool_history_source_digest(
+    path: &Path,
+) -> std::io::Result<Option<ToolHistorySourceDigest>> {
+    match open_tool_history_source(path, true)? {
+        Some(mut reader) => finish_tool_history_source(&mut reader),
+        None => Ok(None),
+    }
+}
+
+fn read_tool_history_checkpoint<T: serde::de::DeserializeOwned + ToolHistoryVersion>(
+    path: &Path,
+    recovery_digest: Option<&mut Option<ToolHistorySourceDigest>>,
+) -> Result<Option<T>, ToolHistoryJournalLoadError> {
+    let io_error = |error: std::io::Error| ToolHistoryJournalLoadError::Io(error.to_string());
+    let Some(mut reader) =
+        open_tool_history_source(path, recovery_digest.is_some()).map_err(io_error)?
+    else {
+        return Ok(None);
+    };
+
+    let decoded = serde_json::from_reader::<_, T>(&mut reader);
+    if let Ok(value) = &decoded
+        && !supported_history_version(value.history_version(), LEDGER_VERSION)
+    {
+        return Err(ToolHistoryJournalLoadError::UnsupportedVersion(
+            value.history_version(),
+        ));
+    }
+
+    if let Err(error) = &decoded
+        && error.is_io()
+    {
+        return Err(ToolHistoryJournalLoadError::Io(error.to_string()));
+    }
+    if let Some(digest) = recovery_digest {
+        // A failed decode may have read only a prefix. Hash all original
+        // bytes, including the suffix, before any compatibility reread.
+        *digest = finish_tool_history_source(&mut reader).map_err(io_error)?;
+    }
+
+    match decoded {
+        Ok(value) => Ok(Some(value)),
+        Err(error) => {
+            // Preserve explicit unsupported outcomes for a future schema the
+            // current type cannot decode. Rewind the same open file; no raw
+            // checkpoint-sized buffer is needed for this fallback.
+            let mut file = reader.into_inner().file;
+            file.rewind().map_err(io_error)?;
+            match serde_json::from_reader::<_, ToolHistoryVersionHeader>(BufReader::new(file)) {
+                Ok(header) if !supported_history_version(header.version, LEDGER_VERSION) => {
+                    Err(ToolHistoryJournalLoadError::UnsupportedVersion(header.version))
+                }
+                Err(error) if error.is_io() => {
+                    Err(ToolHistoryJournalLoadError::Io(error.to_string()))
+                }
+                _ => Err(ToolHistoryJournalLoadError::Corrupt(error.to_string())),
+            }
+        }
     }
 }
 
@@ -517,7 +653,21 @@ async fn hydrate_legacy_artifact_directories(
         })
         .map(|(id, ArtifactOrigin(_, bytes, sha, _))| (id.clone(), *bytes, sha.clone()))
         .collect::<Vec<_>>();
+    // Tiny directories are cheaper to parse inline. Limit the number of
+    // large owned snapshots in flight across concurrent loads as well as
+    // processing only one directory at a time within each load.
+    const BLOCKING_HYDRATION_MIN_BYTES: u64 = 64 * 1024;
+    static LARGE_LEGACY_HYDRATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
     for (id, expected_bytes, expected_sha) in directories {
+        let permit = if expected_bytes >= BLOCKING_HYDRATION_MIN_BYTES {
+            let Ok(permit) = LARGE_LEGACY_HYDRATIONS.acquire().await else {
+                return;
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let Ok(bytes) = codex_tool_artifacts::read_complete_canonical_snapshot(
             home,
             thread,
@@ -528,23 +678,48 @@ async fn hydrate_legacy_artifact_directories(
         else {
             continue;
         };
-        if bytes.len() as u64 != expected_bytes || sha256(&bytes) != expected_sha {
-            continue;
+        let members = if let Some(permit) = permit {
+            tokio::task::spawn_blocking(move || {
+                // Keep the permit with the work if the loading task is dropped.
+                let _permit = permit;
+                legacy_artifact_directory_members(&bytes, expected_bytes, &expected_sha)
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            legacy_artifact_directory_members(&bytes, expected_bytes, &expected_sha)
+        };
+        if let Some(members) = members {
+            state.artifact_directory_members.insert(id, members);
         }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            continue;
-        };
-        let Some(items) = value["items"].as_array() else {
-            continue;
-        };
-        state.artifact_directory_members.insert(
-            id,
-            items
-                .iter()
-                .filter_map(|pin| pin["artifact_id"].as_str().map(str::to_string))
-                .collect(),
-        );
     }
+}
+
+fn legacy_artifact_directory_members(
+    bytes: &[u8],
+    expected_bytes: u64,
+    expected_sha: &str,
+) -> Option<BTreeSet<String>> {
+    if bytes.len() as u64 != expected_bytes || sha256(bytes) != expected_sha {
+        return None;
+    }
+
+    // Read only the member IDs. Borrow the directory and pin values so large
+    // nested metadata isn't materialized as a second owned JSON tree. Map
+    // decoding retains the prior last-field-wins and per-pin skip behavior.
+    let directory = serde_json::from_slice::<BTreeMap<String, &RawValue>>(bytes).ok()?;
+    let items = serde_json::from_str::<Vec<&RawValue>>(directory.get("items")?.get()).ok()?;
+    Some(
+        items
+            .into_iter()
+            .filter_map(|pin| {
+                let fields =
+                    serde_json::from_str::<BTreeMap<String, &RawValue>>(pin.get()).ok()?;
+                serde_json::from_str::<String>(fields.get("artifact_id")?.get()).ok()
+            })
+            .collect(),
+    )
 }
 
 fn replay_tool_history_journal(
@@ -552,12 +727,12 @@ fn replay_tool_history_journal(
     checkpoint_sequences: &mut BTreeMap<String, u64>,
     on_record: impl FnMut(&str, u64, &str),
 ) -> Result<(), ToolHistoryJournalLoadError> {
-    let bytes = read_tool_history_source(path)
+    let reader = open_tool_history_source(path, false)
         .map_err(|error| ToolHistoryJournalLoadError::Io(error.to_string()))?;
-    if let Some(bytes) = bytes {
-        replay_tool_history_journal_bytes(
+    if let Some(mut reader) = reader {
+        replay_tool_history_journal_records(
             path,
-            &bytes,
+            &mut reader,
             &mut ToolHistoryState::default(),
             checkpoint_sequences,
             false,
@@ -567,37 +742,47 @@ fn replay_tool_history_journal(
     Ok(())
 }
 
-fn replay_tool_history_journal_bytes(
-    path: &std::path::Path,
-    bytes: &[u8],
+fn replay_tool_history_journal_records(
+    path: &Path,
+    reader: &mut impl BufRead,
     state: &mut ToolHistoryState,
     checkpoint_sequences: &mut BTreeMap<String, u64>,
     apply: bool,
     mut on_record: impl FnMut(&str, u64, &str),
 ) -> Result<(), ToolHistoryJournalLoadError> {
-    let mut offset = 0_usize;
+    let mut line = Vec::new();
     let mut writer_sequences = BTreeMap::<String, u64>::new();
-    while let Some(relative_end) = memchr::memchr(b'\n', &bytes[offset..]) {
-        let end = offset + relative_end;
-        let line = &bytes[offset..end];
-        offset = end + 1;
+    loop {
+        line.clear();
+        if reader
+            .read_until(b'\n', &mut line)
+            .map_err(|error| ToolHistoryJournalLoadError::Io(error.to_string()))?
+            == 0
+        {
+            break;
+        }
+        let Some(line) = line.strip_suffix(b"\n") else {
+            tracing::warn!(target: "codex_core::tool_history",
+                path = %path.display(),
+                trailing_bytes = line.len(),
+                "ignoring incomplete trailing completed-tool history journal record"
+            );
+            break;
+        };
         if line.is_empty() {
             continue;
         }
         let record =
             decode_tool_history_version::<ToolHistoryJournalRecord>(line, JOURNAL_VERSION)?;
-        if record.version != JOURNAL_VERSION {
-            return Err(ToolHistoryJournalLoadError::UnsupportedVersion(u64::from(
-                record.version,
-            )));
-        }
         let checksum = tool_history_journal_checksum(
+            record.version,
             record.writer_id.as_str(),
             record.sequence,
             &record.mutation,
         )
         .map_err(ToolHistoryJournalLoadError::Corrupt)?;
-        if checksum != record.checksum_sha256 && !matches_legacy_scope_checksum(line, &record)
+        if checksum != record.checksum_sha256
+            && !(record.version == 1 && matches_legacy_scope_checksum(line, &record))
         {
             return Err(ToolHistoryJournalLoadError::Corrupt(format!(
                 "journal checksum mismatch for writer {} sequence {}",
@@ -631,13 +816,6 @@ fn replay_tool_history_journal_bytes(
         }
         on_record(&record.writer_id, record.sequence, &checksum);
     }
-    if offset != bytes.len() {
-        tracing::warn!(target: "codex_core::tool_history",
-            path = %path.display(),
-            trailing_bytes = bytes.len() - offset,
-            "ignoring incomplete trailing completed-tool history journal record"
-        );
-    }
     Ok(())
 }
 
@@ -665,11 +843,12 @@ fn matches_legacy_scope_checksum(line: &[u8], record: &ToolHistoryJournalRecord)
     };
     legacy.observation.successful.is_some()
         && legacy.observation.source_scope_version.is_none()
-        && tool_history_journal_checksum(&record.writer_id, record.sequence, original.mutation)
+        && tool_history_journal_checksum(record.version, &record.writer_id, record.sequence, original.mutation)
             .is_ok_and(|checksum| checksum == record.checksum_sha256)
 }
 
 fn tool_history_journal_checksum(
+    version: u8,
     writer_id: &str,
     sequence: u64,
     mutation: &(impl Serialize + ?Sized),
@@ -678,7 +857,7 @@ fn tool_history_journal_checksum(
     serde_json::to_writer(
         DigestWriter(&mut hasher),
         &ToolHistoryJournalChecksumRef {
-            version: JOURNAL_VERSION,
+            version,
             writer_id,
             sequence,
             mutation,
@@ -757,6 +936,7 @@ pub async fn persist_tool_history_state_with_writer(
     state: &ToolHistoryState,
     writer: Arc<std::sync::Mutex<ToolHistoryJournalWriter>>,
 ) -> Result<(), String> {
+    validate_operation_archive_extent(codex_home, thread_id, state).await?;
     codex_tool_artifacts::sync_tool_output_artifacts(codex_home, thread_id)
         .await
         .map_err(|error| format!("failed to sync checkpoint artifacts: {error}"))?;
@@ -792,7 +972,7 @@ pub async fn persist_tool_history_state_with_writer(
         {
             sources.sequences
         } else {
-            let mut sequences = read_checkpoint_sequences(&path)
+            let mut sequences = read_checkpoint_sequences(&path, /*validate_state*/ false)
                 .map_err(|error| format!("failed to read checkpoint journal boundary: {error:?}"))?;
             replay_tool_history_journal(&journal_path, &mut sequences, |_, _, _| {})
                 .map_err(|error| format!("failed to validate checkpoint journal boundary: {error:?}"))?;
@@ -814,14 +994,21 @@ pub async fn persist_tool_history_state_with_writer(
     .map_err(|err| format!("tool-history ledger writer failed: {err}"))?
 }
 
-fn read_checkpoint_sequences(path: &Path) -> Result<BTreeMap<String, u64>, ToolHistoryJournalLoadError> {
-    let bytes = read_tool_history_source(path)
-        .map_err(|error| ToolHistoryJournalLoadError::Io(error.to_string()))?;
-    match bytes {
-        Some(bytes) => Ok(decode_tool_history_version::<CheckpointSequences>(&bytes, LEDGER_VERSION)?
-            .journal_sequences),
-        None => Ok(BTreeMap::new()),
-    }
+// Full replacement must be able to repair a supported checkpoint with a
+// readable journal boundary even if its old state is corrupt. Append may use
+// this reduced schema only when its cache already validated the full state.
+fn read_checkpoint_sequences(
+    path: &Path,
+    validate_state: bool,
+) -> Result<BTreeMap<String, u64>, ToolHistoryJournalLoadError> {
+    let sequences = if validate_state {
+        read_tool_history_checkpoint::<ToolHistoryLedgerFile>(path, None)?
+            .map(|checkpoint| checkpoint.journal_sequences)
+    } else {
+        read_tool_history_checkpoint::<CheckpointSequences>(path, None)?
+            .map(|checkpoint| checkpoint.journal_sequences)
+    };
+    Ok(sequences.unwrap_or_default())
 }
 
 fn commit_tool_history_checkpoint(
@@ -831,19 +1018,26 @@ fn commit_tool_history_checkpoint(
     journal_sequences: &BTreeMap<String, u64>,
     quarantine_corrupt_journal: bool,
 ) -> Result<(), String> {
-    let bytes = serde_json::to_vec(&ToolHistoryLedgerRef {
-        version: LEDGER_VERSION,
-        journal_sequences,
-        state,
-    })
-    .map_err(|err| format!("failed to serialize tool-history ledger: {err}"))?;
     let directory = path
         .parent()
         .ok_or_else(|| "tool-history ledger has no parent directory".to_string())?;
     let mut temp = tempfile::NamedTempFile::new_in(directory)
         .map_err(|err| format!("failed to create tool-history ledger temporary: {err}"))?;
-    temp.write_all(&bytes)
+    {
+        let mut writer = BufWriter::new(temp.as_file_mut());
+        serde_json::to_writer(
+            &mut writer,
+            &ToolHistoryLedgerRef {
+                version: LEDGER_VERSION,
+                journal_sequences,
+                state,
+            },
+        )
         .map_err(|err| format!("failed to write tool-history ledger: {err}"))?;
+        writer
+            .flush()
+            .map_err(|err| format!("failed to flush tool-history ledger: {err}"))?;
+    }
     temp.as_file_mut()
         .sync_all()
         .map_err(|err| format!("failed to sync tool-history ledger: {err}"))?;
@@ -852,7 +1046,7 @@ fn commit_tool_history_checkpoint(
     // Commit first: a crash before retiring the source replays only records
     // beyond this checkpoint's sequence boundary, never loses its prefix.
     let retire = if quarantine_corrupt_journal {
-        std::fs::rename(journal_path, corrupt_ledger_quarantine_path(journal_path))
+        rename_tool_history_for_quarantine(journal_path, &corrupt_ledger_quarantine_path(journal_path))
     } else {
         std::fs::remove_file(journal_path)
     };
@@ -907,7 +1101,7 @@ fn prepare_tool_history_mutations(
         .map_err(|error| format!("failed to serialize tool-history journal: {error}"))?;
         // The checksum envelope is the record without its final checksum
         // field. Hash it before replacing the closing brace, keeping the exact
-        // v1 bytes without serializing the potentially large mutation twice.
+        // envelope bytes without serializing the potentially large mutation twice.
         let checksum = sha256(&bytes[offset..]);
         bytes.truncate(bytes.len() - 1);
         bytes.extend_from_slice(b",\"checksum_sha256\":\"");
@@ -958,11 +1152,12 @@ pub async fn persist_tool_history_mutations_with_writer(
                 .get(writer_id.as_str())
                 .is_none_or(|sequence| records[0].sequence > *sequence)
         };
+        let checkpoint_already_validated = writer.validated_sources.is_some();
         let mut matched_records = 0;
         let mut sequences = if let Some(sources) = writer.validated_sources.take().filter(matching) {
             sources.sequences
         } else {
-            let mut sequences = read_checkpoint_sequences(&ledger)
+            let mut sequences = read_checkpoint_sequences(&ledger, !checkpoint_already_validated)
                 .map_err(|error| format!("tool-history writes disabled: {error:?}"))?;
             replay_tool_history_journal(&path, &mut sequences, |source, sequence, checksum| {
                 if source == writer_id.as_str()
@@ -1080,6 +1275,251 @@ pub async fn persist_tool_history_mutations_with_writer(
     .map_err(|error| format!("tool-history journal writer failed: {error}"))?
 }
 
+fn operation_archive_path(codex_home: &Path, thread_id: &str) -> Result<std::path::PathBuf, String> {
+    let id = codex_protocol::ThreadId::try_from(thread_id)
+        .map_err(|_| "invalid operation archive thread id")?;
+    Ok(codex_home.join("tool-history").join(format!("{id}.attempts")))
+}
+
+/// Original records are private ranges in the per-thread archive. Write and
+/// sync the exact bytes before returning a locator eligible for the journal.
+fn archive_operation_attempt_blocking(
+    path: &Path,
+    attempt: &OperationAttempt,
+) -> Result<Option<ArchivedOperationAttempt>, String> {
+    if attempt.archived_original().is_some() {
+        return Ok(None);
+    }
+    let bytes = serde_json::to_vec(attempt).map_err(|error| error.to_string())?;
+    let directory = path.parent().ok_or("operation archive has no parent directory")?;
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let _transaction = codex_file_system::acquire_atomic_write_lock(path).map_err(|error| error.to_string())?;
+    let offset = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            let mut options = std::fs::OpenOptions::new();
+            options.append(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                // FILE_FLAG_OPEN_REPARSE_POINT: never follow a replaced leaf.
+                options.custom_flags(0x0020_0000);
+            }
+            let mut file = options.open(path).map_err(|error| error.to_string())?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                if file.metadata().map_err(|error| error.to_string())?.file_attributes()
+                    & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                {
+                    return Err("indirect operation archive".into());
+                }
+            }
+            let offset = file.metadata().map_err(|error| error.to_string())?.len();
+            file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(|error| error.to_string())?;
+            offset
+        }
+        Ok(_) => return Err("indirect operation archive".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+            staged.as_file_mut().write_all(&bytes).and_then(|()| staged.as_file().sync_all())
+                .map_err(|error| error.to_string())?;
+            codex_file_system::persist_synced_file(staged, path, directory).map_err(|error| error.to_string())?;
+            0
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(Some(ArchivedOperationAttempt {
+        offset,
+        bytes: bytes.len() as u64,
+        sha256: sha256(&bytes),
+    }))
+}
+
+pub async fn archive_operation_attempt(
+    codex_home: &Path,
+    thread_id: &str,
+    attempt: OperationAttempt,
+    session_owner: Option<Arc<dyn Send + Sync>>,
+) -> OperationAttempt {
+    if !attempt.needs_archive() || session_owner.is_none() {
+        return attempt;
+    }
+    let path = match operation_archive_path(codex_home, thread_id) {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(%error, "retaining inline operation attempt");
+            return attempt;
+        }
+    };
+    let attempt = Arc::new(attempt);
+    let writing = Arc::clone(&attempt);
+    let result = tokio::task::spawn_blocking(move || {
+        let _session_owner = session_owner;
+        archive_operation_attempt_blocking(&path, &writing)
+    }).await;
+    let mut attempt = Arc::unwrap_or_clone(attempt);
+    // Disk or worker failure must not erase uncertain owner recovery.
+    match result {
+        Ok(Ok(Some(original))) => attempt.archive(original),
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "retaining inline operation attempt"),
+        Err(error) => tracing::warn!(%error, "operation archive worker interrupted; retaining inline attempt"),
+    }
+    attempt
+}
+
+fn migrate_operation_attempts(
+    codex_home: &Path,
+    thread_id: &str,
+    mut state: ToolHistoryState,
+) -> Result<ToolHistoryState, String> {
+    if state.operation_attempts.is_empty() {
+        return Ok(state);
+    }
+    let path = operation_archive_path(codex_home, thread_id)?;
+    for (operation, attempts) in &mut state.operation_attempts {
+        attempts.try_archive(operation, |attempt| {
+            if let Some(original) = archive_operation_attempt_blocking(&path, attempt)? {
+                attempt.archive(original);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(state)
+}
+
+/// Check existence and extent before publishing references. Exact range
+/// authentication belongs to the retrieval and fork consumers, so a normal
+/// checkpoint never rereads all historical payload bytes.
+async fn validate_operation_archive_extent(
+    home: &Path,
+    thread_id: &str,
+    state: &ToolHistoryState,
+) -> Result<(), String> {
+    let mut required = 0_u64;
+    for record in state.operation_attempts.values().flat_map(|history| history.iter())
+        .filter_map(|attempt| attempt.archived_original())
+    {
+        required = required.max(record.end().ok_or("operation archive range overflow")?);
+    }
+    if required == 0 {
+        return Ok(());
+    }
+    let path = operation_archive_path(home, thread_id)?;
+    tokio::task::spawn_blocking(move || {
+        let file = codex_file_system::open_regular_file_no_follow(&path)
+            .map_err(|error| format!("operation attempt archive unavailable: {error}"))?;
+        if file.metadata().map_err(|error| error.to_string())?.len() < required {
+            return Err("incomplete operation attempt archive".into());
+        }
+        Ok(())
+    }).await.map_err(|error| error.to_string())?
+}
+
+/// The new thread owns its archive independently, even if the source is
+/// later retired. Copy only the referenced prefix and authenticate its rows
+/// before any new checkpoint can name their ranges.
+pub(super) async fn copy_operation_attempt_archive(
+    codex_home: &Path,
+    source_thread_id: &str,
+    target_thread_id: &str,
+    state: ToolHistoryState,
+) -> Result<ToolHistoryState, String> {
+    let source = operation_archive_path(codex_home, source_thread_id)?;
+    let target = operation_archive_path(codex_home, target_thread_id)?;
+    let home = codex_home.to_path_buf();
+    let target_id = target_thread_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let refs: Vec<_> = state.operation_attempts.values()
+            .flat_map(|history| history.iter())
+            .filter_map(|attempt| attempt.archived_original())
+            .collect();
+        if !refs.is_empty() {
+            let end = refs.iter().map(|record| record.end().ok_or("operation archive range overflow"))
+                .collect::<Result<Vec<_>, _>>()?.into_iter().max().unwrap_or(0);
+            let directory = target.parent().ok_or("operation archive has no parent directory")?;
+            std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+            let _transaction = codex_file_system::acquire_atomic_write_lock(&target).map_err(|error| error.to_string())?;
+            if target.try_exists().map_err(|error| error.to_string())? {
+                // The archive may have committed before an interrupted fork
+                // returned its checkpoint. Reuse only authenticated rows.
+                let mut file = codex_file_system::open_regular_file_no_follow(&target)
+                    .map_err(|error| error.to_string())?;
+                for record in &refs {
+                    verify_operation_attempt_range(&mut file, record)?;
+                }
+                drop(_transaction);
+                return migrate_operation_attempts(&home, &target_id, state);
+            }
+            let mut reader = codex_file_system::open_regular_file_no_follow(&source)
+                .map_err(|error| error.to_string())?;
+            let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+            if std::io::copy(&mut (&mut reader).take(end), staged.as_file_mut())
+                .map_err(|error| error.to_string())? != end {
+                return Err("incomplete source operation attempt archive".into());
+            }
+            for record in refs {
+                verify_operation_attempt_range(staged.as_file_mut(), record)?;
+            }
+            staged.as_file().sync_all().map_err(|error| error.to_string())?;
+            if target.try_exists().map_err(|error| error.to_string())? {
+                return Err("target operation attempt archive already exists".into());
+            }
+            codex_file_system::persist_synced_file(staged, &target, directory).map_err(|error| error.to_string())?;
+        }
+        migrate_operation_attempts(&home, &target_id, state)
+    }).await.map_err(|error| error.to_string())?
+}
+
+pub(super) async fn read_operation_attempt_original(
+    codex_home: &Path,
+    storage_thread_id: &str,
+    attempt: Arc<OperationAttempt>,
+) -> Result<OperationAttempt, String> {
+    if attempt.archived_original().is_none() {
+        return Ok(Arc::unwrap_or_clone(attempt));
+    }
+    let path = operation_archive_path(codex_home, storage_thread_id)?;
+    tokio::task::spawn_blocking(move || {
+        let mut file = codex_file_system::open_regular_file_no_follow(&path)
+            .map_err(|error| error.to_string())?;
+        let record = attempt.archived_original().ok_or("missing operation archive locator")?;
+        let end = record.end().ok_or("operation archive range overflow")?;
+        if file.metadata().map_err(|error| error.to_string())?.len() < end {
+            return Err("incomplete operation attempt archive".into());
+        }
+        file.seek(SeekFrom::Start(record.offset)).map_err(|error| error.to_string())?;
+        let mut buffer = Vec::new();
+        file.take(record.bytes).read_to_end(&mut buffer).map_err(|error| error.to_string())?;
+        if buffer.len() as u64 != record.bytes || sha256(&buffer) != record.sha256 {
+            return Err("operation attempt archive range failed authentication".into());
+        }
+        let original: OperationAttempt = serde_json::from_slice(&buffer).map_err(|error| error.to_string())?;
+        if original.thread_id != attempt.thread_id || original.turn_id != attempt.turn_id
+            || original.call_id != attempt.call_id || original.operation != attempt.operation
+            || original.archived_original().is_some()
+        {
+            return Err("operation attempt archive origin mismatch".into());
+        }
+        Ok(original)
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn verify_operation_attempt_range(
+    file: &mut std::fs::File,
+    record: &ArchivedOperationAttempt,
+) -> Result<(), String> {
+    file.seek(SeekFrom::Start(record.offset)).map_err(|error| error.to_string())?;
+    let mut digest = Sha256::new();
+    let copied = std::io::copy(&mut file.take(record.bytes), &mut DigestWriter(&mut digest))
+        .map_err(|error| error.to_string())?;
+    if copied != record.bytes || hex::encode(digest.finalize()) != record.sha256 {
+        return Err("operation attempt archive range failed authentication".into());
+    }
+    Ok(())
+}
+
 fn ledger_path(codex_home: &std::path::Path, thread_id: &str) -> std::path::PathBuf {
     codex_home
         .join("tool-history")
@@ -1092,6 +1532,43 @@ fn journal_path(codex_home: &std::path::Path, thread_id: &str) -> std::path::Pat
         .join(format!("{thread_id}.journal.jsonl"))
 }
 
+#[cfg(not(windows))]
+fn rename_tool_history_for_quarantine(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
+}
+
+#[cfg(windows)]
+fn rename_tool_history_for_quarantine(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing_file: *const u16, new_file: *const u16, flags: u32) -> i32;
+    }
+
+    // Both names are in the same directory. Resolve only their parent so the
+    // Win32 call supports long paths and moves the named entry, not its target.
+    let no_name = || std::io::Error::other("tool-history quarantine path has no parent or file name");
+    let parent = std::fs::canonicalize(source.parent().ok_or_else(no_name)?)?;
+    let encode = |path: &Path| -> std::io::Result<Vec<u16>> {
+        Ok(parent
+            .join(path.file_name().ok_or_else(no_name)?)
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect())
+    };
+    let source = encode(source)?;
+    let destination = encode(destination)?;
+    // SAFETY: Both paths are live NUL-terminated UTF-16 strings with names
+    // generated by this module; no cross-volume copy or replacement is allowed.
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn sync_tool_history_ledger_directory(directory: &std::path::Path) -> Result<(), String> {
     sync_tool_history_ledger_directory_impl(directory)
 }
@@ -1102,6 +1579,6 @@ fn sync_tool_history_ledger_directory_impl(directory: &std::path::Path) -> Resul
         .and_then(|file| file.sync_all())
         .map_err(|error| format!("failed to sync tool-history directory: {error}"))?;
     #[cfg(not(unix))]
-    let _ = directory; // The Windows checkpoint rename uses write-through.
+    let _ = directory; // Windows checkpoint publication and quarantine use write-through.
     Ok(())
 }

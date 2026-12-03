@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 // Per-pass bounds, not a removal quota. If a complete inventory does not fit,
 // defer collection rather than treating an unvisited reference as absent.
@@ -43,7 +43,7 @@ pub async fn collect_home_payloads(home: &Path) -> io::Result<usize> {
         }
         let home = fs::canonicalize(home)?;
         // A deferred inventory need not take the move owner or scan staging.
-        if unchanged_capacity_deferral(&home)
+        if capacity_deferral(&home)
             .is_some_and(|deferred| Instant::now() < deferred.retry_at)
         {
             return Ok(None);
@@ -69,8 +69,8 @@ pub async fn collect_home_payloads(home: &Path) -> io::Result<usize> {
         }
         direct(&dir)?;
         // Another pass may have recorded a deferral before we took the owner.
-        let unchanged = unchanged_capacity_deferral(&home);
-        if unchanged.as_ref().is_some_and(|deferred| Instant::now() < deferred.retry_at) {
+        let previous = capacity_deferral(&home);
+        if previous.as_ref().is_some_and(|deferred| Instant::now() < deferred.retry_at) {
             return Ok(0);
         }
         let owner = File::options()
@@ -101,10 +101,7 @@ pub async fn collect_home_payloads(home: &Path) -> io::Result<usize> {
                     .get_ref()
                     .and_then(|cause| cause.downcast_ref::<InventoryCapacity>())
                 {
-                    let delay = unchanged.map_or(FIRST_CAPACITY_RETRY, |deferred| {
-                        (deferred.delay * 2).min(MAX_CAPACITY_RETRY)
-                    });
-                    defer_capacity(&home, limit, delay);
+                    defer_capacity(&home, limit, previous.as_ref());
                 }
                 return Err(err);
             }
@@ -397,7 +394,7 @@ fn mark_tree(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CapacityLimit {
     Depth,
     Entries,
@@ -423,7 +420,8 @@ impl fmt::Display for InventoryCapacity {
         };
         write!(
             f,
-            "home payload inventory capacity exceeded: {reason}; sweep skipped"
+            "home payload inventory capacity exceeded: {reason} at {}; sweep skipped",
+            self.at.display()
         )
     }
 }
@@ -437,56 +435,34 @@ fn capacity_error(limit: CapacityLimit, at: &Path) -> io::Error {
     })
 }
 
-#[derive(Clone, PartialEq)]
-struct CapacityObservation([Option<(SystemTime, u64)>; 7]);
-
-impl CapacityObservation {
-    fn for_home(home: &Path, at: &Path) -> Self {
-        Self(
-            [
-                home,
-                &home.join(POLICY_FILE),
-                &home.join(crate::SESSIONS_SUBDIR),
-                &home.join(crate::ARCHIVED_SESSIONS_SUBDIR),
-                &home.join(super::PAYLOAD_DIRECTORY),
-                at,
-                at.parent().unwrap_or(at),
-            ]
-            .map(|path| {
-                let metadata = fs::symlink_metadata(path).ok()?;
-                Some((metadata.modified().ok()?, metadata.len()))
-            }),
-        )
-    }
-}
-
 #[derive(Clone)]
 struct CapacityDeferral {
     home: PathBuf,
-    at: PathBuf,
-    observation: CapacityObservation,
+    limit: CapacityLimit,
     retry_at: Instant,
     delay: Duration,
 }
 
-fn unchanged_capacity_deferral(home: &Path) -> Option<CapacityDeferral> {
-    let deferred = CAPACITY_DEFERRALS
+fn capacity_deferral(home: &Path) -> Option<CapacityDeferral> {
+    CAPACITY_DEFERRALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|deferred| deferred.home == home)
-        .cloned()?;
-    (deferred.observation == CapacityObservation::for_home(home, &deferred.at)).then_some(deferred)
+        .cloned()
 }
 
-fn defer_capacity(home: &Path, limit: &InventoryCapacity, delay: Duration) {
-    // This is a process-local retry hint, not a cache of marks. A cheap
-    // observation rearms common changes immediately; a bounded retry detects
-    // nested edits that don't affect any of these metadata stamps.
+fn defer_capacity(home: &Path, limit: &InventoryCapacity, previous: Option<&CapacityDeferral>) {
+    // Foreground publication (or another unrelated directory change) cannot
+    // waive this cooldown. Inventory alone can establish safe reclamation.
+    let delay = previous
+        .filter(|previous| previous.limit == limit.limit)
+        .map_or(FIRST_CAPACITY_RETRY, |previous| {
+            (previous.delay * 2).min(MAX_CAPACITY_RETRY)
+        });
     let deferred = CapacityDeferral {
         home: home.to_path_buf(),
-        at: limit.at.clone(),
-        observation: CapacityObservation::for_home(home, &limit.at),
+        limit: limit.limit,
         retry_at: Instant::now() + delay,
         delay,
     };

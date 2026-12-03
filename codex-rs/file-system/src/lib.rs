@@ -13,6 +13,7 @@ mod text_diagnostics;
 mod walk_gitignore;
 
 pub use bound_output::BoundOutput;
+pub use bound_output::file_identity;
 pub use conditional_mutation::FileMutationOutcome;
 pub use conditional_mutation::FileMutationRetention;
 pub use conditional_mutation::RetainedFile;
@@ -31,6 +32,8 @@ pub use confined_file::open_confined_file_with_metadata;
 pub use confined_file::resolved_file_path;
 pub use copy_failure::CopyFailure;
 pub use conditional_mutation::with_guard_memo;
+pub use directory_guard::CreatedPatchParents;
+pub use directory_guard::create_patch_parent_directories;
 pub use directory_guard::lock_directory_chain;
 pub use directory_guard::lock_directory_components_below;
 pub use directory_guard::open_pinned_directory_for_listing;
@@ -61,6 +64,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 
@@ -134,11 +138,13 @@ pub fn validate_lookup_batch(requests: &[FileSystemLookup]) -> io::Result<()> {
 pub struct FileRangeRead {
     pub bytes: Vec<u8>,
     pub file_bytes: u64,
-    /// Opaque opened-object identity and metadata revision, not a content hash.
+    /// Weak opened-object identity and metadata revision. Equal tokens do not
+    /// establish that the bytes from different reads came from one version.
     pub revision: String,
 }
 
-/// SHA-256 of every byte of one opened regular file; no bytes are retained.
+/// SHA-256 of the bytes observed from one opened regular file; no bytes are
+/// retained. With concurrent writers, this is not a point-in-time snapshot.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileDigest {
@@ -710,6 +716,23 @@ pub type FileSystemResult<T> = io::Result<T>;
 pub type ExecutorFileSystemFuture<'a, T> =
     Pin<Box<dyn Future<Output = FileSystemResult<T>> + Send + 'a>>;
 
+/// Executor-owned custody of directories that did not exist before a patch.
+/// Settlement on success keeps them; rollback may remove only the created
+/// directory identities that are still empty.
+pub trait PatchParentsLease: Send + Sync {
+    fn settle(self: Box<Self>, rollback: bool) -> ExecutorFileSystemFuture<'static, ()>;
+}
+
+/// A backend with bounded remote custody prepares it before file publication.
+/// Only missing parents can acquire leases; the caller owns each returned
+/// lease immediately, including when a subsequent preparation fails.
+pub trait PatchParentPreparation: Send + Sync {
+    fn prepare_missing_parent<'a>(
+        &'a self,
+        path: &'a PathUri,
+    ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>>;
+}
+
 /// Contents, or a read failure, from a path that was selected as a regular file.
 /// Missing paths and other metadata errors are reported by the outer result.
 pub enum RegularFileRead {
@@ -733,25 +756,28 @@ impl FileSystemReadStream {
     /// Preserve a collecting read's limit while allowing a metadata consumer
     /// to discard body chunks. No successful prefix certifies an oversized file.
     pub fn with_limit(self, max_bytes: u64) -> Self {
-        Self::new(self.scan(Some(0_u64), move |used, chunk| {
-            let Some(current) = used.as_mut() else {
-                return std::future::ready(None);
+        let mut upstream = Some(self);
+        let mut used = 0_u64;
+        Self::new(futures::stream::poll_fn(move |cx| {
+            let Some(stream) = upstream.as_mut() else {
+                return Poll::Ready(None);
             };
-            let result = chunk.and_then(|bytes| {
-                if bytes.len() as u64 > max_bytes.saturating_sub(*current) {
-                    Err(io::Error::new(
+            let chunk = std::task::ready!(Pin::new(stream).poll_next(cx));
+            let result = chunk.map(|chunk| {
+                let bytes = chunk?;
+                if bytes.len() as u64 > max_bytes - used {
+                    return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("file exceeds the {max_bytes}-byte read limit"),
-                    ))
-                } else {
-                    *current += bytes.len() as u64;
-                    Ok(bytes)
+                    ));
                 }
+                used += bytes.len() as u64;
+                Ok(bytes)
             });
-            if result.is_err() {
-                *used = None;
+            if !matches!(&result, Some(Ok(_))) {
+                upstream = None;
             }
-            std::future::ready(Some(result))
+            Poll::Ready(result)
         }))
     }
 }
@@ -791,9 +817,28 @@ pub async fn read_regular_file_via_metadata<F: ExecutorFileSystem + ?Sized>(
     Ok(RegularFileRead::Selected(fs.read_file(path, sandbox).await))
 }
 
+/// Process-local identity of a filesystem authority. Keep a clone with any
+/// reusable discovery result, rather than retaining a bare address that could be reused.
+#[derive(Clone, Debug, Default)]
+pub struct FileSystemDiscoveryIdentity(std::sync::Arc<()>);
+
+impl PartialEq for FileSystemDiscoveryIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for FileSystemDiscoveryIdentity {}
+
 /// Abstract filesystem access used by components that may operate locally or via
 /// a remote environment.
 pub trait ExecutorFileSystem: Send + Sync {
+    /// An owning identity shared only while this filesystem's discovery authority
+    /// is unchanged. Backends without that guarantee must not reuse discovery.
+    fn discovery_identity(&self) -> Option<FileSystemDiscoveryIdentity> {
+        None
+    }
+
     /// Ordered independent results, including duplicates. Isolation backends
     /// override this to use one helper/RPC, without changing probe ordering.
     fn lookup_batch<'a>(
@@ -832,6 +877,17 @@ pub trait ExecutorFileSystem: Send + Sync {
             let _ = (path, sandbox);
             Ok(None)
         })
+    }
+
+    /// Git's effective ignore matching policy for this repository, observed
+    /// by the selected executor. Backends unable to query Git under the
+    /// requested sandbox must return unknown rather than inspect the host.
+    fn gitignore_case_sensitive<'a>(
+        &'a self,
+        _repository: &'a PathUri,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Option<bool>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Resolves a path within this filesystem.
@@ -881,8 +937,9 @@ pub trait ExecutorFileSystem: Send + Sync {
     }
 
     /// Read at most FILE_RANGE_MAX_BYTES at an absolute byte offset. The backend
-    /// must detect opened-object changes during the read and reject a mismatched
-    /// expected revision before returning bytes. Never emulate this by collecting
+    /// checks for changes during the read and rejects a mismatched expected
+    /// revision. Matching metadata revisions do not prove consistency across
+    /// pages under concurrent writes. Never emulate this by collecting
     /// the file or by returning an unversioned stream.
     fn read_file_range<'a>(
         &'a self,
@@ -902,8 +959,9 @@ pub trait ExecutorFileSystem: Send + Sync {
     }
 
     /// Hash every byte of one opened regular file with SHA-256 in a single
-    /// backend operation. `None` means the object changed during acquisition or
-    /// the path no longer names it afterwards. Never emulate this with per-page
+    /// backend operation. `None` means a change or replacement was detected.
+    /// A successful digest is over the observed bytes and cannot exclude
+    /// concurrent changes that leave the revision unchanged. Never emulate this with per-page
     /// reads or by collecting the file.
     fn checksum_file<'a>(
         &'a self,
@@ -1177,6 +1235,31 @@ pub trait ExecutorFileSystem: Send + Sync {
         })
     }
 
+    /// Open a connection-bound preparation when the backend needs all
+    /// parent custody admitted before file writes. Other backends keep
+    /// on-demand creation; this operation must not create directories.
+    fn begin_patch_parent_preparation<'a>(
+        &'a self,
+        _sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentPreparation>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Ensure a patch destination's parent tree exists. Backends without
+    /// native directory custody retain their original create behavior and
+    /// return no rollback lease rather than guessing ownership.
+    fn create_patch_parents<'a>(
+        &'a self,
+        path: &'a PathUri,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>> {
+        Box::pin(async move {
+            self.create_directory(path, CreateDirectoryOptions { recursive: true }, sandbox)
+                .await?;
+            Ok(None)
+        })
+    }
+
     fn create_directory<'a>(
         &'a self,
         path: &'a PathUri,
@@ -1368,10 +1451,22 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
     // Retain lexical root-relative names, not canonical paths or URI spellings.
     // A non-Unicode ancestor leaves the path unknown instead of matching its
     // replacement label. Basename-only walks do not allocate relative paths.
+    // Canonical aliases are not interchangeable under a lexical filter or
+    // ignore context. Keep only cycle detection on those walks; preserve
+    // duplicate suppression where every alias uses the same matching policy.
+    let lexical_context = options.follow_directory_symlinks
+        && (options.filters.has_path_patterns() || options.apply_gitignore);
+    let root_ancestry = lexical_context.then(|| {
+        Arc::new(WalkAncestry {
+            identity: root_identity.clone(),
+            parent: None,
+        })
+    });
     let mut queue = VecDeque::from([(
         root.clone(),
         0usize,
         options.filters.has_path_patterns().then(String::new),
+        root_ancestry,
     )]);
     let mut visited_directories = HashSet::from([root_identity]);
     let mut directory_count = 1usize;
@@ -1393,7 +1488,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
     let mut path_chars = Vec::new();
     let read_metadata = options.include_metadata || options.summary_only;
 
-    while let Some((directory, depth, relative_directory)) = queue.pop_front() {
+    while let Some((directory, depth, relative_directory, ancestry)) = queue.pop_front() {
         if entry_count == examination_limit {
             return Ok(finish_stopped_walk(
                 outcome,
@@ -1898,10 +1993,22 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                 } else {
                     path.clone()
                 };
-                if !visited_directories.insert(directory_identity) {
-                    record_walk_skip(&mut outcome, "duplicate_directory_subtree");
-                    continue;
-                }
+                let child_ancestry = if let Some(ancestry) = &ancestry {
+                    if ancestry.contains(&directory_identity) {
+                        record_walk_skip(&mut outcome, "duplicate_directory_subtree");
+                        continue;
+                    }
+                    Some(Arc::new(WalkAncestry {
+                        identity: directory_identity,
+                        parent: Some(Arc::clone(ancestry)),
+                    }))
+                } else {
+                    if !visited_directories.insert(directory_identity) {
+                        record_walk_skip(&mut outcome, "duplicate_directory_subtree");
+                        continue;
+                    }
+                    None
+                };
                 if depth == options.max_depth || directory_count == options.max_directories {
                     let (reason, limit) = if depth == options.max_depth {
                         ("depth_limit", options.max_depth)
@@ -1911,7 +2018,7 @@ async fn walk_via_directory_reads<F: ExecutorFileSystem + ?Sized>(
                     record_walk_stop(&mut outcome, &mut response_budget, root, path, false, reason, limit);
                 } else {
                     directory_count += 1;
-                    queue.push_back((path, depth + 1, relative_path));
+                    queue.push_back((path, depth + 1, relative_path, child_ancestry));
                 }
             }
         }
@@ -1968,18 +2075,38 @@ fn frontier_fallback(root: &PathUri) -> WalkStop {
     }
 }
 
+struct WalkAncestry {
+    identity: PathUri,
+    parent: Option<Arc<WalkAncestry>>,
+}
+
+impl WalkAncestry {
+    fn contains(&self, identity: &PathUri) -> bool {
+        let mut ancestor = Some(self);
+        while let Some(node) = ancestor {
+            if &node.identity == identity {
+                return true;
+            }
+            ancestor = node.parent.as_deref();
+        }
+        false
+    }
+}
+
+type WalkQueue = VecDeque<(PathUri, usize, Option<String>, Option<Arc<WalkAncestry>>)>;
+
 fn finish_stopped_walk(
     mut outcome: WalkOutcome,
     budget: &mut WalkResponseBudget,
     root: &PathUri,
-    queue: VecDeque<(PathUri, usize, Option<String>)>,
+    queue: WalkQueue,
     directory: PathUri,
     partially_examined: bool,
     reason: &str,
     limit: usize,
 ) -> WalkOutcome {
     record_walk_stop(&mut outcome, budget, root, directory, partially_examined, reason, limit);
-    for (path, _, _) in queue {
+    for (path, _, _, _) in queue {
         record_walk_stop(&mut outcome, budget, root, path, false, reason, limit);
     }
     outcome
@@ -2074,11 +2201,15 @@ pub use atomic_write::AtomicWriteLock;
 pub use atomic_write::SymlinkWritePaths;
 pub use atomic_write::acquire_atomic_write_lock;
 pub use atomic_write::acquire_resolved_atomic_write_lock;
+pub use atomic_write::atomic_write_error_was_published;
 pub use atomic_write::atomic_write_lock_path;
 pub use atomic_write::resolve_symlink_write_paths;
 pub use atomic_write::try_acquire_atomic_write_lock;
+pub use atomic_write::replace_bytes_preserving_security;
 pub use atomic_write::write_atomically;
+pub use atomic_write::write_atomically_with;
 pub use atomic_write::write_bytes_atomically;
 pub use atomic_write::write_bytes_atomically_preserving_permissions;
 pub use atomic_write::write_bytes_atomically_with_file_sync;
 pub use atomic_write::write_bytes_atomically_without_sync;
+pub use atomic_write::write_credential_bytes_durably;

@@ -20,6 +20,7 @@ use std::time::Instant;
 mod collection;
 mod plain_replay;
 mod replay_chunks;
+mod replay_wire_splice;
 pub use collection::{collect_home_payloads, home_retention_enabled};
 
 const MAX_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
@@ -36,6 +37,18 @@ const MAX_CONCURRENT_PAYLOAD_SYNCS: usize = 8;
 /// without a JSON parse or a blocking-pool hop.
 pub(crate) fn may_be_reference(line: &str) -> bool {
     line.len() < INLINE_BYTES && line.contains(KIND)
+}
+
+/// Only the initial v2 session metadata may reuse a detached v1 body.
+/// This is a wire-envelope check; length, hash and body type are verified
+/// by the same hydrator that reads v1 references.
+pub(crate) fn is_detached_session_meta_marker(reference: &serde_json::Value) -> bool {
+    reference.as_object().is_some_and(|fields| fields.len() == 4)
+        && reference["format_version"].as_u64()
+            == Some(u64::from(codex_protocol::protocol::TYPED_ROLLOUT_FORMAT_VERSION))
+        && reference["timestamp"].is_string()
+        && reference["type"] == KIND
+        && reference["payload"]["item_type"] == "session_meta"
 }
 
 /// Operational history does not consume diagnostic request/context snapshots.
@@ -83,30 +96,54 @@ pub(crate) fn is_context_replay_reference(line: &str) -> bool {
 pub struct PayloadDependencyVersion {
     pub(crate) path: PathBuf,
     absent_selector: bool,
-    stamp: Option<(
-        u64,
-        Option<std::time::SystemTime>,
-        Option<std::time::SystemTime>,
-    )>,
+    stamp: DependencyStamp,
 }
 
-fn dependency_stamp(
-    path: &Path,
-) -> Option<(
-    u64,
-    Option<std::time::SystemTime>,
-    Option<std::time::SystemTime>,
-)> {
-    std::fs::symlink_metadata(path)
-        .ok()
-        .filter(|metadata| metadata.file_type().is_file())
-        .map(|metadata| {
-            (
-                metadata.len(),
-                metadata.modified().ok(),
-                metadata.created().ok(),
-            )
-        })
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DependencyStamp {
+    Present(PayloadBodyVersion),
+    Missing,
+    Unknown,
+}
+
+/// A native change stamp for one resolved physical rollout, used only to
+/// reuse an already decoded, version-scoped read projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RolloutHistoryVersion {
+    physical: PathBuf,
+    stamp: PayloadBodyVersion,
+}
+
+impl RolloutHistoryVersion {
+    pub async fn read(path: &Path) -> Option<Self> {
+        let physical = crate::try_existing_rollout_path(path).await.ok().flatten()?;
+        tokio::task::spawn_blocking(move || {
+            use std::io::Seek;
+            let mut file = crate::open_regular_rollout_identity_file(&physical).ok()?;
+            let stamp = PayloadBodyVersion::from_file(&file)?;
+            if physical.extension().is_some_and(|extension| extension == "jsonl") {
+                file.seek(std::io::SeekFrom::End(-1)).ok()?;
+                let mut tail = [0];
+                file.read_exact(&mut tail).ok()?;
+                // Never cache a projection of an unterminated live append.
+                if tail != [b'\n'] || PayloadBodyVersion::from_file(&file)? != stamp {
+                    return None;
+                }
+            }
+            Some(Self { physical, stamp })
+        }).await.ok().flatten()
+    }
+}
+
+fn dependency_stamp(path: &Path) -> DependencyStamp {
+    if let Some(version) = PayloadBodyVersion::at_path(path) {
+        DependencyStamp::Present(version)
+    } else if matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+        DependencyStamp::Missing
+    } else {
+        // An inaccessible or unsupported file is not a stable absence.
+        DependencyStamp::Unknown
+    }
 }
 
 fn objects(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<(PathBuf, u64)>> {
@@ -148,7 +185,7 @@ fn versions(directory: &Path, p: &serde_json::Value) -> io::Result<Vec<PayloadDe
         let h = p["sha256"].as_str().expect("validated hash");
         out.push(PayloadDependencyVersion {
             path: directory.join(format!("{h}.json")),
-            stamp: None,
+            stamp: DependencyStamp::Missing,
             absent_selector: true,
         });
     }
@@ -180,6 +217,9 @@ enum DependencyLine<'a> {
     Candidate(&'a str),
 }
 
+// A candidate can contain up to INLINE_BYTES - 1 content bytes and a CRLF.
+const DEPENDENCY_LINE_LOOKAHEAD: usize = INLINE_BYTES + 1;
+
 fn read_dependency_line<'a>(
     reader: &mut impl BufRead,
     line: &'a mut Vec<u8>,
@@ -188,25 +228,25 @@ fn read_dependency_line<'a>(
     line.clear();
     if reader
         .by_ref()
-        .take(INLINE_BYTES as u64)
+        .take(DEPENDENCY_LINE_LOOKAHEAD as u64)
         .read_until(b'\n', line)?
         == 0
     {
         return Ok(DependencyLine::End);
     }
-    // At the exact size cutoff the existing predicate rejects this record,
-    // even if it is a reference. No shorter header proves that: historical
-    // input can reorder fields or repeat `type`, and the strict scan also
-    // reports malformed short JSON containing KIND anywhere in the line.
-    if line.len() == INLINE_BYTES {
+    if line.len() == DEPENDENCY_LINE_LOOKAHEAD && line.last() != Some(&b'\n') {
         if strict_utf8 {
             validate_oversized_dependency_line(reader, line)?;
-        } else if line.last() != Some(&b'\n') {
+        } else {
             reader.skip_until(b'\n')?;
         }
         return Ok(DependencyLine::Ignored);
     }
-    match std::str::from_utf8(line) {
+    let content = match line.strip_suffix(b"\n") {
+        Some(content) => content.strip_suffix(b"\r").unwrap_or(content),
+        None => line.as_slice(),
+    };
+    match std::str::from_utf8(content) {
         Ok(text) if may_be_reference(text) => Ok(DependencyLine::Candidate(text)),
         Err(_) if strict_utf8 => Err(invalid_dependency_utf8()),
         _ => Ok(DependencyLine::Ignored),
@@ -223,7 +263,7 @@ fn validate_oversized_dependency_line(
 ) -> io::Result<()> {
     loop {
         let terminated = chunk.last() == Some(&b'\n');
-        let complete = terminated || chunk.len() < INLINE_BYTES;
+        let complete = terminated || chunk.len() < DEPENDENCY_LINE_LOOKAHEAD;
         let carry = match std::str::from_utf8(chunk) {
             Ok(_) if complete => return Ok(()),
             Ok(_) => 0,
@@ -245,7 +285,7 @@ fn validate_oversized_dependency_line(
         chunk.truncate(carry);
         reader
             .by_ref()
-            .take((INLINE_BYTES - carry) as u64)
+            .take((DEPENDENCY_LINE_LOOKAHEAD - carry) as u64)
             .read_until(b'\n', chunk)?;
     }
 }
@@ -292,7 +332,8 @@ pub async fn payload_dependencies_unchanged(versions: &[PayloadDependencyVersion
     let versions = versions.to_vec();
     tokio::task::spawn_blocking(move || {
         versions.iter().all(|version| {
-            (version.stamp.is_some() || version.absent_selector) && version_matches(version)
+            (matches!(version.stamp, DependencyStamp::Present(_)) || version.absent_selector)
+                && version_matches(version)
         })
     })
     .await
@@ -376,7 +417,8 @@ fn version_matches(version: &PayloadDependencyVersion) -> bool {
     if version.absent_selector {
         return matches!(std::fs::symlink_metadata(&version.path), Err(e) if e.kind()==io::ErrorKind::NotFound);
     }
-    dependency_stamp(&version.path) == version.stamp
+    !matches!(version.stamp, DependencyStamp::Unknown)
+        && dependency_stamp(&version.path) == version.stamp
 }
 
 // Path ordering deduplicates payloads within one rollout. Each value Arc
@@ -390,7 +432,7 @@ struct PayloadEnrollment {
 // Only a successful no-clobber publication supplies this proof. Length and
 // timestamps alone do not identify a file after replacement; identity alone
 // would not detect a later in-place change.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PayloadBodyVersion {
     #[cfg(unix)]
     identity: (u64, u64),
@@ -933,8 +975,12 @@ pub(crate) fn store_replay(
         _ => None,
     };
     if let Some(kind) = chunked_kind {
-        return replay_chunks::store(path, item, kind, timestamp.into(), format_version.into())?
-            .ok_or_else(|| io::Error::other("spooled record exceeds rollout payload size limit"));
+        let stored = if let Some(compact) = replay_wire_splice::compact(item) {
+            replay_chunks::store(path, &compact, kind, timestamp.into(), format_version.into())
+        } else {
+            replay_chunks::store(path, item, kind, timestamp.into(), format_version.into())
+        };
+        return stored?.ok_or_else(|| io::Error::other("spooled record exceeds rollout payload size limit"));
     }
     let item_type = match item {
         RolloutItem::EventMsg(event) if is_spooled_event(event) => "event_msg",
@@ -1065,12 +1111,7 @@ fn publish_object(
     let directory = root(path);
     std::fs::create_dir_all(&directory)?;
     let destination = directory.join(format!("{sha256}.{suffix}"));
-    let verify = || -> io::Result<()> {
-        if digest(&read_object(&destination, bytes)?) != sha256 {
-            return Err(io::Error::other("rollout payload checksum mismatch"));
-        }
-        Ok(())
-    };
+    let verify = || verify_object(&destination, bytes, sha256);
     // The caller writes the referencing rollout line as soon as this returns,
     // and the OS may persist that line before the next durable barrier. Sync
     // the staged body before its atomic rename so a content address never
@@ -1201,7 +1242,26 @@ fn read_payload_bytes(directory: &Path, sha256: &str, bytes: u64) -> io::Result<
     read_object(&path, bytes)
 }
 
-fn read_object(path: &Path, bytes: u64) -> io::Result<Vec<u8>> {
+fn verify_object(path: &Path, bytes: u64, expected: &str) -> io::Result<()> {
+    let mut file = open_payload_object(path, bytes)?.take(bytes.saturating_add(1));
+    let mut buffer = [0u8; 64 * 1024];
+    let mut hasher = Sha256::new();
+    let mut read = 0u64;
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        read += count as u64;
+        hasher.update(&buffer[..count]);
+    }
+    if read != bytes || hex::encode(hasher.finalize()) != expected {
+        return Err(io::Error::other("rollout payload checksum mismatch"));
+    }
+    Ok(())
+}
+
+fn open_payload_object(path: &Path, bytes: u64) -> io::Result<std::fs::File> {
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() || metadata.len() != bytes {
         return Err(io::Error::other(
@@ -1214,8 +1274,13 @@ fn read_object(path: &Path, bytes: u64) -> io::Result<Vec<u8>> {
             "rollout payload is missing, replaced, or incomplete",
         ));
     }
+    Ok(file)
+}
+
+fn read_object(path: &Path, bytes: u64) -> io::Result<Vec<u8>> {
     let mut payload = Vec::new();
-    file.take(bytes.saturating_add(1))
+    open_payload_object(path, bytes)?
+        .take(bytes.saturating_add(1))
         .read_to_end(&mut payload)?;
     Ok(payload)
 }
@@ -1283,6 +1348,15 @@ fn hydrate_record_with_limit(
     if reference["type"] != KIND {
         return Ok(HydratedRecord::Text(line));
     }
+    if reference["format_version"].as_u64()
+        == Some(u64::from(codex_protocol::protocol::TYPED_ROLLOUT_FORMAT_VERSION))
+        && !is_detached_session_meta_marker(&reference)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "version 2 permits only a session_meta reference as a detached marker",
+        ));
+    }
     let sha256 = reference["payload"]["sha256"]
         .as_str()
         .ok_or_else(|| io::Error::other("rollout payload has no hash"))?;
@@ -1322,6 +1396,27 @@ fn hydrate_record_with_limit(
     } else {
         read_payload(&directory, sha256, bytes, timing.as_deref_mut())?
     };
+    if !enroll && reference["payload"]["item_type"] == "context_replay"
+        && payload.windows(replay_wire_splice::KEY.len()).any(|window| window == replay_wire_splice::KEY.as_bytes())
+    {
+        let mut item: serde_json::Value = serde_json::from_slice(&payload)?;
+        if item.pointer("/payload/capture/transport_request_splice_v1").is_some() {
+            check_payload_type(&item["type"], &reference["payload"]["item_type"])?;
+            replay_wire_splice::expand(&mut item)?;
+            item["timestamp"] = reference["timestamp"].take();
+            item["format_version"] = reference["format_version"].take();
+            if decode_value {
+                return Ok(HydratedRecord::Parsed(item));
+            }
+            let line = serde_json::to_string(&item)?;
+            if line.len() as u64 > max_bytes {
+                return Err(io::Error::other(format!(
+                    "hydrated rollout payload exceeds the remaining {max_bytes}-byte export budget"
+                )));
+            }
+            return Ok(HydratedRecord::Text(line));
+        }
+    }
     let mut projected_plain_replay = false;
     let append_value = decode_value.then(|| {
         time_append_stage(timing.as_mut().map(|t| &mut t.parse), || {

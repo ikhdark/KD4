@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::time::Duration;
 use tokio::time::Instant;
@@ -12,7 +11,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::UnifiedExecContext;
 use super::UnifiedExecError;
-pub(super) use super::head_tail_buffer::omitted_output_marker;
 use super::head_tail_buffer::split_valid_utf8_prefix_with_max;
 use super::process::ProcessOutputChunk;
 use super::process::ProcessOutputEvent;
@@ -35,7 +33,6 @@ use crate::tools::events::ToolEmitter;
 use crate::tools::events::ToolEventCtx;
 use crate::tools::events::ToolEventStage;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
-use crate::unified_exec::head_tail_buffer::HeadTailBuffer;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::exec_output::StreamOutput;
@@ -78,15 +75,12 @@ impl Drop for OutputDrainedGuard {
     }
 }
 
-/// Spawn a background task that continuously reads from the PTY, appends to the
-/// shared transcript, and emits ExecCommandOutputDelta events on UTF-8
-/// boundaries.
+/// Relay process output as ExecCommandOutputDelta events on UTF-8 boundaries.
 // Preserve the shared unified-exec error shape at this process boundary.
 #[allow(clippy::result_large_err)]
 pub(crate) fn start_streaming_output(
     process: &Arc<UnifiedExecProcess>,
     context: &UnifiedExecContext,
-    transcript: Arc<Mutex<HeadTailBuffer>>,
 ) -> Result<(), UnifiedExecError> {
     let Some(mut receiver) = process.take_output_receiver() else {
         return Err(UnifiedExecError::process_failed(
@@ -126,7 +120,6 @@ pub(crate) fn start_streaming_output(
             drain_queued_output(
                 &mut receiver,
                 &mut pending,
-                &transcript,
                 &call_id,
                 &session_ref,
                 &turn_ref,
@@ -142,7 +135,6 @@ pub(crate) fn start_streaming_output(
                             drain_queued_output(
                                 &mut receiver,
                                 &mut pending,
-                                &transcript,
                                 &call_id,
                                 &session_ref,
                                 &turn_ref,
@@ -170,7 +162,6 @@ pub(crate) fn start_streaming_output(
                         drain_queued_output(
                             &mut receiver,
                             &mut pending,
-                            &transcript,
                             &call_id,
                             &session_ref,
                             &turn_ref,
@@ -197,7 +188,6 @@ pub(crate) fn start_streaming_output(
                                 handle_lagged_output(
                                     skipped,
                                     &mut pending,
-                                    &transcript,
                                     &call_id,
                                     &session_ref,
                                     &turn_ref,
@@ -212,7 +202,6 @@ pub(crate) fn start_streaming_output(
 
                         process_output_event(
                             &mut pending,
-                            &transcript,
                             &call_id,
                             &session_ref,
                             &turn_ref,
@@ -306,7 +295,6 @@ async fn emit_process_terminal_event(
     command: &[String],
     cwd: &PathUri,
     process_id: u32,
-    transcript: &Arc<Mutex<HeadTailBuffer>>,
     failure_message: Option<&str>,
     tty: bool,
     classified_search: bool,
@@ -325,9 +313,7 @@ async fn emit_process_terminal_event(
         command.to_vec(),
         cwd.clone(),
         Some(process_id.to_string()),
-        Arc::clone(transcript),
-        String::new(),
-        Some(process.as_ref()),
+        process.as_ref(),
         tty,
         classified_search,
         failure_message.map(str::to_owned),
@@ -364,7 +350,7 @@ impl Drop for ProcessOutputWaiterGuard {
 }
 
 /// Spawn a background watcher that waits for the PTY to exit and then emits a
-/// single ExecCommandEnd event with the aggregated transcript.
+/// single ExecCommandEnd event using process-owned output.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_exit_watcher(
     process: Arc<UnifiedExecProcess>,
@@ -376,7 +362,6 @@ pub(super) fn spawn_exit_watcher(
     process_id: u32,
     command_execution_id: CommandExecutionId,
     parent_tool_execution_id: ToolExecutionId,
-    transcript: Arc<Mutex<HeadTailBuffer>>,
     started_at: Instant,
     source: ToolCallSource,
     tracker: Option<SharedTurnDiffTracker>,
@@ -507,7 +492,7 @@ pub(super) fn spawn_exit_watcher(
             session_ref
                 .services
                 .command_execution
-                .update_running_artifact(process_id, finalized_artifact)
+                .update_running_artifact(process_id, process.incarnation(), finalized_artifact)
                 .await;
         }
         let terminal_result = emit_process_terminal_event(
@@ -518,7 +503,6 @@ pub(super) fn spawn_exit_watcher(
             &command,
             &cwd,
             process_id,
-            &transcript,
             failure_message.as_deref(),
             tty,
             classified_search,
@@ -565,15 +549,8 @@ pub(super) fn spawn_exit_watcher(
         if terminal_result.is_ok() && process.confirmed_validation_interruption().await {
             crate::validation_task::policy_attempt_interrupted(&session_ref, &turn_ref, &call_id).await;
         }
-        if terminal_result.is_err() {
-            // Fatal completion cannot return an output acknowledgement to the
-            // caller. Release this exact exited owner before publishing failure.
-            session_ref
-                .services
-                .unified_exec_manager
-                .release_failed_completion(process_id, &process)
-                .await;
-        }
+        // Terminal publication does not own unread output. Preserve the
+        // registered incarnation until its final response is acknowledged.
         if !memo_already_published {
             // Only the exact launch watcher sees native exit, drain and the
             // accepted terminal publication. An observer cannot construct
@@ -637,7 +614,6 @@ pub(super) fn spawn_exit_watcher(
 async fn drain_queued_output(
     receiver: &mut tokio::sync::broadcast::Receiver<ProcessOutputEvent>,
     pending: &mut PendingOutput,
-    transcript: &Arc<Mutex<HeadTailBuffer>>,
     call_id: &str,
     session_ref: &Arc<Session>,
     turn_ref: &Arc<TurnContext>,
@@ -650,7 +626,6 @@ async fn drain_queued_output(
             Ok(chunk) => {
                 process_output_event(
                     pending,
-                    transcript,
                     call_id,
                     session_ref,
                     turn_ref,
@@ -663,7 +638,6 @@ async fn drain_queued_output(
                 handle_lagged_output(
                     skipped,
                     pending,
-                    transcript,
                     call_id,
                     session_ref,
                     turn_ref,
@@ -680,7 +654,6 @@ async fn drain_queued_output(
 async fn handle_lagged_output(
     skipped: u64,
     pending: &mut PendingOutput,
-    transcript: &Arc<Mutex<HeadTailBuffer>>,
     call_id: &str,
     session_ref: &Arc<Session>,
     turn_ref: &Arc<TurnContext>,
@@ -699,10 +672,6 @@ async fn handle_lagged_output(
         )
         .await;
     }
-    {
-        let mut guard = transcript.lock().await;
-        guard.record_lagged_chunks(skipped);
-    }
     emit_output_delta(
         call_id,
         session_ref,
@@ -716,7 +685,6 @@ async fn handle_lagged_output(
 
 async fn process_output_event(
     pending: &mut PendingOutput,
-    transcript: &Arc<Mutex<HeadTailBuffer>>,
     call_id: &str,
     session_ref: &Arc<Session>,
     turn_ref: &Arc<TurnContext>,
@@ -727,7 +695,6 @@ async fn process_output_event(
         ProcessOutputEvent::Chunk(chunk) => {
             process_chunk(
                 pending,
-                transcript,
                 call_id,
                 session_ref,
                 turn_ref,
@@ -740,7 +707,6 @@ async fn process_output_event(
             handle_lagged_output(
                 skipped,
                 pending,
-                transcript,
                 call_id,
                 session_ref,
                 turn_ref,
@@ -751,7 +717,6 @@ async fn process_output_event(
         ProcessOutputEvent::Gap(ProcessOutputGap::Capture(stream)) => {
             // A producer capture loss affects only its tagged stream. Another
             // pipe may still complete a scalar split over its own chunks.
-            let transcript_seam = pending.last_transcript_stream.as_ref() == Some(&stream);
             flush_gap_tail(
                 pending,
                 call_id,
@@ -761,11 +726,6 @@ async fn process_output_event(
                 stream,
             )
             .await;
-            let mut guard = transcript.lock().await;
-            if transcript_seam {
-                guard.record_output_seam();
-            }
-            guard.record_incomplete_capture();
         }
     }
 }
@@ -800,18 +760,13 @@ async fn flush_gap_tail(
 
 async fn process_chunk(
     pending: &mut PendingOutput,
-    transcript: &Arc<Mutex<HeadTailBuffer>>,
     call_id: &str,
     session_ref: &Arc<Session>,
     turn_ref: &Arc<TurnContext>,
     emitted_deltas: &OutputDeltaLimiter,
     chunk: ProcessOutputChunk,
 ) {
-    transcript.lock().await.push_chunk(&chunk.bytes);
     let stream = chunk.stream;
-    if !chunk.bytes.is_empty() {
-        pending.last_transcript_stream = Some(stream.clone());
-    }
     let pending = match &stream {
         ExecOutputStream::Stdout => &mut pending.stdout,
         ExecOutputStream::Stderr => &mut pending.stderr,
@@ -928,13 +883,9 @@ async fn emit_output_delta(
 struct PendingOutput {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-    last_transcript_stream: Option<ExecOutputStream>,
 }
 
-/// Emit an ExecCommandEnd event for a unified exec session. When `process` is
-/// present its completion snapshot supplies aggregated_output, stdout and stderr;
-/// only without a process is the transcript used, falling back to the provided
-/// text when the transcript is empty.
+/// Emit a unified exec completion using the process-owned output snapshot.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn emit_exec_end_for_unified_exec(
     session_ref: Arc<Session>,
@@ -943,9 +894,7 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     command: Vec<String>,
     cwd: PathUri,
     process_id: Option<String>,
-    transcript: Arc<Mutex<HeadTailBuffer>>,
-    fallback_output: String,
-    process: Option<&UnifiedExecProcess>,
+    process: &UnifiedExecProcess,
     tty: bool,
     classified_search: bool,
     failure_cause: Option<String>,
@@ -959,25 +908,16 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     // Public command lifetime uses the same process-owned host observations for
     // quick and background completion, not collection/drain/publication time.
     // Without confirmed exit, retain the explicitly non-exited legacy interval.
-    let duration = process
-        .and_then(UnifiedExecProcess::observed_lifetime)
-        .unwrap_or(duration);
-    let snapshot = match process {
-        Some(process) => Some(process.snapshot_completion_output().await),
-        None => None,
-    };
-    let exit_code = process.and_then(UnifiedExecProcess::exit_code);
-    let process_exited = process.is_some_and(UnifiedExecProcess::has_exited);
+    let duration = process.observed_lifetime().unwrap_or(duration);
+    let snapshot = process.snapshot_completion_output().await;
+    let exit_code = process.exit_code();
+    let process_exited = process.has_exited();
     // The delta relay can finish its grace window before the pipe reader reaches EOF.
     // Only the process-owned reader can attest that capture has drained.
-    let output_drained = process.is_some_and(UnifiedExecProcess::output_is_closed);
-    let sandbox_denied = process.is_some_and(UnifiedExecProcess::sandbox_denied);
-    let failure_cause =
-        failure_cause.or_else(|| process.and_then(UnifiedExecProcess::failure_message));
-    let streams_are_exact = snapshot
-        .as_ref()
-        .is_some_and(|output| output.streams_are_exact)
-        && !tty;
+    let output_drained = process.output_is_closed();
+    let sandbox_denied = process.sandbox_denied();
+    let failure_cause = failure_cause.or_else(|| process.failure_message());
+    let streams_are_exact = snapshot.streams_are_exact && !tty;
     let search_no_match = !sandbox_denied
         && crate::tools::context::ExecCommandToolOutput::classified_search_no_match_is_success(
             classified_search,
@@ -985,23 +925,21 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
             failure_cause.as_deref(),
             process_exited,
             output_drained && !tty,
-            snapshot.as_ref(),
+            Some(&snapshot),
         );
     // A drained terminal result must not lose its recovery locator to a busy
     // artifact mutex or an unfinished EOF publication. Reuse the process owner's
     // bounded readiness wait; events that precede drain remain nonblocking.
-    let raw_output_artifact = match process {
-        Some(process) if output_drained => process.raw_output_artifact().await,
-        Some(process) => process.try_raw_output_artifact(),
-        None => None,
+    let raw_output_artifact = if output_drained {
+        process.raw_output_artifact().await
+    } else {
+        process.try_raw_output_artifact()
     };
     let mut metadata = codex_protocol::items::CommandExecutionOutputMetadata {
-        incarnation: process.map(|process| process.incarnation().to_string()),
+        incarnation: Some(process.incarnation().to_string()),
         process_exited,
         output_drained,
-        aggregated_output_is_exact: snapshot
-            .as_ref()
-            .is_some_and(|output| output.aggregated_output_is_exact),
+        aggregated_output_is_exact: snapshot.aggregated_output_is_exact,
         streams_are_exact,
         decoding_lossy: false,
         display_reduced: false,
@@ -1014,11 +952,20 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
             .and_then(|artifact| artifact.model_projection().0)
             .map(|id| id.to_string()),
     };
-    if let (Some(process_id), Some(parent), Some(process)) = (
+    if let (Some(process_id), Some(parent)) = (
         process_id.as_deref().and_then(|id| id.parse::<u32>().ok()),
         execution_id,
-        process,
     ) {
+        // The mixed log cannot authenticate the original stream routing.
+        // Retain only the terminal owner's exact bounded separate snapshot.
+        let exact_streams = if process_exited && output_drained && !tty && snapshot.output_closed {
+            snapshot.stream_chunks(Some(&[
+                0..snapshot.stdout.len() as u64,
+                0..snapshot.stderr.len() as u64,
+            ]))
+        } else {
+            None
+        };
         session_ref
             .services
             .command_execution
@@ -1032,6 +979,7 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
                 search_no_match,
                 process_exited,
                 output_drained,
+                exact_streams,
             )
             .await;
         if process_exited && output_drained {
@@ -1041,26 +989,20 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
             if !sandbox_denied {
                 let validation = process.validation();
                 crate::tools::context::attach_command_validation(&mut signal,
-                    snapshot.as_ref().map(|output| output.aggregated_output.as_slice()).unwrap_or_default(),
+                    snapshot.aggregated_output.as_slice(),
                     validation.as_ref(), exit_code, true);
             }
             session_ref.services.command_execution.retain_terminal_validation_signal(
                 process_id, parent, process.session_capabilities(tty).incarnation, signal).await;
         }
     }
-    let (aggregated_output, stdout, stderr) = if let Some(output) = snapshot {
-        let display = output.display_output();
-        let raw = [&output.aggregated_output, &output.stdout, &output.stderr];
-        metadata.decoding_lossy = display.iter().zip(raw).any(|(bytes, raw)| {
-            bytes.as_ref() != raw.as_slice() || std::str::from_utf8(bytes).is_err()
-        });
-        let [aggregated, stdout, stderr] =
-            display.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-        (aggregated, stdout, stderr)
-    } else {
-        let output = resolve_aggregated_output(&transcript, fallback_output).await;
-        (output.clone(), output, String::new())
-    };
+    let display = snapshot.display_output();
+    let raw = [&snapshot.aggregated_output, &snapshot.stdout, &snapshot.stderr];
+    metadata.decoding_lossy = display.iter().zip(raw).any(|(bytes, raw)| {
+        bytes.as_ref() != raw.as_slice() || std::str::from_utf8(bytes).is_err()
+    });
+    let [aggregated_output, stdout, stderr] =
+        display.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
     // The legacy formatting helper requires a number. Never publish that sentinel
     // as process evidence: canonical items and their compatibility events are nullable.
     let output = ExecToolCallOutput {
@@ -1107,7 +1049,7 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         ExecCommandSource::UnifiedExecStartup,
         process_id,
     );
-    if let Some(environment) = process.and_then(|process| process.environment.get()) {
+    if let Some(environment) = process.environment.get() {
         emitter = emitter.with_captured_environment(environment);
     }
     emitter
@@ -1120,45 +1062,6 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
             },
         )
         .await
-}
-
-pub(super) async fn resolve_aggregated_output(
-    transcript: &Arc<Mutex<HeadTailBuffer>>,
-    fallback: String,
-) -> String {
-    let guard = transcript.lock().await;
-    let omitted_bytes = guard.omitted_bytes();
-    let retained = guard.to_bytes_with_loss_notice(&[]);
-    let lagged_chunks = guard.lagged_chunks();
-    let layout = guard.stream_layout();
-    drop(guard);
-
-    let aggregated_output = if retained.is_empty() {
-        fallback
-    } else {
-        String::from_utf8_lossy(&layout.display_bytes(&retained)).into_owned()
-    };
-    append_output_loss_markers(aggregated_output, omitted_bytes, lagged_chunks)
-}
-
-fn append_output_loss_markers(
-    mut output: String,
-    omitted_bytes: usize,
-    lagged_chunks: u64,
-) -> String {
-    if omitted_bytes > 0 {
-        let marker = String::from_utf8_lossy(&omitted_output_marker(omitted_bytes)).into_owned();
-        if !output.contains(marker.as_str()) {
-            output.push_str(&marker);
-        }
-    }
-    if lagged_chunks > 0 {
-        let marker = String::from_utf8_lossy(&lagged_output_marker(lagged_chunks)).into_owned();
-        if !output.contains(marker.as_str()) {
-            output.push_str(&marker);
-        }
-    }
-    output
 }
 
 fn append_failure_message(mut output: String, message: &str) -> String {

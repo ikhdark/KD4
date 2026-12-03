@@ -8,6 +8,8 @@ use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 /// Environment values visible to the model.
 #[derive(Clone, Debug, Default)]
@@ -15,6 +17,8 @@ pub struct EnvironmentsState {
     environments: BTreeMap<String, EnvironmentState>,
     primary_environment_id: Option<String>,
     filesystem: Option<FileSystemContext>,
+    filesystem_xml: OnceLock<Option<Arc<str>>>,
+    comparison: Arc<OnceLock<Option<serde_json::Value>>>,
 }
 
 impl EnvironmentsState {
@@ -27,7 +31,32 @@ impl EnvironmentsState {
             environments,
             primary_environment_id,
             filesystem,
+            filesystem_xml: OnceLock::new(),
+            comparison: Arc::default(),
         }
+    }
+
+    /// Reuse the policy owner's immutable XML for repeated views of a turn.
+    pub fn from_rendered_filesystem(
+        environments: BTreeMap<String, EnvironmentState>,
+        primary_environment_id: Option<String>,
+        filesystem: Option<Arc<str>>,
+    ) -> Self {
+        Self {
+            environments,
+            primary_environment_id,
+            filesystem: None,
+            filesystem_xml: OnceLock::from(filesystem),
+            comparison: Arc::default(),
+        }
+    }
+
+    fn filesystem_xml(&self) -> Option<Arc<str>> {
+        self.filesystem_xml
+            .get_or_init(|| {
+                self.filesystem.as_ref().map(|filesystem| Arc::from(filesystem.render()))
+            })
+            .clone()
     }
 
     fn rendered_full(&self) -> RenderedEnvironments {
@@ -45,7 +74,7 @@ impl EnvironmentsState {
                 .collect(),
             legacy_single: is_legacy_single(&self.environments),
             replace_all: false,
-            filesystem: self.filesystem.as_ref().map(FileSystemContext::render),
+            filesystem: self.filesystem_xml(),
             clears_legacy_subagents: false,
         }
     }
@@ -67,13 +96,51 @@ impl WorldStateSection for EnvironmentsState {
         true
     }
 
+    fn needs_full_history_retraction(&self, items: &[codex_protocol::models::ResponseItem]) -> bool {
+        super::retained_texts(items, "user")
+            .rfind(|text| Self::matches_legacy_fragment("user", text))
+            .is_some_and(|text| {
+                // A complete empty replacement already withdrew prior facts.
+                !self.environments.is_empty()
+                    || self.filesystem_xml().is_some()
+                    || self.primary_environment_id.is_some()
+                    || !text.contains("Unlisted environments are unavailable; omitted environment fields are unspecified.")
+                    || text.contains("<cwd>")
+                    || text.contains("<filesystem>")
+                    || text.contains("<primary_environment_id>")
+            })
+    }
+
+    fn reuse_serialized_snapshot(&self, previous: &serde_json::Value) -> bool {
+        let current = self.comparison.get_or_init(|| {
+            let snapshot = EnvironmentsSnapshot { filesystem: None, ..WorldStateSection::snapshot(self) };
+            super::serialize_snapshot::<Self>(snapshot)
+        });
+        let (Some(current), Some(previous)) =
+            (current.as_ref().and_then(serde_json::Value::as_object), previous.as_object())
+        else {
+            return false;
+        };
+        previous.len() == current.len() + 1
+            && previous.contains_key("_retained_delivery")
+            && current.iter().all(|(key, value)| {
+                if key == "filesystem" {
+                    match self.filesystem_xml().as_deref() {
+                        Some(xml) => previous.get(key).and_then(serde_json::Value::as_str) == Some(xml),
+                        None => previous.get(key).is_some_and(serde_json::Value::is_null),
+                    }
+                } else {
+                    previous.get(key) == Some(value)
+                }
+            })
+    }
+
     fn accepts_recorded_delivery(text: &str) -> bool {
-        // A resumed history may still project a replacement that incorrectly
-        // declared an unchanged standalone subagent list empty. Supersede it
-        // once even if the environment facts themselves have not changed.
+        // Supersede older replacements that could clear standalone subagents
+        // or omit a status even if the underlying execution facts are unchanged.
         !text.lines().nth(1).is_some_and(|line| {
             line.starts_with("  This environment context replaces ")
-                && line.ends_with("omitted subagents means none.")
+                && line != ENVIRONMENT_REPLACEMENT.trim_end()
         })
     }
 
@@ -97,7 +164,7 @@ impl WorldStateSection for EnvironmentsState {
                     )
                 })
                 .collect(),
-            filesystem: self.filesystem.as_ref().map(FileSystemContext::render),
+            filesystem: self.filesystem_xml(),
             subagents: None,
         }
     }
@@ -155,13 +222,9 @@ impl WorldStateSection for EnvironmentsState {
                     {
                         environment.os = Some("unknown".to_string());
                     }
-                    let became_available = environment.status == EnvironmentStatus::Available
-                        && previous.environments.get(id).is_some_and(|previous| {
-                            previous.status != EnvironmentStatus::Available
-                        });
                     (
                         id.clone(),
-                        EnvironmentUpdate::Current(environment, became_available),
+                        EnvironmentUpdate::Current(environment, replace_visible_context),
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
@@ -186,7 +249,9 @@ impl WorldStateSection for EnvironmentsState {
                 for (id, environment) in &self.environments {
                     updates
                         .entry(id.clone())
-                        .or_insert_with(|| EnvironmentUpdate::Current(environment.clone(), false));
+                        .or_insert_with(|| {
+                            EnvironmentUpdate::Current(environment.clone(), replace_visible_context)
+                        });
                 }
                 Box::new(RenderedEnvironments {
                     primary_environment_id: current.primary_environment_id.clone(),
@@ -225,12 +290,14 @@ impl ContextualUserFragment for EnvironmentsState {
     }
 }
 
+const ENVIRONMENT_REPLACEMENT: &str = "  This environment context replaces previously provided execution-environment facts, not the date, timezone, or standalone subagent list. Unlisted environments are unavailable; omitted environment fields are unspecified. Status is explicit for each listed current environment.\n";
+
 struct RenderedEnvironments {
     primary_environment_id: Option<String>,
     updates: BTreeMap<String, EnvironmentUpdate>,
     legacy_single: bool,
     replace_all: bool,
-    filesystem: Option<String>,
+    filesystem: Option<Arc<str>>,
     clears_legacy_subagents: bool,
 }
 
@@ -256,7 +323,7 @@ impl ContextualUserFragment for RenderedEnvironments {
         std::borrow::Cow::Owned({
             let mut rendered = "\n".to_string();
             if self.replace_all {
-                rendered.push_str("  This environment context replaces previously provided execution-environment facts, not the date, timezone, or standalone subagent list. Unlisted environments are unavailable; omitted environment fields are unspecified.\n");
+                rendered.push_str(ENVIRONMENT_REPLACEMENT);
             }
             if !self.legacy_single {
                 push_optional_element(
@@ -393,13 +460,13 @@ impl ContextualUserFragment for EnvironmentTimeState {
 }
 
 fn changed_value(
-    current: &Option<String>,
-    previous: &Option<String>,
+    current: &Option<Arc<str>>,
+    previous: &Option<Arc<str>>,
     cleared: &str,
-) -> Option<String> {
+) -> Option<Arc<str>> {
     current
         .clone()
-        .or_else(|| previous.as_ref().map(|_| cleared.to_string()))
+        .or_else(|| previous.as_ref().map(|_| Arc::from(cleared)))
 }
 
 fn push_environment_values(
@@ -474,7 +541,7 @@ pub struct EnvironmentsSnapshot {
     environments: BTreeMap<String, EnvironmentSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     primary_environment_id: Option<String>,
-    filesystem: Option<String>,
+    filesystem: Option<Arc<str>>,
     // Read older rollouts to explicitly clear embedded lists. New snapshots never set this.
     subagents: Option<String>,
 }

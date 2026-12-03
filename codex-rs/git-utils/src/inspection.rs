@@ -265,14 +265,25 @@ fn capture_literal_history(
     // existing regex crate's optimized literal matcher on the line body.
     let matcher = regex::bytes::Regex::new(&regex::escape(&literal))
         .map_err(|_| "literal history could not construct its byte matcher")?;
-    let mut fields = output.stdout.split(|byte| *byte == b'\0');
-    if fields.next() != Some(b"".as_slice()) {
-        return Err("invalid literal history envelope".into());
-    }
+    let mut records = output.stdout.as_slice();
     let mut commits = Vec::new();
-    while let Some(commit) = fields.next() {
+    while !records.is_empty() {
+        let record = records.strip_prefix(b"\0").ok_or("invalid literal history envelope")?;
+        let mut fields = record.splitn(2, |byte| *byte == b'\0');
+        let commit = fields.next().ok_or("missing literal history OID")?;
         let commit_oid = std::str::from_utf8(commit).map_err(|_| "invalid literal history OID")?;
-        let patch = fields.next().ok_or("incomplete literal history patch")?;
+        let body = fields.next().ok_or("incomplete literal history patch")?;
+        // Hunk lines carry an output indicator, even when their payload starts
+        // with NUL. Only a NUL at the beginning of a line starts a new record.
+        let end = if body.first() == Some(&0) {
+            0
+        } else {
+            body.windows(2)
+                .position(|pair| pair == b"\n\0")
+                .map_or(body.len(), |index| index + 1)
+        };
+        let (patch, next) = body.split_at(end);
+        records = next;
         if !valid_oid(commit_oid) || !patch.ends_with(b"\n") || commits.len() > max_commits {
             return Err("invalid literal history record".into());
         }
@@ -786,7 +797,7 @@ fn capture_diff(
         // index whose shared files would be written into the repository.
         // safecrlf only adds per-file EOL warnings; the diff is unchanged.
         args.extend(
-            ["-c", "core.splitIndex=false", "-c", "core.safecrlf=false"].map(str::to_string),
+            ["-c", "core.splitIndex=false", "-c", "core.safecrlf=false", "-c", "diff.autoRefreshIndex=true"].map(str::to_string),
         );
         disabled_filter_config(root, control)?
     } else {
@@ -1388,15 +1399,20 @@ pub async fn summarize_commit_range(
         let log = read_git_lossy(&root, &log_args, 2 * 1024 * 1024, control)?;
         let fields = log.split_terminator('\0').collect::<Vec<_>>();
         if fields.len() % 3 != 0 { return Err("invalid Git commit records".into()); }
+        let (records, _) = fields.as_chunks::<3>();
+        let raw_parents = crate::historical::read_raw_commit_parents(
+            &root,
+            records.iter().filter(|record| !history_complete && record[1].is_empty())
+                .map(|record| record[0]),
+            1024 * 1024,
+            control,
+        )?;
         let mut commits = Vec::new();
-        for &[commit_oid, parents, subject] in fields.as_chunks::<3>().0 {
+        for &[commit_oid, parents, subject] in records {
             let mut parent_oids = parents.split_whitespace().map(str::to_string).collect::<Vec<_>>();
             if !history_complete && parent_oids.is_empty() {
-                // Pretty-log parents follow shallow grafts, not the raw commit.
-                // A boundary merge must not become a purported root/non-merge.
-                let raw = read_git_lossy(&root, &["cat-file", "commit", commit_oid], 1024 * 1024, control)?;
-                parent_oids = raw.split_once("\n\n").ok_or("invalid raw commit header")?.0
-                    .lines().filter_map(|line| line.strip_prefix("parent ").map(str::to_string)).collect();
+                // The pretty log hides parents at a shallow boundary.
+                parent_oids = raw_parents.get(commit_oid).ok_or("missing raw boundary commit")?.clone();
             }
             if !valid_oid(commit_oid) || parent_oids.iter().any(|oid| !valid_oid(oid)) { return Err("invalid commit identity".into()); }
             commits.push(RangeCommit { commit_oid: commit_oid.into(), is_merge: parent_oids.len() > 1, parent_oids, subject: subject.into() });

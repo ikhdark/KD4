@@ -68,5 +68,14 @@ pub fn validate_plugin_segment(segment: &str, kind: &str) -> Result<(), String> 
             "invalid {kind}: only ASCII letters, digits, `_`, and `-` are allowed"
         ));
     }
+    if cfg!(windows) {
+        let name = segment.to_ascii_uppercase();
+        let numbered_device = ["COM", "LPT"].into_iter().any(|prefix| {
+            matches!(name.strip_prefix(prefix), Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+        });
+        if matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered_device {
+            return Err(format!("invalid {kind}: {segment} is a reserved Windows device name"));
+        }
+    }
     Ok(())
 }

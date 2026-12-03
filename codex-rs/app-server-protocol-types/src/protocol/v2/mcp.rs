@@ -496,7 +496,7 @@ pub enum McpElicitationObjectType {
     Object,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[derive(Serialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(untagged)]
 #[ts(export_to = "v2/")]
 pub enum McpElicitationPrimitiveSchema {
@@ -504,6 +504,46 @@ pub enum McpElicitationPrimitiveSchema {
     String(McpElicitationStringSchema),
     Number(McpElicitationNumberSchema),
     Boolean(McpElicitationBooleanSchema),
+}
+
+impl<'de> Deserialize<'de> for McpElicitationPrimitiveSchema {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Keep the depth-first order and leaf deserializers without buffering
+        // the same property again for each nested group of alternatives.
+        #[derive(Deserialize)]
+        #[serde(
+            untagged,
+            expecting = "data did not match any variant of untagged enum McpElicitationPrimitiveSchema"
+        )]
+        enum Primitive {
+            UntitledSingle(McpElicitationUntitledSingleSelectEnumSchema),
+            TitledSingle(McpElicitationTitledSingleSelectEnumSchema),
+            UntitledMulti(McpElicitationUntitledMultiSelectEnumSchema),
+            TitledMulti(McpElicitationTitledMultiSelectEnumSchema),
+            Legacy(McpElicitationLegacyTitledEnumSchema),
+            String(McpElicitationStringSchema),
+            Number(McpElicitationNumberSchema),
+            Boolean(McpElicitationBooleanSchema),
+        }
+
+        use McpElicitationEnumSchema::{Legacy, MultiSelect, SingleSelect};
+        use McpElicitationMultiSelectEnumSchema as Multi;
+        use McpElicitationSingleSelectEnumSchema as Single;
+
+        Ok(match Primitive::deserialize(deserializer)? {
+            Primitive::UntitledSingle(schema) => Self::Enum(SingleSelect(Single::Untitled(schema))),
+            Primitive::TitledSingle(schema) => Self::Enum(SingleSelect(Single::Titled(schema))),
+            Primitive::UntitledMulti(schema) => Self::Enum(MultiSelect(Multi::Untitled(schema))),
+            Primitive::TitledMulti(schema) => Self::Enum(MultiSelect(Multi::Titled(schema))),
+            Primitive::Legacy(schema) => Self::Enum(Legacy(schema)),
+            Primitive::String(schema) => Self::String(schema),
+            Primitive::Number(schema) => Self::Number(schema),
+            Primitive::Boolean(schema) => Self::Boolean(schema),
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -535,6 +575,7 @@ pub struct McpElicitationStringSchema {
     pub format: Option<McpElicitationStringFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    #[schemars(default, with = "String")]
     pub default: Option<String>,
 }
 
@@ -583,6 +624,7 @@ pub struct McpElicitationNumberSchema {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     #[ts(type = "number")]
+    #[schemars(default, with = "serde_json::Number")]
     pub default: Option<serde_json::Number>,
 }
 
@@ -611,6 +653,7 @@ pub struct McpElicitationBooleanSchema {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    #[schemars(default, with = "bool")]
     pub default: Option<bool>,
 }
 
@@ -650,9 +693,11 @@ pub struct McpElicitationLegacyTitledEnumSchema {
     pub enum_: Vec<String>,
     #[serde(rename = "enumNames", skip_serializing_if = "Option::is_none")]
     #[ts(optional, rename = "enumNames")]
+    #[schemars(default, with = "Vec<String>")]
     pub enum_names: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    #[schemars(default, with = "String")]
     pub default: Option<String>,
 }
 
@@ -684,6 +729,7 @@ pub struct McpElicitationUntitledSingleSelectEnumSchema {
     pub enum_: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    #[schemars(default, with = "String")]
     pub default: Option<String>,
 }
 
@@ -708,6 +754,7 @@ pub struct McpElicitationTitledSingleSelectEnumSchema {
     pub one_of: Vec<McpElicitationConstOption>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    #[schemars(default, with = "String")]
     pub default: Option<String>,
 }
 
@@ -745,6 +792,7 @@ pub struct McpElicitationUntitledMultiSelectEnumSchema {
     pub items: McpElicitationUntitledEnumItems,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    #[schemars(default, with = "Vec<String>")]
     pub default: Option<Vec<String>>,
 }
 
@@ -774,6 +822,7 @@ pub struct McpElicitationTitledMultiSelectEnumSchema {
     pub items: McpElicitationTitledEnumItems,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    #[schemars(default, with = "Vec<String>")]
     pub default: Option<Vec<String>>,
 }
 

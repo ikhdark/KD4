@@ -102,7 +102,7 @@ pub async fn fetch_remote_featured_plugin_ids(
                 }
             })?;
 
-    serde_json::from_slice(&body).map_err(|source| RemotePluginFetchError::Decode {
+    crate::remote::decode_plugin_json(body).await.map_err(|source| RemotePluginFetchError::Decode {
         url: url.clone(),
         source,
     })

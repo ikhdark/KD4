@@ -23,7 +23,8 @@
         "selectedOptionIndex": {
           "description": "Zero-based index of an actual displayed choice, never of typed Other text.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -53,10 +54,11 @@
           "type": "null"
         }
       ],
-      "description": "Absent for legacy clients. Timeout, skip and transport failure never imply approval."
+      "description": "Absent or null for legacy clients. An interrupted or transport-error disposition is treated as an interruption even if the flag is false. An answered disposition with the flag set is treated as interrupted, not accepted. Timeout, skip and transport failure never imply approval."
     },
     "interrupted": {
       "default": false,
+      "description": "Legacy interruption flag, also a veto on accepting a modern answer.",
       "type": "boolean"
     }
   },

@@ -37,24 +37,41 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Eq, PartialEq)]
+struct McpJobKey {
+    server: Arc<str>,
+    tool: Arc<str>,
+    call: Arc<str>,
+    digest: [u8; 32],
+    // Exact collision resolution; both map and lease share the same bytes.
+    canonical: Arc<str>,
+}
+
+impl std::hash::Hash for McpJobKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&(&self.server, &self.tool, &self.call, self.digest), state);
+    }
+}
+
 /// Session-scoped in-flight calls sharing the original typed MCP result.
 #[derive(Default)]
 pub(crate) struct McpDeferredJobs {
-    inner: std::sync::Mutex<HashMap<String, watch::Sender<Option<Arc<HandledMcpToolCall>>>>>,
+    inner: std::sync::Mutex<HashMap<McpJobKey, watch::Sender<Option<Arc<HandledMcpToolCall>>>>>,
 }
 
 impl McpDeferredJobs {
     /// Include the turn-scoped call ID: distinct requested actions may have identical
     /// arguments and must not be silently merged.
-    fn job_key(tool_info: &ToolInfo, arguments: &Value, call_id: &str) -> String {
+    fn job_key(tool_info: &ToolInfo, arguments: &Value, call_id: &str) -> McpJobKey {
+        use sha2::Digest;
         let canonical = canonical_json(arguments);
-        serde_json::json!([
-            tool_info.server_name,
-            tool_info.tool.name,
-            call_id,
-            canonical
-        ])
-        .to_string()
+        McpJobKey {
+            server: Arc::from(tool_info.server_name.as_str()),
+            tool: Arc::from(tool_info.tool.name.as_ref()),
+            call: Arc::from(call_id),
+            digest: sha2::Sha256::digest(canonical.as_bytes()).into(),
+            canonical: Arc::from(canonical),
+        }
     }
 }
 
@@ -66,7 +83,7 @@ fn canonical_json(value: &Value) -> String {
 
 impl McpDeferredJobs {
 
-    fn reserve(&self, key: String) -> (bool, watch::Receiver<Option<Arc<HandledMcpToolCall>>>) {
+    fn reserve(&self, key: McpJobKey) -> (bool, watch::Receiver<Option<Arc<HandledMcpToolCall>>>) {
         let mut inner = self
             .inner
             .lock()
@@ -83,7 +100,7 @@ impl McpDeferredJobs {
     /// result on the original tool future; code mode owns yielding and cancellation.
     async fn execute<C, F>(
         self: &Arc<Self>,
-        key: String,
+        key: McpJobKey,
         input: Value,
         cancellation: CancellationToken,
         call: C,
@@ -146,7 +163,7 @@ fn cancelled_mcp_result(input: Value) -> Arc<HandledMcpToolCall> {
 
 struct McpCallLease {
     jobs: Arc<McpDeferredJobs>,
-    key: String,
+    key: McpJobKey,
     input: Value,
 }
 
@@ -374,9 +391,13 @@ impl McpHandler {
                 call,
             )
             .await;
+        let (result, tool_input) = match Arc::try_unwrap(result) {
+            Ok(owned) => (owned.result, owned.tool_input),
+            Err(shared) => (shared.result.clone(), shared.tool_input.clone()),
+        };
         let output = McpToolOutput::new(
-            result.result.clone(),
-            result.tool_input.clone(),
+            result,
+            tool_input,
             started.elapsed(),
             turn.model_info.input_modalities.contains(&InputModality::Image),
             can_request_original_image_detail(&turn.model_info),

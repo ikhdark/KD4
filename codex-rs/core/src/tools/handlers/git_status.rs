@@ -11,6 +11,7 @@ use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::git_inspection::git_observation_output;
+use crate::tools::handlers::git_inspection::native_limit_retry;
 use crate::tools::handlers::git_inspection::prepare_git_read;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::registry::CoreToolRuntime;
@@ -118,10 +119,10 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
                 .to_abs_path()
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
                 .to_path_buf();
+            let max_files = args.max_files.unwrap_or(50);
             let mut result = tokio::select! {
                 _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("git_status cancelled; no repository writes were requested".into())),
                 result = async {
-                    let max_files = args.max_files.unwrap_or(50);
                     if args.ownership_only {
                         let (status, files) = codex_git_utils::inspect_status_with_ownership_candidates(cwd, args.paths, max_files).await?;
                         let files = files.into_iter().map(|file| (file.path, file.sha256)).collect::<Vec<_>>();
@@ -143,7 +144,8 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
                 } => result.map_err(FunctionCallError::RespondToModel)?,
             };
             if ["staged", "unstaged", "untracked", "conflicted"].into_iter().any(|view| result[view]["truncated"] == true) {
-                result["capture_limit_guidance"] = json!("Each view caps at 1000 records. Partition a fresh observation by nonoverlapping literal paths; for unknown paths beyond an unpartitionable prefix, stream NUL-delimited porcelain v1 status in an authorized read-only Git workflow using a private index and with filters and fsmonitor disabled. A fresh observation can differ from this one.");
+                let retry = native_limit_retry("max_files", max_files, 1000);
+                result["capture_limit_guidance"] = json!(format!("Each view caps at 1000 records.{retry} If the native limit is insufficient, partition a fresh observation by nonoverlapping literal paths; for unknown paths beyond an unpartitionable prefix, stream NUL-delimited porcelain v1 status in an authorized read-only Git workflow using a private index and with filters and fsmonitor disabled. A fresh observation can differ from this one."));
             }
             if args.compact_files {
                 compact_status_files(&mut result);

@@ -72,7 +72,22 @@ const IMAGE_EVENT_TIMEOUT: Duration = Duration::from_secs(15);
 const IMAGE_OPERATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const IMAGE_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
 const IMAGE_SAVE_TIMEOUT: Duration = Duration::from_secs(30);
-const DROPPED_IMAGE_COMPLETION_GRACE: Duration = Duration::from_secs(30);
+const DROPPED_IMAGE_COMPLETION_GRACE: Duration = Duration::from_secs(
+    IMAGE_VALIDATION_TIMEOUT.as_secs() + IMAGE_SAVE_TIMEOUT.as_secs()
+        + IMAGE_EVENT_TIMEOUT.as_secs() + 1,
+);
+static IMAGE_PROCESSING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+async fn process_image<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let permit = IMAGE_PROCESSING.acquire().await.expect("global image processing semaphore is never closed");
+    // A timed-out caller can drop the join handle, not the work's capacity.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    }).await
+}
 
 #[derive(Clone)]
 pub(crate) struct ImageGenerationTool {
@@ -160,6 +175,7 @@ fn extension_turn_item(item: ImageGenerationItem, legacy_event: EventMsg) -> Ext
 struct ImageCompletion<F: Future + Send + 'static> {
     call_id: String,
     pending: Option<Pin<Box<F>>>,
+    drop_notice: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl<F: Future + Send + 'static> Drop for ImageCompletion<F> {
@@ -175,6 +191,9 @@ impl<F: Future + Send + 'static> Drop for ImageCompletion<F> {
         // Core can abort dispatch while local processing or publication is
         // pending. Keep the same future: a save may already be in progress or
         // the emitter may already have written the canonical item.
+        if let Some(drop_notice) = self.drop_notice.take() {
+            let _ = drop_notice.send(());
+        }
         let call_id = std::mem::take(&mut self.call_id);
         let deadline = tokio::time::Instant::now() + DROPPED_IMAGE_COMPLETION_GRACE;
         tokio::spawn(async move {
@@ -194,14 +213,16 @@ impl<F: Future + Send + 'static> Drop for ImageCompletion<F> {
 }
 
 /// Only local continuation work enters this guard; it never owns a provider request.
-async fn run_image_completion(
+async fn run_image_completion<T: Send + 'static>(
     call_id: String,
     cancellation: Option<impl Future<Output = ()>>,
-    completion: impl Future<Output = Result<Box<dyn ToolOutput>, FunctionCallError>> + Send + 'static,
-) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
+    drop_notice: Option<tokio::sync::oneshot::Sender<()>>,
+    completion: impl Future<Output = Result<T, FunctionCallError>> + Send + 'static,
+) -> Result<T, FunctionCallError> {
     let mut completion = ImageCompletion {
         call_id,
         pending: Some(Box::pin(completion)),
+        drop_notice,
     };
     let pending = completion
         .pending
@@ -319,14 +340,19 @@ impl ImageGenerationTool {
         if call.cancellation_token.is_cancelled() {
             return Err(ImageFailure::CANCELLED_BEFORE_REQUEST.model_error());
         }
-        let start = call
-            .cancellation_token
-            .run_until_cancelled(bounded_image_phase(
-                "publish_start",
-                IMAGE_EVENT_TIMEOUT,
-                call.turn_item_emitter.emit_started(extension_turn_item(
+        let emitter = Arc::clone(&call.turn_item_emitter);
+        let call_id = call.call_id.clone();
+        let prompt = args.prompt.clone();
+        let cancelled = call.cancellation_token.clone();
+        let (drop_notice, mut dropped) = tokio::sync::oneshot::channel();
+        run_image_completion(
+            call_id.clone(),
+            None::<std::future::Ready<()>>,
+            Some(drop_notice),
+            async move {
+                let mut start = emitter.emit_started(extension_turn_item(
                     ImageGenerationItem {
-                        id: call.call_id.clone(),
+                        id: call_id.clone(),
                         status: "in_progress".to_string(),
                         revised_prompt: None,
                         result: None,
@@ -335,43 +361,56 @@ impl ImageGenerationTool {
                         provider_usage: None,
                     },
                     EventMsg::ImageGenerationBegin(ImageGenerationBeginEvent {
-                        call_id: call.call_id.clone(),
+                        call_id: call_id.clone(),
                     }),
-                )),
-            ))
-            .await;
-
-        // Once started, one continuation owns the terminal item even if delivery
-        // of the start was interrupted after writing the canonical event.
-        let operation_result = match start {
-            None => Err((ImageFailure::CANCELLED_BEFORE_REQUEST, None)),
-            Some(Err(_)) => Err((ImageFailure::START_TIMEOUT, None)),
-            Some(Ok(())) => {
-                let operation = async {
-                    match request {
-                        ImageRequest::Generate(request) => self.backend.generate(request).await,
-                        ImageRequest::Edit(request) => self.backend.edit(request).await,
-                    }
+                ));
+                let mut polled = false;
+                let attempted = tokio::select! {
+                    biased;
+                    _ = &mut dropped => None,
+                    () = cancelled.cancelled() => None,
+                    result = bounded_image_phase("publish_start", IMAGE_EVENT_TIMEOUT, poll_fn(|cx| {
+                        polled = true;
+                        start.as_mut().poll(cx)
+                    })) => Some(result),
                 };
-                // Provider setup, headers and complete body collection share this
-                // deadline. Local cancellation cannot confirm remote cancellation.
-                match call
-                    .cancellation_token
-                    .run_until_cancelled(bounded_image_phase(
-                        "provider",
-                        IMAGE_OPERATION_TIMEOUT,
-                        operation,
-                    ))
-                    .await
-                {
-                    None => Err((ImageFailure::WAIT_CANCELLED, None)),
-                    Some(Err(_)) => Err((ImageFailure::PROVIDER_TIMEOUT, None)),
-                    Some(Ok(Err(error))) => Err((
-                        ImageFailure::PROVIDER_ERROR,
-                        Some(format!("image generation failed: {error}")),
-                    )),
-                    Some(Ok(Ok(result))) => Ok(result),
+                let failure = match attempted {
+                    Some(Ok(())) => return Ok(()),
+                    Some(Err(_)) => ImageFailure::START_TIMEOUT,
+                    None => ImageFailure::CANCELLED_BEFORE_REQUEST,
+                };
+                if polled {
+                    if bounded_image_phase("settle_start", IMAGE_EVENT_TIMEOUT, start).await.is_ok() {
+                        emit_failed_result(&call_id, emitter.as_ref(), &prompt, None, failure).await;
+                    } else {
+                        tracing::warn!(%call_id, "image start publication is unconfirmed; no provider request was sent");
+                    }
                 }
+                Err(failure.model_error())
+            },
+        ).await?;
+        let operation_result = {
+            let operation = async {
+                match request {
+                    ImageRequest::Generate(request) => self.backend.generate(request).await,
+                    ImageRequest::Edit(request) => self.backend.edit(request).await,
+                }
+            };
+            // Provider setup, headers and complete body collection share this
+            // deadline. Local cancellation cannot confirm remote cancellation.
+            match call
+                .cancellation_token
+                .run_until_cancelled(bounded_image_phase(
+                    "provider",
+                    IMAGE_OPERATION_TIMEOUT,
+                    operation,
+                ))
+                .await
+            {
+                None => Err((ImageFailure::WAIT_CANCELLED, None)),
+                Some(Err(_)) => Err((ImageFailure::PROVIDER_TIMEOUT, None)),
+                Some(Ok(Err(_error))) => Err((ImageFailure::PROVIDER_ERROR, None)),
+                Some(Ok(Ok(result))) => Ok(result),
             }
         };
         let ToolCall {
@@ -389,7 +428,7 @@ impl ImageGenerationTool {
         let cancellation = operation_result
             .is_ok()
             .then(|| cancellation_token.cancelled());
-        run_image_completion(call_id.clone(), cancellation, async move {
+        run_image_completion(call_id.clone(), cancellation, None, async move {
             let emitter = turn_item_emitter.as_ref();
             let response = match operation_result {
                 Ok(result) => result,
@@ -431,7 +470,8 @@ async fn complete_image_generation(
     provider_usage: Option<ImageGenerationUsage>,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     let validation = bounded_image_phase("validate", IMAGE_VALIDATION_TIMEOUT, async {
-        tokio::task::spawn_blocking(move || validate_generated_image(result))
+        let retain_bytes = save_root.is_some();
+        process_image(move || validate_generated_image(result, retain_bytes))
             .await
             .map_err(|error| {
                 (
@@ -490,6 +530,7 @@ async fn complete_image_generation(
 /// Validate provider bytes even when persistence is disabled or fails.
 fn validate_generated_image(
     mut result: String,
+    retain_save_bytes: bool,
 ) -> Result<(String, Vec<u8>), (ImageFailure, String)> {
     // Most provider results are already trimmed. Keep their original allocation.
     result.truncate(result.trim_end().len());
@@ -532,7 +573,8 @@ fn validate_generated_image(
             format!("generated image is not a valid PNG: {error}"),
         )
     })?;
-    Ok((result, image.bytes.to_vec()))
+    let bytes = if retain_save_bytes { image.bytes.to_vec() } else { Vec::new() };
+    Ok((result, bytes))
 }
 
 /// Only fixed, bounded diagnostics cross into persisted/client-visible events.
@@ -579,7 +621,7 @@ impl ImageFailure {
     // Transport and body failures do not prove the provider stopped.
     const PROVIDER_ERROR: Self = Self::new(
         "provider_error",
-        "The image provider operation failed locally; provider completion is unknown if the request was dispatched.",
+        "The image provider operation failed locally; provider completion is unknown if the request was dispatched. Do not regenerate automatically.",
         true,
     );
     const NO_IMAGE_DATA: Self = Self::new(
@@ -937,7 +979,7 @@ async fn image_url(
     // Decoder diagnostics may use a presentation path; filesystem admission must
     // use the selected environment's URI, never a host-native absolute path.
     let image_path = path_uri.to_path_buf();
-    let image = tokio::task::spawn_blocking(move || {
+    let image = process_image(move || {
         load_for_prompt_bytes(image_path.as_path(), bytes, PromptImageMode::Original)
     })
     .await

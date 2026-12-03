@@ -65,6 +65,7 @@ pub use prompt_provenance::PromptContextCategory;
 pub use prompt_provenance::PromptContextMeasurement;
 pub use prompt_provenance::PromptProvenanceSidecar;
 pub use prompt_provenance::content_aware_serialized_tokens;
+pub use prompt_provenance::strip_prompt_image_urls;
 pub use recommended_plugins_instructions::RecommendedPluginsInstructions;
 pub use subagent_notification::SubagentNotification;
 pub use task_capsule::TaskCapsuleFragment;

@@ -6,12 +6,13 @@ import type { McpServerElicitationAction } from "./McpServerElicitationAction";
 
 export type McpServerElicitationRequestResponse = { action: McpServerElicitationAction,
 /**
- * Structured user input for accepted elicitations, mirroring RMCP `ElicitResult`.
- *
- * This is nullable because decline/cancel responses have no content.
+ * Accepted MCP forms return an object matching the originating requestedSchema.
+ * The opt-in openai/form extension can return any JSON. Omit or set to null
+ * on decline, cancellation, or MCP URL-mode acceptance.
  */
-content: JsonValue | null,
+content?: JsonValue | null,
 /**
- * Optional client metadata for form-mode action handling.
+ * MCP result metadata is an object whose values may be any JSON.
+ * The opt-in openai/form extension may return opaque JSON metadata.
  */
-_meta: JsonValue | null, };
+_meta?: JsonValue | null, };

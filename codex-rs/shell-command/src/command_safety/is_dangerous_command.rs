@@ -155,22 +155,39 @@ fn is_dangerous_to_call_with_exec(mut command: &[String]) -> bool {
     }
 }
 
-fn rm_has_force_option(args: &[String]) -> bool {
-    for arg in args {
-        if arg == "--" {
-            break;
-        }
-        if arg == "--force" {
+// The lexical PowerShell fallback considers several possible command starts.
+// Compute each suffix once, including bare inner commands reached via sudo.
+#[cfg(any(windows, test))]
+pub(super) fn any_force_remove_suffix(
+    args: &[String],
+    is_explicit_executable: impl Fn(&str) -> bool,
+) -> bool {
+    let mut hazardous = vec![false; args.len()];
+    let mut has_force = false;
+    for (index, arg) in args.iter().enumerate().rev() {
+        hazardous[index] = match executable_name_lookup_key(arg).as_deref() {
+            Some("rm") => has_force,
+            Some("sudo") => sudo_subcommand(&args[index..])
+                .is_some_and(|suffix| hazardous[args.len() - suffix.len()]),
+            _ => false,
+        };
+        if hazardous[index] && is_explicit_executable(arg) {
             return true;
         }
-        if arg.starts_with('-')
-            && !arg.starts_with("--")
-            && arg.chars().skip(1).any(|flag| flag == 'f')
-        {
-            return true;
-        }
+        has_force = arg != "--" && (has_force || rm_force_option(arg));
     }
     false
+}
+
+fn rm_has_force_option(args: &[String]) -> bool {
+    args.iter().take_while(|arg| *arg != "--").any(|arg| rm_force_option(arg))
+}
+
+fn rm_force_option(arg: &str) -> bool {
+    matches!(arg, "--f" | "--fo" | "--for" | "--forc" | "--force")
+        || (arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.chars().skip(1).any(|flag| flag == 'f'))
 }
 
 fn sudo_subcommand(command: &[String]) -> Option<&[String]> {

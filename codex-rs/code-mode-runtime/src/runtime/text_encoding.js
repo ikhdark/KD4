@@ -161,7 +161,6 @@
       }
       this.#pending = new Uint8Array(0);
       this.#doNotFlush = stream;
-      const previousBOMSeen = this.#bomSeen;
       const parts = [];
       let units = [];
       const emit = (cp) => {
@@ -183,11 +182,10 @@
       let i = 0;
       const error = () => {
         if (this.#fatal) {
-          // A fatal processing result throws without flushing the input queue
-          // or changing stream ownership. Copy unread bytes, never retain a
-          // caller-owned view that can be changed before the next decode.
-          if (stream) this.#pending = bytes.slice(i);
-          this.#bomSeen = previousBOMSeen;
+          // Fatal decode abandons the old stream and any unread bytes.
+          this.#doNotFlush = false;
+          this.#reset();
+          this.#bomSeen = false;
           throw new TypeError("TextDecoder: the encoded data is not valid UTF-8");
         }
         emit(REPLACEMENT);

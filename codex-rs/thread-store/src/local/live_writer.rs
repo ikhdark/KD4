@@ -6,7 +6,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutItem;
 use codex_rollout::RolloutConfig;
 use codex_rollout::RolloutRecorder;
-use codex_rollout::RolloutRecorderParams;
 use tracing::Instrument;
 use tracing::debug_span;
 use tracing::warn;
@@ -20,6 +19,7 @@ use crate::ResumeThreadParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::error::reject_paginated_history_mode;
+use crate::error::thread_store_io_error;
 use crate::types::canonical_history_mode_from_rollout_items;
 
 const ROLLOUT_SIZE_BYTES_METRIC: &str = "codex.rollout.size_bytes";
@@ -27,6 +27,7 @@ const ROLLOUT_SIZE_BYTES_METRIC: &str = "codex.rollout.size_bytes";
 pub(super) struct StartedRecorder {
     recorder: RolloutRecorder,
     history: Option<Arc<Vec<RolloutItem>>>,
+    history_mode: super::ThreadHistoryMode,
 }
 
 /// Keep startup custody until the observer actually receives the initialized
@@ -69,13 +70,32 @@ where
     let (send, receive) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let result = async {
-            let StartedRecorder { recorder, history } = start(store.clone()).await?;
+            // Match the mutation lock order: projection operation, then publication.
+            // A retirement while acquiring order can detach the entry; retry before opening.
+            let (_operation, _order, projection) = loop {
+                let projection = super::projection::projection_entry(&store, thread_id).await;
+                let operation = projection.acquire_operation().await?;
+                let order = store.lock_rollout_publication(thread_id).await;
+                if super::projection::existing_entry(&store, thread_id)
+                    .await
+                    .is_some_and(|current| Arc::ptr_eq(&current, &projection))
+                {
+                    break (operation, order, projection);
+                }
+            };
+            let StartedRecorder { recorder, history, history_mode } = start(store.clone()).await?;
             let guard = InitializationGuard {
                 recorder: Some(recorder.clone()),
                 store: store.clone(),
                 thread_id,
             };
-            super::projection::initialize_deferred(&store, thread_id, &recorder, history).await?;
+            super::projection::initialize_deferred(
+                &projection,
+                store.config.codex_home.clone(),
+                history,
+            )
+            .await?;
+            store.insert_live_recorder(thread_id, recorder, history_mode).await?;
             Ok::<_, ThreadStoreError>(guard)
         }
         .await;
@@ -94,20 +114,24 @@ where
     clippy::await_holding_invalid_type,
     reason = "Writer and projection maps settle together in live-recorders -> projections order; eviction only try-locks the writer map"
 )]
-async fn remove_current_recorder(
+pub(super) async fn remove_current_recorder(
     store: &LocalThreadStore,
     thread_id: ThreadId,
     recorder: &RolloutRecorder,
 ) {
-    let mut entries = store.live_recorders.lock().await;
-    if entries
-        .get(&thread_id)
-        .is_some_and(|entry| entry.recorder.same_writer(recorder))
-    {
-        // No replacement can register in this store until both maps settle.
-        super::projection::remove(store, thread_id).await;
-        entries.remove(&thread_id);
-    }
+    let removed = {
+        let mut entries = store.live_recorders.lock().await;
+        if !entries
+            .get(&thread_id)
+            .is_some_and(|entry| entry.recorder.same_writer(recorder))
+        {
+            return;
+        }
+        let projection = store.projections.lock().await.remove(&thread_id);
+        (entries.remove(&thread_id), projection)
+    };
+    // A projection may own a large history. Never destroy it under either map lock.
+    drop(removed);
 }
 
 pub(super) async fn create_thread(
@@ -116,16 +140,13 @@ pub(super) async fn create_thread(
 ) -> ThreadStoreResult<StartedRecorder> {
     let thread_id = params.thread_id;
     let history_mode = params.history_mode;
-    let _order = store.lock_rollout_publication(thread_id).await;
     store.ensure_live_recorder_absent(thread_id).await?;
     let recorder = create_thread::create_thread(store, params).await?;
     reject_pending_git_on_create(store, thread_id).await?;
-    let recorder = store
-        .insert_live_recorder(thread_id, recorder, history_mode)
-        .await?;
     Ok(StartedRecorder {
         recorder,
         history: None,
+        history_mode,
     })
 }
 
@@ -136,18 +157,15 @@ pub(super) async fn create_thread_with_repository_context(
 ) -> ThreadStoreResult<StartedRecorder> {
     let thread_id = params.thread_id;
     let history_mode = params.history_mode;
-    let _order = store.lock_rollout_publication(thread_id).await;
     store.ensure_live_recorder_absent(thread_id).await?;
     let recorder =
         create_thread::create_thread_with_repository_context(store, params, repository_context)
             .await?;
     reject_pending_git_on_create(store, thread_id).await?;
-    let recorder = store
-        .insert_live_recorder(thread_id, recorder, history_mode)
-        .await?;
     Ok(StartedRecorder {
         recorder,
         history: None,
+        history_mode,
     })
 }
 
@@ -184,7 +202,6 @@ async fn resume_thread_owned(
     store: &LocalThreadStore,
     params: ResumeThreadParams,
 ) -> ThreadStoreResult<StartedRecorder> {
-    let _order = store.lock_rollout_publication(params.thread_id).await;
     store.ensure_live_recorder_absent(params.thread_id).await?;
     let lease = store
         .acquire_writer_lease(params.thread_id, false)
@@ -261,47 +278,30 @@ async fn resume_thread_owned(
         recover_git_compatibility_before_write(store, state_db, params.thread_id, &rollout_path)
             .await?;
     }
-    let (recorder, history, loaded_for_writer) = match params.history {
-        Some(history) => {
-            let recorder = RolloutRecorder::new_with_writer_lease(
-                &config,
-                RolloutRecorderParams::resume(rollout_path),
-                None,
-                lease,
-            )
-            .instrument(debug_span!("resume_writer.open"))
-            .await
-            .map_err(thread_store_io_error)?;
-            (recorder, history, false)
-        }
-        None => {
-            let (recorder, history) = RolloutRecorder::resume_and_load_with_writer_lease(
-                &config,
-                rollout_path,
-                params.thread_id,
-                Some(lease),
-            )
-            .instrument(debug_span!("resume_writer.open_and_load"))
-            .await
-            .map_err(thread_store_io_error)?;
-            validate_history(&history)?;
-            (recorder, Arc::new(history), true)
-        }
-    };
+    // A supplied snapshot may predate acquisition of this writer lease. Seed
+    // pagination from the prefix opened under that lease, not from the hint.
+    let (recorder, history) = RolloutRecorder::resume_and_load_with_writer_lease(
+        &config,
+        rollout_path,
+        params.thread_id,
+        Some(lease),
+    )
+    .instrument(debug_span!("resume_writer.open_and_load"))
+    .await
+    .map_err(thread_store_io_error)?;
+    validate_history(&history)?;
     repair_resume_discovery_metadata(
         store,
         params.thread_id,
         recorder.rollout_path(),
-        loaded_for_writer.then_some(history.as_slice()),
+        Some(history.as_slice()),
     )
     .instrument(debug_span!("resume_writer.discovery_repair"))
     .await;
-    let recorder = store
-        .insert_live_recorder(params.thread_id, recorder, history_mode)
-        .await?;
     Ok(StartedRecorder {
         recorder,
-        history: Some(history),
+        history: Some(Arc::new(history)),
+        history_mode,
     })
 }
 
@@ -411,26 +411,28 @@ async fn repair_resume_discovery_metadata(
 pub(super) async fn append_persisted_items_ordered(
     store: &LocalThreadStore,
     thread_id: ThreadId,
-    items: &[RolloutItem],
-) -> ThreadStoreResult<()> {
+    expected: &RolloutRecorder,
+    items: Vec<RolloutItem>,
+) -> ThreadStoreResult<Vec<RolloutItem>> {
     append_persisted_items_ordered_with_origins(
-        store, thread_id, items, &codex_rollout::DiagnosticOriginSource::Unknown,
+        store, thread_id, expected, items, &codex_rollout::DiagnosticOriginSource::Unknown,
     ).await
 }
 
 pub(super) async fn append_persisted_items_ordered_with_origins(
     store: &LocalThreadStore,
     thread_id: ThreadId,
-    items: &[RolloutItem],
+    expected: &RolloutRecorder,
+    items: Vec<RolloutItem>,
     origins: &codex_rollout::DiagnosticOriginSource,
-) -> ThreadStoreResult<()> {
+) -> ThreadStoreResult<Vec<RolloutItem>> {
     if items.is_empty() {
-        return Ok(());
+        return Ok(items);
     }
     let _order = store.lock_rollout_publication(thread_id).await;
-    let recorder = recorder_before_rollout_write(store, thread_id).await?;
+    let recorder = recorder_before_rollout_write(store, thread_id, Some(expected)).await?;
     recorder
-        .record_canonical_items_ordered_with_origins(items, origins)
+        .record_owned_canonical_items_ordered(items, origins)
         .await
         .map_err(thread_store_io_error)
 }
@@ -448,11 +450,17 @@ async fn current_recorder_and_git_fence(
     Ok((entry.recorder.clone(), entry.git_compatibility_needs_check))
 }
 
-async fn recorder_before_rollout_write(
+pub(super) async fn recorder_before_rollout_write(
     store: &LocalThreadStore,
     thread_id: ThreadId,
+    expected: Option<&RolloutRecorder>,
 ) -> ThreadStoreResult<RolloutRecorder> {
     let (recorder, needs_check) = current_recorder_and_git_fence(store, thread_id).await?;
+    if expected.is_some_and(|expected| !recorder.same_writer(expected)) {
+        return Err(ThreadStoreError::Conflict {
+            message: format!("the rollout writer for thread {thread_id} changed during admission"),
+        });
+    }
     if needs_check {
         let _lease = recorder.writer_lease().ok_or_else(|| ThreadStoreError::Conflict {
             message: format!("thread {thread_id} no longer owns the current rollout writer"),
@@ -471,9 +479,10 @@ async fn recorder_before_rollout_write(
 pub(super) async fn persist_thread(
     store: &LocalThreadStore,
     thread_id: ThreadId,
+    expected: &RolloutRecorder,
 ) -> ThreadStoreResult<()> {
     let _order = store.lock_rollout_publication(thread_id).await;
-    let recorder = recorder_before_rollout_write(store, thread_id).await?;
+    let recorder = recorder_before_rollout_write(store, thread_id, Some(expected)).await?;
     persist_recorder(store, thread_id, &recorder).await
 }
 
@@ -490,7 +499,7 @@ pub(super) async fn persist_thread_for_metadata(
     persist_recorder(store, thread_id, &recorder).await
 }
 
-async fn persist_recorder(
+pub(super) async fn persist_recorder(
     store: &LocalThreadStore,
     thread_id: ThreadId,
     recorder: &RolloutRecorder,
@@ -502,10 +511,11 @@ async fn persist_recorder(
 pub(super) async fn flush_thread(
     store: &LocalThreadStore,
     thread_id: ThreadId,
+    expected: &RolloutRecorder,
     durable: bool,
 ) -> ThreadStoreResult<()> {
     let _order = store.lock_rollout_publication(thread_id).await;
-    let recorder = recorder_before_rollout_write(store, thread_id).await?;
+    let recorder = recorder_before_rollout_write(store, thread_id, Some(expected)).await?;
     if durable {
         recorder.flush_durable().await
     } else {
@@ -518,9 +528,10 @@ pub(super) async fn flush_thread(
 pub(super) async fn shutdown_thread(
     store: &LocalThreadStore,
     thread_id: ThreadId,
+    expected: Option<RolloutRecorder>,
 ) -> ThreadStoreResult<()> {
     let store = store.clone();
-    tokio::spawn(async move { shutdown_thread_owned(&store, thread_id).await })
+    tokio::spawn(async move { shutdown_thread_owned(&store, thread_id, expected.as_ref()).await })
         .await
         .map_err(|error| ThreadStoreError::Internal {
             message: error.to_string(),
@@ -530,9 +541,10 @@ pub(super) async fn shutdown_thread(
 async fn shutdown_thread_owned(
     store: &LocalThreadStore,
     thread_id: ThreadId,
+    expected: Option<&RolloutRecorder>,
 ) -> ThreadStoreResult<()> {
     let _order = store.lock_rollout_publication(thread_id).await;
-    let recorder = recorder_before_rollout_write(store, thread_id).await?;
+    let recorder = recorder_before_rollout_write(store, thread_id, expected).await?;
     let rollout_path = recorder.rollout_path().to_path_buf();
     recorder.shutdown().await.map_err(thread_store_io_error)?;
     sync_materialized_rollout_path(store, thread_id, &recorder).await?;
@@ -642,10 +654,4 @@ async fn sync_materialized_rollout_path(
         warn!("failed to sync materialized rollout path for thread {thread_id}: {err}");
     }
     Ok(())
-}
-
-fn thread_store_io_error(err: std::io::Error) -> ThreadStoreError {
-    ThreadStoreError::Internal {
-        message: err.to_string(),
-    }
 }

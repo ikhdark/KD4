@@ -65,9 +65,9 @@
         },
         "inputModalities": {
           "default": [
-            "text",
-            "image"
+            "text"
           ],
+          "description": "Missing capability metadata advertises text only.",
           "items": {
             "$ref": "#/definitions/InputModality"
           },

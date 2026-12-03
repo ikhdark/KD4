@@ -165,15 +165,14 @@ async function main() {
       return "bun";
     }
 
-    const execPath = process.env.npm_execpath || "";
-    if (execPath.includes("bun")) {
+    const execName = path.win32
+      .basename(process.env.npm_execpath || "")
+      .toLowerCase();
+    if (/^bun(?:\.exe|\.cmd|\.ps1)?$/.test(execName)) {
       return "bun";
     }
 
-    if (
-      __dirname.includes(".bun/install/global") ||
-      __dirname.includes(".bun\\install\\global")
-    ) {
+    if (/(?:^|[\\/])\.bun[\\/]install[\\/]global(?:[\\/]|$)/i.test(__dirname)) {
       return "bun";
     }
 

@@ -284,6 +284,12 @@ pub fn create_client() -> Result<HttpClient, BuildCustomCaTransportError> {
     build_default_client(default_http_client_builder())
 }
 
+/// Retains the default client's configuration error behavior for auth
+/// constructors that do not need a request client.
+pub(crate) fn validate_default_client_configuration() -> Result<(), BuildCustomCaTransportError> {
+    default_http_client_builder().validate_default_transport_configuration(is_sandboxed())
+}
+
 /// Creates the default client with configured ChatGPT cookies and no sensitive-response logging.
 pub fn create_client_with_chatgpt_cookies(
     http_client_factory: &HttpClientFactory,

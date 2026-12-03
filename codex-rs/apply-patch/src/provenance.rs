@@ -1,9 +1,11 @@
 //! Bounded process-local history of committed edits, not ownership authority.
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -12,6 +14,7 @@ use crate::{AppliedPatchDelta, AppliedPatchFileChange};
 const MAX_ENDPOINTS: usize = 2048;
 const MAX_PAGE_RECORDS: usize = 24;
 const MAX_PAGE_RECORD_BYTES: usize = 16 * 1024;
+const MAX_FULL_RESPONSE_BYTES: usize = 256 * 1024;
 static HISTORY: LazyLock<Mutex<History>> = LazyLock::new(|| Mutex::new(History::default()));
 
 #[derive(Default)]
@@ -218,37 +221,145 @@ impl AppliedPatchDelta {
 
 struct Hint<'a> {
     path: &'a Path,
-    latest: Option<&'a Edit>,
+    latest: Option<usize>,
     reason: Option<&'static str>,
-    lineage: BTreeSet<u64>,
+}
+
+#[derive(Serialize)]
+struct HintHeader<'a> {
+    path: &'a Path,
+    status: &'static str,
+    unknown_reason: Option<&'static str>,
+    producing_agent: Option<&'a str>,
+    producing_operation: Option<&'a str>,
 }
 
 impl Hint<'_> {
-    fn header(&self) -> Value {
-        let attributable = self.latest.filter(|_| self.reason.is_none());
-        json!({
-            "path": self.path,
-            "status": if self.reason.is_some() { "unknown" } else { "recorded_hint" },
-            "unknown_reason": self.reason,
-            "producing_agent": attributable.and_then(|edit| edit.agent.as_deref()),
-            "producing_operation": attributable.and_then(|edit| edit.operation.as_deref()),
-        })
+    fn header<'a>(&'a self, edits: &'a [Arc<Edit>]) -> HintHeader<'a> {
+        let attributable = self.latest.filter(|_| self.reason.is_none()).map(|id| &edits[id]);
+        HintHeader {
+            path: self.path,
+            status: if self.reason.is_some() { "unknown" } else { "recorded_hint" },
+            unknown_reason: self.reason,
+            producing_agent: attributable.and_then(|edit| edit.agent.as_deref()),
+            producing_operation: attributable.and_then(|edit| edit.operation.as_deref()),
+        }
     }
 }
 
+#[derive(Serialize)]
+struct EditRecord<'a> {
+    sequence: u64,
+    path: &'a Path,
+    agent_id: Option<&'a str>,
+    operation_id: Option<&'a str>,
+    predecessor: Option<u64>,
+    source_predecessor: Option<u64>,
+    before_sha256: Option<&'a str>,
+    after_sha256: Option<&'a str>,
+    ambiguous: bool,
+}
+
 impl Edit {
-    fn describe(&self) -> Value {
-        json!({
-            "sequence": self.sequence,
-            "path": self.path,
-            "agent_id": self.agent,
-            "operation_id": self.operation,
-            "predecessor": self.predecessor,
-            "source_predecessor": self.source_predecessor,
-            "before_sha256": self.before,
-            "after_sha256": self.after,
-            "ambiguous": self.ambiguous,
-        })
+    fn record(&self) -> EditRecord<'_> {
+        EditRecord {
+            sequence: self.sequence,
+            path: &self.path,
+            agent_id: self.agent.as_deref(),
+            operation_id: self.operation.as_deref(),
+            predecessor: self.predecessor,
+            source_predecessor: self.source_predecessor,
+            before_sha256: self.before.as_deref(),
+            after_sha256: self.after.as_deref(),
+            ambiguous: self.ambiguous,
+        }
+    }
+}
+
+// Size JSON without constructing a Value or serialized String for an
+// oversized path/agent/operation field. The writer aborts at the byte cap.
+fn bounded_json_size(record: &impl Serialize, limit: usize) -> Option<usize> {
+    struct Budget(usize);
+    impl io::Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.checked_sub(bytes.len()).ok_or(io::ErrorKind::WriteZero)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut budget = Budget(limit);
+    serde_json::to_writer(&mut budget, record).ok()?;
+    Some(limit - budget.0)
+}
+
+const WORD_BITS: usize = u64::BITS as usize;
+
+#[derive(Default)]
+struct Lineage {
+    bits: Vec<u64>,
+    count: usize,
+    missing: bool,
+}
+
+impl Lineage {
+    fn include(&mut self, id: usize) {
+        self.bits[id / WORD_BITS] |= 1 << (id % WORD_BITS);
+    }
+
+    fn contains(&self, id: usize) -> bool {
+        self.bits
+            .get(id / WORD_BITS)
+            .is_some_and(|word| *word & (1 << (id % WORD_BITS)) != 0)
+    }
+
+    fn merge(&mut self, ancestor: &Self) {
+        for (word, previous) in self.bits.iter_mut().zip(&ancestor.bits) {
+            *word |= *previous;
+        }
+        self.missing |= ancestor.missing;
+    }
+}
+
+struct LineageIndex<'a> {
+    by_path: HashMap<&'a str, usize>,
+    ancestors: Vec<Lineage>,
+}
+
+impl<'a> LineageIndex<'a> {
+    fn new(edits: &'a [Arc<Edit>]) -> Self {
+        let mut by_sequence = HashMap::new();
+        let mut by_path = HashMap::new();
+        let mut ancestors = Vec::with_capacity(edits.len());
+
+        // The journal is oldest first and every edge points backward. One
+        // bitmap per retained record shares ancestry across every observed
+        // path. The triangular bitmaps occupy at most about 264 KiB for the
+        // 2,048-record journal, independent of the number of observations.
+        for (id, edit) in edits.iter().enumerate() {
+            let mut lineage = Lineage {
+                bits: vec![0; id / WORD_BITS + 1],
+                ..Lineage::default()
+            };
+            lineage.include(id);
+            for sequence in [edit.predecessor, edit.source_predecessor].into_iter().flatten() {
+                if let Some(parent) = by_sequence.get(&sequence) {
+                    lineage.merge(&ancestors[*parent]);
+                } else {
+                    lineage.missing = true;
+                }
+            }
+            lineage.count = lineage.bits.iter().map(|word| word.count_ones() as usize).sum();
+            ancestors.push(lineage);
+            by_sequence.insert(edit.sequence, id);
+            // Within a path, the predecessor edge reaches every retained
+            // earlier edit; FIFO eviction cannot create gaps in that chain.
+            by_path.insert(edit.key.as_str(), id);
+        }
+        Self { by_path, ancestors }
     }
 }
 
@@ -282,44 +393,22 @@ impl HistoryView {
         observed: &[(PathBuf, Option<String>)],
         lineage_view: LineageView,
     ) -> Value {
-        let mut paths: HashMap<&str, Vec<u64>> = HashMap::new();
-        let mut edits = HashMap::new();
-        for edit in &self.edits {
-            paths.entry(&edit.key).or_default().push(edit.sequence);
-            edits.insert(edit.sequence, edit.as_ref());
-        }
-        let hints: Vec<_> = observed
-            .iter()
-            .map(|(path, current)| {
-                let direct = key(path).and_then(|path| paths.get(path.as_ref()));
-                let latest = direct.and_then(|sequences| sequences.last()).map(|id| edits[id]);
-                let mut pending = direct.cloned().unwrap_or_default();
-                let mut lineage = BTreeSet::new();
-                let mut missing_ancestor = false;
-                while let Some(id) = pending.pop() {
-                    let Some(edit) = edits.get(&id) else {
-                        missing_ancestor = true;
-                        continue;
-                    };
-                    if lineage.insert(id) {
-                        // Retain overwritten-destination and rename-source history.
-                        pending.extend([edit.predecessor, edit.source_predecessor].into_iter().flatten());
-                    }
+        let index = LineageIndex::new(&self.edits);
+        let hints = observed.iter().map(|(path, current)| {
+            let latest = key(path).and_then(|path| index.by_path.get(path.as_ref()).copied());
+            let reason = match latest {
+                None => Some("unrecorded_change"),
+                Some(id) if index.ancestors[id].missing => Some("lineage_evicted"),
+                Some(id) if self.edits[id].ambiguous || self.edits[id].sequence <= self.unknown_since => {
+                    Some("ambiguous_or_unrecorded_mutation")
                 }
-                let reason = match latest {
-                    None => Some("unrecorded_change"),
-                    Some(_) if missing_ancestor => Some("lineage_evicted"),
-                    Some(edit) if edit.ambiguous || edit.sequence <= self.unknown_since => {
-                        Some("ambiguous_or_unrecorded_mutation")
-                    }
-                    Some(edit) if edit.after != *current => {
-                        Some("observed_content_does_not_match_recorded_edit")
-                    }
-                    _ => None,
-                };
-                Hint { path, latest, reason, lineage }
-            })
-            .collect();
+                Some(id) if self.edits[id].after != *current => {
+                    Some("observed_content_does_not_match_recorded_edit")
+                }
+                _ => None,
+            };
+            Hint { path, latest, reason }
+        });
 
         let mut result = json!({
             "scope": "process_local_committed_patch_history",
@@ -331,67 +420,128 @@ impl HistoryView {
             "unrecorded_changes": "unknown",
         });
         if let LineageView::Page { before_sequence } = lineage_view {
-            let selected = hints
-                .iter()
-                .flat_map(|hint| hint.lineage.iter().copied())
-                .filter(|id| before_sequence.is_none_or(|before| *id < before))
-                .collect::<BTreeSet<_>>();
+            let hints: Vec<_> = hints.collect();
+            let mut selected = Lineage {
+                bits: vec![0; self.edits.len().div_ceil(WORD_BITS)],
+                ..Lineage::default()
+            };
+            let mut selected_roots = vec![false; self.edits.len()];
+            for id in hints.iter().filter_map(|hint| hint.latest) {
+                if !selected_roots[id] {
+                    selected.merge(&index.ancestors[id]);
+                    selected_roots[id] = true;
+                }
+            }
+
             let mut records = BTreeMap::new();
             let mut remaining_bytes = MAX_PAGE_RECORD_BYTES;
             let mut oversized = 0usize;
             let mut oldest = None;
             let mut next = None;
-            for id in selected.into_iter().rev() {
+            for (id, edit) in self.edits.iter().enumerate().rev() {
+                let sequence = edit.sequence;
+                if !selected.contains(id) || before_sequence.is_some_and(|before| sequence >= before) {
+                    continue;
+                }
                 if records.len() == MAX_PAGE_RECORDS {
                     next = oldest;
                     break;
                 }
-                let record = edits[&id].describe();
+                let record = edit.record();
                 // Charge the record JSON, its object key, colon and separator.
-                let bytes = record.to_string().len().saturating_add(id.to_string().len() + 4);
-                if bytes > MAX_PAGE_RECORD_BYTES {
-                    oversized += 1;
-                } else if bytes > remaining_bytes {
-                    next = oldest;
-                    break;
-                } else {
+                let overhead = sequence.to_string().len() + 4;
+                let size = bounded_json_size(&record, MAX_PAGE_RECORD_BYTES - overhead);
+                if let Some(bytes) = size.map(|size| size + overhead) {
+                    if bytes > remaining_bytes {
+                        next = oldest;
+                        break;
+                    }
                     remaining_bytes -= bytes;
-                    records.insert(id, record);
+                    records.insert(sequence, (id, json!(record)));
+                } else {
+                    oversized += 1;
                 }
-                oldest = Some(id);
+                oldest = Some(sequence);
             }
-            result["hints"] = json!(hints
+            result["hints"] = Value::Array(hints
                 .iter()
                 .map(|hint| {
-                    let mut entry = hint.header();
+                    let mut entry = json!(hint.header(&self.edits));
+                    let lineage = hint.latest.map(|id| &index.ancestors[id]);
                     let references: Vec<_> = records
-                        .keys()
-                        .copied()
-                        .filter(|id| hint.lineage.contains(id))
+                        .iter()
+                        .filter_map(|(&sequence, (id, _))| {
+                            lineage.is_some_and(|lineage| lineage.contains(*id)).then_some(sequence)
+                        })
                         .collect();
-                    entry["latest_sequence"] = json!(hint.latest.map(|edit| edit.sequence));
-                    entry["retained_lineage_count"] = json!(hint.lineage.len());
-                    entry["lineage_page_contains_all_retained"] = json!(references.len() == hint.lineage.len());
+                    let count = lineage.map_or(0, |lineage| lineage.count);
+                    entry["latest_sequence"] = json!(hint.latest.map(|id| self.edits[id].sequence));
+                    entry["retained_lineage_count"] = json!(count);
+                    entry["lineage_page_contains_all_retained"] = json!(references.len() == count);
                     entry["lineage_sequences"] = json!(references);
                     entry
                 })
-                .collect::<Vec<_>>());
-            result["lineage_records"] = json!(records);
+                .collect());
+            result["lineage_records"] = json!(records.into_iter()
+                .map(|(sequence, (_, record))| (sequence, record))
+                .collect::<BTreeMap<_, _>>());
             result["next_before_sequence"] = json!(next);
             result["oversized_lineage_records_skipped"] = json!(oversized);
         } else {
-            result["hints"] = json!(hints
-                .iter()
-                .map(|hint| {
-                    let mut entry = hint.header();
-                    entry["lineage"] = json!(hint
-                        .lineage
-                        .iter()
-                        .map(|id| edits[id].describe())
-                        .collect::<Vec<_>>());
-                    entry
-                })
-                .collect::<Vec<_>>());
+            // Preserve the legacy inline shape for ordinary results, but
+            // charge headers and repeated records against one response cap.
+            // Reserve enough for the envelope, including the omission count.
+            let mut remaining = MAX_FULL_RESPONSE_BYTES - 1024;
+            let mut headers = Vec::new();
+            let mut record_sizes = vec![None; self.edits.len()];
+            const HEADER_OVERHEAD: usize = ",\"lineage\":[],\"lineage_truncated\":true,".len();
+            for hint in hints {
+                let header = hint.header(&self.edits);
+                let Some(limit) = remaining.checked_sub(HEADER_OVERHEAD) else {
+                    break;
+                };
+                let Some(header_size) = bounded_json_size(&header, limit) else {
+                    break;
+                };
+                remaining -= header_size + HEADER_OVERHEAD;
+
+                let mut records = Vec::new();
+                if let Some(lineage) = hint.latest.map(|id| &index.ancestors[id]) {
+                    for (word_index, &bits) in lineage.bits.iter().enumerate().rev() {
+                        let mut word = bits;
+                        while word != 0 {
+                            let bit = WORD_BITS - 1 - word.leading_zeros() as usize;
+                            let id = word_index * WORD_BITS + bit;
+                            let record = self.edits[id].record();
+                            let size = *record_sizes[id].get_or_insert_with(|| {
+                                bounded_json_size(&record, MAX_FULL_RESPONSE_BYTES)
+                            });
+                            let Some(bytes) = size.map(|size| size + 1).filter(|&bytes| bytes <= remaining) else {
+                                break;
+                            };
+                            remaining -= bytes;
+                            records.push(json!(record));
+                            word &= !(1 << bit);
+                        }
+                        if word != 0 {
+                            break;
+                        }
+                    }
+                    // Return the freshest retained ancestry under the limit;
+                    // present the chosen records in their original order.
+                    records.reverse();
+                }
+                let mut entry = json!(header);
+                if hint.latest.is_some_and(|id| records.len() < index.ancestors[id].count) {
+                    entry["lineage_truncated"] = json!(true);
+                }
+                entry["lineage"] = Value::Array(records);
+                headers.push(entry);
+            }
+            if headers.len() < observed.len() {
+                result["omitted_hints"] = json!(observed.len() - headers.len());
+            }
+            result["hints"] = Value::Array(headers);
         }
         result
     }
@@ -401,6 +551,10 @@ impl HistoryView {
 /// supports a hint; it cannot detect an unrecorded rewrite to identical bytes,
 /// establish exclusive ownership, or authorize an overwrite. Other processes,
 /// prior process lifetimes and all unrecorded changes remain unknown.
+/// The full view keeps inline lineage for compatibility. If the response
+/// budget is exceeded, an incomplete lineage reports `lineage_truncated`;
+/// unreturned trailing hints are counted in `omitted_hints`. Use the compact
+/// view to page retained ancestry beyond the inline limit.
 pub fn change_ownership_hints(observed: &[(PathBuf, Option<String>)]) -> Value {
     HistoryView::capture().describe(observed, LineageView::Full)
 }

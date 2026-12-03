@@ -25,6 +25,10 @@ use super::wait_handler::hold_until_state_change;
 use super::wait_handler::input_activity_response;
 use super::wait_handler::terminate_interrupted_cell;
 
+fn cancelled_before_cell_start() -> FunctionCallError {
+    FunctionCallError::RespondToModel("Code Mode execution was cancelled; no cell was started.".into())
+}
+
 type NestedCatalogRender = Box<dyn FnOnce() -> Arc<[codex_code_mode::ToolDefinition]> + Send>;
 
 pub struct CodeModeExecuteHandler {
@@ -97,7 +101,8 @@ fn direct_delivery_text(
     let mut text_parts = Vec::new();
     for item in content_items {
         match item {
-            FunctionCallOutputContentItem::InputText { text } => {
+            FunctionCallOutputContentItem::InputText { text }
+            | FunctionCallOutputContentItem::AttributedText { text, .. } => {
                 text_parts.push(text.as_str());
                 parts.push(text.clone());
             }
@@ -527,23 +532,26 @@ impl CodeModeExecuteHandler {
         }
         // Apply the public ceiling before crossing either session transport.
         // The remote wire uses i32, while the pragma accepts safe integers.
-        let context_token_limit = step_context.model_output_token_limit(
-            &session,
-            codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
-        ).await;
+        let context_token_limit = tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => return Err(cancelled_before_cell_start()),
+            limit = step_context.model_output_token_limit(
+                &session,
+                codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL,
+            ) => limit,
+        };
         let max_output_tokens = args
             .max_output_tokens
             .map(|limit| limit.min(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL));
         let turn = Arc::clone(&step_context.turn);
-        let enabled_tools = self
-            .catalog_with_timeouts(
+        let enabled_tools = tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => return Err(cancelled_before_cell_start()),
+            tools = self.catalog_with_timeouts(
                 &step_context,
-                session
-                    .services
-                    .unified_exec_manager
-                    .max_write_stdin_yield_time_ms(),
-            )
-            .await;
+                session.services.unified_exec_manager.max_write_stdin_yield_time_ms(),
+            ) => tools,
+        };
         let exec = ExecContext { session, turn };
         let started_at = std::time::Instant::now();
         let started_cell = exec
@@ -571,6 +579,8 @@ impl CodeModeExecuteHandler {
                     default_tool_timeout_ms: Some(codex_code_mode::DEFAULT_TOOL_TIMEOUT_MS),
                 },
                 &step_context,
+                &exec.session,
+                &cancellation_token,
             )
             .await
             .map_err(FunctionCallError::RespondToModel)?;
@@ -621,6 +631,7 @@ impl CodeModeExecuteHandler {
                 emit_failed_code_mode_cell_item(
                     &exec, &call_id,
                     &codex_code_mode::RuntimeResponse::Yielded { cell_id, content_items: Vec::new() },
+                    false,
                     started_at,
                 ).await;
             }
@@ -630,7 +641,9 @@ impl CodeModeExecuteHandler {
         code_mode_service
             .dispatch_broker
             .bind_cell_parent_timing(&cell_id, &exec.turn.turn_timing_state);
-        code_mode_service.mark_cell_ready_for_dispatch(&cell_id);
+        if !cancellation_token.is_cancelled() {
+            code_mode_service.mark_cell_ready_for_dispatch(&cell_id);
+        }
         // Early returns before observing the cell release both the dispatch
         // gate and outer-call ownership. Live or uncertain observations instead
         // transfer that lease to a later wait.
@@ -653,15 +666,19 @@ impl CodeModeExecuteHandler {
         // Consume the immediate initial observation before making the held
         // wait steerable. This clears the runtime's initial observer, so
         // steering cannot leave a stale observer that rejects a later wait.
-        let mut initial_response = tokio::select! {
+        let initial = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => {
                 terminate_interrupted_cell(&exec, &cell_id).await
-                    .map(Into::into).unwrap_or_else(|error| super::runtime_response::observation_error_response(&cell_id, error))
+                    .map(Into::into)
             }
             response = started_cell.initial_response() => {
-                response.unwrap_or_else(|error| super::runtime_response::observation_error_response(&cell_id, error))
+                response
             }
+        };
+        let (mut initial_response, initial_observation_failed) = match initial {
+            Ok(response) => (response, false),
+            Err(error) => (super::runtime_response::observation_error_response(&cell_id, error), true),
         };
         let initial_is_automatic_yield = matches!(
             &initial_response,
@@ -673,7 +690,7 @@ impl CodeModeExecuteHandler {
             }
             _ => Vec::new(),
         };
-        let (mut response, live_cell, drained_observations) = if initial_is_automatic_yield {
+        let (mut response, live_cell, observation_failed, drained_observations) = if initial_is_automatic_yield {
             let held = hold_until_state_change(
                 || {
                     exec.session
@@ -699,18 +716,15 @@ impl CodeModeExecuteHandler {
                 Ok(held) => held,
                 Err(error) if cancellation_token.is_cancelled() => {
                     super::wait_handler::OwnerHeldCodeModeWait {
-                        exit: OwnerHeldCodeModeExit::Runtime(
-                            terminate_interrupted_cell(&exec, &cell_id)
-                                .await
-                                .unwrap_or_else(|error| codex_code_mode::WaitOutcome::LiveCell(super::runtime_response::observation_error_response(&cell_id, error))),
-                        ),
+                        exit: terminate_interrupted_cell(&exec, &cell_id).await
+                            .map(OwnerHeldCodeModeExit::Runtime)
+                            .unwrap_or_else(OwnerHeldCodeModeExit::ObservationFailure),
                         drained_observations: error.drained_observations,
                     }
                 }
                 Err(error) => {
                     super::wait_handler::OwnerHeldCodeModeWait {
-                        exit: OwnerHeldCodeModeExit::Runtime(codex_code_mode::WaitOutcome::LiveCell(
-                            super::runtime_response::observation_error_response(&cell_id, error.message))),
+                        exit: OwnerHeldCodeModeExit::ObservationFailure(error.message),
                         drained_observations: error.drained_observations,
                     }
                 }
@@ -719,18 +733,25 @@ impl CodeModeExecuteHandler {
             match held.exit {
                 OwnerHeldCodeModeExit::Runtime(codex_code_mode::WaitOutcome::LiveCell(
                     response,
-                )) => (response, true, drained_observations),
+                )) => (response, true, false, drained_observations),
                 OwnerHeldCodeModeExit::Runtime(codex_code_mode::WaitOutcome::MissingCell(
                     response,
-                )) => (response, false, drained_observations),
+                )) => (response, false, false, drained_observations),
+                OwnerHeldCodeModeExit::ObservationFailure(error) => (
+                    super::runtime_response::observation_error_response(&cell_id, error),
+                    true,
+                    true,
+                    drained_observations,
+                ),
                 OwnerHeldCodeModeExit::InputActivity(activity) => (
                     input_activity_response(&cell_id, activity),
                     true,
+                    false,
                     drained_observations,
                 ),
             }
         } else {
-            (initial_response, true, 0)
+            (initial_response, true, initial_observation_failed, 0)
         };
         if !initial_output.is_empty() {
             let tail = match &mut response {
@@ -745,7 +766,7 @@ impl CodeModeExecuteHandler {
         // Observation failure is not terminal evidence. Transfer ownership
         // before fallible delivery/packaging so those failures cannot retire
         // a cell whose runtime may still be dispatching nested work.
-        if live_cell && !super::runtime_response::runtime_response_is_terminal(&response) {
+        if live_cell && (observation_failed || !super::runtime_response::runtime_response_is_terminal(&response)) {
             dispatch_lease.keep_open();
         }
         // Approval stays with the nested operation awaiting it. Packaging this
@@ -754,12 +775,15 @@ impl CodeModeExecuteHandler {
         // packaging. Even a still-blocked started event must not gate those.
         let completed_publication = exec.session.terminal_tasks.spawn({
             let exec = ExecContext { session: Arc::clone(&exec.session), turn: Arc::clone(&exec.turn) };
-            let call_id = call_id.clone();
-            let response = response.clone();
+            let item = super::runtime_response::failed_code_mode_cell_item(
+                &call_id, &response, observation_failed, started_at.elapsed(),
+            );
             let lease = dispatch_lease.clone();
             async move {
                 started_publication.await?;
-                emit_failed_code_mode_cell_item(&exec, &call_id, &response, started_at).await;
+                if let Some(item) = item {
+                    super::runtime_response::publish_code_mode_cell_item(&exec, item).await;
+                }
                 drop(lease);
                 Ok::<(), tokio::task::JoinError>(())
             }
@@ -774,14 +798,14 @@ impl CodeModeExecuteHandler {
                 matches!(
                     &response,
                     codex_code_mode::RuntimeResponse::Terminated { .. }
-                ) || super::runtime_response::observation_failed(&response),
+                ) || observation_failed,
                 &cancellation_token,
             )
             .await;
         let retention_elapsed = retention_started.elapsed();
         let packaging_started = std::time::Instant::now();
         let (mut output, delivered_call_ids, delivery) =
-            handle_runtime_response(&exec, response, max_output_tokens, context_token_limit, started_at)
+            handle_runtime_response(&exec, response, observation_failed, max_output_tokens, context_token_limit, started_at)
                 .await
                 .map_err(FunctionCallError::RespondToModel)?;
         if !retention_settled {

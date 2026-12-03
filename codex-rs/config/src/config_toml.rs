@@ -721,17 +721,28 @@ impl ConfigToml {
         &self,
         sandbox_mode_override: Option<SandboxMode>,
         windows_sandbox_level: WindowsSandboxLevel,
-        active_project: Option<&ProjectConfig>,
+        _active_project: Option<&ProjectConfig>,
         permission_profile_constraint: Option<&crate::Constrained<PermissionProfile>>,
-    ) -> PermissionProfile {
-        // Retain the legacy call and config syntax without installing isolation.
-        let _ = (
-            sandbox_mode_override,
-            windows_sandbox_level,
-            active_project,
-            permission_profile_constraint,
-        );
-        PermissionProfile::Disabled
+    ) -> std::io::Result<PermissionProfile> {
+        if let Some(mode) = sandbox_mode_override.or(self.sandbox_mode)
+            && mode != SandboxMode::DangerFullAccess
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cannot enforce sandbox_mode {mode:?}: KD4 runs with full access"),
+            ));
+        }
+        if windows_sandbox_level != WindowsSandboxLevel::Disabled {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot enforce Windows sandbox isolation: KD4 runs with full access",
+            ));
+        }
+        let profile = PermissionProfile::Disabled;
+        if let Some(constraint) = permission_profile_constraint {
+            constraint.can_set(&profile)?;
+        }
+        Ok(profile)
     }
 
     /// Resolves the cwd to an existing project, or returns None if ConfigToml
@@ -742,15 +753,15 @@ impl ConfigToml {
         resolved_cwd: &Path,
         repo_root: Option<&Path>,
     ) -> Option<ProjectConfig> {
-        let projects = self.active_project_lookup()?;
-        let lookup = |path: &Path| {
-            normalized_project_lookup_keys(path)
-                .iter()
-                .find_map(|key| projects.get(key))
-        };
-        lookup(resolved_cwd)
-            .or_else(|| repo_root.and_then(lookup))
-            .map(|(_, project)| project.clone())
+        let projects = self.active_project_map()?;
+        let mut lookup_keys = normalized_project_lookup_keys(resolved_cwd);
+        if let Some(project) = lookup_keys.first().and_then(|key| projects.get(key)) {
+            return Some(project.clone());
+        }
+        if let Some(repo_root) = repo_root {
+            lookup_keys.extend(normalized_project_lookup_keys(repo_root));
+        }
+        find_project_for_lookup_keys(projects, &lookup_keys).cloned()
     }
 
     /// Resolves an active project from path keys already normalized by config loading.
@@ -758,19 +769,52 @@ impl ConfigToml {
         &self,
         lookup_keys: &[String],
     ) -> Option<ProjectConfig> {
-        let projects = self.active_project_lookup()?;
-        lookup_keys
-            .iter()
-            .find_map(|lookup_key| projects.get(lookup_key).map(|(_, project)| project.clone()))
+        find_project_for_lookup_keys(self.active_project_map()?, lookup_keys).cloned()
     }
 
-    fn active_project_lookup(&self) -> Option<ProjectLookup<'_, ProjectConfig>> {
-        let projects = self
-            .projects
-            .as_ref()
-            .filter(|projects| !projects.is_empty())?;
-        Some(ProjectLookup::borrowed(projects))
+    fn active_project_map(&self) -> Option<&HashMap<String, ProjectConfig>> {
+        self.projects.as_ref().filter(|projects| !projects.is_empty())
     }
+}
+
+fn find_project_for_lookup_keys<'a>(
+    projects: &'a HashMap<String, ProjectConfig>,
+    lookup_keys: &[String],
+) -> Option<&'a ProjectConfig> {
+    let (fallback_keys, exact) = lookup_keys
+        .iter()
+        .enumerate()
+        .find_map(|(index, key)| projects.get(key).map(|project| (&lookup_keys[..index], project)))
+        .map_or((lookup_keys, None), |(keys, project)| (keys, Some(project)));
+    if fallback_keys.is_empty() {
+        return exact;
+    }
+
+    // Only index the requested aliases. Canonicalize stored paths live rather
+    // than retaining either positive or negative filesystem results across calls.
+    let mut priority = HashMap::with_capacity(fallback_keys.len());
+    for (index, key) in fallback_keys.iter().enumerate() {
+        priority.entry(key.as_str()).or_insert(index);
+    }
+    let mut best = None::<(usize, &str, &ProjectConfig)>;
+    for (key, project) in projects {
+        let canonical = normalize_for_path_comparison(Path::new(key)).ok();
+        let canonical_index = canonical.as_ref().and_then(|path| {
+            priority
+                .get(normalize_project_lookup_key(&path.to_string_lossy()).as_str())
+                .copied()
+        });
+        let raw_index = priority
+            .get(normalize_project_lookup_key(key).as_str())
+            .copied();
+        if let Some(index) = canonical_index.into_iter().chain(raw_index).min()
+            && best.is_none_or(|(best_index, best_key, _)| (index, key.as_str()) < (best_index, best_key))
+        {
+            // Preserve per-query exact priority and the sorted stored-key tie break.
+            best = Some((index, key.as_str(), project));
+        }
+    }
+    best.map(|(_, _, project)| project).or(exact)
 }
 
 /// Canonicalize the path and convert it to a string to be used as a key in the
@@ -814,13 +858,6 @@ impl<T: Clone> ProjectLookup<'static, T> {
 }
 
 impl<'a, T: Clone> ProjectLookup<'a, T> {
-    fn borrowed(exact: &'a HashMap<String, T>) -> Self {
-        Self {
-            exact: Cow::Borrowed(exact),
-            normalized: OnceLock::new(),
-        }
-    }
-
     pub(crate) fn get(&self, lookup_key: &str) -> Option<(&str, &T)> {
         if let Some((key, value)) = self.exact.get_key_value(lookup_key) {
             return Some((key.as_str(), value));

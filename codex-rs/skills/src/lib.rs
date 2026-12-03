@@ -4,6 +4,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::io;
+use std::path::Path;
+use std::sync::OnceLock;
 
 use thiserror::Error;
 
@@ -31,32 +34,38 @@ pub fn system_cache_root_dir(codex_home: &AbsolutePathBuf) -> AbsolutePathBuf {
 /// with a fingerprint of the embedded directory. When the marker matches, the
 /// install is skipped.
 pub fn install_system_skills(codex_home: &AbsolutePathBuf) -> Result<(), SystemSkillsError> {
+    static EMBEDDED_FINGERPRINT: OnceLock<String> = OnceLock::new();
+    let expected_fingerprint = EMBEDDED_FINGERPRINT.get_or_init(embedded_system_skills_fingerprint);
     let _lock = lock_system_skills(codex_home)?;
     let skills_root_dir = codex_home.join(SKILLS_DIR_NAME);
     let backup = skills_root_dir.join(".system-backup");
     let dest_system = system_cache_root_dir(codex_home);
+    let mut previous = cache_metadata(dest_system.as_path())
+        .map_err(|source| SystemSkillsError::io("inspect system skills cache", source))?;
 
-    // Recover a process exit between moving the previous tree and publishing the new one.
-    if backup.as_path().exists() {
-        if dest_system.as_path().exists() {
-            fs::remove_dir_all(backup.as_path()).map_err(|source| {
+    // Recover a process exit between moving the previous entry and publishing the new one.
+    if let Some(backup_metadata) = cache_metadata(backup.as_path())
+        .map_err(|source| SystemSkillsError::io("inspect system skills backup", source))?
+    {
+        if previous.is_some() {
+            remove_cache_entry(backup.as_path(), &backup_metadata).map_err(|source| {
                 SystemSkillsError::io("remove previous system skills backup", source)
             })?;
         } else {
             fs::rename(backup.as_path(), dest_system.as_path())
                 .map_err(|source| SystemSkillsError::io("restore system skills backup", source))?;
+            previous = Some(backup_metadata);
         }
     }
 
-    remove_abandoned_staging_dirs(&skills_root_dir);
     let marker_path = dest_system.join(SYSTEM_SKILLS_MARKER_FILENAME);
-    let expected_fingerprint = embedded_system_skills_fingerprint();
-    if dest_system.as_path().is_dir()
-        && read_marker(&marker_path).is_ok_and(|marker| marker == expected_fingerprint)
+    if previous.as_ref().is_some_and(fs::Metadata::is_dir)
+        && read_marker(&marker_path).is_ok_and(|marker| marker == expected_fingerprint.as_str())
     {
         return Ok(());
     }
 
+    remove_abandoned_staging_dirs(&skills_root_dir);
     let staging = tempfile::Builder::new()
         .prefix(SYSTEM_SKILLS_STAGING_PREFIX)
         .tempdir_in(skills_root_dir.as_path())
@@ -70,7 +79,7 @@ pub fn install_system_skills(codex_home: &AbsolutePathBuf) -> Result<(), SystemS
     )
     .map_err(|source| SystemSkillsError::io("write system skills marker", source))?;
 
-    let had_previous = dest_system.as_path().exists();
+    let had_previous = previous.is_some();
     if had_previous {
         fs::rename(dest_system.as_path(), backup.as_path()).map_err(|source| {
             SystemSkillsError::io("back up existing system skills dir", source)
@@ -83,16 +92,40 @@ pub fn install_system_skills(codex_home: &AbsolutePathBuf) -> Result<(), SystemS
         }
         return Err(SystemSkillsError::io("publish system skills dir", source));
     }
-    if had_previous {
-        fs::remove_dir_all(backup.as_path())
+    if let Some(previous) = previous {
+        remove_cache_entry(backup.as_path(), &previous)
             .map_err(|source| SystemSkillsError::io("remove system skills backup", source))?;
     }
     Ok(())
 }
 
+fn cache_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_cache_entry(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if metadata.file_type().is_symlink_dir() {
+            return fs::remove_dir(path);
+        }
+    }
+    if metadata.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
 /// Staging directories are removed by `TempDir`'s destructor, which does not run when an
 /// installer process is killed. Every installer holds the shared lock, so any staging directory
-/// seen here belongs to an abandoned install. Cleanup is best-effort and never blocks publishing.
+/// seen here belongs to an abandoned install. Reap them on replacement or removal,
+/// not on every matching-marker lookup. Cleanup errors do not prevent publication.
 fn remove_abandoned_staging_dirs(skills_root_dir: &AbsolutePathBuf) {
     let Ok(entries) = fs::read_dir(skills_root_dir.as_path()) else {
         return;
@@ -132,12 +165,14 @@ pub fn uninstall_system_skills(codex_home: &AbsolutePathBuf) -> Result<(), Syste
         system_cache_root_dir(codex_home),
         codex_home.join(SKILLS_DIR_NAME).join(".system-backup"),
     ] {
-        match fs::remove_dir_all(path.as_path()) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => return Err(SystemSkillsError::io("remove system skills dir", source)),
+        if let Some(metadata) = cache_metadata(path.as_path())
+            .map_err(|source| SystemSkillsError::io("inspect system skills cache", source))?
+        {
+            remove_cache_entry(path.as_path(), &metadata)
+                .map_err(|source| SystemSkillsError::io("remove system skills dir", source))?;
         }
     }
+    remove_abandoned_staging_dirs(&codex_home.join(SKILLS_DIR_NAME));
     Ok(())
 }
 

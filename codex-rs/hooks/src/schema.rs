@@ -99,11 +99,11 @@ impl From<Option<&SubagentHookContext>> for SubagentCommandInputFields {
 pub(crate) struct HookUniversalOutputWire {
     #[serde(default = "default_continue")]
     pub r#continue: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
     #[serde(default)]
     pub suppress_output: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_message: Option<String>,
 }
 
@@ -158,11 +158,11 @@ impl From<HookEventName> for HookEventNameWire {
 pub(crate) struct PreToolUseCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<PreToolUseDecisionWire>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_specific_output: Option<PreToolUseHookSpecificOutputWire>,
 }
 
@@ -173,11 +173,11 @@ pub(crate) struct PreToolUseCommandOutputWire {
 pub(crate) struct PostToolUseCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<BlockDecisionWire>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_specific_output: Option<PostToolUseHookSpecificOutputWire>,
 }
 
@@ -188,7 +188,7 @@ pub(crate) struct PostToolUseCommandOutputWire {
 pub(crate) struct PermissionRequestCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_specific_output: Option<PermissionRequestHookSpecificOutputWire>,
 }
 
@@ -216,7 +216,7 @@ pub(crate) struct PostCompactCommandOutputWire {
 pub(crate) struct PermissionRequestHookSpecificOutputWire {
     #[schemars(schema_with = "permission_request_hook_event_name_schema")]
     pub hook_event_name: HookEventNameWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<PermissionRequestDecisionWire>,
 }
 
@@ -228,14 +228,14 @@ pub(crate) struct PermissionRequestDecisionWire {
     /// Reserved for a future input-rewrite capability.
     ///
     /// PermissionRequest hooks currently fail closed if this field is present.
-    #[serde(default, deserialize_with = "deserialize_present_value")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present_value")]
     pub updated_input: Option<Value>,
     /// Reserved for a future permission-rewrite capability.
     ///
     /// PermissionRequest hooks currently fail closed if this field is present.
-    #[serde(default, deserialize_with = "deserialize_present_value")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present_value")]
     pub updated_permissions: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     /// Reserved for future short-circuiting semantics.
     ///
@@ -258,10 +258,10 @@ pub(crate) enum PermissionRequestBehaviorWire {
 pub(crate) struct PostToolUseHookSpecificOutputWire {
     #[schemars(schema_with = "post_tool_use_hook_event_name_schema")]
     pub hook_event_name: HookEventNameWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_context: Option<String>,
     // This rewrite capability is unsupported even when the requested output is null.
-    #[serde(default, deserialize_with = "deserialize_present_value")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present_value")]
     #[serde(rename = "updatedMCPToolOutput")]
     pub updated_mcp_tool_output: Option<Value>,
 }
@@ -272,13 +272,13 @@ pub(crate) struct PostToolUseHookSpecificOutputWire {
 pub(crate) struct PreToolUseHookSpecificOutputWire {
     #[schemars(schema_with = "pre_tool_use_hook_event_name_schema")]
     pub hook_event_name: HookEventNameWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_decision: Option<PreToolUsePermissionDecisionWire>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_decision_reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_input: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_context: Option<String>,
 }
 
@@ -438,7 +438,7 @@ pub(crate) struct PostCompactCommandInput {
 pub(crate) struct SessionStartCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_specific_output: Option<SessionStartHookSpecificOutputWire>,
 }
 
@@ -448,7 +448,7 @@ pub(crate) struct SessionStartCommandOutputWire {
 pub(crate) struct SessionStartHookSpecificOutputWire {
     #[schemars(schema_with = "session_start_hook_event_name_schema")]
     pub hook_event_name: HookEventNameWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_context: Option<String>,
 }
 
@@ -459,7 +459,7 @@ pub(crate) struct SessionStartHookSpecificOutputWire {
 pub(crate) struct SubagentStartCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_specific_output: Option<SubagentStartHookSpecificOutputWire>,
 }
 
@@ -469,7 +469,7 @@ pub(crate) struct SubagentStartCommandOutputWire {
 pub(crate) struct SubagentStartHookSpecificOutputWire {
     #[schemars(schema_with = "subagent_start_hook_event_name_schema")]
     pub hook_event_name: HookEventNameWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_context: Option<String>,
 }
 
@@ -480,11 +480,11 @@ pub(crate) struct SubagentStartHookSpecificOutputWire {
 pub(crate) struct UserPromptSubmitCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<BlockDecisionWire>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_specific_output: Option<UserPromptSubmitHookSpecificOutputWire>,
 }
 
@@ -494,7 +494,7 @@ pub(crate) struct UserPromptSubmitCommandOutputWire {
 pub(crate) struct UserPromptSubmitHookSpecificOutputWire {
     #[schemars(schema_with = "user_prompt_submit_hook_event_name_schema")]
     pub hook_event_name: HookEventNameWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_context: Option<String>,
 }
 
@@ -505,11 +505,10 @@ pub(crate) struct UserPromptSubmitHookSpecificOutputWire {
 pub(crate) struct StopCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<BlockDecisionWire>,
-    /// Claude requires `reason` when `decision` is `block`; we enforce that
-    /// semantic rule during output parsing rather than in the JSON schema.
-    #[serde(default)]
+    /// A non-blank reason is required when `decision` is `block`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -520,11 +519,10 @@ pub(crate) struct StopCommandOutputWire {
 pub(crate) struct SubagentStopCommandOutputWire {
     #[serde(flatten)]
     pub universal: HookUniversalOutputWire,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<BlockDecisionWire>,
-    /// Claude requires `reason` when `decision` is `block`; we enforce that
-    /// semantic rule during output parsing rather than in the JSON schema.
-    #[serde(default)]
+    /// A non-blank reason is required when `decision` is `block`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -533,7 +531,7 @@ pub(crate) struct SubagentStopCommandOutputWire {
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "interrupt.command.output")]
 pub(crate) struct InterruptCommandOutputWire {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_message: Option<String>,
 }
 
@@ -679,8 +677,28 @@ pub(crate) struct InterruptCommandInput {
 // while semantic output constraints remain owned by `engine::output_parser`.
 // Runtime JSON Schema validation would require a separate compatibility decision.
 pub fn write_schema_fixtures(schema_root: &Path) -> anyhow::Result<()> {
-    let generated_dir = schema_root.join(GENERATED_DIR);
-    ensure_empty_dir(&generated_dir)?;
+    std::fs::create_dir_all(schema_root)?;
+    let publication_lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(schema_root.join(".generated.lock"))?;
+    publication_lock.lock()?;
+    let destination = schema_root.join(GENERATED_DIR);
+    let backup = schema_root.join(".generated.previous");
+    // Recover a directory retired by an interrupted publication before
+    // generating anything new. An existing destination takes precedence.
+    if backup.try_exists()? {
+        if destination.try_exists()? {
+            std::fs::remove_dir_all(&backup)?;
+        } else {
+            std::fs::rename(&backup, &destination)?;
+        }
+    }
+    let staging = tempfile::Builder::new().prefix(".generated.stage.").tempdir_in(schema_root)?;
+    let generated_dir = staging.path().join(GENERATED_DIR);
+    std::fs::create_dir(&generated_dir)?;
 
     write_schema(
         &generated_dir.join(POST_TOOL_USE_INPUT_FIXTURE),
@@ -771,6 +789,22 @@ pub fn write_schema_fixtures(schema_root: &Path) -> anyhow::Result<()> {
         schema_json::<InterruptCommandOutputWire>()?,
     )?;
 
+    let had_previous = destination.try_exists()?;
+    if had_previous {
+        std::fs::rename(&destination, &backup)?;
+    }
+    if let Err(publish_error) = std::fs::rename(&generated_dir, &destination) {
+        if had_previous && let Err(restore_error) = std::fs::rename(&backup, &destination) {
+            anyhow::bail!(
+                "schema publication failed: {publish_error}; restoration failed: {restore_error}; previous schemas remain at {}",
+                backup.display()
+            );
+        }
+        return Err(publish_error.into());
+    }
+    if had_previous {
+        std::fs::remove_dir_all(&backup)?;
+    }
     Ok(())
 }
 
@@ -779,22 +813,86 @@ fn write_schema(path: &Path, json: Vec<u8>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn ensure_empty_dir(dir: &Path) -> anyhow::Result<()> {
-    if dir.exists() {
-        std::fs::remove_dir_all(dir)?;
-    }
-    std::fs::create_dir_all(dir)?;
-    Ok(())
-}
-
 fn schema_json<T>() -> anyhow::Result<Vec<u8>>
 where
     T: JsonSchema,
 {
     let schema = schema_for_type::<T>();
-    let value = serde_json::to_value(schema)?;
+    let mut value = serde_json::to_value(schema)?;
+    if value["title"].as_str().is_some_and(|title| title.ends_with(".command.output")) {
+        apply_supported_output_constraints(&mut value);
+    }
     let value = canonicalize_json(&value);
     Ok(serde_json::to_vec_pretty(&value)?)
+}
+
+// Keep producer-facing constraints here instead of changing deserialization:
+// the runtime still needs to recognize and report unsupported output.
+fn apply_supported_output_constraints(schema: &mut Value) {
+    fn rejects_null(schema: &Value, definitions: &Value) -> bool {
+        schema["type"].as_str().is_some_and(|kind| kind != "null")
+            || schema["$ref"]
+                .as_str()
+                .and_then(|reference| reference.strip_prefix("#/definitions/"))
+                .is_some_and(|name| {
+                    definitions[name]["type"].as_str().is_some_and(|kind| kind != "null")
+                })
+            || schema["allOf"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| rejects_null(part, definitions)))
+    }
+
+    fn remove_misleading_defaults(schema: &mut Value, definitions: &Value) {
+        if schema.get("default") == Some(&Value::Null) && rejects_null(schema, definitions)
+            && let Some(object) = schema.as_object_mut()
+        {
+            object.remove("default");
+        }
+        for key in ["properties", "definitions"] {
+            if let Some(children) = schema.get_mut(key).and_then(Value::as_object_mut) {
+                for child in children.values_mut() {
+                    remove_misleading_defaults(child, definitions);
+                }
+            }
+        }
+    }
+
+    let definitions = schema["definitions"].clone();
+    remove_misleading_defaults(schema, &definitions);
+    let title = schema["title"].as_str().unwrap_or_default();
+    let require_reason = matches!(
+        title,
+        "stop.command.output" | "subagent-stop.command.output"
+            | "post-tool-use.command.output" | "user-prompt-submit.command.output"
+    );
+    match title {
+        "permission-request.command.output" => {
+            let decision = &mut schema["definitions"]["PermissionRequestDecisionWire"]["properties"];
+            decision["interrupt"]["const"] = Value::Bool(false);
+            if let Some(properties) = decision.as_object_mut() {
+                properties.remove("updatedInput");
+                properties.remove("updatedPermissions");
+            }
+        }
+        "post-tool-use.command.output" => {
+            if let Some(properties) =
+                schema["definitions"]["PostToolUseHookSpecificOutputWire"]["properties"].as_object_mut()
+            {
+                properties.remove("updatedMCPToolOutput");
+            }
+        }
+        _ => {}
+    }
+    if require_reason {
+        // All four decision fields currently admit only "block". Mirror
+        // str::trim's Unicode whitespace set without regex-engine-dependent \\S.
+        schema["dependencies"] = serde_json::json!({
+            "decision": {
+                "properties": { "reason": { "pattern": r"[^\t\n\u000b\u000c\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]" } },
+                "required": ["reason"],
+            },
+        });
+    }
 }
 
 fn schema_for_type<T>() -> RootSchema

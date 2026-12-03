@@ -10,14 +10,15 @@ use std::time::Duration;
 use codex_code_mode_protocol::CancellationCause;
 use codex_code_mode_protocol::CellId;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
+use codex_code_mode_protocol::CodeModeSessionResultFuture;
 use codex_code_mode_protocol::ExecuteRequest;
+use codex_code_mode_protocol::OUTPUT_ATTRIBUTION_CAPABILITY;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::WaitRequest;
 use codex_code_mode_protocol::host::CapabilitySet;
 use codex_code_mode_protocol::host::ClientHello;
 use codex_code_mode_protocol::host::ClientToHost;
-use codex_code_mode_protocol::host::EncodedFrame;
 use codex_code_mode_protocol::host::FramedReader;
 use codex_code_mode_protocol::host::FramedWriter;
 use codex_code_mode_protocol::host::HostRequest;
@@ -43,6 +44,7 @@ use self::driver::ConnectionDriver;
 use self::driver::DriverCommand;
 use self::driver::DriverEvent;
 use self::driver::DriverLifecycle;
+use self::driver::DriverOutgoingFrame;
 use self::driver::ExecuteClaims;
 pub(super) use self::driver::RemoteSession;
 pub(super) use self::driver::SessionCleanup;
@@ -56,7 +58,7 @@ const IPC_CHANNEL_CAPACITY: usize = 128;
 // its cancellation per operation the host runs at once, and a response per
 // delegate request it leaves pending. A full queue fails every session on the
 // connection, so it must not fill below that bound.
-const OUTGOING_FRAME_CAPACITY: usize = 2 * MAX_IN_FLIGHT_REQUESTS + MAX_PENDING_DELEGATE_REQUESTS;
+const OUTGOING_FRAME_CAPACITY: usize = 2 * MAX_IN_FLIGHT_REQUESTS + MAX_PENDING_DELEGATE_REQUESTS + 1;
 const HOST_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_RESPONSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const OPEN_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -266,22 +268,7 @@ impl Connection {
             stage = "spawned", "code-mode host lifecycle");
         if let Some(stderr) = host.child.stderr.take() {
             tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                loop {
-                    match lines.next_line().await {
-                        Ok(Some(line)) => tracing::info!(
-                            event.name = "codex.code_mode_host.observation",
-                            ?host_process_id,
-                            host_event = %line,
-                            "code-mode host stderr observation"
-                        ),
-                        Ok(None) => break,
-                        Err(err) => {
-                            warn!("failed to read code-mode host stderr: {err}");
-                            break;
-                        }
-                    }
-                }
+                drain_host_stderr(stderr, host_process_id).await;
             });
         }
 
@@ -327,6 +314,8 @@ impl Connection {
                     receipt_capability.clone(),
                     interrupt_capability.clone(),
                     nested_join_capability.clone(),
+                    codex_code_mode_protocol::host::Capability::new(OUTPUT_ATTRIBUTION_CAPABILITY)
+                        .map_err(|error| error.to_string())?,
                     codex_code_mode_protocol::host::Capability::new(
                         codex_code_mode_protocol::host::TIMEOUT_PAUSE_CAPABILITY,
                     ).map_err(|error| error.to_string())?,
@@ -396,7 +385,7 @@ impl Connection {
             "code-mode host lifecycle");
         let (command_tx, command_rx) = mpsc::channel(IPC_CHANNEL_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(IPC_CHANNEL_CAPACITY);
-        let (outgoing_tx, outgoing_rx) = mpsc::channel::<EncodedFrame>(OUTGOING_FRAME_CAPACITY);
+        let (outgoing_tx, outgoing_rx) = mpsc::channel::<DriverOutgoingFrame>(OUTGOING_FRAME_CAPACITY);
         let cancellation = CancellationToken::new();
         let alive = Arc::new(AtomicBool::new(true));
         let failure = Arc::new(std::sync::Mutex::new(None));
@@ -487,7 +476,7 @@ impl Connection {
             )
             .await;
         cancellation.disarm();
-        result?;
+        result.map_err(ControlRequestError::into_message)?;
         Ok(cleanup)
     }
 
@@ -495,6 +484,7 @@ impl Connection {
         &self,
         session: RemoteSession,
         request: ExecuteRequest,
+        before_possible_execution: Box<dyn FnOnce() -> bool + Send>,
         on_possible_execution: Box<dyn FnOnce() + Send>,
     ) -> Result<StartedCell, String> {
         let cancellation = CallerCancellation::new();
@@ -502,6 +492,7 @@ impl Connection {
         self.send(DriverCommand::Execute {
             session,
             request,
+            before_possible_execution,
             on_possible_execution,
             caller_cancellation: cancellation.token(),
             response_tx,
@@ -527,14 +518,13 @@ impl Connection {
         driver::remote_cell_id(session, cell_id).is_ok()
     }
 
-    /// Cancelling `release` asks the host to release this observer early while
-    /// its response is still received; dropping the future abandons it.
-    pub(super) async fn wait_releasable(
-        &self,
+    /// Return only a post-submission response future for retained observation.
+    pub(super) async fn submit_wait(
+        self: &Arc<Self>,
         session: RemoteSession,
         request: WaitRequest,
         release: CancellationToken,
-    ) -> Result<WaitOutcome, String> {
+    ) -> Result<CodeModeSessionResultFuture<'static, WaitOutcome>, String> {
         let cancellation = CallerCancellation::with_token(release.child_token());
         let (response_tx, response_rx) = oneshot::channel();
         self.send(DriverCommand::Wait {
@@ -544,9 +534,12 @@ impl Connection {
             response_tx,
         })
         .await?;
-        let result = self.receive(response_rx).await;
-        cancellation.disarm();
-        result
+        let connection = Arc::clone(self);
+        Ok(Box::pin(async move {
+            let result = connection.receive(response_rx).await;
+            cancellation.disarm();
+            result
+        }))
     }
 
     pub(super) async fn terminate(
@@ -568,9 +561,10 @@ impl Connection {
             response_rx,
         )
         .await
+        .map_err(ControlRequestError::into_message)
     }
 
-    pub(super) async fn shutdown_session(&self, session: RemoteSession) -> Result<(), String> {
+    pub(super) async fn shutdown_session(&self, session: RemoteSession) -> Result<(), ControlRequestError> {
         let (response_tx, response_rx) = oneshot::channel();
         self.control_request(
             "shutdown session",
@@ -590,7 +584,7 @@ impl Connection {
         timeout: Duration,
         command: DriverCommand,
         response_rx: oneshot::Receiver<Result<T, String>>,
-    ) -> Result<T, String> {
+    ) -> Result<T, ControlRequestError> {
         let destructive = matches!(
             &command,
             DriverCommand::Terminate { .. } | DriverCommand::ShutdownSession { .. }
@@ -612,10 +606,10 @@ impl Connection {
         .await;
         accepted.armed = false;
         match result {
-            Some(result) => result,
-            None if !submitted => Err(format!(
+            Some(result) => result.map_err(ControlRequestError::Failed),
+            None if !submitted => Err(ControlRequestError::SubmissionTimeout(format!(
                 "timed out submitting code-mode request to {operation}; no command was accepted"
-            )),
+            ))),
             None => {
                 let reason = format!(
                     "timed out waiting for code-mode host to {operation}; effects are uncertain; closing the unresponsive host connection"
@@ -624,7 +618,7 @@ impl Connection {
                 // unacknowledged control operation on a reusable connection.
                 mark_connection_dead(&self.alive, &self.failure, reason.clone());
                 self.cancellation.cancel();
-                Err(reason)
+                Err(ControlRequestError::Failed(reason))
             }
         }
     }
@@ -804,7 +798,7 @@ async fn drain_host_responses(
 
 async fn drive_writer<W: tokio::io::AsyncWrite + Unpin>(
     mut writer: FramedWriter<W>,
-    mut frames: mpsc::Receiver<EncodedFrame>,
+    mut frames: mpsc::Receiver<DriverOutgoingFrame>,
     cancellation: CancellationToken,
 ) -> Result<(), String> {
     loop {
@@ -818,7 +812,7 @@ async fn drive_writer<W: tokio::io::AsyncWrite + Unpin>(
             // A partial frame cannot be resumed on this stream. Cancellation
             // retires the entire connection; drop the writer, never replay it.
             _ = cancellation.cancelled() => return Ok(()),
-            result = writer.write_frame(&frame) => {
+            result = writer.write_frame(&frame.frame) => {
                 result.map_err(|err| format!("failed to write code-mode host message: {err}"))?;
             }
         }
@@ -840,13 +834,63 @@ fn mark_connection_dead(
     alive: &AtomicBool,
     failure: &std::sync::Mutex<Option<String>>,
     reason: String,
-) {
-    alive.store(false, Ordering::Release);
+) -> String {
     let mut failure = failure
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if failure.is_none() {
-        *failure = Some(reason);
+    let reason = failure.get_or_insert(reason);
+    alive.store(false, Ordering::Release);
+    reason.clone()
+}
+
+pub(super) enum ControlRequestError {
+    SubmissionTimeout(String),
+    Failed(String),
+}
+
+impl ControlRequestError {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::SubmissionTimeout(message) | Self::Failed(message) => message,
+        }
+    }
+}
+
+async fn drain_host_stderr(stderr: tokio::process::ChildStderr, host_process_id: Option<u32>) {
+    const MAX_LINE_BYTES: usize = 16 * 1024;
+    let mut reader = BufReader::new(stderr);
+    let mut line = Vec::new();
+    let mut truncated = false;
+    loop {
+        let bytes = match reader.fill_buf().await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warn!("failed to read code-mode host stderr: {error}");
+                return;
+            }
+        };
+        let newline = bytes.iter().position(|&byte| byte == b'\n');
+        let end = newline.unwrap_or(bytes.len());
+        let kept = end.min(MAX_LINE_BYTES - line.len());
+        line.extend_from_slice(&bytes[..kept]);
+        truncated |= kept != end;
+        let eof = bytes.is_empty();
+        reader.consume(end + usize::from(newline.is_some()));
+        if newline.is_some() || (eof && !line.is_empty()) {
+            let bytes = if truncated { &line[..] } else { line.strip_suffix(b"\r").unwrap_or(&line) };
+            let event = String::from_utf8_lossy(bytes);
+            let lossy_utf8 = matches!(&event, std::borrow::Cow::Owned(_));
+            tracing::info!(
+                event.name = "codex.code_mode_host.observation",
+                ?host_process_id, host_event = %event, truncated, lossy_utf8,
+                "code-mode host stderr observation"
+            );
+            line.clear();
+            truncated = false;
+        }
+        if eof {
+            return;
+        }
     }
 }
 

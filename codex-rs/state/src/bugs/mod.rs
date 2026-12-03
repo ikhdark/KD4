@@ -22,6 +22,8 @@ pub struct BugCreateParams<'a> {
     pub raw_text: &'a str,
     pub thread_id: &'a str,
     pub cwd: Option<&'a str>,
+    /// Canonical native path URI, set only for an explicitly local cwd.
+    pub git_enrichment_cwd: Option<&'a str>,
     pub repository_root: Option<&'a str>,
     pub git_commit: Option<&'a str>,
 }
@@ -125,12 +127,33 @@ impl BugStore {
         Ok(Self { pool })
     }
 
+    /// Save a report without classifier eligibility.
     pub async fn create(&self, params: BugCreateParams<'_>) -> anyhow::Result<BugCreateResult> {
+        self.insert_report(params, None).await
+    }
+
+    /// Save the report and its classifier ownership in the same durable insert.
+    /// Both identifiers are opaque UUIDs for in-memory state, not configuration.
+    pub async fn create_for_classifier(
+        &self,
+        params: BugCreateParams<'_>,
+        owner: &str,
+        route_id: &str,
+    ) -> anyhow::Result<BugCreateResult> {
+        self.insert_report(params, Some((owner, route_id))).await
+    }
+
+    async fn insert_report(
+        &self,
+        params: BugCreateParams<'_>,
+        classifier: Option<(&str, &str)>,
+    ) -> anyhow::Result<BugCreateResult> {
         let now = chrono::Utc::now().timestamp();
         let row = sqlx::query(
             "INSERT INTO bugs \
-             (raw_text, created_at, updated_at, status, thread_id, cwd, repository_root, git_commit) \
-             VALUES (?, ?, ?, 'pending', ?, ?, ?, ?) RETURNING id",
+             (raw_text, created_at, updated_at, status, thread_id, cwd, repository_root, git_commit, \
+              git_enrichment_cwd, git_enrichment_pending, classifier_owner, classifier_route_id) \
+             VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(params.raw_text)
         .bind(now)
@@ -139,6 +162,10 @@ impl BugStore {
         .bind(params.cwd)
         .bind(params.repository_root)
         .bind(params.git_commit)
+        .bind(params.git_enrichment_cwd)
+        .bind(params.git_enrichment_cwd.is_some())
+        .bind(classifier.map(|(owner, _)| owner))
+        .bind(classifier.map(|(_, route_id)| route_id))
         .fetch_one(&self.pool)
         .await?;
         let id = row.get("id");
@@ -148,83 +175,239 @@ impl BugStore {
         })
     }
 
-    pub async fn claim_by_id(&self, id: i64) -> anyhow::Result<Option<BugClaim>> {
-        let token = uuid::Uuid::new_v4().to_string();
+    /// Inspect only the exact route identity. Reports without their accepting
+    /// in-memory owner, including pre-migration reports, are not dispatchable.
+    pub async fn next_unattempted_for(
+        &self,
+        owner: &str,
+        after_id: i64,
+    ) -> anyhow::Result<Option<(i64, String)>> {
+        Ok(sqlx::query_as(
+            "SELECT id, classifier_route_id FROM bugs \
+             WHERE classifier_owner = ? AND classifier_route_id IS NOT NULL \
+               AND status = 'pending' AND attempt_count = 0 AND claim_token IS NULL \
+               AND id > ? ORDER BY id LIMIT 1",
+        )
+        .bind(owner)
+        .bind(after_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn claim_unattempted_for(
+        &self,
+        owner: &str,
+        id: i64,
+    ) -> anyhow::Result<Option<BugClaim>> {
+        let token = format!("{owner}:{}", uuid::Uuid::new_v4());
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = chrono::Utc::now().timestamp();
-        Self::expire_exhausted_claims(&mut tx, now).await?;
+        Self::expire_exhausted_claims(&mut tx, owner, now).await?;
         let row = sqlx::query(
             "UPDATE bugs \
-             SET attempt_count = attempt_count + 1, claim_token = ?, claim_timestamp = ?, updated_at = ? \
-             WHERE id = ? AND status = 'pending' AND attempt_count < ? \
-               AND (claim_token IS NULL OR claim_timestamp < ?) \
+             SET attempt_count = 1, claim_token = ?, claim_timestamp = ?, updated_at = ? \
+             WHERE id = ? AND classifier_owner = ? AND classifier_route_id IS NOT NULL \
+               AND status = 'pending' AND attempt_count = 0 AND claim_token IS NULL \
              RETURNING id, raw_text, thread_id, attempt_count, claim_token, claim_timestamp",
         )
         .bind(&token)
         .bind(now)
         .bind(now)
         .bind(id)
-        .bind(MAX_ATTEMPTS)
-        .bind(now - STALE_CLAIM_SECONDS)
+        .bind(owner)
         .fetch_optional(&mut *tx)
         .await?;
         Self::finish_claim(tx, row).await
     }
 
-    /// Claim the oldest eligible report other than the excluded submission.
-    /// Reports created after that submission are also eligible.
-    pub async fn claim_next_older(&self, excluded_id: i64) -> anyhow::Result<Option<BugClaim>> {
-        let token = uuid::Uuid::new_v4().to_string();
+    /// One recovery attempt per admitted initial claim, favoring older reports
+    /// from the same owner without taking a fresh row or the triggering report.
+    pub async fn claim_next_older_for(
+        &self,
+        owner: &str,
+        before_id: i64,
+    ) -> anyhow::Result<Option<(BugClaim, String)>> {
+        let token = format!("{owner}:{}", uuid::Uuid::new_v4());
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = chrono::Utc::now().timestamp();
-        Self::expire_exhausted_claims(&mut tx, now).await?;
+        Self::expire_exhausted_claims(&mut tx, owner, now).await?;
         let row = sqlx::query(
             "UPDATE bugs \
              SET attempt_count = attempt_count + 1, claim_token = ?, claim_timestamp = ?, updated_at = ? \
-             WHERE id = (SELECT id FROM bugs \
-                 WHERE id != ? AND status = 'pending' AND attempt_count < ? \
+             WHERE classifier_owner = ? AND classifier_route_id IS NOT NULL \
+               AND id = (SELECT id FROM bugs \
+                 WHERE classifier_owner = ? AND classifier_route_id IS NOT NULL \
+                   AND id < ? AND status = 'pending' AND attempt_count > 0 AND attempt_count < ? \
                    AND (claim_token IS NULL OR claim_timestamp < ?) \
                  ORDER BY created_at, id LIMIT 1) \
-             AND status = 'pending' AND attempt_count < ? \
-             AND (claim_token IS NULL OR claim_timestamp < ?) \
-             RETURNING id, raw_text, thread_id, attempt_count, claim_token, claim_timestamp",
+             RETURNING id, raw_text, thread_id, attempt_count, claim_token, claim_timestamp, \
+                       classifier_route_id",
         )
         .bind(&token)
         .bind(now)
         .bind(now)
-        .bind(excluded_id)
-        .bind(MAX_ATTEMPTS)
-        .bind(now - STALE_CLAIM_SECONDS)
+        .bind(owner)
+        .bind(owner)
+        .bind(before_id)
         .bind(MAX_ATTEMPTS)
         .bind(now - STALE_CLAIM_SECONDS)
         .fetch_optional(&mut *tx)
         .await?;
-        Self::finish_claim(tx, row).await
+        let route_id = row.as_ref().map(|row| row.get("classifier_route_id"));
+        let claim = Self::finish_claim(tx, row).await?;
+        Ok(claim.zip(route_id))
     }
 
-    pub async fn enrich_git_context(
-        &self, id: i64, repository_root: Option<&str>, git_commit: Option<&str>,
+    /// Keep the route while a report can still be attempted or an active final
+    /// attempt can settle. A final lease past expiry cannot be reclaimed.
+    pub async fn has_pending_classifier_route(
+        &self,
+        owner: &str,
+        route_id: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM bugs \
+             WHERE classifier_owner = ? AND classifier_route_id = ? AND status = 'pending' \
+               AND (attempt_count < ? OR (claim_token IS NOT NULL AND claim_timestamp >= ?)))",
+        )
+        .bind(owner)
+        .bind(route_id)
+        .bind(MAX_ATTEMPTS)
+        .bind(chrono::Utc::now().timestamp() - STALE_CLAIM_SECONDS)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Coalesce local reports across workers (including other app servers
+    /// sharing this database) without leaving a transaction open during I/O.
+    pub async fn claim_git_enrichment(&self) -> anyhow::Result<Option<(String, String)>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = chrono::Utc::now().timestamp();
+        let cwd: Option<String> = sqlx::query_scalar(
+            "SELECT git_enrichment_cwd FROM bugs \
+             WHERE git_enrichment_pending = 1 AND NOT EXISTS (\
+               SELECT 1 FROM bug_git_claims WHERE cwd = bugs.git_enrichment_cwd AND claimed_at >= ?\
+             ) ORDER BY id LIMIT 1",
+        )
+        .bind(now - STALE_CLAIM_SECONDS)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(cwd) = cwd else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let token = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO bug_git_claims (cwd, token, claimed_at) VALUES (?, ?, ?) \
+             ON CONFLICT(cwd) DO UPDATE SET token = excluded.token, claimed_at = excluded.claimed_at",
+        )
+        .bind(&cwd)
+        .bind(&token)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some((cwd, token)))
+    }
+
+    /// Keep a live cwd reserved while native discovery (which cannot be
+    /// forcibly cancelled once it starts) is still outstanding.
+    pub async fn renew_git_enrichment(&self, cwd: &str, token: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE bug_git_claims SET claimed_at = ? WHERE cwd = ? AND token = ?")
+            .bind(chrono::Utc::now().timestamp())
+            .bind(cwd)
+            .bind(token)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Do not strand durable work if a different server releases or abandons
+    /// its lease without an in-process wake notification.
+    pub async fn git_lease_retry_delay(&self) -> anyhow::Result<Option<Duration>> {
+        let oldest: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(COALESCE(lease.claimed_at, 0)) FROM bugs \
+             LEFT JOIN bug_git_claims AS lease ON lease.cwd = bugs.git_enrichment_cwd \
+             WHERE bugs.git_enrichment_pending = 1",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let now = chrono::Utc::now().timestamp();
+        Ok(oldest.map(|claimed_at| {
+            let remaining = claimed_at
+                .saturating_add(STALE_CLAIM_SECONDS + 1)
+                .saturating_sub(now)
+                .clamp(1, 30);
+            Duration::from_secs(remaining as u64)
+        }))
+    }
+
+    /// Drop an interrupted lease without turning pending reports into evidence.
+    pub async fn release_git_enrichment(&self, cwd: &str, token: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM bug_git_claims WHERE cwd = ? AND token = ?")
+            .bind(cwd)
+            .bind(token)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// One observation satisfies pending reports at this cwd, including those
+    /// accepted during discovery. A later submission requires a new lookup.
+    pub async fn finish_git_enrichment(
+        &self,
+        cwd: &str,
+        token: &str,
+        repository_root: Option<&str>,
+        git_commit: Option<&str>,
+        captured_at: i64,
     ) -> anyhow::Result<()> {
-        // Submission metadata remains immutable. Optional post-save evidence
-        // has its own insert-only identity and observation timestamp.
-        sqlx::query("INSERT INTO bug_git_enrichment (bug_id, repository_root, git_commit, captured_at) VALUES (?, ?, ?, ?) ON CONFLICT(bug_id) DO NOTHING")
-            .bind(id).bind(repository_root).bind(git_commit)
-            .bind(chrono::Utc::now().timestamp()).execute(&self.pool).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let deleted = sqlx::query("DELETE FROM bug_git_claims WHERE cwd = ? AND token = ?")
+            .bind(cwd)
+            .bind(token)
+            .execute(&mut *tx)
+            .await?;
+        if deleted.rows_affected() == 1 {
+            sqlx::query(
+                "INSERT INTO bug_git_enrichment (bug_id, repository_root, git_commit, captured_at) \
+                 SELECT id, ?, ?, ? FROM bugs \
+                 WHERE git_enrichment_pending = 1 AND git_enrichment_cwd = ? \
+                 ON CONFLICT(bug_id) DO NOTHING",
+            )
+            .bind(repository_root)
+            .bind(git_commit)
+            .bind(captured_at)
+            .bind(cwd)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE bugs SET git_enrichment_pending = 0 \
+                 WHERE git_enrichment_pending = 1 AND git_enrichment_cwd = ?",
+            )
+            .bind(cwd)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
     async fn expire_exhausted_claims(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        owner: &str,
         now: i64,
     ) -> anyhow::Result<()> {
         // An active final attempt can still classify. Once its lease expires,
         // make it terminal without guessing whether provider dispatch occurred.
         sqlx::query(
             "UPDATE bugs SET status = 'exhausted', claim_token = NULL, claim_timestamp = NULL, \
-             updated_at = ? WHERE status = 'pending' AND attempt_count = ? \
+             updated_at = ? WHERE classifier_owner = ? AND classifier_route_id IS NOT NULL \
+               AND status = 'pending' AND attempt_count = ? \
                AND (claim_token IS NULL OR claim_timestamp < ?)",
         )
         .bind(now)
+        .bind(owner)
         .bind(MAX_ATTEMPTS)
         .bind(now - STALE_CLAIM_SECONDS)
         .execute(&mut **tx)

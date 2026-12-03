@@ -202,8 +202,10 @@ pub struct RpcErrorShape {
 /// The same reserved-field rule is used by the union and standalone exports.
 pub fn rpc_envelope_exclusion(name: &str) -> Option<serde_json::Value> {
     let forbidden: &[&str] = match name {
-        "JSONRPCRequest" => &["result", "error"],
-        "JSONRPCNotification" => &["id", "result", "error"],
+        "JSONRPCRequest" | "ClientRequest" | "ServerRequest" => &["result", "error"],
+        "JSONRPCNotification" | "ClientNotification" | "ServerNotification" => {
+            &["id", "result", "error"]
+        }
         "JSONRPCResponse" => &["method", "error"],
         "JSONRPCError" => &["method", "result"],
         _ => return None,
@@ -252,56 +254,114 @@ impl<'de> Deserialize<'de> for JSONRPCMessage {
     where
         D: serde::Deserializer<'de>,
     {
-        struct EnvelopeVisitor;
-        impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
-            type Value = JSONRPCMessage;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an RPC object with exclusive reserved fields")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
-                use serde::de::Error;
-                let (mut id, mut method, mut params, mut trace, mut result, mut error) =
-                    (None, None, None, None, None, None);
-                let mut seen = 0_u8;
-                while let Some(key) = map.next_key::<String>()? {
-                    let bit = match key.as_str() {
-                        "id" => 1, "method" => 2, "params" => 4,
-                        "trace" => 8, "result" => 16, "error" => 32,
-                        _ => 0,
-                    };
-                    if bit != 0 && seen & bit != 0 {
-                        return Err(A::Error::custom(format!("duplicate RPC field: {key}")));
-                    }
-                    seen |= bit;
-                    match key.as_str() {
-                        "id" => id = Some(map.next_value::<RequestId>()?),
-                        "method" => method = Some(map.next_value::<String>()?),
-                        "params" => params = map.next_value::<Option<serde_json::Value>>()?,
-                        "trace" => trace = map.next_value::<Option<serde_json::Value>>()?,
-                        "result" => result = Some(map.next_value::<serde_json::Value>()?),
-                        "error" => error = Some(map.next_value::<JSONRPCErrorError>()?),
-                        _ => { map.next_value::<serde::de::IgnoredAny>()?; }
-                    }
-                }
-                match (method, id, result, error) {
-                    (Some(method), Some(id), None, None) => Ok(JSONRPCMessage::Request(JSONRPCRequest {
-                        id, method, params, trace: trace.map(serde_json::from_value).transpose().map_err(A::Error::custom)?
-                    })),
-                    (Some(method), None, None, None) => Ok(JSONRPCMessage::Notification(JSONRPCNotification { method, params })),
-                    (None, Some(id), Some(result), None) => Ok(JSONRPCMessage::Response(JSONRPCResponse { id, result })),
-                    (None, Some(id), None, Some(error)) => Ok(JSONRPCMessage::Error(JSONRPCError { id, error })),
-                    _ => Err(A::Error::custom("invalid or conflicting RPC envelope fields")),
-                }
-            }
-        }
-        deserializer.deserialize_map(EnvelopeVisitor)
+        deserializer.deserialize_map(EnvelopeVisitor::Any)
     }
 }
 
+enum EnvelopeVisitor {
+    Any,
+    Request,
+    Notification,
+    Response,
+    Error,
+}
+
+impl<'de> serde::de::Visitor<'de> for EnvelopeVisitor {
+    type Value = JSONRPCMessage;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an RPC object with exclusive reserved fields")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        use serde::de::Error;
+        let (mut id, mut method, mut params, mut result, mut error) = (None, None, None, None, None);
+        let mut raw_trace = None;
+        let mut typed_trace = None;
+        let mut seen = 0_u8;
+        while let Some(key) = map.next_key::<String>()? {
+            // The four discriminants are reserved for every target. Optional
+            // payload fields absent from a standalone type remain extensions.
+            let bit = match key.as_str() {
+                "id" => 1,
+                "method" => 2,
+                "params" if !matches!(self, Self::Response | Self::Error) => 4,
+                "trace" if matches!(self, Self::Any | Self::Request) => 8,
+                "result" => 16,
+                "error" => 32,
+                _ => 0,
+            };
+            if bit != 0 && seen & bit != 0 {
+                return Err(A::Error::custom(format!("duplicate RPC field: {key}")));
+            }
+            seen |= bit;
+            match key.as_str() {
+                "id" => id = Some(map.next_value::<RequestId>()?),
+                "method" => method = Some(map.next_value::<String>()?),
+                "params" if bit != 0 => params = map.next_value::<Option<serde_json::Value>>()?,
+                "trace" if matches!(self, Self::Request) => {
+                    typed_trace = map.next_value::<Option<W3cTraceContext>>()?;
+                }
+                "trace" if bit != 0 => {
+                    // The union interprets the trace only after selecting a request.
+                    raw_trace = map.next_value::<Option<serde_json::Value>>()?;
+                }
+                "result" => result = Some(map.next_value::<serde_json::Value>()?),
+                "error" => error = Some(map.next_value::<JSONRPCErrorError>()?),
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        match (method, id, result, error) {
+            (Some(method), Some(id), None, None) => Ok(JSONRPCMessage::Request(JSONRPCRequest {
+                id,
+                method,
+                params,
+                trace: match raw_trace {
+                    Some(trace) => Some(serde_json::from_value(trace).map_err(A::Error::custom)?),
+                    None => typed_trace,
+                },
+            })),
+            (Some(method), None, None, None) => {
+                Ok(JSONRPCMessage::Notification(JSONRPCNotification { method, params }))
+            }
+            (None, Some(id), Some(result), None) => {
+                Ok(JSONRPCMessage::Response(JSONRPCResponse { id, result }))
+            }
+            (None, Some(id), None, Some(error)) => {
+                Ok(JSONRPCMessage::Error(JSONRPCError { id, error }))
+            }
+            _ => Err(A::Error::custom("invalid or conflicting RPC envelope fields")),
+        }
+    }
+}
+
+macro_rules! deserialize_rpc_variant {
+    ($type:ident, $variant:ident) => {
+        impl<'de> Deserialize<'de> for $type {
+            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                match deserializer.deserialize_map(EnvelopeVisitor::$variant)? {
+                    JSONRPCMessage::$variant(value) => Ok(value),
+                    _ => Err(serde::de::Error::custom(concat!(
+                        "expected a ",
+                        stringify!($type),
+                        " envelope"
+                    ))),
+                }
+            }
+        }
+    };
+}
+
 /// A request that expects a response.
-#[derive(Clone, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Serialize, JsonSchema, TS)]
 pub struct JSONRPCRequest {
     pub id: RequestId,
     pub method: String,
@@ -315,8 +375,10 @@ pub struct JSONRPCRequest {
     pub trace: Option<W3cTraceContext>,
 }
 
+deserialize_rpc_variant!(JSONRPCRequest, Request);
+
 /// A notification which does not expect a response.
-#[derive(Clone, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Serialize, JsonSchema, TS)]
 pub struct JSONRPCNotification {
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,19 +386,25 @@ pub struct JSONRPCNotification {
     pub params: Option<serde_json::Value>,
 }
 
+deserialize_rpc_variant!(JSONRPCNotification, Notification);
+
 /// A successful (non-error) response to a request.
-#[derive(Clone, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Serialize, JsonSchema, TS)]
 pub struct JSONRPCResponse {
     pub id: RequestId,
     pub result: Result,
 }
 
+deserialize_rpc_variant!(JSONRPCResponse, Response);
+
 /// A response to a request that indicates an error occurred.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema, TS)]
 pub struct JSONRPCError {
     pub error: JSONRPCErrorError,
     pub id: RequestId,
 }
+
+deserialize_rpc_variant!(JSONRPCError, Error);
 
 #[derive(Clone, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
 pub struct JSONRPCErrorError {

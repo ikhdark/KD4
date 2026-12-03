@@ -2,6 +2,7 @@
 //! Process accounting includes concurrent turns in this process, not children,
 //! Desktop renderers, session-exclusive CPU, or evidence of contention.
 use super::*;
+use codex_protocol::timing::observations;
 use serde_json::{Value, json};
 
 const LIMIT: usize = 2048;
@@ -121,7 +122,7 @@ impl TurnTimingState {
         let valid = same_clock && duration_ns.is_some() && interval.1 <= std::time::Instant::now() && supported
             && completed.zip(started).and_then(|(end, start)| end.checked_sub(start)) == duration_ns
             && !provenance.is_empty() && provenance.len() <= 256;
-        let row = json!({"samplingRequestId":identity.0, "physicalAttemptId":identity.1,
+        let make_row = || json!({"samplingRequestId":identity.0, "physicalAttemptId":identity.1,
             "connectionId":connection_id, "connectionScoped":connection_scoped,
             "outcome":outcome,
             "phase":if supported {phase} else {"unsupported_connector_phase"},
@@ -134,17 +135,31 @@ impl TurnTimingState {
             } else {
                 "turn_clock_not_process_monotonic"
             })});
+        let journal_enabled = observations::enabled();
         let mut state = self.state();
         let after_terminal = state.completed_snapshot.is_some();
+        let scope = (journal_enabled && !state.measurements.observation_scope.is_empty())
+            .then(|| state.measurements.observation_scope.clone());
+        let mut journal_row = None;
         if !after_terminal {
             let capture = &mut state.measurements.performance;
             capture.actual_transport_intervals = capture.actual_transport_intervals.saturating_add(1);
-            if capture.transport_intervals.len() < LIMIT { capture.transport_intervals.push(row.clone()); }
-            else { capture.dropped_transport_intervals = capture.dropped_transport_intervals.saturating_add(1); }
+            if capture.transport_intervals.len() < LIMIT {
+                let row = make_row();
+                if scope.is_some() {
+                    journal_row = Some(row.clone());
+                }
+                capture.transport_intervals.push(row);
+            } else {
+                capture.dropped_transport_intervals = capture.dropped_transport_intervals.saturating_add(1);
+            }
         }
         drop(state);
-        self.observe_runtime("transport_interval", identity.1,
-            json!({"interval":row, "after_terminal":after_terminal}));
+        if let Some(scope) = scope {
+            let row = journal_row.unwrap_or_else(make_row);
+            let _ = observations::record("transport_interval", "", &scope, identity.1,
+                json!({"interval":row, "after_terminal":after_terminal}));
+        }
     }
 
     /// Selection is separate from transport entry: adopting a socket does not

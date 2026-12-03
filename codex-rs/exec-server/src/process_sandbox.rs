@@ -49,6 +49,23 @@ impl PreparedExecRequest {
                 self.cwd.as_path().display()
             )));
         }
+        #[cfg(windows)]
+        let resolved_program = {
+            let path = std::path::Path::new(program);
+            if path.is_absolute() && path.extension().is_none() {
+                // Resolve the implicit .exe spelling for every launcher. Keep
+                // the exact spelling as the fallback when there is no .exe.
+                let with_exe = format!("{program}.exe");
+                match tokio::fs::metadata(&with_exe).await {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    _ => Some(with_exe),
+                }
+            } else {
+                None
+            }
+        };
+        #[cfg(windows)]
+        let program = resolved_program.as_ref().unwrap_or(program);
         if std::path::Path::new(program).is_absolute() {
             let metadata = tokio::fs::metadata(program).await.map_err(|error| {
                 let message = format!(

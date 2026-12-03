@@ -6,6 +6,27 @@
       "type": "string"
     }
   },
+  "description": "Select exactly one marketplace. The unused selector may be omitted or null.",
+  "else": {
+    "properties": {
+      "remoteMarketplaceName": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "remoteMarketplaceName"
+    ]
+  },
+  "if": {
+    "properties": {
+      "marketplacePath": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "marketplacePath"
+    ]
+  },
   "properties": {
     "marketplacePath": {
       "anyOf": [
@@ -30,6 +51,13 @@
   "required": [
     "pluginName"
   ],
+  "then": {
+    "properties": {
+      "remoteMarketplaceName": {
+        "type": "null"
+      }
+    }
+  },
   "title": "PluginInstallParams",
   "type": "object"
 }

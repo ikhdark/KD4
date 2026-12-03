@@ -1,6 +1,10 @@
+use std::fmt;
 use std::path::Path;
+use std::path::PathBuf;
 
+use codex_file_system::AtomicWriteLock;
 use codex_file_system::acquire_resolved_atomic_write_lock;
+use codex_file_system::atomic_write_error_was_published;
 use codex_file_system::write_atomically;
 use tokio::task;
 use toml_edit::DocumentMut;
@@ -75,26 +79,40 @@ pub fn apply_user_plugin_config_edits_blocking(
     write_atomically(&write_paths.write_path, &doc.to_string())
 }
 
-/// The prior user config state of one plugin's `enabled` setting, returned by
-/// [`set_user_plugin_enabled_blocking_with_restore`] when that write changed it.
-#[derive(Debug)]
+/// The prior user config state and resolved config lock for one plugin write.
+/// Drop after committing the enclosing transaction or pass to
+/// [`restore_user_plugin_enabled_blocking`] to roll back before unlocking.
 pub struct PluginEnabledRestore {
+    config_path: PathBuf,
+    write_path: PathBuf,
     plugin_key: String,
     enabled: bool,
     previous: Option<TomlItem>,
     created_entry: bool,
+    _lock: AtomicWriteLock,
+}
+
+impl fmt::Debug for PluginEnabledRestore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PluginEnabledRestore")
+            .field("plugin_key", &self.plugin_key)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Set a plugin's `enabled` value from a blocking context and return what is
 /// needed to undo it if the caller's larger transaction later fails. Returns
-/// `None` when the config already had that value.
+/// `None` when the config already had that value. The caller must commit or
+/// restore before attempting any other edit of the same config, since other
+/// cooperating writers wait while the restore token holds the config lock.
 pub fn set_user_plugin_enabled_blocking_with_restore(
     codex_home: &Path,
     plugin_key: String,
     enabled: bool,
 ) -> std::io::Result<Option<PluginEnabledRestore>> {
     let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let (write_paths, _lock) = acquire_resolved_atomic_write_lock(&config_path)?;
+    let (write_paths, lock) = acquire_resolved_atomic_write_lock(&config_path)?;
     let mut doc = read_or_create_config_document(write_paths.read_path.as_deref())?;
     let existing_entry = doc
         .get("plugins")
@@ -108,24 +126,52 @@ pub fn set_user_plugin_enabled_blocking_with_restore(
     if !set_plugin_enabled(&mut doc, &plugin_key, enabled)? {
         return Ok(None);
     }
-    write_atomically(&write_paths.write_path, &doc.to_string())?;
-    Ok(Some(PluginEnabledRestore {
+    let restore = PluginEnabledRestore {
+        config_path,
+        write_path: write_paths.write_path,
         plugin_key,
         enabled,
         previous,
         created_entry,
-    }))
+        _lock: lock,
+    };
+    if let Err(error) = write_atomically(&restore.write_path, &doc.to_string()) {
+        // Rename already installed the value on a late durability error.
+        // Recover before dropping config custody and the caller's file install.
+        if atomic_write_error_was_published(&error)
+            && let Err(restore_error) = restore_plugin_enabled_locked(restore)
+        {
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!("{error}; restoring plugin configuration also failed: {restore_error}"),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(Some(restore))
 }
 
-/// Undo a write made by [`set_user_plugin_enabled_blocking_with_restore`].
-/// A value changed by someone else since that write is left untouched.
+/// Undo a write made by [`set_user_plugin_enabled_blocking_with_restore`] while
+/// still holding the original target lock. Do not follow a retargeted alias or
+/// overwrite a different value written by an editor that ignored the lock.
 pub fn restore_user_plugin_enabled_blocking(
     codex_home: &Path,
     restore: PluginEnabledRestore,
 ) -> std::io::Result<()> {
     let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let (write_paths, _lock) = acquire_resolved_atomic_write_lock(&config_path)?;
-    let mut doc = read_or_create_config_document(write_paths.read_path.as_deref())?;
+    if config_path != restore.config_path
+        && std::fs::canonicalize(&config_path)? != std::fs::canonicalize(&restore.write_path)?
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "plugin rollback must use the original config target",
+        ));
+    }
+    restore_plugin_enabled_locked(restore)
+}
+
+fn restore_plugin_enabled_locked(restore: PluginEnabledRestore) -> std::io::Result<()> {
+    let mut doc = read_or_create_config_document(Some(&restore.write_path))?;
     let Some(plugins) = doc
         .get_mut("plugins")
         .and_then(TomlItem::as_table_like_mut)
@@ -152,7 +198,7 @@ pub fn restore_user_plugin_enabled_blocking(
             plugin.remove("enabled");
         }
     }
-    write_atomically(&write_paths.write_path, &doc.to_string())
+    write_atomically(&restore.write_path, &doc.to_string())
 }
 
 fn set_plugin_enabled(

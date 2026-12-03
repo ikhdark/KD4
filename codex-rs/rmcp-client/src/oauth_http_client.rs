@@ -31,6 +31,7 @@ pub(crate) struct OAuthHttpClientAdapter {
     resource_origin: url::Origin,
     timeout_cap: Option<Duration>,
     authority: Option<OAuthRequestAuthority>,
+    resource_override: Option<String>,
 }
 
 enum OAuthHttpResponse {
@@ -57,11 +58,17 @@ impl OAuthHttpClientAdapter {
             resource_origin: resource.origin(),
             timeout_cap: None,
             authority: None,
+            resource_override: None,
         })
     }
 
     pub(crate) fn with_authority(mut self, authority: OAuthRequestAuthority) -> Self {
         self.authority = Some(authority);
+        self
+    }
+
+    pub(crate) fn with_resource_override(mut self, resource: Option<&str>) -> Self {
+        self.resource_override = resource.map(str::to_owned);
         self
     }
 
@@ -98,6 +105,29 @@ impl OAuthHttpClientAdapter {
             })
             .transpose()?;
         let (mut parts, mut body) = request.into_parts();
+        let mut refresh = false;
+        if parts.method == http::Method::POST
+            && parts.headers.get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.split(';').next() == Some("application/x-www-form-urlencoded"))
+        {
+            let fields = url::form_urlencoded::parse(&body).into_owned().collect::<Vec<_>>();
+            let grant = fields.iter().find_map(|(key, value)| {
+                (key == "grant_type").then_some(value.as_str())
+            });
+            refresh = grant == Some("refresh_token");
+            if let Some(resource) = &self.resource_override
+                && matches!(grant, Some("authorization_code" | "refresh_token"))
+            {
+                // rmcp has no public resource setter. Replace its indicator
+                // without changing the MCP discovery URL/origin.
+                body = url::form_urlencoded::Serializer::new(String::new())
+                    .extend_pairs(fields.into_iter().filter(|(name, _)| name != "resource"))
+                    .append_pair("resource", resource)
+                    .finish().into_bytes();
+                parts.headers.remove(http::header::CONTENT_LENGTH);
+            }
+        }
         let mut url = url::Url::parse(&parts.uri.to_string())
             .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
         for hop in 0..=10 {
@@ -124,7 +154,7 @@ impl OAuthHttpClientAdapter {
                 .body(body.clone())
                 .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
             *request.headers_mut() = parts.headers.clone();
-            let execute = self.execute_once(request, remaining, follow);
+            let execute = self.execute_once(request, remaining, follow, refresh && hop == 0);
             let response = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, execute)
                     .await
@@ -132,7 +162,19 @@ impl OAuthHttpClientAdapter {
                 None => execute.await?,
             };
             let (status, location) = match response {
-                OAuthHttpResponse::Complete(response) => return Ok(response),
+                OAuthHttpResponse::Complete(response) => {
+                    // A definitive OAuth refusal (except invalid_grant) did
+                    // not redeem the token. Leave the reservation in place
+                    // for an interrupted, ambiguous or successful exchange.
+                    if refresh
+                        && let Some(authority) = &self.authority
+                        && definite_refresh_refusal(&response)
+                        && let Err(error) = authority.release_refresh().await
+                    {
+                        tracing::warn!(%error, "MCP OAuth refresh refusal could not be recorded");
+                    }
+                    return Ok(response);
+                }
                 OAuthHttpResponse::Redirect { status, location } => (status, location),
             };
             if hop == 10 {
@@ -190,12 +232,8 @@ impl OAuthHttpClientAdapter {
         request: HttpRequest,
         timeout: Option<Duration>,
         follow: bool,
+        reserve_refresh: bool,
     ) -> Result<OAuthHttpResponse, OAuthHttpClientError> {
-        if let Some(authority) = &self.authority {
-            authority.check().await.map_err(|error| {
-                OAuthHttpClientError::from(error.to_string())
-            })?;
-        }
         let (parts, body) = request.into_parts();
         let target = url::Url::parse(&parts.uri.to_string())
             .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
@@ -210,16 +248,8 @@ impl OAuthHttpClientAdapter {
         headers.extend(parts.headers);
         let headers = headers
             .iter()
-            .map(|(name, value)| {
-                Ok(HttpHeader {
-                    name: name.as_str().to_string(),
-                    value: value
-                        .to_str()
-                        .map_err(|error| OAuthHttpClientError::from(error.to_string()))?
-                        .to_string(),
-                })
-            })
-            .collect::<Result<Vec<_>, OAuthHttpClientError>>()?;
+            .map(|(name, value)| HttpHeader::from_bytes(name.as_str(), value.as_bytes()))
+            .collect();
         let timeout = match self.timeout_cap {
             Some(cap) => Some(timeout.map_or(cap, |timeout| timeout.min(cap))),
             None => timeout,
@@ -240,6 +270,14 @@ impl OAuthHttpClientAdapter {
             request_id: format!("oauth-request-{request_id}"),
             stream_response: true,
         };
+        if let Some(authority) = &self.authority {
+            let admission = if reserve_refresh {
+                authority.reserve_refresh().await
+            } else {
+                authority.check().await
+            };
+            admission.map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
+        }
         let (response, body_stream) = self
             .http_client
             .http_request_stream(params)
@@ -247,7 +285,9 @@ impl OAuthHttpClientAdapter {
             .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
         let mut builder = oauth2::http::Response::builder().status(response.status);
         for header in response.headers {
-            builder = builder.header(header.name, header.value);
+            let value = HeaderValue::from_bytes(header.value.as_bytes())
+                .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
+            builder = builder.header(header.name, value);
         }
         let response = builder
             .body(())
@@ -268,6 +308,20 @@ impl OAuthHttpClientAdapter {
             .map_err(|error| OAuthHttpClientError::from(error.to_string()))?;
         Ok(OAuthHttpResponse::Complete(response.map(|()| body)))
     }
+}
+
+fn definite_refresh_refusal(response: &HttpResponse) -> bool {
+    if !matches!(response.status().as_u16(), 400 | 401 | 429 | 503) {
+        return false;
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(response.body()) else {
+        return false;
+    };
+    matches!(
+        body.get("error").and_then(serde_json::Value::as_str),
+        Some("invalid_request" | "invalid_client" | "unauthorized_client"
+            | "unsupported_grant_type" | "invalid_scope" | "temporarily_unavailable")
+    )
 }
 
 pub(crate) async fn read_oauth_response_body(

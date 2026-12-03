@@ -35,7 +35,7 @@ use codex_secrets::SecretsManager;
 use once_cell::sync::Lazy;
 
 /// Expected structure for $CODEX_HOME/auth.json.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
 pub struct AuthDotJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_context: Option<OAuthContext>,
@@ -59,6 +59,21 @@ pub struct AuthDotJson {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bedrock_api_key: Option<BedrockApiKeyAuth>,
+}
+
+impl std::fmt::Debug for AuthDotJson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthDotJson")
+            .field("auth_mode", &self.auth_mode)
+            .field("has_oauth_context", &self.oauth_context.is_some())
+            .field("last_refresh", &self.last_refresh)
+            .field("has_openai_api_key", &self.openai_api_key.is_some())
+            .field("tokens", &self.tokens)
+            .field("agent_identity", &self.agent_identity)
+            .field("has_personal_access_token", &self.personal_access_token.is_some())
+            .field("bedrock_api_key", &self.bedrock_api_key)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Explicit non-default OAuth provenance. Legacy records retain the default
@@ -94,11 +109,20 @@ impl OAuthContext {
     }
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum AgentIdentityStorage {
     Jwt(String),
     Record(AgentIdentityAuthRecord),
+}
+
+impl std::fmt::Debug for AgentIdentityStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Jwt(_) => f.write_str("Jwt([redacted])"),
+            Self::Record(record) => f.debug_tuple("Record").field(record).finish(),
+        }
+    }
 }
 
 impl AgentIdentityStorage {
@@ -120,7 +144,7 @@ impl AgentIdentityStorage {
     }
 }
 
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct AgentIdentityAuthRecord {
     /// Auth-service base URL that issued this signing identity. Legacy records
     /// remain readable, but managed bootstrap must register again before reuse.
@@ -140,6 +164,15 @@ pub struct AgentIdentityAuthRecord {
     pub chatgpt_account_is_fedramp: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+}
+
+impl std::fmt::Debug for AgentIdentityAuthRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentIdentityAuthRecord")
+            .field("is_fedramp", &self.chatgpt_account_is_fedramp)
+            .field("has_task_id", &self.task_id.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 fn deserialize_optional_non_empty_string<'de, D>(
@@ -350,101 +383,578 @@ pub(super) fn is_auth_changed(error: &std::io::Error) -> bool {
         .is_some_and(<dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<AuthCommitChanged>)
 }
 
-// Lock order: lifecycle transaction -> backend writer. No HTTP or manager/cache
-// lock is held here. Contention is explicit, never an unbounded runtime wait.
+// Lock order: home lifecycle -> linked file's lifecycle -> backend writer. A
+// physical auth.json can be a home lifecycle owner, but has no outgoing leaf
+// alias of its own. If paths are being changed concurrently, bounded lock
+// acquisition still cannot deadlock.
 #[derive(Debug)]
 struct TransactionalAuthStorage {
-    inner: Arc<dyn AuthStorageBackend>,
     home: PathBuf,
-    ephemeral: bool,
-    observed: Mutex<Option<String>>,
+    mode: AuthCredentialsStoreMode,
+    keyring_backend_kind: AuthKeyringBackendKind,
+    observed: Mutex<Option<ObservedLifecycle>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObservedFile {
+    target: PathBuf,
+    revision: String,
+    shared: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ObservedLifecycle {
+    origin: LifecycleOrigin,
+    revision: String,
+    file: Option<ObservedFile>,
+}
+
+#[derive(Clone, Debug)]
+enum LifecycleOrigin {
+    Home(PathBuf),
+    Ephemeral(Arc<EphemeralLifecycle>),
+}
+
+impl LifecycleOrigin {
+    fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Home(a), Self::Home(b)) => a == b,
+            (Self::Ephemeral(a), Self::Ephemeral(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl ObservedLifecycle {
+    fn public_id(&self) -> String {
+        let Some(file) = &self.file else {
+            return self.revision.clone();
+        };
+        if !file.shared {
+            return self.revision.clone();
+        }
+
+        // A linked file contributes both its identity and its independent
+        // revision; do not expose its filesystem path to callers.
+        let mut digest = Sha256::new();
+        digest.update(b"codex-auth-linked-file-v1\0");
+        digest.update(self.revision.as_bytes());
+        digest.update(b"\0");
+        digest.update(file.revision.as_bytes());
+        digest.update(b"\0");
+        digest.update(file.target.as_os_str().as_encoded_bytes());
+        hex::encode(digest.finalize())
+    }
 }
 
 // Only wait for short overlap; a stuck writer remains visible as WouldBlock.
 const AUTH_TRANSACTION_READ_WAIT: Duration = Duration::from_millis(250);
+const AUTH_LIFECYCLE_BYTES: usize = 32;
 
-static EPHEMERAL_REVISIONS: Lazy<Mutex<HashMap<String, String>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+#[derive(Debug, thiserror::Error)]
+#[error("invalid auth lifecycle file")]
+struct InvalidAuthLifecycle;
+
+fn read_auth_lifecycle(path: &Path) -> std::io::Result<String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        // Stores predating lifecycle tracking start without a revision.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(error),
+    };
+    let mut revision = String::new();
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, InvalidAuthLifecycle);
+    file.take((AUTH_LIFECYCLE_BYTES + 1) as u64)
+        .read_to_string(&mut revision)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                invalid()
+            } else {
+                error
+            }
+        })?;
+    if revision.len() != AUTH_LIFECYCLE_BYTES
+        || !revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(invalid());
+    }
+    Ok(revision)
+}
+
+fn new_revision() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
+fn lock_lifecycle(
+    path: &Path,
+    started: Instant,
+    wait: Duration,
+) -> std::io::Result<codex_file_system::AtomicWriteLock> {
+    loop {
+        if let Some(lock) = codex_file_system::try_acquire_atomic_write_lock(path)? {
+            return Ok(lock);
+        }
+        let remaining = wait.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "credential transaction is busy",
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+struct LockedAuthFile {
+    local: PathBuf,
+    target: PathBuf,
+    target_parents: Vec<File>,
+    // None when the home lock already owns the physical target.
+    shared_lifecycle: Option<(PathBuf, String, codex_file_system::AtomicWriteLock)>,
+}
+
+fn resolve_auth_file(local: &Path) -> std::io::Result<PathBuf> {
+    match local.canonicalize() {
+        Ok(target) => return Ok(target),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // Keep supporting dangling links. Resolve each link relative to its
+    // physical parent (which can itself have been reached through an alias).
+    let mut current = local.to_path_buf();
+    let mut visited = std::collections::HashSet::new();
+    loop {
+        let name = current
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("auth file target has no name"))?;
+        let parent = current
+            .parent()
+            .ok_or_else(|| std::io::Error::other("auth file target has no parent"))?;
+        let parent = canonicalize_with_missing_ancestors(parent)?;
+        current = parent.join(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                if !visited.insert(current.clone()) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "symlink cycle while resolving auth file",
+                    ));
+                }
+                current = parent.join(std::fs::read_link(&current)?);
+            }
+            Ok(_) => return current.canonicalize(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn auth_file_lifecycle(target: &Path) -> std::io::Result<PathBuf> {
+    let name = target
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("auth file target has no name"))?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| std::io::Error::other("auth file target has no parent"))?;
+    if name == "auth.json" || (cfg!(windows) && name.eq_ignore_ascii_case("auth.json")) {
+        // Preserve the existing File/Auto/Keyring authority for a regular
+        // CODEX_HOME/auth.json even when reached from another home.
+        Ok(parent.join("auth-lifecycle"))
+    } else {
+        // Use the native file name, including on case-insensitive filesystems.
+        // A directory keeps the full filename length available for the target.
+        Ok(parent
+            .join(".codex-auth-targets")
+            .join(name)
+            .join("lifecycle"))
+    }
+}
+
+impl LockedAuthFile {
+    fn check_route(&self) -> std::io::Result<()> {
+        codex_file_system::validate_pinned_directories(&self.target_parents)
+            .map_err(|_| auth_changed())?;
+        match resolve_auth_file(&self.local) {
+            Ok(target) if target == self.target => Ok(()),
+            _ => Err(auth_changed()),
+        }
+    }
+
+    fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
+        self.check_route()?;
+        let auth = match read_auth_json(&self.target) {
+            Ok(auth) => Some(auth),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        self.check_route()?;
+        Ok(auth)
+    }
+
+    fn save(&mut self, auth: &AuthDotJson, replacement: bool) -> std::io::Result<()> {
+        self.check_route()?;
+        validate_existing_auth_file(&self.target)?;
+        let mut json = AuthFileWriteBuffer::default();
+        if let Err(error) = serde_json::to_writer_pretty(&mut json, auth) {
+            return Err(if json.exceeded {
+                AuthFileSizeError::Proposed.into_io()
+            } else {
+                std::io::Error::from(error)
+            });
+        }
+        self.check_route()?;
+        if replacement && let Some((path, revision, _)) = self.shared_lifecycle.as_mut() {
+            let next = new_revision();
+            codex_file_system::write_atomically(path, &next)?;
+            *revision = next;
+        }
+        // Never resolve the alias again for publication. A late retarget may
+        // detach this home, but cannot redirect this write to a new account.
+        self.check_route()?;
+        codex_file_system::write_bytes_atomically_preserving_permissions(&self.target, &json.bytes)?;
+        // The original target remains the only destination, but a detached
+        // home must not report that its current auth file was updated.
+        self.check_route()
+    }
+
+    fn delete(&self) -> std::io::Result<bool> {
+        self.check_route()?;
+        validate_existing_auth_file(&self.target)?;
+        self.check_route()?;
+        // Logout unlinks this home's entry, never a linked target.
+        match std::fs::remove_file(&self.local) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+struct DiskAuthTransaction<'a> {
+    source_home: &'a Path,
+    home: PathBuf,
+    lifecycle: PathBuf,
+    revision: String,
+    keyring: Option<Arc<dyn AuthStorageBackend>>,
+    mode: AuthCredentialsStoreMode,
+    file: Option<LockedAuthFile>,
+    started: Instant,
+    wait: Duration,
+}
+
+impl DiskAuthTransaction<'_> {
+    fn check_home(&self) -> std::io::Result<()> {
+        match self.source_home.canonicalize() {
+            Ok(home) if home == self.home => Ok(()),
+            _ => Err(auth_changed()),
+        }
+    }
+
+    fn file(&mut self) -> std::io::Result<&mut LockedAuthFile> {
+        if self.file.is_none() {
+            self.check_home()?;
+            let local = get_auth_file(&self.home);
+            let target = resolve_auth_file(&local)?;
+            let lifecycle = auth_file_lifecycle(&target)?;
+            let lock = if lifecycle == self.lifecycle {
+                None
+            } else {
+                Some(lock_lifecycle(&lifecycle, self.started, self.wait)?)
+            };
+            self.check_home()?;
+            // The lifecycle lock makes the target parent exist. Keep its
+            // canonical directory chain pinned across compare and publication.
+            let target_parents = codex_file_system::lock_directory_chain(
+                target.parent().ok_or_else(auth_changed)?,
+            )?;
+            let mut file = LockedAuthFile {
+                local,
+                target,
+                target_parents,
+                shared_lifecycle: None,
+            };
+            file.check_route()?;
+            if let Some(lock) = lock {
+                let revision = read_auth_lifecycle(&lifecycle)?;
+                file.shared_lifecycle = Some((lifecycle, revision, lock));
+            }
+            self.file = Some(file);
+        }
+        self.file.as_mut().ok_or_else(auth_changed)
+    }
+
+    fn observed_file(&self) -> Option<ObservedFile> {
+        self.file.as_ref().map(|file| ObservedFile {
+            target: file.target.clone(),
+            shared: file.shared_lifecycle.is_some(),
+            revision: file.shared_lifecycle.as_ref().map_or_else(
+                || self.revision.clone(),
+                |(_, revision, _)| revision.clone(),
+            ),
+        })
+    }
+
+    fn prepare(&mut self) -> std::io::Result<()> {
+        match self.mode {
+            AuthCredentialsStoreMode::File => {
+                self.file()?;
+            }
+            AuthCredentialsStoreMode::Auto => {
+                // A keyring login may still be prepared if the fallback is
+                // unavailable, but that commit must not use an unfenced file.
+                let _ = self.file();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, for_logout: bool, allow_file: bool) -> std::io::Result<Option<AuthDotJson>> {
+        self.check_home()?;
+        if let Some(keyring) = &self.keyring {
+            let auth = if for_logout {
+                keyring.load_for_logout()?
+            } else {
+                keyring.load()?
+            };
+            if auth.is_some() || self.mode == AuthCredentialsStoreMode::Keyring {
+                return Ok(auth);
+            }
+        }
+        if !allow_file {
+            return Err(auth_changed());
+        }
+        self.file()?.load()
+    }
+
+    fn save(
+        &mut self,
+        auth: &AuthDotJson,
+        replacement: bool,
+        allow_file: bool,
+    ) -> std::io::Result<()> {
+        self.check_home()?;
+        if let Some(keyring) = &self.keyring {
+            match keyring.save(auth) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if self.mode == AuthCredentialsStoreMode::Keyring
+                        || err.kind() == std::io::ErrorKind::WouldBlock
+                        || AuthFileSizeError::from_io(&err).is_some() =>
+                {
+                    return Err(err);
+                }
+                Err(err) => {
+                    // An unreadable or present preferred authority is not
+                    // evidence that fallback belongs to the selected account.
+                    if !matches!(keyring.load(), Ok(None)) {
+                        return Err(err);
+                    }
+                    if !allow_file {
+                        return Err(auth_changed());
+                    }
+                    warn!("failed to save auth to keyring, falling back to file storage: {err}");
+                }
+            }
+        }
+        if !allow_file {
+            return Err(auth_changed());
+        }
+        self.file()?.save(auth, replacement)
+    }
+
+    fn delete(&mut self) -> std::io::Result<bool> {
+        self.check_home()?;
+        if let Some(keyring) = &self.keyring {
+            // Both keyring implementations delete the local file entry too.
+            return keyring.delete();
+        }
+        self.file()?.delete()
+    }
+}
+
+enum AuthTransaction<'a> {
+    Disk(DiskAuthTransaction<'a>),
+    Ephemeral(EphemeralAuthTransaction<'a>),
+}
+
+impl AuthTransaction<'_> {
+    fn observation(&self) -> ObservedLifecycle {
+        match self {
+            Self::Disk(disk) => ObservedLifecycle {
+                origin: LifecycleOrigin::Home(disk.lifecycle.clone()),
+                revision: disk.revision.clone(),
+                file: disk.observed_file(),
+            },
+            Self::Ephemeral(memory) => ObservedLifecycle {
+                origin: LifecycleOrigin::Ephemeral(Arc::clone(memory.lifecycle)),
+                revision: memory.state.revision.clone(),
+                file: None,
+            },
+        }
+    }
+
+    fn require(&mut self, expected: &ObservedLifecycle) -> std::io::Result<bool> {
+        let current = self.observation();
+        if !current.origin.same_as(&expected.origin) || current.revision != expected.revision {
+            return Err(auth_changed());
+        }
+        if let Some(expected_file) = &expected.file
+            && let Self::Disk(disk) = self
+        {
+            let local = get_auth_file(&disk.home);
+            if !matches!(resolve_auth_file(&local), Ok(target) if target == expected_file.target) {
+                return Err(auth_changed());
+            }
+            disk.file()?;
+            if disk.observed_file().as_ref() != Some(expected_file) {
+                return Err(auth_changed());
+            }
+        }
+        Ok(expected.file.is_some())
+    }
+
+    fn prepare(&mut self) -> std::io::Result<()> {
+        if let Self::Disk(disk) = self {
+            disk.prepare()?;
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, for_logout: bool, allow_file: bool) -> std::io::Result<Option<AuthDotJson>> {
+        match self {
+            Self::Disk(disk) => disk.load(for_logout, allow_file),
+            Self::Ephemeral(memory) => Ok(memory.record().map(|record| record.as_ref().clone())),
+        }
+    }
+
+    fn advance(&mut self) -> std::io::Result<()> {
+        let next = new_revision();
+        match self {
+            Self::Disk(disk) => {
+                disk.check_home()?;
+                if let Some(file) = &disk.file {
+                    file.check_route()?;
+                }
+                codex_file_system::write_atomically(&disk.lifecycle, &next)?;
+                disk.revision = next;
+            }
+            Self::Ephemeral(memory) => memory.state.revision = next,
+        }
+        Ok(())
+    }
+
+    fn save(
+        &mut self,
+        auth: &AuthDotJson,
+        replacement: bool,
+        allow_file: bool,
+    ) -> std::io::Result<()> {
+        match self {
+            Self::Disk(disk) => disk.save(auth, replacement, allow_file),
+            Self::Ephemeral(memory) => {
+                memory
+                    .records
+                    .insert(memory.key.to_owned(), Arc::new(auth.clone()));
+                Ok(())
+            }
+        }
+    }
+
+    fn delete(&mut self) -> std::io::Result<bool> {
+        match self {
+            Self::Disk(disk) => disk.delete(),
+            Self::Ephemeral(memory) => Ok(memory.records.remove(memory.key).is_some()),
+        }
+    }
+}
 
 impl TransactionalAuthStorage {
     fn transaction<T>(
         &self,
-        action: impl FnOnce(&mut String) -> std::io::Result<T>,
-    ) -> std::io::Result<T> {
-        self.transaction_with_wait(Duration::ZERO, action)
-    }
-
-    fn transaction_with_wait<T>(
-        &self,
         wait: Duration,
-        action: impl FnOnce(&mut String) -> std::io::Result<T>,
+        action: impl FnOnce(&mut AuthTransaction<'_>) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
-        if self.ephemeral {
-            let key = compute_store_key(&self.home)?;
-            let mut revisions = EPHEMERAL_REVISIONS
-                .lock()
-                .map_err(|_| std::io::Error::other("auth lifecycle lock poisoned"))?;
-            return action(revisions.entry(key).or_default());
+        if self.mode == AuthCredentialsStoreMode::Ephemeral {
+            return ephemeral_transaction(&self.home, |memory| {
+                action(&mut AuthTransaction::Ephemeral(memory))
+            });
         }
-        let path = self.home.join("auth-lifecycle");
-        let started = Instant::now();
-        let _lock = loop {
-            if let Some(lock) = codex_file_system::try_acquire_atomic_write_lock(&path)? {
-                break lock;
-            }
-            let remaining = wait.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "credential transaction is busy",
-                ));
-            }
-            std::thread::sleep(remaining.min(Duration::from_millis(10)));
-        };
-        let mut revision = match std::fs::read_to_string(&path) {
-            Ok(value) => value,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(err) => return Err(err),
-        };
-        action(&mut revision)
-    }
 
-    fn require_observed_lifecycle(&self, revision: &str) -> std::io::Result<()> {
-        let observed = self
-            .observed
-            .lock()
-            .map_err(|_| std::io::Error::other("auth snapshot lock poisoned"))?;
-        if observed.as_deref() != Some(revision) {
+        let started = Instant::now();
+        let home = canonicalize_with_missing_ancestors(&self.home)?;
+        let lifecycle = home.join("auth-lifecycle");
+        let _lock = lock_lifecycle(&lifecycle, started, wait)?;
+        if self.home.canonicalize()? != home {
             return Err(auth_changed());
         }
+        let revision = read_auth_lifecycle(&lifecycle)?;
+        let keyring = match self.mode {
+            AuthCredentialsStoreMode::Keyring | AuthCredentialsStoreMode::Auto => {
+                Some(create_keyring_auth_storage(
+                    home.clone(),
+                    Arc::new(DefaultKeyringStore),
+                    self.keyring_backend_kind,
+                ))
+            }
+            _ => None,
+        };
+        action(&mut AuthTransaction::Disk(DiskAuthTransaction {
+            source_home: &self.home,
+            home,
+            lifecycle,
+            revision,
+            keyring,
+            mode: self.mode,
+            file: None,
+            started,
+            wait,
+        }))
+    }
+
+    fn record(&self, transaction: &AuthTransaction<'_>) -> std::io::Result<()> {
+        *self
+            .observed
+            .lock()
+            .map_err(|_| std::io::Error::other("auth snapshot lock poisoned"))? =
+            Some(transaction.observation());
         Ok(())
     }
 
-    fn load_recording_lifecycle(
-        &self,
-        load: impl FnOnce(&dyn AuthStorageBackend) -> std::io::Result<Option<AuthDotJson>>,
-    ) -> std::io::Result<Option<AuthDotJson>> {
-        self.transaction_with_wait(AUTH_TRANSACTION_READ_WAIT, |revision| {
-            let auth = load(self.inner.as_ref())?;
-            *self
-                .observed
-                .lock()
-                .map_err(|_| std::io::Error::other("auth snapshot lock poisoned"))? =
-                Some(revision.clone());
+    fn require(&self, transaction: &mut AuthTransaction<'_>) -> std::io::Result<bool> {
+        let observed = self
+            .observed
+            .lock()
+            .map_err(|_| std::io::Error::other("auth snapshot lock poisoned"))?
+            .clone()
+            .ok_or_else(auth_changed)?;
+        transaction.require(&observed)
+    }
+
+    fn load_recording_lifecycle(&self, for_logout: bool) -> std::io::Result<Option<AuthDotJson>> {
+        self.transaction(AUTH_TRANSACTION_READ_WAIT, |transaction| {
+            let auth = transaction.load(for_logout, true)?;
+            self.record(transaction)?;
             Ok(auth)
         })
     }
 
-    fn advance(&self, revision: &mut String) -> std::io::Result<()> {
-        let next = format!("{:032x}", rand::random::<u128>());
-        if !self.ephemeral {
-            codex_file_system::write_atomically(&self.home.join("auth-lifecycle"), &next)?;
-        }
-        *revision = next.clone();
-        *self
-            .observed
-            .lock()
-            .map_err(|_| std::io::Error::other("auth snapshot lock poisoned"))? = Some(next);
-        Ok(())
+    fn save_replacement(
+        &self,
+        transaction: &mut AuthTransaction<'_>,
+        auth: &AuthDotJson,
+        allow_file: bool,
+    ) -> std::io::Result<()> {
+        // Invalidate old work even if a backend partially writes then fails.
+        transaction.advance()?;
+        self.record(transaction)?;
+        let result = transaction.save(auth, true, allow_file);
+        // When writing through an alias, also record any shared revision
+        // advanced by the actual fallback/file writer before publication.
+        self.record(transaction)?;
+        result
     }
 }
 
@@ -453,74 +963,62 @@ impl AuthStorageBackend for TransactionalAuthStorage {
         self.observed
             .lock()
             .ok()
-            .and_then(|revision| revision.clone())
+            .and_then(|observed| observed.as_ref().map(ObservedLifecycle::public_id))
     }
+
     fn prepare_replacement(&self) -> std::io::Result<()> {
-        self.transaction(|revision| {
-            *self
-                .observed
-                .lock()
-                .map_err(|_| std::io::Error::other("auth snapshot lock poisoned"))? =
-                Some(revision.clone());
-            Ok(())
+        self.transaction(Duration::ZERO, |transaction| {
+            transaction.prepare()?;
+            self.record(transaction)
         })
     }
 
     fn replace_if_unchanged(&self, auth: &AuthDotJson) -> std::io::Result<()> {
-        self.transaction(|revision| {
-            let observed = self
-                .observed
-                .lock()
-                .map_err(|_| std::io::Error::other("auth snapshot lock poisoned"))?
-                .clone();
-            if observed.as_deref() != Some(revision.as_str()) {
-                return Err(auth_changed());
-            }
-            self.advance(revision)?;
-            self.inner.save(auth)
+        self.transaction(Duration::ZERO, |transaction| {
+            let allow_file = self.require(transaction)?;
+            self.save_replacement(transaction, auth, allow_file)
         })
     }
 
     fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
-        self.load_recording_lifecycle(|inner| inner.load())
+        self.load_recording_lifecycle(false)
     }
 
     fn load_for_logout(&self) -> std::io::Result<Option<AuthDotJson>> {
-        self.load_recording_lifecycle(|inner| inner.load_for_logout())
+        self.load_recording_lifecycle(true)
     }
 
     fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
-        self.transaction(|revision| {
-            // Invalidate old work even if a backend partially writes then fails.
-            self.advance(revision)?;
-            self.inner.save(auth)
+        self.transaction(Duration::ZERO, |transaction| {
+            self.save_replacement(transaction, auth, true)
         })
     }
 
     fn delete(&self) -> std::io::Result<bool> {
-        self.transaction(|revision| {
-            self.advance(revision)?;
-            self.inner.delete()
+        self.transaction(Duration::ZERO, |transaction| {
+            transaction.advance()?;
+            self.record(transaction)?;
+            transaction.delete()
         })
     }
 
-    fn delete_if_lifecycle_unchanged(&self, expected: Option<&AuthDotJson>) -> std::io::Result<bool> {
-        self.transaction(|revision| {
-            let observed = self
-                .observed
-                .lock()
-                .map_err(|_| std::io::Error::other("auth snapshot lock poisoned"))?
-                .clone();
+    fn delete_if_lifecycle_unchanged(
+        &self,
+        expected: Option<&AuthDotJson>,
+    ) -> std::io::Result<bool> {
+        self.transaction(Duration::ZERO, |transaction| {
+            self.require(transaction)?;
             // Managed refreshes keep their lifecycle and must still be
             // retired. Runtime external credentials also have direct
             // process-local writers, so fence their payload separately.
-            if observed.as_deref() != Some(revision.as_str())
-                || (self.ephemeral && self.inner.load()?.as_ref() != expected)
+            if self.mode == AuthCredentialsStoreMode::Ephemeral
+                && transaction.load(false, false)?.as_ref() != expected
             {
                 return Err(auth_changed());
             }
-            self.advance(revision)?;
-            self.inner.delete()
+            transaction.advance()?;
+            self.record(transaction)?;
+            transaction.delete()
         })
     }
 
@@ -529,23 +1027,23 @@ impl AuthStorageBackend for TransactionalAuthStorage {
         expected: Option<&AuthDotJson>,
         auth: &AuthDotJson,
     ) -> std::io::Result<()> {
-        self.transaction_with_wait(AUTH_TRANSACTION_READ_WAIT, |revision| {
-            self.require_observed_lifecycle(revision)?;
-            let current = self.inner.load()?;
+        self.transaction(AUTH_TRANSACTION_READ_WAIT, |transaction| {
+            let allow_file = self.require(transaction)?;
+            let current = transaction.load(false, allow_file)?;
             if current.as_ref() != expected {
                 return Err(auth_changed());
             }
             if current.as_ref() != Some(auth) {
-                self.inner.save(auth)?;
+                transaction.save(auth, false, allow_file)?;
             }
             Ok(())
         })
     }
 
     fn read_same_lifecycle(&self) -> std::io::Result<Option<AuthDotJson>> {
-        self.transaction_with_wait(AUTH_TRANSACTION_READ_WAIT, |revision| {
-            self.require_observed_lifecycle(revision)?;
-            self.inner.load()
+        self.transaction(AUTH_TRANSACTION_READ_WAIT, |transaction| {
+            let allow_file = self.require(transaction)?;
+            transaction.load(false, allow_file)
         })
     }
 
@@ -554,46 +1052,38 @@ impl AuthStorageBackend for TransactionalAuthStorage {
         expected: &AuthDotJson,
         update: &dyn Fn(&mut AuthDotJson),
     ) -> std::io::Result<()> {
-        self.transaction_with_wait(AUTH_TRANSACTION_READ_WAIT, |revision| {
-            self.require_observed_lifecycle(revision)?;
-            let current = self.inner.load()?.ok_or_else(auth_changed)?;
+        self.transaction(AUTH_TRANSACTION_READ_WAIT, |transaction| {
+            let allow_file = self.require(transaction)?;
+            let current = transaction
+                .load(false, allow_file)?
+                .ok_or_else(auth_changed)?;
             let next = updated_managed_tokens(&current, expected, update)?;
             if next != current {
-                self.inner.save(&next)?;
+                transaction.save(&next, false, allow_file)?;
             }
             Ok(())
         })
     }
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct FileAuthStorage {
-    codex_home: PathBuf,
-}
-
-impl FileAuthStorage {
-    pub(super) fn new(codex_home: PathBuf) -> Self {
-        Self { codex_home }
+fn read_auth_json(auth_file: &Path) -> std::io::Result<AuthDotJson> {
+    // The transaction already resolved any intentional alias. A later leaf
+    // or ancestor reparse point is not another credential source.
+    let mut file = codex_file_system::open_regular_file_no_follow(auth_file)?
+        .take(AUTH_FILE_MAX_BYTES as u64 + 1);
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    if contents.len() > AUTH_FILE_MAX_BYTES {
+        return Err(AuthFileSizeError::Existing.into_io());
     }
-
-    /// Attempt to read and parse the `auth.json` file in the given `CODEX_HOME` directory.
-    /// Returns the full AuthDotJson structure.
-    pub(super) fn try_read_auth_json(&self, auth_file: &Path) -> std::io::Result<AuthDotJson> {
-        let mut file = File::open(auth_file)?.take(AUTH_FILE_MAX_BYTES as u64 + 1);
-        let mut contents = Vec::new();
-        file.read_to_end(&mut contents)?;
-        if contents.len() > AUTH_FILE_MAX_BYTES {
-            return Err(AuthFileSizeError::Existing.into_io());
-        }
-        let contents = std::str::from_utf8(&contents).map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "auth.json is not valid UTF-8")
-        })?;
-        let auth_dot_json: AuthDotJson = serde_json::from_str(contents).map_err(|error| {
-            credential_json_error("failed to deserialize CLI auth from file", &error)
-        })?;
-
-        Ok(auth_dot_json)
-    }
+    let contents = std::str::from_utf8(&contents).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "auth.json is not valid UTF-8",
+        )
+    })?;
+    serde_json::from_str(contents)
+        .map_err(|error| credential_json_error("failed to deserialize CLI auth from file", &error))
 }
 
 #[derive(Default)]
@@ -617,43 +1107,6 @@ impl Write for AuthFileWriteBuffer {
     }
 }
 
-impl AuthStorageBackend for FileAuthStorage {
-    fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
-        let auth_file = get_auth_file(&self.codex_home);
-        let auth_dot_json = match self.try_read_auth_json(&auth_file) {
-            Ok(auth) => auth,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        Ok(Some(auth_dot_json))
-    }
-
-    fn save(&self, auth_dot_json: &AuthDotJson) -> std::io::Result<()> {
-        let auth_file = get_auth_file(&self.codex_home);
-        validate_existing_auth_file(&auth_file)?;
-        let mut json = AuthFileWriteBuffer::default();
-        if let Err(error) = serde_json::to_writer_pretty(&mut json, auth_dot_json) {
-            return Err(if json.exceeded {
-                AuthFileSizeError::Proposed.into_io()
-            } else {
-                std::io::Error::from(error)
-            });
-        }
-        if let Some(parent) = auth_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let paths = codex_file_system::resolve_symlink_write_paths(&auth_file)?;
-        validate_existing_auth_file(&paths.write_path)?;
-        codex_file_system::write_bytes_atomically_preserving_permissions(
-            &paths.write_path, &json.bytes,
-        )
-    }
-
-    fn delete(&self) -> std::io::Result<bool> {
-        delete_file_if_exists(&self.codex_home)
-    }
-}
-
 static CODEX_AUTH_SECRET_NAME: Lazy<SecretName> =
     Lazy::new(|| match SecretName::new("CODEX_AUTH") {
         Ok(name) => name,
@@ -661,17 +1114,40 @@ static CODEX_AUTH_SECRET_NAME: Lazy<SecretName> =
     });
 const KEYRING_SERVICE: &str = "Codex Auth";
 
-// turns codex_home path into a stable, short key string
+// Resolve the closest existing ancestor before appending any missing suffix.
+fn canonicalize_with_missing_ancestors(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    for ancestor in absolute.ancestors() {
+        let normalized = match ancestor.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let suffix = absolute
+            .strip_prefix(ancestor)
+            .map_err(std::io::Error::other)?;
+        return Ok(if suffix.as_os_str().is_empty() {
+            normalized
+        } else {
+            normalized.join(suffix)
+        });
+    }
+    Err(std::io::Error::other("auth path cannot be resolved"))
+}
+
+// Keep the established key for existing Unicode homes.
 fn compute_store_key(codex_home: &Path) -> std::io::Result<String> {
-    let canonical = codex_home
-        .canonicalize()
-        .unwrap_or_else(|_| codex_home.to_path_buf());
-    let path_str = canonical.to_string_lossy();
-    let mut hasher = Sha256::new();
-    hasher.update(path_str.as_bytes());
-    let hex = hex::encode(hasher.finalize());
-    let truncated = hex.get(..16).unwrap_or(&hex);
-    Ok(format!("cli|{truncated}"))
+    let canonical = canonicalize_with_missing_ancestors(codex_home)?;
+    if let Some(unicode) = canonical.to_str() {
+        let hex = hex::encode(Sha256::digest(unicode.as_bytes()));
+        Ok(format!("cli|{}", &hex[..16]))
+    } else {
+        let mut hasher = Sha256::new();
+        // The legacy lossy key cannot establish ownership of these credentials.
+        hasher.update(b"codex-auth-native-home-v1\0");
+        hasher.update(canonical.as_os_str().as_encoded_bytes());
+        Ok(format!("cli|native-v1-{}", hex::encode(hasher.finalize())))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -849,141 +1325,155 @@ impl AuthStorageBackend for SecretsKeyringAuthStorage {
     }
 }
 
-#[derive(Clone, Debug)]
-struct AutoAuthStorage {
-    keyring_storage: Arc<dyn AuthStorageBackend>,
-    file_storage: Arc<FileAuthStorage>,
-}
-
-impl AutoAuthStorage {
-    fn new(
-        codex_home: PathBuf,
-        keyring_store: Arc<dyn KeyringStore>,
-        keyring_backend_kind: AuthKeyringBackendKind,
-    ) -> Self {
-        Self {
-            keyring_storage: create_keyring_auth_storage(
-                codex_home.clone(),
-                keyring_store,
-                keyring_backend_kind,
-            ),
-            file_storage: Arc::new(FileAuthStorage::new(codex_home)),
-        }
+fn compact_sparse_auth_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() > 16 && map.len() < map.capacity() / 4 {
+        map.shrink_to_fit();
     }
 }
 
-impl AuthStorageBackend for AutoAuthStorage {
-    fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
-        match self.keyring_storage.load() {
-            Ok(Some(auth)) => Ok(Some(auth)),
-            Ok(None) => self.file_storage.load(),
-            // An unreadable preferred authority is not evidence that fallback
-            // credentials belong to the currently selected account.
-            Err(err) => Err(err),
-        }
-    }
-
-    fn load_for_logout(&self) -> std::io::Result<Option<AuthDotJson>> {
-        match self.keyring_storage.load_for_logout()? {
-            Some(auth) => Ok(Some(auth)),
-            None => self.file_storage.load(),
-        }
-    }
-
-    fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
-        match self.keyring_storage.save(auth) {
-            Ok(()) => Ok(()),
-            // Contention is not backend unavailability: a fallback would hide
-            // the new credential behind the existing encrypted value.
-            Err(err)
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || AuthFileSizeError::from_io(&err).is_some() =>
-            {
-                Err(err)
-            }
-            Err(err) => {
-                match self.keyring_storage.load() {
-                    Ok(None) => {}
-                    Ok(Some(_)) | Err(_) => return Err(err),
-                }
-                warn!("failed to save auth to keyring, falling back to file storage: {err}");
-                self.file_storage.save(auth)
-            }
-        }
-    }
-
-    fn delete(&self) -> std::io::Result<bool> {
-        // Keyring storage will delete from disk as well
-        self.keyring_storage.delete()
-    }
+#[derive(Default)]
+struct EphemeralAuthStore {
+    records: HashMap<String, Arc<AuthDotJson>>,
+    // A stored credential retains its lifecycle even if no snapshot is live.
+    lifecycles_with_records: HashMap<String, Arc<EphemeralLifecycle>>,
 }
 
-// A global in-memory store for mapping codex_home -> AuthDotJson.
-static EPHEMERAL_AUTH_STORE: Lazy<Mutex<HashMap<String, AuthDotJson>>> =
+static EPHEMERAL_AUTH_STORE: Lazy<Mutex<EphemeralAuthStore>> =
+    Lazy::new(|| Mutex::new(EphemeralAuthStore::default()));
+static EPHEMERAL_LIFECYCLES: Lazy<Mutex<HashMap<String, std::sync::Weak<EphemeralLifecycle>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-
-
-#[derive(Clone, Debug)]
-struct EphemeralAuthStorage {
-    codex_home: PathBuf,
+#[derive(Debug)]
+struct EphemeralLifecycle {
+    key: String,
+    state: Mutex<EphemeralLifecycleState>,
 }
 
-impl EphemeralAuthStorage {
-    fn new(codex_home: PathBuf) -> Self {
-        Self { codex_home }
-    }
+#[derive(Debug, Default)]
+struct EphemeralLifecycleState {
+    revision: String,
+    record: Option<std::sync::Weak<AuthDotJson>>,
+}
 
-    fn with_store<F, T>(&self, action: F) -> std::io::Result<T>
-    where
-        F: FnOnce(&mut HashMap<String, AuthDotJson>, String) -> std::io::Result<T>,
-    {
-        let key = compute_store_key(&self.codex_home)?;
-        let mut store = EPHEMERAL_AUTH_STORE
-            .lock()
-            .map_err(|_| std::io::Error::other("failed to lock ephemeral auth storage"))?;
-        action(&mut store, key)
+impl Drop for EphemeralLifecycle {
+    fn drop(&mut self) {
+        // The registry lock never nests a store or lifecycle-state lock.
+        // Snapshot disposal is therefore safe even under a manager's store ->
+        // source -> cache transaction.
+        if let Ok(mut lifecycles) = EPHEMERAL_LIFECYCLES.lock()
+            && lifecycles
+                .get(&self.key)
+                .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
+        {
+            lifecycles.remove(&self.key);
+            compact_sparse_auth_map(&mut lifecycles);
+        }
     }
 }
 
-impl AuthStorageBackend for EphemeralAuthStorage {
-    fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
-        self.with_store(|store, key| Ok(store.get(&key).cloned()))
+fn ephemeral_lifecycle(key: &str) -> std::io::Result<Arc<EphemeralLifecycle>> {
+    let mut lifecycles = EPHEMERAL_LIFECYCLES
+        .lock()
+        .map_err(|_| std::io::Error::other("auth lifecycle registry lock poisoned"))?;
+    if let Some(lifecycle) = lifecycles.get(key).and_then(std::sync::Weak::upgrade) {
+        return Ok(lifecycle);
     }
+    let lifecycle = Arc::new(EphemeralLifecycle {
+        key: key.to_owned(),
+        state: Mutex::default(),
+    });
+    lifecycles.insert(key.to_owned(), Arc::downgrade(&lifecycle));
+    Ok(lifecycle)
+}
 
-    fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
-        self.with_store(|store, key| {
-            store.insert(key, auth.clone());
-            Ok(())
-        })
-    }
+struct EphemeralAuthTransaction<'a> {
+    records: &'a mut HashMap<String, Arc<AuthDotJson>>,
+    key: &'a str,
+    lifecycle: &'a Arc<EphemeralLifecycle>,
+    state: &'a mut EphemeralLifecycleState,
+}
 
-    fn delete(&self) -> std::io::Result<bool> {
-        self.with_store(|store, key| Ok(store.remove(&key).is_some()))
+impl EphemeralAuthTransaction<'_> {
+    fn record(&self) -> Option<&Arc<AuthDotJson>> {
+        self.records.get(self.key)
     }
+}
+
+fn ephemeral_transaction<T>(
+    home: &Path,
+    action: impl FnOnce(EphemeralAuthTransaction<'_>) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let key = compute_store_key(home)?;
+    let mut store = EPHEMERAL_AUTH_STORE
+        .lock()
+        .map_err(|_| std::io::Error::other("failed to lock ephemeral auth storage"))?;
+    let lifecycle = ephemeral_lifecycle(&key)?;
+    let mut state = lifecycle
+        .state
+        .lock()
+        .map_err(|_| std::io::Error::other("auth lifecycle lock poisoned"))?;
+    let record = store.records.get(&key);
+    let changed = match (&state.record, record) {
+        (Some(previous), Some(current)) => !std::ptr::eq(previous.as_ptr(), Arc::as_ptr(current)),
+        (None, None) => false,
+        _ => true,
+    };
+    if changed {
+        // Runtime mirrors can replace the payload outside the backend. A
+        // newer mirror must be fenced even if its credentials compare equal.
+        state.revision = new_revision();
+    }
+    let result = action(EphemeralAuthTransaction {
+        records: &mut store.records,
+        key: &key,
+        lifecycle: &lifecycle,
+        state: &mut state,
+    });
+    state.record = store.records.get(&key).map(Arc::downgrade);
+    if state.record.is_some() {
+        store
+            .lifecycles_with_records
+            .insert(key, Arc::clone(&lifecycle));
+    } else {
+        if store.lifecycles_with_records.remove(&key).is_some() {
+            compact_sparse_auth_map(&mut store.lifecycles_with_records);
+            compact_sparse_auth_map(&mut store.records);
+        }
+    }
+    result
 }
 
 /// Prepare the store key and acquire the store before entering a caller's short memory transaction.
 pub(super) fn with_ephemeral_auth_entry<T>(
     codex_home: &Path,
-    action: impl FnOnce(std::collections::hash_map::Entry<'_, String, AuthDotJson>) -> std::io::Result<T>,
+    action: impl FnOnce(
+        std::collections::hash_map::Entry<'_, String, Arc<AuthDotJson>>,
+    ) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
-    with_keyed_ephemeral_auth_entry(ephemeral_auth_entry_key(codex_home)?, action)
+    let key = ephemeral_auth_entry_key(codex_home)?;
+    with_ephemeral_auth_store(|store| action(store.entry(key)))
 }
 
 pub(super) fn ephemeral_auth_entry_key(codex_home: &Path) -> std::io::Result<String> {
     compute_store_key(codex_home)
 }
 
-/// Enter the same store transaction with a key already resolved by the caller.
-pub(super) fn with_keyed_ephemeral_auth_entry<T>(
-    key: String,
-    action: impl FnOnce(std::collections::hash_map::Entry<'_, String, AuthDotJson>) -> std::io::Result<T>,
+/// Run a short in-memory transaction in store -> source -> cache lock order.
+pub(super) fn with_ephemeral_auth_store<T>(
+    action: impl FnOnce(&mut HashMap<String, Arc<AuthDotJson>>) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     let mut store = EPHEMERAL_AUTH_STORE
         .lock()
         .map_err(|_| std::io::Error::other("failed to lock ephemeral auth storage"))?;
-    action(store.entry(key))
+    let EphemeralAuthStore {
+        records,
+        lifecycles_with_records,
+    } = &mut *store;
+    let result = action(records);
+    lifecycles_with_records.retain(|key, _| records.contains_key(key));
+    compact_sparse_auth_map(lifecycles_with_records);
+    compact_sparse_auth_map(records);
+    result
 }
 
 pub(super) fn create_auth_storage(
@@ -991,24 +1481,10 @@ pub(super) fn create_auth_storage(
     mode: AuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
 ) -> Arc<dyn AuthStorageBackend> {
-    let keyring_store: Arc<dyn KeyringStore> = Arc::new(DefaultKeyringStore);
-    let home = codex_home.clone();
-    let inner: Arc<dyn AuthStorageBackend> = match mode {
-        AuthCredentialsStoreMode::File => Arc::new(FileAuthStorage::new(codex_home)),
-        AuthCredentialsStoreMode::Keyring => {
-            create_keyring_auth_storage(codex_home, keyring_store, keyring_backend_kind)
-        }
-        AuthCredentialsStoreMode::Auto => Arc::new(AutoAuthStorage::new(
-            codex_home,
-            keyring_store,
-            keyring_backend_kind,
-        )),
-        AuthCredentialsStoreMode::Ephemeral => Arc::new(EphemeralAuthStorage::new(codex_home)),
-    };
     Arc::new(TransactionalAuthStorage {
-        inner,
-        home,
-        ephemeral: mode == AuthCredentialsStoreMode::Ephemeral,
+        home: codex_home,
+        mode,
+        keyring_backend_kind,
         observed: Mutex::new(None),
     })
 }

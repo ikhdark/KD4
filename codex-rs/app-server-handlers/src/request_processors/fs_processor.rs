@@ -40,6 +40,7 @@ use std::io;
 use std::sync::Arc;
 
 const MAX_READ_DIRECTORY_NAME_BYTES: usize = 10 * 1024 * 1024;
+const _: () = assert!(FsReadFileRangeParams::MAX_BYTES == codex_file_system::FILE_RANGE_MAX_BYTES);
 
 #[derive(Clone)]
 pub(crate) struct FsRequestProcessor {

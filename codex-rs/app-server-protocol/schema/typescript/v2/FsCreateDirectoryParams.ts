@@ -8,7 +8,7 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
  */
 export type FsCreateDirectoryParams = {
 /**
- * Absolute directory path to create.
+ * Absolute directory path to create. Accepts a native path or a `file:` URI.
  */
 path: AbsolutePathBuf,
 /**

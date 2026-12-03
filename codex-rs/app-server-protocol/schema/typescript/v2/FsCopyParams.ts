@@ -8,11 +8,11 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
  */
 export type FsCopyParams = {
 /**
- * Absolute source path.
+ * Absolute source path. Accepts a native path or a `file:` URI.
  */
 sourcePath: AbsolutePathBuf,
 /**
- * Absolute destination path.
+ * Absolute destination path. Accepts a native path or a `file:` URI.
  */
 destinationPath: AbsolutePathBuf,
 /**

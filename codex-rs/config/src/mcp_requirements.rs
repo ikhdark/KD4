@@ -1,3 +1,7 @@
+use std::fmt;
+use std::sync::Arc;
+use std::sync::OnceLock;
+
 use crate::mcp_types::McpServerConfig;
 use crate::mcp_types::McpServerTransportConfig;
 use regex_lite::Regex;
@@ -37,32 +41,87 @@ impl<'de> Deserialize<'de> for McpServerIdentity {
 pub enum McpServerValueMatcher {
     Exact { value: String },
     Prefix { value: String },
-    Regex { expression: String },
+    Regex { expression: McpServerRegex },
 }
 
-impl McpServerValueMatcher {
-    fn compile_full_regex(expression: &str) -> Result<Regex, String> {
-        Regex::new(&format!(r"\A(?:{expression})\z")).map_err(|err| {
-            format!("regex `{expression}` cannot be used for full-value matching: {err}")
-        })
+/// An MCP regex expression, with a compilation result shared by its clones.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct McpServerRegex {
+    expression: String,
+    #[serde(skip)]
+    compiled: Arc<OnceLock<Result<Regex, String>>>,
+}
+
+impl McpServerRegex {
+    pub fn new(expression: impl Into<String>) -> Self {
+        Self {
+            expression: expression.into(),
+            compiled: Arc::default(),
+        }
     }
 
+    pub fn as_str(&self) -> &str {
+        &self.expression
+    }
+
+    fn compiled(&self) -> Result<&Regex, &String> {
+        self.compiled
+            .get_or_init(|| {
+                let expression = self.as_str();
+                // Validate standalone syntax before placing it in the wrapper:
+                // an unbalanced expression must not escape the anchored group.
+                Regex::new(expression)
+                    .map_err(|err| format!("invalid regex `{expression}`: {err}"))?;
+                match Regex::new(&format!(r"\A(?:{expression})\z")) {
+                    Ok(regex) => Ok(regex),
+                    Err(err) => {
+                        // A trailing comment in verbose mode can swallow the
+                        // wrapper. A newline terminates that comment. Only try
+                        // it after the unchanged wrapper fails, so it cannot
+                        // introduce a newline into an ordinary expression.
+                        Regex::new(&format!("\\A(?:{expression}\n)\\z")).map_err(|_| {
+                            format!(
+                                "regex `{expression}` cannot be used for full-value matching: {err}"
+                            )
+                        })
+                    }
+                }
+            })
+            .as_ref()
+    }
+}
+
+impl fmt::Debug for McpServerRegex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.expression, f)
+    }
+}
+
+impl PartialEq for McpServerRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.expression == other.expression
+    }
+}
+
+impl Eq for McpServerRegex {}
+
+impl McpServerValueMatcher {
     fn validate(&self) -> Result<(), String> {
         let Self::Regex { expression } = self else {
             return Ok(());
         };
 
-        Regex::new(expression).map_err(|err| format!("invalid regex `{expression}`: {err}"))?;
-        Self::compile_full_regex(expression).map(|_| ())
+        expression.compiled().map(|_| ()).map_err(Clone::clone)
     }
 
     fn matches(&self, candidate: &str) -> bool {
         match self {
             Self::Exact { value } => candidate == value,
             Self::Prefix { value } => candidate.starts_with(value),
-            Self::Regex { expression } => Self::compile_full_regex(expression)
-                .ok()
-                .is_some_and(|regex| regex.is_match(candidate)),
+            Self::Regex { expression } => expression
+                .compiled()
+                .is_ok_and(|regex| regex.is_match(candidate)),
         }
     }
 }

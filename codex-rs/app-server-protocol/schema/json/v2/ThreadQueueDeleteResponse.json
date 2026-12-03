@@ -3,6 +3,16 @@
   "properties": {
     "deleted": {
       "type": "boolean"
+    },
+    "revision": {
+      "description": "Revision committed by this call. Absent on older peers, no-ops, and replays.",
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
     }
   },
   "required": [

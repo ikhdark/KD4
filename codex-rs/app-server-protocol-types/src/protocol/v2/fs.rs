@@ -38,8 +38,13 @@ impl FsReadFileParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct FsReadFileResponse {
-    /// File contents encoded as base64.
+    /// File contents encoded as standard padded base64, up to 10 MiB decoded.
+    #[schemars(schema_with = "read_file_data_schema")]
     pub data_base64: String,
+}
+
+fn read_file_data_schema(generator: &mut SchemaGenerator) -> Schema {
+    bounded_base64_schema(generator, FsReadFileParams::MAX_BYTES)
 }
 
 /// Read a bounded byte range without transferring the rest of a file.
@@ -56,24 +61,35 @@ pub struct FsReadFileRangeParams {
     #[ts(type = "number")]
     pub start: u64,
     /// Maximum bytes to return, from 1 through 65,536 inclusive.
-    // Matches the limits enforced by the filesystem and request handler.
-    #[schemars(range(min = 1, max = 65536))]
+    #[schemars(range(min = 1, max = "FsReadFileRangeParams::MAX_BYTES"))]
     pub len: usize,
-    /// Refuse a file revision different from a preceding range response.
+    /// Refuse a weak metadata revision different from a preceding range response.
+    /// Matching revisions do not bind the ranges to one content version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub expected_revision: Option<String>,
 }
 
-/// Bounded contents and the opened file's size and revision.
+impl FsReadFileRangeParams {
+    // The request handler checks this against the filesystem owner's limit.
+    pub const MAX_BYTES: usize = 64 * 1024;
+}
+
+/// Bounded contents and the opened file's size and weak metadata revision.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct FsReadFileRangeResponse {
+    /// Standard padded base64 encoding of at most the requested number of bytes.
+    #[schemars(schema_with = "read_file_range_data_schema")]
     pub data_base64: String,
     #[ts(type = "number")]
     pub file_bytes: u64,
     pub revision: String,
+}
+
+fn read_file_range_data_schema(generator: &mut SchemaGenerator) -> Schema {
+    bounded_base64_schema(generator, FsReadFileRangeParams::MAX_BYTES)
 }
 
 /// Write a file on the host filesystem.
@@ -97,21 +113,23 @@ impl FsWriteFileParams {
 }
 
 fn write_file_data_schema(generator: &mut SchemaGenerator) -> Schema {
-    const MAX_BASE64_CHARS: u32 = FsWriteFileParams::MAX_BASE64_BYTES as u32;
+    bounded_base64_schema(generator, FsWriteFileParams::MAX_DECODED_BYTES)
+}
 
+fn bounded_base64_schema(generator: &mut SchemaGenerator, max_decoded_bytes: usize) -> Schema {
+    let max_base64_chars = (max_decoded_bytes.div_ceil(3) * 4) as u32;
     let mut schema = ExactOutputBase64::json_schema(generator).into_object();
-    schema.string().max_length = Some(MAX_BASE64_CHARS);
+    schema.string().max_length = Some(max_base64_chars);
 
     // Only strings in the last quartet's length bucket need extra padding.
-    // At 10 MiB the last quartet can encode only one byte, not two or three.
-    let required_padding = match FsWriteFileParams::MAX_DECODED_BYTES % 3 {
+    let required_padding = match max_decoded_bytes % 3 {
         1 => Some("==$"),
         2 => Some("=$"),
         _ => None,
     };
     if let Some(pattern) = required_padding {
         let mut shorter = SchemaObject::default();
-        shorter.string().max_length = Some(MAX_BASE64_CHARS - 4);
+        shorter.string().max_length = Some(max_base64_chars - 4);
         let mut at_limit = SchemaObject::default();
         at_limit.string().pattern = Some(pattern.to_owned());
         schema.subschemas().any_of = Some(vec![shorter.into(), at_limit.into()]);
@@ -223,12 +241,29 @@ pub struct FsReadDirectoryPageParams {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct FsReadDirectoryEntry {
-    /// Direct child entry name only, not an absolute or relative path.
+    /// Direct child entry name only, not an absolute or relative path. Names
+    /// follow the server filesystem's rules (for example, on POSIX a backslash
+    /// is a literal character, not a separator).
+    #[schemars(schema_with = "directory_child_name_schema")]
     pub file_name: String,
     /// Whether this entry resolves to a directory.
     pub is_directory: bool,
     /// Whether this entry resolves to a regular file.
     pub is_file: bool,
+}
+
+fn directory_child_name_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = String::json_schema(generator).into_object();
+    // The shared schema describes names possible on any supported host.
+    // In particular, do not exclude Windows separators or drive-prefix
+    // spellings from POSIX names.
+    schema.string().pattern = Some(r"^[^/\u0000]+$".to_owned());
+    let dot_components = SchemaObject {
+        enum_values: Some(vec![serde_json::Value::from("."), serde_json::Value::from("..")]),
+        ..Default::default()
+    };
+    schema.subschemas().not = Some(Box::new(dot_components.into()));
+    schema.into()
 }
 
 /// Directory entries returned by `fs/readDirectory`.
@@ -391,9 +426,10 @@ mod absolute_path_wire {
     fn from_wire<E: de::Error>(path: String) -> Result<AbsolutePathBuf, E> {
         // No absolute native spelling starts with a URI scheme. Do not
         // interpret percent escapes in native paths.
+        const FILE_SCHEME: &str = "file:";
         if path
-            .get(..7)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+            .get(..FILE_SCHEME.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(FILE_SCHEME))
         {
             return PathUri::parse(&path)
                 .map_err(|_| E::custom("invalid filesystem path URI"))?

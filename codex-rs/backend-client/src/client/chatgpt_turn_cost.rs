@@ -2,7 +2,6 @@
 //! Always request settled response IDs and retain thread/turn association and missing amounts.
 
 use super::Client;
-use super::PathStyle;
 use super::RequestError;
 use http::Method;
 use serde::Deserialize;
@@ -71,24 +70,18 @@ impl Client {
         if query_threads.is_empty() {
             return Ok(Vec::new());
         }
-        let url = match self.path_style {
-            PathStyle::CodexApi => {
-                format!("{}/api/codex/usage/thread-estimates/query", self.base_url)
-            }
-            PathStyle::ChatGptApi => {
-                format!("{}/wham/usage/thread-estimates/query", self.base_url)
-            }
-        };
+        let url = self.route_url("usage/thread-estimates/query")?;
+        let url = url.as_str();
         let request = self
-            .request(Method::POST, &url)
+            .request(Method::POST, url)
             .headers(self.headers()?)
             .json(&TurnCostsRequest {
                 threads: query_threads,
                 include_settled_response_ids: true,
             });
-        let (body, content_type) = self.exec_request_detailed(request, "POST", &url).await?;
+        let (body, content_type) = self.exec_request_detailed(request, "POST", url).await?;
         let response: TurnCostsResponse = self
-            .decode_json(&url, &content_type, &body)
+            .decode_json(url, &content_type, &body)
             .map_err(RequestError::Other)?;
         for thread in &response.threads {
             let Some(turn_ids) = requested.get_mut(thread.thread_id.as_str()) else {

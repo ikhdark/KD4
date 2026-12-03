@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::fmt::Write as _;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -20,6 +19,8 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use codex_exec_server::CreateDirectoryOptions;
 use codex_exec_server::Environment;
 use codex_exec_server::ExecBackend;
@@ -97,6 +98,8 @@ const MAX_CLEANUP_LIVE_ROLLOUTS: usize = 128;
 const SNAPSHOT_DIR: &str = "shell_snapshots";
 const EXCLUDED_EXPORT_VARS: &[&str] = &["PWD", "OLDPWD"];
 pub(crate) const CMD_SNAPSHOT_FORMAT_HEADER: &str = "@rem Codex Cmd snapshot format: 1";
+const CMD_SNAPSHOT_V2_HEADER: &str = "@rem Codex Cmd snapshot format: 2";
+const CMD_CAPTURE_MARKER: &str = "# Codex structured Cmd environment: ";
 const REMOTE_SNAPSHOT_DIR: &str = ".codex-shell-snapshots";
 
 impl ShellSnapshotConfig {
@@ -454,18 +457,14 @@ impl ShellSnapshot {
                 Ok(snapshot)
             })
             .await?;
-        if let Err(err) = validate_snapshot_remote(
-            shell,
-            &path,
-            session_cwd,
-            &remote_env,
-            config.remote_environment_policy.clone(),
-            environment.as_ref(),
-            config.session_id,
-        )
-        .await
-        {
-            tracing::warn!("Remote shell snapshot validation failed: {err:?}");
+        let restored = match &snapshot.location {
+            ShellSnapshotLocation::Remote { filesystem, .. } => {
+                filesystem.read_file_bounded(&path, snapshot.contents.len(), None).await
+            }
+            ShellSnapshotLocation::Local { .. } => unreachable!("remote snapshot has a remote location"),
+        };
+        if !matches!(restored, Ok(Some(bytes)) if bytes == snapshot.contents.as_bytes()) {
+            tracing::warn!("Remote shell snapshot verification failed");
             return Err("validation_failed");
         }
 
@@ -596,64 +595,67 @@ fn write_local_snapshot_file(
     Ok(snapshot)
 }
 
+// Take the environment from a child of the selected Cmd login shell, not
+// from our own process. The Windows inbox helper serializes actual value
+// boundaries, avoiding the lossy code page and the ambiguity of SET's lines.
+fn cmd_capture_script() -> &'static str {
+    static SCRIPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let powershell = r#"
+$ErrorActionPreference = 'Stop'
+$map = @{}
+foreach ($row in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
+    $map[[string] $row.Key] = [string] $row.Value
+}
+$json = ConvertTo-Json -InputObject $map -Compress
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+$encoded = [Convert]::ToBase64String($utf8.GetBytes($json))
+$bytes = [Text.Encoding]::ASCII.GetBytes('# Codex structured Cmd environment: ' + $encoded + [char] 10)
+$stream = [Console]::OpenStandardOutput()
+$stream.Write($bytes, 0, $bytes.Length)
+"#;
+        let encoded = BASE64.encode(powershell.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        format!(r#"@"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}"#)
+    });
+    SCRIPT.as_str()
+}
+
+fn decode_snapshot_process_stdout(bytes: Vec<u8>) -> Result<String> {
+    let marker = CMD_CAPTURE_MARKER.as_bytes();
+    if let Some(index) = bytes.windows(marker.len()).rposition(|window| window == marker) {
+        // Cmd AutoRun may have emitted arbitrary code-page diagnostics before
+        // the structured marker. Only the final ASCII frame is authoritative.
+        let frame = std::str::from_utf8(&bytes[index..])?;
+        return Ok(frame.to_owned());
+    }
+    String::from_utf8(bytes).context("snapshot output was not UTF-8")
+}
+
 fn format_snapshot(shell_type: ShellType, raw_snapshot: &str) -> Result<String> {
-    let snapshot = strip_snapshot_preamble(raw_snapshot)?;
-    let format_header = match shell_type {
-        ShellType::Bash | ShellType::Zsh | ShellType::Sh => {
-            bail!("non-Windows shell snapshots are unsupported")
-        }
+    match shell_type {
+        ShellType::Bash | ShellType::Zsh | ShellType::Sh => bail!("non-Windows shell snapshots are unsupported"),
         ShellType::PowerShell => bail!("PowerShell snapshot capture is disabled"),
-        ShellType::Cmd => "# Codex Cmd snapshot format: 1",
-    };
-    if !snapshot.lines().any(|line| line == format_header) {
-        bail!("Snapshot output missing format marker {format_header}");
+        ShellType::Cmd => {}
     }
-    format_cmd_snapshot(&snapshot)
-}
-
-fn format_cmd_snapshot(snapshot: &str) -> Result<String> {
-    let exports = snapshot
-        .lines()
-        .skip_while(|line| *line != "# exports")
-        .skip(1);
-    let mut formatted =
-        format!("@rem Snapshot file\r\n{CMD_SNAPSHOT_FORMAT_HEADER}\r\n@rem exports\r\n");
-    for line in exports {
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        if !is_valid_cmd_environment_name(name)
-            || EXCLUDED_EXPORT_VARS
-                .iter()
-                .any(|excluded| name.eq_ignore_ascii_case(excluded))
-            || name
-                .get(..8)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("__CODEX_"))
-        {
-            continue;
-        }
-        let escaped_value = escape_cmd_set_value(value);
-        let _ = writeln!(formatted, "@set {name}={escaped_value}\r");
-    }
-    Ok(formatted)
-}
-
-fn escape_cmd_set_value(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '%' => escaped.push_str("%%"),
-            '^' | '&' | '|' | '<' | '>' | '(' | ')' | '"' => {
-                escaped.push('^');
-                escaped.push(character);
-            }
-            _ => escaped.push(character),
-        }
-    }
-    escaped
+    let frame = raw_snapshot.strip_prefix(CMD_CAPTURE_MARKER)
+        .and_then(|frame| frame.strip_suffix('\n'))
+        .context("Cmd snapshot output was missing its complete structured frame")?;
+    let json = BASE64.decode(frame)?;
+    let mut environment: std::collections::BTreeMap<String, String> = serde_json::from_slice(&json)?;
+    environment.retain(|name, value| {
+        is_valid_cmd_environment_name(name)
+            && !value.contains('\0')
+            && !EXCLUDED_EXPORT_VARS.iter().any(|excluded| name.eq_ignore_ascii_case(excluded))
+            && !name.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("__CODEX_"))
+    });
+    Ok(format!("{CMD_SNAPSHOT_V2_HEADER}\n{}\n", serde_json::to_string(&environment)?))
 }
 
 pub(crate) fn parse_cmd_snapshot_environment(snapshot: &str) -> Option<Vec<(String, String)>> {
+    if let Some(json) = snapshot.strip_prefix(CMD_SNAPSHOT_V2_HEADER).and_then(|rest| rest.strip_prefix('\n')) {
+        let values: std::collections::BTreeMap<String, String> = serde_json::from_str(json).ok()?;
+        return values.iter().all(|(key, value)| is_valid_cmd_environment_name(key) && !value.contains('\0'))
+            .then(|| values.into_iter().collect());
+    }
     if !snapshot
         .lines()
         .any(|line| line == CMD_SNAPSHOT_FORMAT_HEADER)
@@ -726,7 +728,7 @@ async fn capture_snapshot(
         ShellType::Cmd => {
             run_shell_script(
                 shell,
-                "@echo # Snapshot file&@echo # Codex Cmd snapshot format: 1&@echo # exports&@set",
+                cmd_capture_script(),
                 cwd,
                 environment_variables,
             )
@@ -749,7 +751,7 @@ async fn capture_snapshot_remote(
         }
         ShellType::PowerShell => bail!("PowerShell snapshot capture is disabled"),
         ShellType::Cmd => {
-            "@echo # Snapshot file&@echo # Codex Cmd snapshot format: 1&@echo # exports&@set"
+            cmd_capture_script()
                 .to_string()
         }
     };
@@ -767,56 +769,11 @@ async fn capture_snapshot_remote(
     .await
 }
 
-fn strip_snapshot_preamble(snapshot: &str) -> Result<String> {
-    let marker = "# Snapshot file";
-    let Some(start) = snapshot.find(marker) else {
-        bail!("Snapshot output missing marker {marker}");
-    };
-
-    Ok(snapshot[start..].to_string())
-}
-
 async fn validate_snapshot(snapshot_path: &AbsolutePathBuf) -> Result<()> {
     let snapshot = fs::read_to_string(snapshot_path).await?;
     parse_cmd_snapshot_environment(&snapshot)
         .context("Cmd snapshot is not parseable")
         .map(|_| ())
-}
-
-async fn validate_snapshot_remote(
-    shell: &Shell,
-    snapshot_path: &PathUri,
-    cwd: &PathUri,
-    environment_variables: &HashMap<String, String>,
-    environment_policy: ExecEnvPolicy,
-    environment: &Environment,
-    session_id: ThreadId,
-) -> Result<()> {
-    let mut environment_variables = environment_variables.clone();
-    environment_variables.insert(
-        "__CODEX_SNAPSHOT_FILE".to_string(),
-        snapshot_path.inferred_native_path_string(),
-    );
-    let script = match shell.shell_type {
-        ShellType::PowerShell => bail!("PowerShell snapshot capture is disabled"),
-        ShellType::Bash | ShellType::Zsh | ShellType::Sh => {
-            bail!("non-Windows shell snapshots are unsupported")
-        }
-        ShellType::Cmd => "@call \"%__CODEX_SNAPSHOT_FILE%\"",
-    };
-    run_remote_script_with_timeout(
-        shell,
-        script,
-        SNAPSHOT_TIMEOUT,
-        /*use_login_shell*/ false,
-        cwd,
-        &environment_variables,
-        environment_policy,
-        environment,
-        session_id,
-    )
-    .await
-    .map(|_| ())
 }
 
 async fn run_shell_script(
@@ -960,7 +917,7 @@ async fn run_script_with_timeout(
         bail!("Snapshot command exited with status {status}: {stderr}");
     }
 
-    Ok(String::from_utf8_lossy(&stdout).into_owned())
+    decode_snapshot_process_stdout(stdout)
 }
 
 fn clean_snapshot_shell_args(
@@ -1103,7 +1060,7 @@ pub(crate) async fn run_remote_snapshot_process_before(
                     String::from_utf8_lossy(&stderr)
                 );
             }
-            String::from_utf8(stdout).context("Remote snapshot output was not UTF-8")
+            decode_snapshot_process_stdout(stdout)
         };
         let output = tokio::select! {
             biased;

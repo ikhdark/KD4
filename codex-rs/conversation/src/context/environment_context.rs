@@ -8,7 +8,6 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::path::PathBuf;
 
 /// Desktop's per-session output directory,
 /// `<codex_home>/visualizations/YYYY/MM/DD/<uuid>`. It is unique per thread and
@@ -32,7 +31,7 @@ pub fn is_session_visualization_directory(codex_home: &Path, path: &Path) -> boo
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileSystemContext {
-    workspace_roots: Vec<String>,
+    workspace_roots: Vec<AbsolutePathBuf>,
     permission_profile: FileSystemPermissionProfileContext,
 }
 
@@ -60,10 +59,7 @@ impl FileSystemContext {
         let permission_profile = permission_profile
             .clone()
             .materialize_project_roots_with_workspace_roots(workspace_roots);
-        let workspace_roots = workspace_roots
-            .iter()
-            .map(|root| root.to_string_lossy().into_owned())
-            .collect();
+        let workspace_roots = workspace_roots.to_vec();
         let permission_profile = match permission_profile {
             PermissionProfile::Managed { file_system, .. } => {
                 FileSystemPermissionProfileContext::Managed(ManagedFileSystemContext::from(
@@ -85,7 +81,7 @@ impl FileSystemContext {
         let is_session_directory =
             |path: &Path| is_session_visualization_directory(codex_home, path);
         self.workspace_roots
-            .retain(|root| !is_session_directory(Path::new(root)));
+            .retain(|root| !is_session_directory(root.as_path()));
         if let FileSystemPermissionProfileContext::Managed(ManagedFileSystemContext::Restricted {
             entries,
             ..
@@ -100,12 +96,13 @@ impl FileSystemContext {
         self
     }
 
-    pub(super) fn render(&self) -> String {
+    /// Render the escaped, model-visible filesystem facts.
+    pub fn render(&self) -> String {
         let mut rendered = "<filesystem>".to_string();
         if !self.workspace_roots.is_empty() {
             rendered.push_str("<workspace_roots>");
             for root in &self.workspace_roots {
-                push_text_element(&mut rendered, "root", root);
+                push_path_element(&mut rendered, "root", root.as_path());
             }
             rendered.push_str("</workspace_roots>");
         }
@@ -194,39 +191,70 @@ fn render_file_system_entry(rendered: &mut String, entry: &FileSystemSandboxEntr
     rendered.push_str("\">");
     match &entry.path {
         FileSystemPath::Path { path } => {
-            push_text_element(rendered, "path", path.to_string_lossy().as_ref());
+            push_path_element(rendered, "path", path.as_path());
         }
         FileSystemPath::GlobPattern { pattern } => {
             push_text_element(rendered, "glob", pattern);
         }
         FileSystemPath::Special { value } => {
-            let value = render_special_path(value);
-            push_text_element(rendered, "special", &value);
+            render_special_path(rendered, value);
         }
     }
     rendered.push_str("</entry>");
 }
 
-fn render_special_path(value: &FileSystemSpecialPath) -> String {
-    match value {
-        FileSystemSpecialPath::Root => ":root".to_string(),
-        FileSystemSpecialPath::Minimal => ":minimal".to_string(),
-        FileSystemSpecialPath::ProjectRoots { subpath } => {
-            render_special_path_with_subpath(":workspace_roots", subpath)
-        }
-        FileSystemSpecialPath::Tmpdir => ":tmpdir".to_string(),
-        FileSystemSpecialPath::SlashTmp => ":slash_tmp".to_string(),
-        FileSystemSpecialPath::Unknown { path, subpath } => {
-            render_special_path_with_subpath(path, subpath)
-        }
+fn render_special_path(rendered: &mut String, value: &FileSystemSpecialPath) {
+    let (base, subpath) = match value {
+        FileSystemSpecialPath::Root => (":root", None),
+        FileSystemSpecialPath::Minimal => (":minimal", None),
+        FileSystemSpecialPath::ProjectRoots { subpath } => (":workspace_roots", subpath.as_deref()),
+        FileSystemSpecialPath::Tmpdir => (":tmpdir", None),
+        FileSystemSpecialPath::SlashTmp => (":slash_tmp", None),
+        FileSystemSpecialPath::Unknown { path, subpath } => (path.as_str(), subpath.as_deref()),
+    };
+    match subpath {
+        None => push_text_element(rendered, "special", base),
+        Some(subpath) => match subpath.to_str() {
+            Some(path) => push_text_element(rendered, "special", &format!("{base}/{path}")),
+            None => {
+                let (encoding, encoded) = encoded_native_path(subpath);
+                let _ = write!(
+                    rendered, "<special subpath_encoding=\"{encoding}\" subpath=\"{encoded}\">"
+                );
+                push_xml_escaped_text(rendered, base);
+                rendered.push_str("</special>");
+            }
+        },
     }
 }
 
-fn render_special_path_with_subpath(base: &str, subpath: &Option<PathBuf>) -> String {
-    match subpath {
-        Some(subpath) => format!("{base}/{}", subpath.display()),
-        None => base.to_string(),
+fn push_path_element(rendered: &mut String, name: &str, path: &Path) {
+    if let Some(text) = path.to_str() {
+        push_text_element(rendered, name, text);
+    } else {
+        let (encoding, encoded) = encoded_native_path(path);
+        let _ = write!(rendered, "<{name} encoding=\"{encoding}\">{encoded}</{name}>");
     }
+}
+
+// Label the native encoding rather than display a lossy spelling that could
+// refer to another real file. The hex payload is reversible on its host.
+#[cfg(unix)]
+fn encoded_native_path(path: &Path) -> (&'static str, String) {
+    use std::os::unix::ffi::OsStrExt;
+    ("unix-path-bytes-hex", hex::encode(path.as_os_str().as_bytes()))
+}
+
+#[cfg(windows)]
+fn encoded_native_path(path: &Path) -> (&'static str, String) {
+    use std::os::windows::ffi::OsStrExt;
+    let mut encoded = String::new();
+    for unit in path.as_os_str().encode_wide() {
+        for byte in unit.to_le_bytes() {
+            let _ = write!(encoded, "{byte:02x}");
+        }
+    }
+    ("windows-path-utf16le-hex", encoded)
 }
 
 fn dedupe_file_system_entries(entries: &mut Vec<FileSystemSandboxEntry>) {

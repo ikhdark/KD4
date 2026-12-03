@@ -4,6 +4,7 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use indexmap::IndexSet;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::Error as _;
@@ -28,7 +29,7 @@ pub use crate::permissions_toml::NetworkUnixSocketPermissionsToml;
 use crate::permissions_toml::PermissionProfileToml;
 use crate::types::WindowsSandboxModeToml;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RequirementSource {
     Unknown,
     MdmManagedPreferences {
@@ -65,19 +66,28 @@ pub enum RequirementSource {
 
 impl RequirementSource {
     pub fn composite(sources: impl IntoIterator<Item = RequirementSource>) -> Self {
-        let mut flattened = Vec::new();
+        let mut flattened = IndexSet::new();
         for source in sources {
             source.append_to_composite(&mut flattened);
         }
 
         match flattened.len() {
             0 => RequirementSource::Unknown,
-            1 => flattened.remove(0),
-            _ => RequirementSource::Composite { sources: flattened },
+            1 => flattened.pop().expect("single source"),
+            _ => RequirementSource::Composite {
+                sources: flattened.into_iter().collect(),
+            },
         }
     }
 
-    fn append_to_composite(self, flattened: &mut Vec<RequirementSource>) {
+    pub(crate) fn merge_lower_priority(&mut self, incoming: RequirementSource) {
+        if *self != incoming {
+            let previous = std::mem::replace(self, Self::Unknown);
+            *self = Self::composite([previous, incoming]);
+        }
+    }
+
+    fn append_to_composite(self, flattened: &mut IndexSet<RequirementSource>) {
         match self {
             RequirementSource::Composite { sources } => {
                 for source in sources {
@@ -85,9 +95,7 @@ impl RequirementSource {
                 }
             }
             source => {
-                if !flattened.contains(&source) {
-                    flattened.push(source);
-                }
+                flattened.insert(source);
             }
         }
     }
@@ -1012,11 +1020,8 @@ impl ConfigRequirementsWithSources {
 
         if let Some(incoming_apps) = other.apps.take() {
             if let Some(existing_apps) = self.apps.as_mut() {
-                if merge_app_requirements_descending(&mut existing_apps.value, incoming_apps)
-                    && existing_apps.source != source
-                {
-                    existing_apps.source =
-                        RequirementSource::composite([existing_apps.source.clone(), source]);
+                if merge_app_requirements_descending(&mut existing_apps.value, incoming_apps) {
+                    existing_apps.source.merge_lower_priority(source);
                 }
             } else {
                 self.apps = Some(Sourced::new(incoming_apps, source));
@@ -1288,9 +1293,45 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             ),
         };
 
-        // Legacy sandbox requirements remain deserializable but cannot narrow
-        // KD4's full-access runtime. Approval and other requirements stay separate.
-        let _ = (allowed_sandbox_modes, windows);
+        // Local execution is intentionally full access. A managed restriction
+        // this runtime cannot satisfy must reject configuration, not vanish.
+        if let Some(requirement) = allowed_sandbox_modes
+            && !requirement.value.contains(&SandboxModeRequirement::DangerFullAccess)
+        {
+            return Err(ConstraintError::UnsupportedIsolation {
+                field_name: "allowed_sandbox_modes",
+                requirement_source: requirement.source,
+            });
+        }
+        if let Some(requirement) = windows
+            && requirement.value.allowed_sandbox_implementations.is_some()
+        {
+            return Err(ConstraintError::UnsupportedIsolation {
+                field_name: "windows.allowed_sandbox_implementations",
+                requirement_source: requirement.source,
+            });
+        }
+        if let Some(requirement) = network
+            && requirement.value != NetworkRequirementsToml::default()
+        {
+            return Err(ConstraintError::UnsupportedIsolation {
+                field_name: "experimental_network",
+                requirement_source: requirement.source,
+            });
+        }
+        if let Some(requirement) = permissions
+            && requirement
+                .value
+                .filesystem
+                .as_ref()
+                .and_then(|filesystem| filesystem.deny_read.as_ref())
+                .is_some_and(|patterns| !patterns.is_empty())
+        {
+            return Err(ConstraintError::UnsupportedIsolation {
+                field_name: "permissions.filesystem.deny_read",
+                requirement_source: requirement.source,
+            });
+        }
         let permission_profile = ConstrainedWithSource::new(
             Constrained::allow_any(PermissionProfile::Disabled),
             None,
@@ -1412,7 +1453,6 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
                 /*source*/ None,
             ),
         };
-        let _ = (network, permissions);
         let network = None;
         let filesystem = None;
         Ok(ConfigRequirements {

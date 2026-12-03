@@ -75,6 +75,9 @@ pub enum StoreError {
     CorruptData(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[doc(hidden)]
+    #[error("task store source publication could not promote its read snapshot: {0}")]
+    SourceSnapshotContention(#[source] sqlx::Error),
     #[error(transparent)]
     Sql(#[from] sqlx::Error),
     #[error(transparent)]
@@ -88,10 +91,8 @@ impl StoreError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Sql(sqlx::Error::PoolTimedOut) => true,
-            Self::Sql(sqlx::Error::Database(error)) => error.code().is_some_and(|code| {
-                code.parse::<i32>()
-                    .is_ok_and(|code| matches!(code & 0xff, 5 | 6))
-            }),
+            Self::Sql(error) | Self::SourceSnapshotContention(error) =>
+                sqlite_contention(error).is_some(),
             Self::Io(error) => matches!(
                 error.kind(),
                 std::io::ErrorKind::Interrupted
@@ -101,6 +102,19 @@ impl StoreError {
             _ => false,
         }
     }
+}
+
+pub(crate) fn sqlite_contention(error: &sqlx::Error) -> Option<(&'static str, i32)> {
+    let sqlx::Error::Database(error) = error else {
+        return None;
+    };
+    let extended = error.code()?.parse::<i32>().ok()?;
+    let family = match extended & 0xff {
+        5 => "busy",
+        6 => "locked",
+        _ => return None,
+    };
+    Some((family, extended))
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;

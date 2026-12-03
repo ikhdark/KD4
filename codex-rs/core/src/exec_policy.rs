@@ -181,27 +181,27 @@ struct ExecPolicyCommands {
 }
 
 pub(crate) fn child_uses_parent_exec_policy(parent_config: &Config, child_config: &Config) -> bool {
-    fn exec_policy_config_folders(config: &Config) -> Vec<AbsolutePathBuf> {
-        config
-            .config_layer_stack
-            .get_layers(
-                ConfigLayerStackOrdering::LowestPrecedenceFirst,
-                /*include_disabled*/ false,
-            )
-            .into_iter()
-            .filter_map(codex_config::ConfigLayerEntry::config_folder)
-            .collect()
-    }
-
-    exec_policy_config_folders(parent_config) == exec_policy_config_folders(child_config)
-        && parent_config
-            .config_layer_stack
-            .ignore_user_and_project_exec_policy_rules()
-            == child_config
-                .config_layer_stack
-                .ignore_user_and_project_exec_policy_rules()
+    exec_policy_config_folders(&parent_config.config_layer_stack)
+        == exec_policy_config_folders(&child_config.config_layer_stack)
         && parent_config.config_layer_stack.requirements().exec_policy
             == child_config.config_layer_stack.requirements().exec_policy
+}
+
+fn exec_policy_config_folders(config_stack: &ConfigLayerStack) -> Vec<AbsolutePathBuf> {
+    config_stack
+        .get_layers(
+            ConfigLayerStackOrdering::LowestPrecedenceFirst,
+            /*include_disabled*/ true,
+        )
+        .into_iter()
+        .filter(|layer| {
+            // Ignore-user-config disables config.toml, not its rules.
+            (!layer.is_disabled() || matches!(layer.name, ConfigLayerSource::User { .. }))
+                && !(config_stack.ignore_user_and_project_exec_policy_rules()
+                    && matches!(layer.name, ConfigLayerSource::User { .. } | ConfigLayerSource::Project { .. }))
+        })
+        .filter_map(codex_config::ConfigLayerEntry::config_folder)
+        .collect()
 }
 
 fn is_policy_match(rule_match: &RuleMatch) -> bool {
@@ -280,8 +280,8 @@ pub enum ExecPolicyUpdateError {
 }
 
 pub(crate) struct ExecPolicyManager {
-    policy: ArcSwap<Policy>,
-    update_lock: Semaphore,
+    policy: Arc<ArcSwap<Policy>>,
+    update_lock: Arc<Semaphore>,
 }
 
 pub(crate) struct ExecApprovalRequest<'a> {
@@ -301,8 +301,8 @@ pub(crate) struct ExecApprovalRequest<'a> {
 impl ExecPolicyManager {
     pub(crate) fn new(policy: Arc<Policy>) -> Self {
         Self {
-            policy: ArcSwap::from(policy),
-            update_lock: Semaphore::new(/*permits*/ 1),
+            policy: Arc::new(ArcSwap::from(policy)),
+            update_lock: Arc::new(Semaphore::new(/*permits*/ 1)),
         }
     }
 
@@ -543,49 +543,60 @@ impl ExecPolicyManager {
         codex_home: &Path,
         amendment: &ExecPolicyAmendment,
     ) -> Result<(), ExecPolicyUpdateError> {
-        let _update_guard =
-            self.update_lock
-                .acquire()
-                .await
-                .map_err(|_| ExecPolicyUpdateError::AddRule {
-                    source: ExecPolicyRuleError::InvalidRule(
-                        "exec policy update semaphore closed".to_string(),
-                    ),
-                })?;
+        if approval_prefix_is_broad(&amendment.command) {
+            return Err(ExecPolicyUpdateError::AddRule {
+                source: ExecPolicyRuleError::InvalidRule(
+                    "approval prefix does not identify a fixed command or script".to_string(),
+                ),
+            });
+        }
+        let update_guard = Arc::clone(&self.update_lock)
+            .acquire_owned()
+            .await
+            .map_err(|_| ExecPolicyUpdateError::AddRule {
+                source: ExecPolicyRuleError::InvalidRule(
+                    "exec policy update semaphore closed".to_string(),
+                ),
+            })?;
         let policy_path = default_policy_path(codex_home);
-        spawn_blocking({
-            let policy_path = policy_path.clone();
-            let prefix = amendment.command.clone();
-            move || blocking_append_allow_prefix_rule(&policy_path, &prefix)
+        let prefix = amendment.command.clone();
+        let policy = Arc::clone(&self.policy);
+        // The disk writer also owns the live publication and its permit.
+        // Canceling the waiter cannot leave a persisted rule unpublished.
+        spawn_blocking(move || {
+            let _update_guard = update_guard;
+            let current_policy = policy.load_full();
+            let match_options = MatchOptions {
+                resolve_host_executables: true,
+            };
+            let existing_evaluation = current_policy.check_multiple_with_options(
+                [&prefix],
+                &|_| Decision::Forbidden,
+                &match_options,
+            );
+            let already_allowed = existing_evaluation.decision == Decision::Allow
+                && existing_evaluation.matched_rules.iter().any(|rule_match| {
+                    is_policy_match(rule_match) && rule_match.decision() == Decision::Allow
+                });
+            let updated_policy = if already_allowed {
+                None
+            } else {
+                let mut updated = current_policy.as_ref().clone();
+                updated.add_prefix_rule(&prefix, Decision::Allow)?;
+                Some(updated)
+            };
+            let saved = blocking_append_allow_prefix_rule(&policy_path, &prefix);
+            // Directory sync can fail after rename. Reconcile the live policy
+            // with the bytes already published, but still report uncertainty.
+            if saved.as_ref().err().is_none_or(|error| error.publication_may_have_occurred())
+                && let Some(updated_policy) = updated_policy
+            {
+                policy.store(Arc::new(updated_policy));
+            }
+            saved.map_err(|source| ExecPolicyUpdateError::AppendRule { path: policy_path, source })
         })
         .await
         .map_err(|source| ExecPolicyUpdateError::JoinBlockingTask { source })?
-        .map_err(|source| ExecPolicyUpdateError::AppendRule {
-            path: policy_path,
-            source,
-        })?;
-
-        let current_policy = self.current();
-        let match_options = MatchOptions {
-            resolve_host_executables: true,
-        };
-        let existing_evaluation = current_policy.check_multiple_with_options(
-            [&amendment.command],
-            &|_| Decision::Forbidden,
-            &match_options,
-        );
-        let already_allowed = existing_evaluation.decision == Decision::Allow
-            && existing_evaluation.matched_rules.iter().any(|rule_match| {
-                is_policy_match(rule_match) && rule_match.decision() == Decision::Allow
-            });
-        if already_allowed {
-            return Ok(());
-        }
-
-        let mut updated_policy = current_policy.as_ref().clone();
-        updated_policy.add_prefix_rule(&amendment.command, Decision::Allow)?;
-        self.policy.store(Arc::new(updated_policy));
-        Ok(())
     }
 }
 
@@ -683,29 +694,9 @@ pub async fn load_exec_policy(config_stack: &ConfigLayerStack) -> Result<Policy,
     // from each layer, so that higher-precedence layers can override
     // rules defined in lower-precedence ones.
     let mut policy_paths = Vec::new();
-    for layer in config_stack.get_layers(
-        ConfigLayerStackOrdering::LowestPrecedenceFirst,
-        /*include_disabled*/ true,
-    ) {
-        // A user layer is disabled only by `--ignore-user-config`, which ignores
-        // config.toml contents, not rules; those have their own `--ignore-rules`
-        // control below.
-        if layer.is_disabled() && !matches!(layer.name, ConfigLayerSource::User { .. }) {
-            continue;
-        }
-        if config_stack.ignore_user_and_project_exec_policy_rules()
-            && matches!(
-                layer.name,
-                ConfigLayerSource::User { .. } | ConfigLayerSource::Project { .. }
-            )
-        {
-            continue;
-        }
-        if let Some(config_folder) = layer.config_folder() {
-            let policy_dir = config_folder.join(RULES_DIR_NAME);
-            let layer_policy_paths = collect_policy_files(&policy_dir).await?;
-            policy_paths.extend(layer_policy_paths);
-        }
+    for config_folder in exec_policy_config_folders(config_stack) {
+        let policy_dir = config_folder.join(RULES_DIR_NAME);
+        policy_paths.extend(collect_policy_files(&policy_dir).await?);
     }
     tracing::trace!(
         policy_paths = ?policy_paths,
@@ -1010,6 +1001,29 @@ fn approval_prefix_is_broad(prefix: &[String]) -> bool {
         })
     {
         return true;
+    }
+    let args = &prefix[1..];
+    let python = matches!(program, "python" | "python3" | "pythonw" | "py" | "pyw" | "pypy" | "pypy3")
+        || program.strip_prefix("python3.").is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|byte| byte.is_ascii_digit()));
+    let shell = matches!(program, "bash" | "sh" | "zsh");
+    let powershell = matches!(program, "powershell" | "pwsh");
+    let script_runtime = python || shell || powershell
+        || matches!(program, "node" | "perl" | "ruby" | "php" | "lua" | "julia" | "rscript" | "bun");
+    if script_runtime && args.iter().all(|arg| arg.starts_with('-')) {
+        return true;
+    }
+    // An interpreter prefix is not fixed when its last option introduces
+    // the script/command and the operand has not yet been bound.
+    if let Some(last) = args.last() {
+        let lower = last.to_ascii_lowercase();
+        if (python && matches!(last.as_str(), "-c" | "-m" | "-"))
+            || (shell && last.starts_with('-') && !last.starts_with("--") && last.contains('c'))
+            || (powershell && matches!(lower.as_str(), "-command" | "-c" | "-commandwithargs"
+                | "-encodedcommand" | "-e" | "-ec" | "-enc" | "-file" | "-f"))
+            || (script_runtime && matches!(last.as_str(), "-e" | "--eval" | "-r" | "--require"))
+        {
+            return true;
+        }
     }
     BANNED_PREFIX_SUGGESTIONS.iter().any(|banned| {
         prefix.len() == banned.len()

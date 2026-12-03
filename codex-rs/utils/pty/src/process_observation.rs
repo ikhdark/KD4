@@ -5,6 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -74,7 +75,7 @@ pub struct ProcessStartSnapshot {
 #[derive(Debug)]
 struct RecordedRoot {
     creation: Arc<ProcessStart>,
-    cleanup: RootCleanup,
+    observation: Arc<ObservedProcessState>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -86,7 +87,7 @@ struct RootCleanup {
 #[derive(Debug, Default)]
 struct ProcessStartDetails {
     roots: Vec<RecordedRoot>,
-    shared_instance_references: Vec<Arc<ProcessStart>>,
+    shared_instance_references: Vec<Arc<ObservedProcessState>>,
 }
 
 #[derive(Debug, Default)]
@@ -104,15 +105,15 @@ impl ProcessStartRecorder {
         let auxiliary_root_starts_observed = self.auxiliary.load(Ordering::Acquire);
         let dropped_details = self.dropped.load(Ordering::Acquire) + u64::from(details.is_none());
 
-        // Only clone pointers and copy cleanup facts while holding the lock.
-        // Materializing receipts can copy large environments, so do it after
-        // releasing the guard writers need to record births and cleanup.
+        // Only clone pointers while holding the details lock. Reading cleanup
+        // and materializing receipts run after releasing the guard writers
+        // need to record births and references.
         let (roots, references) = details
             .map(|details| {
                 let roots = details
                     .roots
                     .iter()
-                    .map(|root| (Arc::clone(&root.creation), root.cleanup))
+                    .map(|root| (Arc::clone(&root.creation), Arc::clone(&root.observation)))
                     .collect::<Vec<_>>();
                 (roots, details.shared_instance_references.clone())
             })
@@ -125,7 +126,11 @@ impl ProcessStartRecorder {
             dropped_details,
             roots: roots
                 .into_iter()
-                .map(|(creation, cleanup)| {
+                .map(|(creation, observation)| {
+                    let cleanup = *observation
+                        .cleanup
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let mut start = (*creation).clone();
                     start.cleanup_observation = cleanup.outcome.map(str::to_owned);
                     start.descendant_cleanup_observation = cleanup.descendant;
@@ -134,7 +139,7 @@ impl ProcessStartRecorder {
                 .collect(),
             shared_instance_references: references
                 .into_iter()
-                .map(|creation| (*creation).clone())
+                .map(|observation| observation.canonical_creation().as_ref().clone())
                 .collect(),
             descendant_starts: None,
             requested_root_coverage:
@@ -144,7 +149,7 @@ impl ProcessStartRecorder {
         }
     }
 
-    fn record_birth(&self, creation: Arc<ProcessStart>) {
+    fn record_birth(&self, creation: Arc<ProcessStart>, observation: &Arc<ObservedProcessState>) {
         match creation.role {
             ProcessRole::RequestedRoot => &self.requested,
             ProcessRole::AuxiliaryRoot => &self.auxiliary,
@@ -155,24 +160,24 @@ impl ProcessStartRecorder {
         {
             details.roots.push(RecordedRoot {
                 creation,
-                cleanup: RootCleanup::default(),
+                observation: Arc::clone(observation),
             });
         } else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    fn record_reference(&self, creation: &Arc<ProcessStart>) {
+    fn record_reference(&self, observation: &Arc<ObservedProcessState>) {
         if let Ok(mut details) = self.details.try_lock() {
             let references = &mut details.shared_instance_references;
             if references
                 .iter()
-                .any(|reference| reference.instance_id == creation.instance_id)
+                .any(|reference| Arc::ptr_eq(reference, observation))
             {
                 return;
             }
             if references.len() < DETAIL_LIMIT {
-                references.push(Arc::clone(creation));
+                references.push(Arc::clone(observation));
                 return;
             }
         }
@@ -238,13 +243,61 @@ impl ProcessObservationContext {
     }
 }
 
+#[derive(Debug)]
+struct AdoptedProcessStart {
+    recorder: Weak<ProcessStartRecorder>,
+    creation: Arc<ProcessStart>,
+}
+
+#[derive(Debug)]
+struct ObservedProcessState {
+    creation: Arc<ProcessStart>,
+    original_recorder: Option<Weak<ProcessStartRecorder>>,
+    adopted: OnceLock<AdoptedProcessStart>,
+    unscoped_executable: Option<String>,
+    // This state exists before any recorder binds. Birth observations use
+    // this same cleanup slot, so adoption cannot race a separate transfer.
+    cleanup: Mutex<RootCleanup>,
+}
+
+impl ObservedProcessState {
+    fn canonical_creation(&self) -> &Arc<ProcessStart> {
+        self.adopted
+            .get()
+            .map_or(&self.creation, |adopted| &adopted.creation)
+    }
+
+    fn adopt(
+        self: &Arc<Self>,
+        context: &ProcessObservationContext,
+        recorder: Weak<ProcessStartRecorder>,
+    ) -> AdoptedProcessStart {
+        let mut start = self.creation.as_ref().clone();
+        start.environment = context
+            .environment
+            .as_deref()
+            .filter(|_| start.role == ProcessRole::RequestedRoot)
+            .cloned();
+        start.resolved_executable = start
+            .environment
+            .as_ref()
+            .and(self.unscoped_executable.as_ref())
+            .cloned();
+        start.executable_identity = crate::environment_receipt::ExecutableIdentity::observed(
+            start.resolved_executable.as_deref(),
+            start.environment.as_ref(),
+        );
+        start.execution_id = Some(context.execution_id.clone());
+        start.handoff_at_unix_ms = Some(unix_ms());
+        let creation = Arc::new(start);
+        context.recorder.record_birth(Arc::clone(&creation), self);
+        AdoptedProcessStart { recorder, creation }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ObservedProcess {
-    instance_id: String,
-    /// Shared by clones so cleanup goes to the original observer. A dead
-    /// recorder is still a historical binding, not an unobserved process.
-    recorder: Arc<Mutex<Option<Weak<ProcessStartRecorder>>>>,
-    creation: Option<Arc<ProcessStart>>,
+    state: Option<Arc<ObservedProcessState>>,
 }
 
 impl ObservedProcess {
@@ -255,51 +308,30 @@ impl ObservedProcess {
     /// with the scope that recorded the birth. A later scope gets only a
     /// reference, even if the original recorder no longer exists.
     pub fn adopt_into_current_scope(&self) {
-        let (Some(creation), Some(context)) =
-            (self.creation.as_ref(), ProcessObservationContext::current())
+        let (Some(state), Some(context)) =
+            (self.state.as_ref(), ProcessObservationContext::current())
         else {
             return;
         };
-        let Ok(mut binding) = self.recorder.lock() else {
-            context.recorder.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
         let current = Arc::downgrade(&context.recorder);
-        if let Some(previous) = binding.as_ref() {
-            let is_new_scope = !previous.ptr_eq(&current);
-            drop(binding);
-            if is_new_scope {
-                context.recorder.record_reference(creation);
-            }
-            return;
+        let original = state.original_recorder.as_ref().unwrap_or_else(|| {
+            &state
+                .adopted
+                .get_or_init(|| state.adopt(&context, current.clone()))
+                .recorder
+        });
+        // A dead original recorder is still a historical binding.
+        if !original.ptr_eq(&current) {
+            context.recorder.record_reference(state);
         }
-        let mut start = (**creation).clone();
-        start.environment = context
-            .environment
-            .as_deref()
-            .filter(|_| start.role == ProcessRole::RequestedRoot)
-            .cloned();
-        start.resolved_executable = start
-            .environment
-            .as_ref()
-            .and(start.os_pid)
-            .and_then(crate::environment_receipt::executable_for_pid);
-        start.executable_identity = crate::environment_receipt::ExecutableIdentity::observed(
-            start.resolved_executable.as_deref(),
-            start.environment.as_ref(),
-        );
-        start.execution_id = Some(context.execution_id.clone());
-        start.handoff_at_unix_ms = Some(unix_ms());
-        context.recorder.record_birth(Arc::new(start));
-        *binding = Some(current);
     }
 
     /// Shared service references are not process births.
     pub fn reference(&self) {
-        if let (Some(creation), Some(context)) =
-            (self.creation.as_ref(), ProcessObservationContext::current())
+        if let (Some(state), Some(context)) =
+            (self.state.as_ref(), ProcessObservationContext::current())
         {
-            context.recorder.record_reference(creation);
+            context.recorder.record_reference(state);
         }
     }
 
@@ -316,35 +348,27 @@ impl ObservedProcess {
     }
 
     fn update_cleanup(&self, update: impl FnOnce(&mut RootCleanup)) {
-        let recorder = self
-            .recorder
-            .lock()
-            .ok()
-            .and_then(|binding| binding.as_ref().and_then(Weak::upgrade));
-        if let Some(recorder) = recorder {
-            if let Ok(mut details) = recorder.details.try_lock() {
-                if let Some(root) = details
-                    .roots
-                    .iter_mut()
-                    .find(|root| root.creation.instance_id == self.instance_id)
-                {
-                    update(&mut root.cleanup);
-                }
-            } else {
-                recorder.dropped.fetch_add(1, Ordering::Relaxed);
-            }
+        if let Some(state) = &self.state {
+            let mut cleanup = state
+                .cleanup
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            update(&mut cleanup);
         }
     }
 }
 
 /// Call immediately after successful OS creation/remote acknowledgment, before
-/// containment or pipe setup. Failed creation, polls and reuse must not call it.
+/// containment or pipe setup. For a local OS PID, the caller must still own the
+/// newly created process, so it cannot have been recycled. Failed creation,
+/// polls and reuse must not call this.
 pub fn observe_process_start(
     producer: &'static str,
     role: ProcessRole,
     os_pid: Option<u32>,
     backend_identity: Option<String>,
 ) -> ObservedProcess {
+    let observed_at_unix_ms = unix_ms();
     let context = ProcessObservationContext::current();
     let instance_id = format!(
         "{}-{}",
@@ -356,15 +380,30 @@ pub fn observe_process_start(
         .filter(|_| role == ProcessRole::RequestedRoot)
         .and_then(|context| context.environment.as_deref())
         .cloned();
-    let resolved_executable = context.as_ref().filter(|context| context.environment.is_some())
-        .and_then(|_| os_pid.and_then(crate::environment_receipt::executable_for_pid));
+    let image_requested = context
+        .as_ref()
+        .is_some_and(|context| context.environment.is_some());
+    let may_be_adopted = context.is_none() && role == ProcessRole::RequestedRoot;
+    // Snapshot the local image while the creation owner still pins this PID;
+    // adoption publishes saved evidence and never opens a historical PID.
+    let image = if backend_identity.is_none() && (image_requested || may_be_adopted) {
+        os_pid.and_then(crate::environment_receipt::executable_for_pid)
+    } else {
+        None
+    };
+    let (resolved_executable, unscoped_executable) = if may_be_adopted {
+        (None, image)
+    } else {
+        (image, None)
+    };
     let start = ProcessStart {
         executable_identity: crate::environment_receipt::ExecutableIdentity::observed(
-            resolved_executable.as_deref(), environment.as_ref(),
+            resolved_executable.as_deref(),
+            environment.as_ref(),
         ),
         resolved_executable,
         environment,
-        instance_id: instance_id.clone(),
+        instance_id,
         execution_id: context.as_ref().map(|c| c.execution_id.clone()),
         producer: producer.into(),
         role,
@@ -376,25 +415,26 @@ pub fn observe_process_start(
         }
         .into(),
         backend_identity,
-        observed_at_unix_ms: unix_ms(),
+        observed_at_unix_ms,
         cleanup_observation: None,
         descendant_cleanup_observation: None,
         handoff_at_unix_ms: None,
     };
     // Keep birth/cleanup observation memory-only: logging or filesystem I/O at
     // this boundary must not delay containment, cleanup, or process delivery.
-    let creation = Arc::new(start);
-    let recorder = Arc::new(Mutex::new(
-        context.as_ref().map(|c| Arc::downgrade(&c.recorder)),
-    ));
+    let state = Arc::new(ObservedProcessState {
+        creation: Arc::new(start),
+        original_recorder: context.as_ref().map(|c| Arc::downgrade(&c.recorder)),
+        adopted: OnceLock::new(),
+        unscoped_executable,
+        cleanup: Mutex::default(),
+    });
     if let Some(context) = context {
-        context.recorder.record_birth(Arc::clone(&creation));
+        context
+            .recorder
+            .record_birth(Arc::clone(&state.creation), &state);
     }
-    ObservedProcess {
-        instance_id,
-        recorder,
-        creation: Some(creation),
-    }
+    ObservedProcess { state: Some(state) }
 }
 
 fn unix_ms() -> u64 {

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use codex_exec_server::ExecutorFileSystem;
+use tree_sitter::Node;
 use tree_sitter::Parser;
 use tree_sitter::Query;
 use tree_sitter::QueryCursor;
@@ -14,6 +15,7 @@ use crate::ApplyPatchArgs;
 use crate::ApplyPatchError;
 use crate::ApplyPatchFileChange;
 use crate::ApplyPatchFileUpdate;
+use crate::AppliedPatch;
 use crate::IoError;
 use crate::MaybeApplyPatchVerified;
 use crate::parser::Hunk;
@@ -283,35 +285,39 @@ async fn try_verify_apply_patch_args(
     for previous in previous_updates.into_iter().flatten() {
         has_successor[previous] = true;
     }
-    let mut first_updates = HashMap::new();
     for (index, (hunk, candidate)) in hunks.iter().zip(&prepared).enumerate() {
         let mut path = hunk.resolve_path(&effective_cwd)?;
         let change = match (hunk, candidate) {
             (Hunk::AddFile { contents, .. }, _) => ApplyPatchFileChange::Add { content: contents.clone() },
             (Hunk::DeleteFile { .. }, Some(prepared)) => ApplyPatchFileChange::Delete {
-                content: prepared.original_contents.clone(),
+                content: prepared.original_contents.to_string(),
             },
-            (Hunk::UpdateFile { move_path, .. }, Some(prepared)) => {
-                let first = roots[index];
-                // Preflight validated every intermediate result. Keep its
-                // snapshot for application, but clone only the final preview.
+            (Hunk::UpdateFile { move_path, .. }, Some(candidate)) => {
                 if has_successor[index] {
-                    if first == index {
-                        first_updates.insert(index, (path, &prepared.original_contents));
-                    }
                     continue;
                 }
-                let mut prepared = prepared.clone();
-                if first != index
-                    && let Some((first_path, source)) = first_updates.remove(&first)
-                {
-                    path = first_path;
-                    prepared.original_contents = source.clone();
-                }
+                let first = roots[index];
+                let source = if first == index {
+                    candidate
+                } else {
+                    path = hunks[first].resolve_path(&effective_cwd)?;
+                    prepared[first].as_ref().ok_or_else(|| {
+                        ApplyPatchError::ComputeReplacements(format!(
+                            "patch preflight did not prepare {}",
+                            path.inferred_native_path_string()
+                        ))
+                    })?
+                };
+                // Select the initial and final snapshots directly: the last
+                // hunk's intermediate preimage is not part of the preview.
+                let preview = AppliedPatch {
+                    original_contents: source.original_contents.clone(),
+                    new_contents: candidate.new_contents.clone(),
+                };
                 updates.insert(
                     path,
                     (
-                        prepared,
+                        preview,
                         move_path
                             .as_ref()
                             .map(|path| effective_cwd.join(&path.to_string_lossy()))
@@ -625,7 +631,18 @@ fn decode_cd_path(shell: PatchShell, quote: CdQuote, path: &str) -> Option<Strin
     };
     // Neither a home-directory request nor a directory-stack/option argument
     // is a literal path that can safely be resolved without running the shell.
-    (!result.is_empty() && !result.starts_with('-') && !result.contains('\0')).then_some(result)
+    if result.is_empty() || result.starts_with('-') || result.contains('\0') {
+        return None;
+    }
+    // Scope discovery and verification do not know the shell's effective
+    // CDPATH. Only intercept POSIX cd operands whose first component disables
+    // that search (or whose leading slash makes the path absolute).
+    if matches!(shell, PatchShell::Posix)
+        && !matches!(result.split('/').next(), Some("" | "." | ".."))
+    {
+        return None;
+    }
+    Some(result)
 }
 
 fn heredoc_delimiter(delimiter: &str) -> Option<(&str, bool)> {
@@ -664,6 +681,13 @@ fn heredoc_body_is_literal(body: &str) -> bool {
         && !body.ends_with('\\')
 }
 
+fn shell_child_count(node: Node<'_>) -> usize {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .filter(|child| !child.is_extra())
+        .count()
+}
+
 /// Models sometimes emit a POSIX heredoc for PowerShell or cmd.exe too. The
 /// strict whole-script Bash forms below are accepted for each supported wrapper.
 ///
@@ -679,6 +703,8 @@ fn heredoc_body_is_literal(body: &str) -> bool {
 ///   heredoc‑redirected statement is the only top‑level statement.
 /// - The connector between `cd` and `apply_patch` must be `&&` (not `|` or `||`).
 /// - Exactly one literal path argument is allowed for `cd`, optionally quoted.
+///   In a POSIX shell it must not depend on CDPATH.
+/// - The only redirection is a heredoc to stdin (implicit or explicit fd 0).
 /// - Unquoted heredocs are accepted only when their body needs no expansion.
 /// - The apply command is validated in‑query via `#any-of?` to allow `apply_patch`
 ///   or `applypatch`.
@@ -712,11 +738,8 @@ fn extract_apply_patch_from_bash(
     // Overall, we want to be conservative and only match the intended forms, as other
     // forms are likely to be model errors, or incorrectly interpreted by later code.
     //
-    // If you're editing this query, it's helpful to start by creating a debugging binary
-    // which will let you see the AST of an arbitrary bash script passed in, and optionally
-    // also run an arbitrary query against the AST. This is useful for understanding
-    // how tree-sitter parses the script and whether the query syntax is correct. Be sure
-    // to test both positive and negative cases.
+    // Named-child anchors select the expected nodes; check the full child
+    // shapes of the commands and redirections before using any captured text.
     static APPLY_PATCH_QUERY: LazyLock<Query> = LazyLock::new(|| {
         let language = BASH.into();
         #[expect(clippy::expect_used)]
@@ -727,14 +750,14 @@ fn extract_apply_patch_from_bash(
               program
                 . (redirected_statement
                     body: (command
-                            name: (command_name (word) @apply_name) .)
+                            name: (command_name (word) @apply_name) .) @apply_command
                     (#any-of? @apply_name "apply_patch" "applypatch")
                     redirect: (heredoc_redirect
                                 ["<<" "<<-"] @heredoc_operator
                                 . (heredoc_start) @heredoc_start
                                 . (heredoc_body) @heredoc
                                 . (heredoc_end) @heredoc_end
-                                .))
+                                .) @heredoc_redirect) @patch_statement
                 .)
 
             (
@@ -747,10 +770,10 @@ fn extract_apply_patch_from_bash(
                                   (word) @cd_word
                                   (string . (string_content) .) @cd_double_string
                                   (raw_string) @cd_raw_string
-                                ] .)
+                                ] .) @cd_command
                             "&&"
                             . (command
-                                name: (command_name (word) @apply_name) .)
+                                name: (command_name (word) @apply_name) .) @apply_command
                             .)
                     (#eq? @cd_name "cd")
                     (#any-of? @apply_name "apply_patch" "applypatch")
@@ -759,7 +782,7 @@ fn extract_apply_patch_from_bash(
                                 . (heredoc_start) @heredoc_start
                                 . (heredoc_body) @heredoc
                                 . (heredoc_end) @heredoc_end
-                                .))
+                                .) @heredoc_redirect) @patch_statement
                 .)
             "#,
         )
@@ -780,10 +803,15 @@ fn extract_apply_patch_from_bash(
     if root.has_error() {
         return Err(ExtractHeredocError::FailedToParsePatchIntoAst);
     }
+    // Query anchors ignore anonymous nodes, including an asynchronous list
+    // terminator. An intercepted patch must run in the foreground.
+    if root.children(&mut root.walk()).any(|child| child.kind() == "&") {
+        return Err(ExtractHeredocError::CommandDidNotStartWithApplyPatch);
+    }
 
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&APPLY_PATCH_QUERY, root, bytes);
-    while let Some(m) = matches.next() {
+    'matches: while let Some(m) = matches.next() {
         let mut heredoc = None;
         let mut delimiter = None;
         let mut end_byte = None;
@@ -799,6 +827,24 @@ fn extract_apply_patch_from_bash(
                     .map_err(ExtractHeredocError::HeredocNotUtf8)
             };
             match name {
+                "patch_statement" | "cd_command" if shell_child_count(capture.node) != 2 => {
+                    continue 'matches;
+                }
+                "apply_command" if shell_child_count(capture.node) != 1 => continue 'matches,
+                "heredoc_redirect" => {
+                    let redirect = capture.node;
+                    if redirect.child_by_field_name("redirect").is_some()
+                        || redirect.child_by_field_name("argument").is_some()
+                        || redirect.child_by_field_name("operator").is_some()
+                    {
+                        continue 'matches;
+                    }
+                    if let Some(descriptor) = redirect.child_by_field_name("descriptor")
+                        && descriptor.utf8_text(bytes) != Ok("0")
+                    {
+                        continue 'matches;
+                    }
+                }
                 "heredoc" => heredoc = Some(captured()?),
                 "heredoc_start" => delimiter = Some(captured()?),
                 "heredoc_end" => end_byte = Some(capture.node.start_byte()),

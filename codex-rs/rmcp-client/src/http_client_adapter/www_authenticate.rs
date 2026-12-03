@@ -71,11 +71,10 @@ pub(super) fn insufficient_scope_challenge(
         .iter()
         .filter(|header| header.name.eq_ignore_ascii_case(WWW_AUTHENTICATE.as_str()))
         .find_map(|header| {
-            parse_bearer_insufficient_scope(&header.value).map(|challenge| {
-                InsufficientScopeChallenge {
-                    www_authenticate_header: header.value.clone(),
-                    required_scope: challenge.required_scope,
-                }
+            let value = header.value.as_text()?;
+            parse_bearer_insufficient_scope(value).map(|challenge| InsufficientScopeChallenge {
+                www_authenticate_header: value.to_owned(),
+                required_scope: challenge.required_scope,
             })
         })
 }

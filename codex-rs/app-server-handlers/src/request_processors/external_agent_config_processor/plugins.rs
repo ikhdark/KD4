@@ -99,9 +99,16 @@ impl ExternalAgentConfigRequestProcessor {
                     Err(err) => { group_failure(&mut result, &item, group, format!("marketplace source lookup failed: {err}")); continue; },
                 });
             }
-            let Some(source) = sources.as_ref().and_then(|sources| sources.get(&group.marketplace_name)) else {
-                group_failure(&mut result, &item, group, format!("external agent plugin marketplace source was not found or uses an unsupported source kind: {}", group.marketplace_name));
-                continue;
+            let source = match sources.as_ref().and_then(|sources| sources.get(&group.marketplace_name)) {
+                Some(Ok(source)) => source,
+                Some(Err(message)) => {
+                    group_failure(&mut result, &item, group, message.clone());
+                    continue;
+                }
+                None => {
+                    group_failure(&mut result, &item, group, format!("external agent plugin marketplace source was not found: {}", group.marketplace_name));
+                    continue;
+                }
             };
             // Current marketplace policy validates source and requirements; the
             // current install owner stages files and config under one lifetime.

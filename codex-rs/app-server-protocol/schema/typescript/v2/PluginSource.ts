@@ -9,6 +9,7 @@ export type PluginSource = { "type": "local", path: AbsolutePathBuf, } | { "type
  */
 version: string | null,
 /**
- * Optional HTTPS registry URL. Authentication stays in the user's npm config.
+ * Optional HTTPS registry URL, without user info, a query, or a fragment.
+ * Authentication stays in the user's npm config.
  */
 registry: string | null, } | { "type": "remote" };

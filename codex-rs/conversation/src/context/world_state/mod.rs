@@ -23,6 +23,7 @@ use sha2::Digest;
 use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 pub use agents_md::AgentsMdState;
 pub use apps_instructions::AppsInstructionsState;
@@ -36,6 +37,7 @@ type SectionFragments = Vec<Box<dyn ContextualUserFragment>>;
 
 enum PreparedSnapshot {
     Typed(Option<Value>),
+    ReusePrevious,
     Deferred,
 }
 
@@ -156,12 +158,22 @@ impl<S: WorldStateSection> ErasedWorldStateSection for S {
 
     fn render_fragments<'a>(&self, history: SectionHistory<'a>) -> SectionRender<'a> {
         let (previous, restored) = resolve_previous(self, history, |raw, items| {
+            if self.reuse_serialized_snapshot(raw) {
+                return Some(None);
+            }
             let snapshot = S::Snapshot::deserialize(raw).ok()?;
             let retained = S::retained_state_context(&snapshot, items)?;
-            Some((snapshot, retained))
+            Some(Some((snapshot, retained)))
         });
+        if matches!(restored, Some(None)) && matches!(previous, PreviousSectionState::Known(_)) {
+            return SectionRender {
+                previous,
+                snapshot: PreparedSnapshot::ReusePrevious,
+                fragments: Vec::new(),
+            };
+        }
         let (typed_previous, retained) = match (&previous, &restored) {
-            (PreviousSectionState::Known(_), Some((snapshot, retained))) => {
+            (PreviousSectionState::Known(_), Some(Some((snapshot, retained)))) => {
                 (PreviousSectionState::Known(snapshot), Some(retained))
             }
             (PreviousSectionState::Absent, _) => (PreviousSectionState::Absent, None),
@@ -438,6 +450,13 @@ pub trait WorldStateSection: Send + Sync + 'static {
         self.render_diff(previous).into_iter().collect()
     }
 
+    /// Can a validated persisted snapshot be retained without decoding it?
+    /// Implement only when equality proves no additional history checks or
+    /// rendered fragments are needed.
+    fn reuse_serialized_snapshot(&self, _previous: &Value) -> bool {
+        false
+    }
+
     /// Prepare one snapshot and the ordered fragments to accept with it.
     fn render_with_snapshot(
         &self,
@@ -458,7 +477,7 @@ pub struct WorldState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct WorldStateSnapshot {
-    sections: BTreeMap<String, Value>,
+    sections: BTreeMap<String, Arc<Value>>,
 }
 
 impl WorldStateSnapshot {
@@ -466,11 +485,16 @@ impl WorldStateSnapshot {
         self.sections.get("_codex_extension_delivery")?.get(id)
     }
     pub fn section(&self, id: &str) -> Option<&Value> {
-        self.sections.get(id)
+        self.sections.get(id).map(Arc::as_ref)
     }
 
     pub fn into_value(self) -> Value {
-        Value::Object(self.sections.into_iter().collect())
+        Value::Object(
+            self.sections
+                .into_iter()
+                .map(|(key, value)| (key, Arc::unwrap_or_clone(value)))
+                .collect(),
+        )
     }
 
     /// Returns the RFC 7386 merge patch that advances `previous` to `self`.
@@ -483,8 +507,9 @@ impl WorldStateSnapshot {
         }
         for (key, current) in &self.sections {
             let change = match previous.sections.get(key) {
+                Some(previous) if Arc::ptr_eq(previous, current) => None,
                 Some(previous) => create_merge_patch(previous, current),
-                None => Some(current.clone()),
+                None => Some(current.as_ref().clone()),
             };
             if let Some(change) = change {
                 patch.insert(key.clone(), change);
@@ -505,7 +530,9 @@ impl WorldStateSnapshot {
                 self.sections.remove(key);
             } else {
                 apply_merge_patch_value(
-                    self.sections.entry(key.clone()).or_insert(Value::Null),
+                    Arc::make_mut(
+                        self.sections.entry(key.clone()).or_insert_with(|| Arc::new(Value::Null))
+                    ),
                     value,
                 );
             }
@@ -600,7 +627,7 @@ impl WorldState {
                 .filter_map(|(id, section)| {
                     section
                         .snapshot()
-                        .map(|snapshot| ((*id).to_string(), snapshot))
+                        .map(|snapshot| ((*id).to_string(), Arc::new(snapshot)))
                 })
                 .collect(),
         }
@@ -633,7 +660,7 @@ impl WorldState {
         let snapshot = self.render_with(
             previous,
             |id| SectionHistory::Retained {
-                snapshot: previous.and_then(|previous| previous.sections.get(id)),
+                snapshot: previous.and_then(|previous| previous.section(id)),
                 items,
             },
             |_, fragment| fragments.push(fragment),
@@ -786,10 +813,19 @@ impl WorldState {
                 }
             };
 
+            if matches!(prepared_snapshot, PreparedSnapshot::ReusePrevious) {
+                // resolve_previous validated the retained delivery receipt.
+                let accepted = previous_snapshot
+                    .and_then(|snapshot| snapshot.sections.get(*id))
+                    .expect("snapshot reuse requires a known previous snapshot");
+                sections.insert((*id).to_string(), Arc::clone(accepted));
+                continue;
+            }
             let snapshot = if snapshot_advanced {
                 fallback_snapshot.or_else(|| match prepared_snapshot {
                     PreparedSnapshot::Typed(snapshot) => snapshot,
                     PreparedSnapshot::Deferred => section.snapshot(),
+                    PreparedSnapshot::ReusePrevious => unreachable!(),
                 })
             } else {
                 rejected_snapshot.cloned()
@@ -807,7 +843,7 @@ impl WorldState {
                         object.insert("_retained_delivery".to_string(), digest);
                     }
                 }
-                sections.insert((*id).to_string(), snapshot);
+                sections.insert((*id).to_string(), Arc::new(snapshot));
                 if section.retains_rendered_fragment()
                     && let Some(rendering) = accepted_rendering
                 {
@@ -819,7 +855,7 @@ impl WorldState {
         if !extension_renderings.is_empty() {
             sections.insert(
                 "_codex_extension_delivery".to_string(),
-                Value::Object(extension_renderings),
+                Arc::new(Value::Object(extension_renderings)),
             );
         }
 

@@ -1,8 +1,9 @@
-use crate::schema::canonicalize;
+use serde::Serialize;
 use serde_json::Value as JsonValue;
 use sha2::Digest;
 use sha2::Sha256;
 use std::collections::HashMap;
+use std::io;
 use toml::Value as TomlValue;
 
 /// Lossless dotted map-key path. Non-bare keys are JSON quoted; array origins
@@ -28,14 +29,14 @@ pub(super) fn record_origins<T: Clone>(
     origins: &mut HashMap<String, T>,
 ) {
     match value {
-        TomlValue::Table(table) => {
+        TomlValue::Table(table) if !table.is_empty() => {
             for (key, val) in table {
                 path.push(config_origin_key(&[key]));
                 record_origins(val, meta, path, origins);
                 path.pop();
             }
         }
-        TomlValue::Array(items) => {
+        TomlValue::Array(items) if !items.is_empty() => {
             for (idx, item) in items.iter().enumerate() {
                 path.push(format!("[{idx}]"));
                 record_origins(item, meta, path, origins);
@@ -51,52 +52,124 @@ pub(super) fn record_origins<T: Clone>(
 }
 
 pub fn version_for_toml(value: &TomlValue) -> String {
-    let mut json = serde_json::to_value(value).unwrap_or(JsonValue::Null);
-    let mut has_non_finite = false;
-    encode_non_finite_floats(value, &mut json, &mut has_non_finite);
-    let domain: &[u8] = if has_non_finite {
+    // Keep existing content identities for ordinary TOML and non-finite
+    // floats. A new domain covers only values containing a real datetime.
+    let types = TomlSpecialTypes::scan(value);
+    let domain: &[u8] = if types.datetime {
+        b"\0toml-datetime-v2\0"
+    } else if types.non_finite {
         b"\0toml-nonfinite-v1\0"
     } else {
         b""
     };
-    version_for_json_in_domain(&json, domain)
+    version_in_domain(&CanonicalToml(value), domain)
 }
 
-fn encode_non_finite_floats(toml: &TomlValue, json: &mut JsonValue, found: &mut bool) {
-    match (toml, json) {
-        (TomlValue::Float(value), json) if !value.is_finite() => {
-            // TOML has no null, so this tag cannot appear in ordinary TOML.
-            // Keep the bits to distinguish infinities and signed NaNs.
-            *json = JsonValue::Array(vec![JsonValue::Null, value.to_bits().into()]);
-            *found = true;
-        }
-        (TomlValue::Array(values), JsonValue::Array(items)) => {
-            for (value, item) in values.iter().zip(items) {
-                encode_non_finite_floats(value, item, found);
+#[derive(Default)]
+struct TomlSpecialTypes {
+    datetime: bool,
+    non_finite: bool,
+}
+
+impl TomlSpecialTypes {
+    fn scan(value: &TomlValue) -> Self {
+        fn visit(value: &TomlValue, types: &mut TomlSpecialTypes) {
+            // Datetimes have precedence when selecting the hash domain.
+            if types.datetime {
+                return;
             }
-        }
-        (TomlValue::Table(table), JsonValue::Object(object)) => {
-            for (key, value) in table {
-                if let Some(item) = object.get_mut(key) {
-                    encode_non_finite_floats(value, item, found);
+            match value {
+                TomlValue::Datetime(_) => types.datetime = true,
+                TomlValue::Float(value) => types.non_finite |= !value.is_finite(),
+                TomlValue::Array(items) => {
+                    for item in items {
+                        visit(item, types);
+                    }
                 }
+                TomlValue::Table(table) => {
+                    for item in table.values() {
+                        visit(item, types);
+                    }
+                }
+                _ => {}
             }
         }
-        _ => {}
+
+        let mut types = Self::default();
+        visit(value, &mut types);
+        types
+    }
+}
+
+struct CanonicalToml<'a>(&'a TomlValue);
+
+impl Serialize for CanonicalToml<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            TomlValue::String(value) => serializer.serialize_str(value),
+            TomlValue::Integer(value) => serializer.serialize_i64(*value),
+            TomlValue::Boolean(value) => serializer.serialize_bool(*value),
+            TomlValue::Float(value) if value.is_finite() => serializer.serialize_f64(*value),
+            // TOML has no null, so no user array can imitate either tag.
+            // The second element distinguishes a datetime from float bits.
+            TomlValue::Float(value) => ((), value.to_bits()).serialize(serializer),
+            TomlValue::Datetime(value) => ((), value.to_string()).serialize(serializer),
+            TomlValue::Array(items) => serializer.collect_seq(items.iter().map(CanonicalToml)),
+            TomlValue::Table(table) => {
+                let mut entries: Vec<_> = table.iter().collect();
+                entries.sort_unstable_by_key(|(key, _)| *key);
+                serializer.collect_map(
+                    entries.into_iter().map(|(key, value)| (key, CanonicalToml(value))),
+                )
+            }
+        }
     }
 }
 
 /// Canonical content identity for JSON inputs, including null and nested objects.
 pub fn version_for_json(value: &JsonValue) -> String {
-    version_for_json_in_domain(value, b"")
+    version_in_domain(&CanonicalJson(value), b"")
 }
 
-fn version_for_json_in_domain(value: &JsonValue, domain: &[u8]) -> String {
-    let canonical = canonicalize(value);
-    let serialized = serde_json::to_vec(&canonical).unwrap_or_default();
-    let mut hasher = Sha256::new();
-    hasher.update(domain);
-    hasher.update(serialized);
-    let hash = hex::encode(hasher.finalize());
+struct CanonicalJson<'a>(&'a JsonValue);
+
+impl Serialize for CanonicalJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            JsonValue::Array(items) => serializer.collect_seq(items.iter().map(CanonicalJson)),
+            JsonValue::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_unstable_by_key(|(key, _)| *key);
+                serializer.collect_map(
+                    entries.into_iter().map(|(key, value)| (key, CanonicalJson(value))),
+                )
+            }
+            value => value.serialize(serializer),
+        }
+    }
+}
+
+struct HashWriter(Sha256);
+
+impl io::Write for HashWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn version_in_domain(value: &impl Serialize, domain: &[u8]) -> String {
+    let mut writer = HashWriter(Sha256::new());
+    writer.0.update(domain);
+    if serde_json::to_writer(&mut writer, value).is_err() {
+        // As before, use only the domain if serialization fails.
+        writer.0 = Sha256::new();
+        writer.0.update(domain);
+    }
+    let hash = hex::encode(writer.0.finalize());
     format!("sha256:{hash}")
 }

@@ -26,8 +26,6 @@ use super::nested_results::compact_escaped_command_display;
 use super::nested_results::compact_exact_failed_command_streams;
 use super::nested_results::is_complete_structured_read;
 use super::nested_results::retain_bulk_failed_cell_result;
-use super::response_adapter::into_function_call_output_content_items;
-use super::response_projection::code_mode_text_content;
 use super::response_projection::format_runtime_response;
 use super::response_projection::merge_code_mode_signal;
 
@@ -47,6 +45,7 @@ pub(super) type RuntimeResponseOutput = (
 pub(super) async fn handle_runtime_response(
     exec: &ExecContext,
     response: RuntimeResponse,
+    observation_failed: bool,
     max_output_tokens: Option<usize>,
     context_token_limit: usize,
     started_at: std::time::Instant,
@@ -66,7 +65,7 @@ pub(super) async fn handle_runtime_response(
     let cell_id = runtime_response_cell_id(&response);
     let mut packet = exec.session.services.code_mode_service.finish_packet(
         cell_id,
-        !runtime_response_is_terminal(&response),
+        observation_failed || !runtime_response_is_terminal(&response),
     );
     // Recovery contains every settled result, including results omitted from
     // bounded inline diagnostics. Pending retention descriptors can also be
@@ -122,7 +121,7 @@ pub(super) async fn handle_runtime_response(
         && packet.command_states.is_empty();
     let mut post_tool_use_feedback = packet.post_tool_use_feedback;
     if !packet.nested_call_transitions.is_empty() {
-        let notice = if runtime_response_is_terminal(&response)
+        let notice = if !observation_failed && runtime_response_is_terminal(&response)
             && packet.nested_call_transitions.iter().all(|entry| entry["effects"] == "none")
         {
             "These invocations had no external effects. Reuse retained results and address only work still needed."
@@ -174,11 +173,16 @@ pub(super) async fn handle_runtime_response(
             | RuntimeResponse::Yielded { content_items, .. }
             | RuntimeResponse::ExplicitYield { content_items, .. } => content_items,
         };
-        let emitted_items = into_function_call_output_content_items(content_items.clone());
-        let emitted_text = emitted_items.iter().filter_map(|item| match item {
-            FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
-            _ => None,
-        }).collect::<Vec<_>>();
+        let emitted_text = content_items
+            .iter()
+            .filter_map(|item| match item {
+                codex_code_mode::FunctionCallOutputContentItem::InputText { text }
+                | codex_code_mode::FunctionCallOutputContentItem::AttributedText { text, .. } => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         for (ordinal, entry) in &mut packet.nested_recovery {
             if let Some(presentation) = compact_emitted_native_read(entry, &emitted_text) {
                 let (text, truncated, _) = bounded_serialized_json(&presentation);
@@ -192,14 +196,7 @@ pub(super) async fn handle_runtime_response(
                 .iter()
                 .any(|result| result.output_truncated)
         {
-            let emitted = match &response {
-                RuntimeResponse::Result { content_items, .. }
-                | RuntimeResponse::Terminated { content_items, .. }
-                | RuntimeResponse::Yielded { content_items, .. }
-                | RuntimeResponse::ExplicitYield { content_items, .. } => code_mode_text_content(
-                    &into_function_call_output_content_items(content_items.clone()),
-                ),
-            };
+            let emitted = emitted_text.join("\n");
             let script_failed = matches!(
                 &response,
                 RuntimeResponse::Result {
@@ -396,6 +393,7 @@ pub(super) async fn handle_runtime_response(
     let completed_cell_id = cell_id.to_string();
     let mut output = format_runtime_response(
         response,
+        observation_failed,
         requested,
         hard_limit,
         original_image_detail_supported,
@@ -466,20 +464,17 @@ pub(super) fn observation_error_response(cell_id: &CellId, error: String) -> Run
     }
 }
 
-pub(super) fn observation_failed(response: &RuntimeResponse) -> bool {
-    matches!(response, RuntimeResponse::Result{error_text:Some(error),..} if error.starts_with("Host observation failed:"))
-}
-
 pub(super) fn runtime_response_is_terminal(response: &RuntimeResponse) -> bool {
     matches!(
         response,
         RuntimeResponse::Terminated { .. } | RuntimeResponse::Result { .. }
-    ) && !observation_failed(response)
+    )
 }
 
-fn failed_code_mode_cell_item(
+pub(super) fn failed_code_mode_cell_item(
     call_id: &str,
     response: &RuntimeResponse,
+    observation_failed: bool,
     duration: Duration,
 ) -> Option<DynamicToolCallItem> {
     let (cell_id, state, status, error) = match response {
@@ -487,7 +482,7 @@ fn failed_code_mode_cell_item(
             cell_id,
             error_text: Some(error),
             ..
-        } if observation_failed(response) => (
+        } if observation_failed => (
             cell_id.as_str(),
             "in_progress",
             DynamicToolCallStatus::InProgress,
@@ -580,11 +575,16 @@ pub(super) async fn emit_failed_code_mode_cell_item(
     exec: &ExecContext,
     call_id: &str,
     response: &RuntimeResponse,
+    observation_failed: bool,
     started_at: std::time::Instant,
 ) {
-    let Some(item) = failed_code_mode_cell_item(call_id, response, started_at.elapsed()) else {
+    let Some(item) = failed_code_mode_cell_item(call_id, response, observation_failed, started_at.elapsed()) else {
         return;
     };
+    publish_code_mode_cell_item(exec, item).await;
+}
+
+pub(super) async fn publish_code_mode_cell_item(exec: &ExecContext, item: DynamicToolCallItem) {
     if item.status == DynamicToolCallStatus::InProgress {
         exec.session
             .emit_turn_item_started(exec.turn.as_ref(), &TurnItem::DynamicToolCall(item))
@@ -633,7 +633,8 @@ fn response_needs_retained_nested_results(response: &RuntimeResponse) -> bool {
         RuntimeResponse::Result {
             content_items,
             error_text,
+            output_loss,
             ..
-        } => error_text.is_some() || content_items.is_empty(),
+        } => error_text.is_some() || output_loss.is_some() || content_items.is_empty(),
     }
 }

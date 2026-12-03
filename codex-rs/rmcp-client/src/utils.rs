@@ -1,9 +1,12 @@
 use anyhow::Result;
 use anyhow::anyhow;
 use codex_config::types::McpServerEnvVar;
+#[cfg(windows)]
+use codex_protocol::shell_environment::WindowsEnvironmentKey;
 use http::HeaderMap;
 use http::HeaderName;
 use http::HeaderValue;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::env;
@@ -20,17 +23,22 @@ pub(crate) fn create_env_for_mcp_server(
         .copied()
         .chain(additional_env_vars)
         .filter_map(|var| env::var_os(var).map(|value| (OsString::from(var), value)));
-    Ok(merge_env_layers(
-        inherited,
-        extra_env,
-        /*fold_ascii_case*/ cfg!(windows),
-    ))
+    let mut inherited = inherited.collect::<HashMap<_, _>>();
+    let explicit = extra_env.unwrap_or_default();
+    if cfg!(windows) {
+        return Ok(merge_windows_env_layers(inherited, explicit));
+    }
+    inherited.extend(explicit);
+    Ok(inherited)
 }
 
 pub(crate) fn local_env_keys_equal(left: &OsStr, right: &OsStr) -> bool {
-    if cfg!(windows) {
-        env_keys_equal_ignore_ascii_case(left, right)
-    } else {
+    #[cfg(windows)]
+    {
+        WindowsEnvironmentKey::new(left) == WindowsEnvironmentKey::new(right)
+    }
+    #[cfg(not(windows))]
+    {
         left == right
     }
 }
@@ -46,41 +54,48 @@ pub(crate) fn create_env_overlay_for_remote_mcp_server(
         .iter()
         .filter(|var| !var.is_remote_source())
         .filter_map(|var| env::var_os(var.name()).map(|value| (OsString::from(var.name()), value)));
-    // Connected remote executors are validated as Windows before a start.
-    // Fold for that target, not for the orchestrator host; the wire format
-    // has one overlay, so preserve explicit-over-forwarded precedence here.
-    merge_env_layers(forwarded, extra_env, /*fold_ascii_case*/ true)
+    // Connected remote executors are validated as Windows before a start. The
+    // wire format has one overlay, so decide precedence before serialization.
+    merge_windows_env_layers(forwarded.collect(), extra_env.unwrap_or_default())
 }
 
-fn merge_env_layers(
-    inherited: impl IntoIterator<Item = (OsString, OsString)>,
-    extra_env: Option<HashMap<OsString, OsString>>,
-    fold_ascii_case: bool,
+fn merge_windows_env_layers(
+    inherited: HashMap<OsString, OsString>,
+    explicit: HashMap<OsString, OsString>,
 ) -> HashMap<OsString, OsString> {
-    let mut env: HashMap<OsString, OsString> = inherited.into_iter().collect();
-    let explicit = extra_env.unwrap_or_default();
-    if !fold_ascii_case {
-        env.extend(explicit);
-        return env;
-    }
+    #[cfg(windows)]
+    let key_for = WindowsEnvironmentKey::new;
+    #[cfg(not(windows))]
+    // Keep the existing ASCII overlay semantics when Windows key comparison
+    // is unavailable on the orchestrator.
+    let key_for = |name: &OsStr| name.as_encoded_bytes().to_ascii_lowercase();
 
-    // Normalize each case-insensitive layer before applying the next, preserving
-    // explicit-over-inherited precedence even when their spellings differ.
-    let inherited = std::mem::take(&mut env);
-    for layer in [inherited, explicit] {
-        let mut entries = layer.into_iter().collect::<Vec<_>>();
-        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        for (key, value) in entries {
-            env.retain(|existing, _| !env_keys_equal_ignore_ascii_case(existing, &key));
-            env.insert(key, value);
+    let mut winners = index_env_layer(inherited, &key_for);
+    winners.extend(index_env_layer(explicit, key_for));
+    winners.into_values().collect()
+}
+
+fn index_env_layer<K: Ord>(
+    layer: HashMap<OsString, OsString>,
+    key_for: impl Fn(&OsStr) -> K,
+) -> BTreeMap<K, (OsString, OsString)> {
+    use std::collections::btree_map::Entry;
+
+    let mut indexed: BTreeMap<K, (OsString, OsString)> = BTreeMap::new();
+    for (key, value) in layer {
+        match indexed.entry(key_for(&key)) {
+            // Match the original deterministic same-layer tie break: the
+            // lexicographically last spelling wins, regardless of iteration order.
+            Entry::Occupied(mut entry) if key > entry.get().0 => {
+                entry.insert((key, value));
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(entry) => {
+                entry.insert((key, value));
+            }
         }
     }
-    env
-}
-
-fn env_keys_equal_ignore_ascii_case(left: &OsStr, right: &OsStr) -> bool {
-    left.as_encoded_bytes()
-        .eq_ignore_ascii_case(right.as_encoded_bytes())
+    indexed
 }
 
 pub(crate) fn remote_mcp_env_var_names(env_vars: &[McpServerEnvVar]) -> Result<Vec<String>> {

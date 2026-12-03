@@ -14,6 +14,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::ptr;
 use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::ERROR_DIR_NOT_EMPTY;
 use windows_sys::Win32::Foundation::NTSTATUS;
 use windows_sys::Win32::Foundation::OBJ_CASE_INSENSITIVE;
 use windows_sys::Win32::Foundation::OBJ_DONT_REPARSE;
@@ -22,15 +23,148 @@ use windows_sys::Win32::Foundation::STATUS_REPARSE_POINT_ENCOUNTERED;
 use windows_sys::Win32::Foundation::UNICODE_STRING;
 use windows_sys::Win32::Security::SECURITY_QUALITY_OF_SERVICE;
 use windows_sys::Win32::Security::SecurityIdentification;
+use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE;
+use windows_sys::Win32::Storage::FileSystem::FileDispositionInfo;
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
+
+/// Open creation handles stay live until settlement: a reused numeric ID
+/// after removal cannot be confused with one of this patch's objects.
+pub struct CreatedPatchParents(Vec<(PathBuf, File)>);
+
+impl CreatedPatchParents {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Remove children before parents. A concurrently populated directory
+    /// remains intact; no attribute check is used as a substitute for rmdir.
+    pub fn rollback(self) -> io::Result<()> {
+        let mut failures = Vec::new();
+        for (path, created) in self.0.into_iter().rev() {
+            if let Err(error) = remove_created_empty_directory(&path, &created) {
+                failures.push(format!("{}: {error}", path.display()));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(failures.join("; ")))
+        }
+    }
+}
+
+/// Ensure the directory tree exists, recording only FILE_CREATE outcomes.
+/// Walk from an owned root instead of reopening mutable parent spellings.
+pub fn create_patch_parent_directories(path: &Path) -> io::Result<CreatedPatchParents> {
+    let path = normalize_guarded_path(path)?;
+    let mut created = CreatedPatchParents(Vec::new());
+    if let Err(error) = ensure_patch_parents(&path, &mut created) {
+        // Creation may have failed after some parents had already been made.
+        return match created.rollback() {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(io::Error::new(
+                error.kind(),
+                format!("{error}; parent directory rollback incomplete: {rollback}"),
+            )),
+        };
+    }
+    Ok(created)
+}
+
+fn ensure_patch_parents(path: &Path, created: &mut CreatedPatchParents) -> io::Result<()> {
+    let mut current = PathBuf::new();
+    let mut chain = Vec::new();
+    for component in path.components() {
+        current.push(component);
+        match component {
+            Component::Prefix(_) | Component::CurDir => {}
+            Component::RootDir => chain.push(pin_directory_by_path(&current)?),
+            Component::Normal(name) => {
+                let parent = chain.last().ok_or_else(missing_guarded_root)?;
+                let open = || {
+                    open_pinned_existing(parent, name, FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, true)
+                };
+                let pinned = match open() {
+                    Ok(pinned) => pinned,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        match create_pinned_directory(parent, name) {
+                            Ok(handle) => {
+                                created.0.push((current.clone(), handle));
+                                let pinned = open()?;
+                                let original = &created.0.last().expect("newly created").1;
+                                if crate::file_identity(original)? != crate::file_identity(&pinned)? {
+                                    return Err(io::Error::other("created patch parent was replaced"));
+                                }
+                                pinned
+                            }
+                            // Another writer already made this directory. It
+                            // must not be enrolled in this patch's rollback.
+                            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => open()?,
+                            Err(error) => return Err(directory_pin_error(&current, error)),
+                        }
+                    }
+                    Err(error) => return Err(directory_pin_error(&current, error)),
+                };
+                check_pinned_directory(&pinned)?;
+                chain.push(pinned);
+            }
+            Component::ParentDir => return Err(missing_guarded_root()),
+        }
+    }
+    Ok(())
+}
+
+fn remove_created_empty_directory(path: &Path, original: &File) -> io::Result<()> {
+    let parent_path = path.parent().ok_or_else(missing_guarded_root)?;
+    let name = path.file_name().ok_or_else(missing_guarded_root)?;
+    let parents = match lock_normalized_directory_chain(parent_path) {
+        Ok(parents) => parents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let parent = parents.last().ok_or_else(missing_guarded_root)?;
+    let current = match open_pinned_existing(
+        parent, name, FILE_READ_ATTRIBUTES | DELETE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, true,
+    ) {
+        Ok(current) => current,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if crate::file_identity(original)? != crate::file_identity(&current)? {
+        return Ok(());
+    }
+    check_pinned_directory(&current)?;
+    // The open denies rename/delete and SetFileInformationByHandle acts on
+    // the bound directory. Windows atomically refuses a nonempty directory.
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: current is live with DELETE access and info has the required layout.
+    if unsafe {
+        SetFileInformationByHandle(
+            current.as_raw_handle(), FileDispositionInfo,
+            (&info as *const FILE_DISPOSITION_INFO).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_DIR_NOT_EMPTY as i32) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
 
 /// Pin every directory in a native absolute spelling against rename/removal.
 /// Open each child relative to its pinned parent without following a reparse
@@ -269,6 +403,7 @@ unsafe extern "system" {
 
 const FILE_OPEN: u32 = 1;
 const FILE_CREATE: u32 = 2;
+const FILE_DIRECTORY_FILE: u32 = 1;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0020;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0040;
 const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000;
@@ -283,7 +418,13 @@ pub(crate) fn open_pinned_existing(
     share_mode: u32,
     backup_semantics: bool,
 ) -> io::Result<File> {
-    open_pinned(parent, name, desired_access, share_mode, backup_semantics, FILE_OPEN)
+    let type_options = if backup_semantics {
+        FILE_OPEN_FOR_BACKUP_INTENT
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    };
+    open_pinned(parent, name, desired_access, share_mode,
+        FILE_OPEN_REPARSE_POINT | type_options, FILE_OPEN)
 }
 
 /// Create one new regular file without reopening any pathname component.
@@ -293,7 +434,14 @@ pub(crate) fn create_pinned_new(
     desired_access: u32,
     share_mode: u32,
 ) -> io::Result<File> {
-    open_pinned(parent, name, desired_access, share_mode, false, FILE_CREATE)
+    open_pinned(parent, name, desired_access, share_mode,
+        FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE, FILE_CREATE)
+}
+
+fn create_pinned_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+    open_pinned(parent, name, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_DIRECTORY_FILE, FILE_CREATE)
 }
 
 fn open_pinned(
@@ -301,7 +449,7 @@ fn open_pinned(
     name: &OsStr,
     desired_access: u32,
     share_mode: u32,
-    backup_semantics: bool,
+    options: u32,
     disposition: u32,
 ) -> io::Result<File> {
     let mut wide = name.encode_wide().collect::<Vec<_>>();
@@ -350,11 +498,6 @@ fn open_pinned(
         information: 0,
     };
     let mut handle = ptr::null_mut();
-    let type_options = if backup_semantics {
-        FILE_OPEN_FOR_BACKUP_INTENT
-    } else {
-        FILE_NON_DIRECTORY_FILE
-    };
     // SAFETY: parent keeps the root handle alive, the counted UTF-16 name and
     // attributes live throughout the synchronous call, and both outputs are
     // valid writable storage.
@@ -368,7 +511,7 @@ fn open_pinned(
             0,
             share_mode,
             disposition,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT | type_options,
+            FILE_SYNCHRONOUS_IO_NONALERT | options,
             ptr::null(),
             0,
         )

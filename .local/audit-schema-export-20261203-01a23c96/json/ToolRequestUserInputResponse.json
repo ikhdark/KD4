@@ -1,0 +1,70 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "RequestUserInputDisposition": {
+      "enum": [
+        "answered",
+        "timed_out",
+        "skipped",
+        "interrupted",
+        "transport_error"
+      ],
+      "type": "string"
+    },
+    "ToolRequestUserInputAnswer": {
+      "description": "Captures a user's answer to a request_user_input question.",
+      "properties": {
+        "answers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "selectedOptionIndex": {
+          "description": "Zero-based index of an actual displayed choice, never of typed Other text.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "answers"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Response payload mapping question ids to answers.",
+  "properties": {
+    "answers": {
+      "additionalProperties": {
+        "$ref": "#/definitions/ToolRequestUserInputAnswer"
+      },
+      "type": "object"
+    },
+    "disposition": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RequestUserInputDisposition"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Absent or null for legacy clients. An interrupted or transport-error disposition is treated as an interruption even if the flag is false. An answered disposition with the flag set is treated as interrupted, not accepted. Timeout, skip and transport failure never imply approval."
+    },
+    "interrupted": {
+      "default": false,
+      "description": "Legacy interruption flag, also a veto on accepting a modern answer.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "answers"
+  ],
+  "title": "ToolRequestUserInputResponse",
+  "type": "object"
+}

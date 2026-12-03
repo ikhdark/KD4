@@ -54,6 +54,7 @@ pub use fsmonitor::FsmonitorOverride;
 pub use fsmonitor::FsmonitorProbeRunner;
 pub use fsmonitor::detect_fsmonitor_override;
 pub use historical::HistoricalFile;
+pub use historical::repository_ignore_case;
 pub use historical::read_historical_file;
 pub use info::CommitLogEntry;
 pub use info::GitDiffToRemote;

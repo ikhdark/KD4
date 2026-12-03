@@ -218,7 +218,7 @@ async fn refresh_backfill_once(
         default_model_provider_id,
         metadata::BACKFILL_LEASE_SECONDS,
         memo,
-        || tokio::time::Instant::now() >= stop_at,
+        stop_at,
     )
     .await;
     Ok(memo.last_pass_remainder())
@@ -503,12 +503,13 @@ async fn list_threads_db_matching(
                     crate::compression::existing_rollout_path(item.rollout_path.as_path()).await;
                 let existing_path = match existing_path {
                     Some(path)
-                        if crate::list::read_session_meta_line(&path)
+                        if crate::list::verified_rollout_thread_id(&path)
                             .await
-                            .is_ok_and(|header| header.meta.id != item.id) =>
+                            .is_ok_and(|canonical_id| canonical_id != item.id) =>
                     {
                         None
                     }
+                    // An unreadable file does not prove a different ID.
                     other => other,
                 };
                 (position, item, existing_path)
@@ -585,6 +586,17 @@ pub async fn find_rollout_path_by_id(
 }
 
 /// Reconcile rollout items into SQLite, falling back to scanning the rollout file.
+/// Extract a complete canonical metadata baseline without installing a SQLite row.
+pub async fn extract_rollout_metadata(
+    path: &Path,
+    default_provider: &str,
+) -> anyhow::Result<codex_state::ThreadMetadata> {
+    let (outcome, _) = metadata::extract_metadata_from_rollout_with_cache_status(
+        path, default_provider, false,
+    ).await?;
+    Ok(outcome.metadata)
+}
+
 pub async fn reconcile_rollout(
     context: Option<&codex_state::StateRuntime>,
     rollout_path: &Path,
@@ -628,6 +640,7 @@ pub struct SearchReconciliationObservation {
     phases_us: [u64; 6],
     step: usize,
     cache_hit: bool,
+    already_current: bool,
     metadata_id: Option<ThreadId>,
     elapsed_us: u64,
 }
@@ -641,6 +654,7 @@ impl SearchReconciliationObservation {
             phases_us: [0; 6],
             step: 1,
             cache_hit: false,
+            already_current: false,
             metadata_id: None,
             elapsed_us: 0,
         }
@@ -671,6 +685,7 @@ impl SearchReconciliationObservation {
         tracing::trace!(target: "codex_storage_search_phases",
             stage = "rollout_reconcile", success, thread_id,
             reconcile_step = self.step as u64, cache_hit = self.cache_hit,
+            already_current = self.already_current,
             authority_us, extraction_us, projection_us, state_reconcile_us,
             location_repair_us, parent_edge_us, elapsed_us = self.elapsed_us);
     }
@@ -770,51 +785,78 @@ async fn reconcile_rollout_from_file(
     let parent_thread_id = outcome.parent_thread_id;
     let mut metadata = outcome.metadata;
     metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
-    if let Ok(Some(existing_metadata)) = ctx.get_thread(metadata.id).await {
-        metadata.prefer_existing_git_info(&existing_metadata);
-        metadata.prefer_existing_explicit_title(&existing_metadata);
-    }
-    match archived_only {
-        Some(true) if metadata.archived_at.is_none() => {
-            metadata.archived_at = Some(metadata.updated_at);
-        }
-        Some(false) => {
-            metadata.archived_at = None;
-        }
-        Some(true) | None => {}
-    }
-    SearchReconciliationObservation::advance(observation);
-    if let Err(err) = ctx
-        .reconcile_thread_metadata(&metadata, expected.as_ref(), &source_version)
-        .await
+    let mut already_current = false;
+    if let (Some(_), Some(archived), Some(expected)) = (expected_id, archived_only, expected.as_ref())
+        && ctx.can_observe_current_search_candidate(
+            &metadata,
+            expected,
+            &source_version.0,
+            archived,
+        )
     {
-        warn!(
-            "state db reconcile_rollout upsert failed {}: {err}",
-            rollout_path.display()
-        );
-        return false;
+        // Re-resolve the physical path (including compression transitions) and
+        // check the catalog again after extraction. Any uncertainty uses the
+        // normal writer-fenced reconciliation, not a cached page result.
+        already_current = source_version.2.is_some()
+            && metadata::rollout_source_version(rollout_path)
+                .await
+                .is_ok_and(|latest| latest == source_version)
+            && ctx.get_thread(metadata.id).await.is_ok_and(|current| current.as_ref() == Some(expected));
     }
-    SearchReconciliationObservation::advance(observation);
-    if let Err(error) = ctx
-        .patch_existing_thread_metadata(metadata.id, |current| {
-            if !rollout_path.exists() && !rollout_path.with_extension("jsonl.zst").exists() {
-                return;
+    if let Some(observation) = observation.as_mut() {
+        observation.already_current = already_current;
+    }
+    if already_current {
+        SearchReconciliationObservation::advance(observation);
+        SearchReconciliationObservation::advance(observation);
+        SearchReconciliationObservation::advance(observation);
+    } else {
+        if let Ok(Some(existing_metadata)) = ctx.get_thread(metadata.id).await {
+            metadata.prefer_existing_git_info(&existing_metadata);
+            metadata.prefer_existing_explicit_title(&existing_metadata);
+        }
+        match archived_only {
+            Some(true) if metadata.archived_at.is_none() => {
+                metadata.archived_at = Some(metadata.updated_at);
             }
-            current.rollout_path = rollout_path.to_path_buf();
-            match archived_only {
-                Some(true) if current.archived_at.is_none() => {
-                    current.archived_at = Some(metadata.updated_at)
+            Some(false) => {
+                metadata.archived_at = None;
+            }
+            Some(true) | None => {}
+        }
+        SearchReconciliationObservation::advance(observation);
+        if let Err(err) = ctx
+            .reconcile_thread_metadata(&metadata, expected.as_ref(), &source_version)
+            .await
+        {
+            warn!(
+                "state db reconcile_rollout upsert failed {}: {err}",
+                rollout_path.display()
+            );
+            return false;
+        }
+        SearchReconciliationObservation::advance(observation);
+        if let Err(error) = ctx
+            .patch_existing_thread_metadata(metadata.id, |current| {
+                let Some(physical_path) = crate::compression::existing_rollout_path_blocking(rollout_path) else {
+                    return;
+                };
+                current.rollout_path = physical_path;
+                match archived_only {
+                    Some(true) if current.archived_at.is_none() => {
+                        current.archived_at = Some(metadata.updated_at)
+                    }
+                    Some(false) => current.archived_at = None,
+                    _ => {}
                 }
-                Some(false) => current.archived_at = None,
-                _ => {}
-            }
-        })
-        .await
-    {
-        warn!(%error, "rollout location reconciliation remains pending");
-        return false;
+            })
+            .await
+        {
+            warn!(%error, "rollout location reconciliation remains pending");
+            return false;
+        }
+        SearchReconciliationObservation::advance(observation);
     }
-    SearchReconciliationObservation::advance(observation);
     if let Some(parent_thread_id) = parent_thread_id
         && let Err(err) = ctx
             .infer_thread_spawn_edge_if_absent(parent_thread_id, metadata.id)
@@ -849,7 +891,9 @@ pub async fn read_repair_rollout_path(
     {
         saw_existing_metadata = true;
         let mut repaired = metadata.clone();
-        repaired.rollout_path = rollout_path.to_path_buf();
+        repaired.rollout_path = crate::compression::existing_rollout_path(rollout_path)
+            .await
+            .unwrap_or_else(|| rollout_path.to_path_buf());
         repaired.cwd = normalize_cwd_for_state_db(&repaired.cwd);
         match archived_only {
             Some(true) if repaired.archived_at.is_none() => {
@@ -866,10 +910,10 @@ pub async fn read_repair_rollout_path(
         warn!("state db discrepancy during read_repair_rollout_path: upsert_needed (fast path)");
         if let Err(err) = ctx
             .patch_existing_thread_metadata(thread_id, |current| {
-                if !rollout_path.exists() && !rollout_path.with_extension("jsonl.zst").exists() {
+                let Some(physical_path) = crate::compression::existing_rollout_path_blocking(rollout_path) else {
                     return;
-                }
-                current.rollout_path = rollout_path.to_path_buf();
+                };
+                current.rollout_path = physical_path;
                 current.cwd = normalize_cwd_for_state_db(&current.cwd);
                 match archived_only {
                     Some(true) if current.archived_at.is_none() => {

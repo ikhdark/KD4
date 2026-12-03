@@ -51,21 +51,38 @@ struct JobCustodyDiagnostic {
 
 impl JobCustodyDiagnostic {
     fn emit(self) {
-        let Self {
-            elapsed_us,
-            job,
-            phase,
-            flags,
-            queried,
-            active,
-        } = self;
-        // Diagnostics are best-effort. In particular, a closed stderr pipe
-        // must not turn an already-committed native transition into a panic.
-        let _ = writeln!(
-            io::stderr().lock(),
-            "job_custody observer_pid={} t_us={elapsed_us} job={job} phase={phase} flags={flags} query={queried} active={active}",
-            std::process::id(),
-        );
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const QUEUE_DEPTH: usize = 64;
+        static DROPPED: AtomicU64 = AtomicU64::new(0);
+        static SINK: OnceLock<Option<std::sync::mpsc::SyncSender<JobCustodyDiagnostic>>> =
+            OnceLock::new();
+        let sender = SINK.get_or_init(|| {
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<Self>(QUEUE_DEPTH);
+            std::thread::Builder::new()
+                .name("codex-job-custody-diagnostics".into())
+                .spawn(move || {
+                    while let Ok(record) = receiver.recv() {
+                        let Self { elapsed_us, job, phase, flags, queried, active } = record;
+                        let mut stderr = io::stderr().lock();
+                        let dropped = DROPPED.swap(0, Ordering::Relaxed);
+                        if dropped != 0 {
+                            let _ = writeln!(stderr, "job_custody_diagnostic_drop count={dropped}");
+                        }
+                        let _ = writeln!(
+                            stderr,
+                            "job_custody observer_pid={} t_us={elapsed_us} job={job} phase={phase} flags={flags} query={queried} active={active}",
+                            std::process::id(),
+                        );
+                    }
+                })
+                .ok()?;
+            Some(sender)
+        });
+        // A stalled, closed, or absent diagnostics sink never holds native custody.
+        if sender.as_ref().is_none_or(|sender| sender.try_send(self).is_err()) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -98,7 +115,23 @@ impl JobObject {
     }
 
     /// Creates a Job Object configured to terminate all members when its last handle closes.
+    /// Members may explicitly request breakaway.
     pub fn create() -> io::Result<Self> {
+        Self::create_with_breakaway(true)
+    }
+
+    /// Creates a kill-on-close Job Object with descendant containment from the start.
+    pub(crate) fn create_contained() -> io::Result<Self> {
+        let job = Self::create_with_breakaway(false)?;
+        if let Some(diagnostic) =
+            job.custody_diagnostic("contained", JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        {
+            diagnostic.emit();
+        }
+        Ok(job)
+    }
+
+    fn create_with_breakaway(allow_breakaway: bool) -> io::Result<Self> {
         // SAFETY: Both null arguments request the default security descriptor and an unnamed
         // job; the returned handle is checked before use.
         let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
@@ -109,14 +142,16 @@ impl JobObject {
         // OwnedHandle closes it once.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle.cast()) };
 
-        Self::set_limit_flags(
-            &handle,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-        )?;
+        let flags = if allow_breakaway {
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        } else {
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        };
+        Self::set_limit_flags(&handle, flags)?;
 
         Ok(Self {
             handle,
-            state: Mutex::new(JobState::Active { allow_breakaway: true }),
+            state: Mutex::new(JobState::Active { allow_breakaway }),
             contained_root: OnceLock::new(),
             preservation_reconciliation: OnceLock::new(),
         })
@@ -174,8 +209,10 @@ impl JobObject {
             .state
             .lock()
             .map_err(|_| io::Error::other("job state lock poisoned"))?;
-        if !matches!(*state, JobState::Active { .. }) {
-            return Err(io::Error::other("job containment is no longer active"));
+        match *state {
+            JobState::Active { allow_breakaway: false } => return Ok(()),
+            JobState::Active { allow_breakaway: true } => {}
+            _ => return Err(io::Error::other("job containment is no longer active")),
         }
         Self::set_limit_flags(&self.handle, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
         *state = JobState::Active { allow_breakaway: false };
@@ -380,6 +417,10 @@ impl crate::process::ChildTerminator for std::sync::Arc<JobObject> {
 
     fn kill(&mut self) -> io::Result<()> {
         self.terminate()
+    }
+
+    fn try_kill(&mut self) -> Option<io::Result<()>> {
+        Some(crate::process::require_tree_empty(self.try_terminate()))
     }
 
     fn tree_is_empty(&self) -> io::Result<bool> {

@@ -1,9 +1,8 @@
 //! Verifies plugin contents at execution, including one-time legacy approval migration.
 //!
-//! Runtime discovery stores declarations and approvals without scanning bundles. Each
-//! execution verifies fresh contents; dropping its future cancels the scan. Legacy
-//! approvals share one immutable bundle baseline per plugin and config home, across
-//! hooks, profiles, versions, and sessions.
+//! Runtime discovery declares approvals without scanning bundles. Windows binds
+//! execution to a sealed version, coalescing preparation per root and approved
+//! digest. Legacy approvals keep their existing first-use migration boundary.
 //! Ported from upstream 2bf2bdf82c ("Bind plugin hook approval to plugin contents").
 
 use std::fs;
@@ -19,16 +18,83 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use sha2::Digest;
 use sha2::Sha256;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub(super) struct PluginVersionCache {
+    versions: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<super::plugin_snapshot::PluginSnapshot>>>>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct PluginHookTrust {
     pub(super) root: AbsolutePathBuf,
     pub(super) declaration_hash: String,
     pub(super) trusted_hash: String,
     pub(super) trusted_content_hash: Option<String>,
     pub(super) legacy_baseline: Option<Arc<LegacyTrustBaseline>>,
+    #[cfg(windows)]
+    pub(super) version_cache: Arc<PluginVersionCache>,
 }
 
+impl PartialEq for PluginHookTrust {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.declaration_hash == other.declaration_hash
+            && self.trusted_hash == other.trusted_hash
+            && self.trusted_content_hash == other.trusted_content_hash
+            && self.legacy_baseline == other.legacy_baseline
+    }
+}
+
+impl Eq for PluginHookTrust {}
+
 impl PluginHookTrust {
+    #[cfg(windows)]
+    pub(super) async fn verified_version(
+        &self,
+    ) -> io::Result<Arc<super::plugin_snapshot::PluginSnapshot>> {
+        if self.trusted_hash != self.declaration_hash {
+            return Err(io::Error::other("plugin hook declaration changed; approval required"));
+        }
+        let trust = self.clone();
+        let mut versions = Arc::clone(&self.version_cache.versions).lock_owned().await;
+        let (cancelled, _cancel_on_drop) = tokio::sync::oneshot::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            let cancelled = || cancelled.is_closed();
+            ensure_active(&cancelled)?;
+            let expected = match (&trust.trusted_content_hash, &trust.legacy_baseline) {
+                (Some(hash), _) => Some(hash.clone()),
+                (None, Some(baseline)) => baseline.read()?,
+                (None, None) => None,
+            };
+            // The key names the approved sealed content, not the mutable
+            // installation. A new approval cannot reuse a previous digest.
+            if let Some(hash) = &expected
+                && let Some(snapshot) = versions.get(hash)
+            {
+                if !trust.matches_for_execution(hash, &cancelled)? {
+                    return Err(io::Error::other("plugin approval no longer matches this version"));
+                }
+                ensure_active(&cancelled)?;
+                return Ok(Arc::clone(snapshot));
+            }
+
+            let (snapshot, hash) = super::plugin_snapshot::PluginSnapshot::stage(&trust.root, &cancelled)?;
+            ensure_active(&cancelled)?;
+            if !trust.matches_for_execution(&hash, &cancelled)? {
+                return Err(io::Error::other("plugin contents changed; hook approval required"));
+            }
+            ensure_active(&cancelled)?;
+            let snapshot = Arc::new(snapshot);
+            versions.insert(hash, Arc::clone(&snapshot));
+            Ok(snapshot)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    /// Revalidate the installed content for hooks dispatched without a sealed
+    /// launch root. Windows MCP hooks use this check before calling the existing
+    /// session-scoped server; Windows command hooks use `verified_version`.
     pub(crate) async fn verify(&self) -> io::Result<()> {
         let trust = self.clone();
         // Receiver lifetime propagates cancellation even to a queued blocking job.

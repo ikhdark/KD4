@@ -20,7 +20,10 @@
       ]
     },
     "timeoutSecs": {
+      "description": "OAuth flow lifetime in seconds (0 to 86400). Omission or null means 300 seconds. Zero means one second; it does not disable the timeout.",
       "format": "int64",
+      "maximum": 86400.0,
+      "minimum": 0.0,
       "type": [
         "integer",
         "null"

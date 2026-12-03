@@ -6,9 +6,10 @@
       "type": "string"
     },
     "AdditionalFileSystemPermissions": {
+      "additionalProperties": false,
       "properties": {
         "entries": {
-          "description": "When present, replaces legacy `read` and `write`, including when empty.",
+          "description": "A non-null array replaces legacy `read` and `write`, even when empty. Omission and explicit null both fall back to the legacy fields.",
           "items": {
             "$ref": "#/definitions/V2FileSystemSandboxEntry"
           },
@@ -19,6 +20,7 @@
         },
         "globScanMaxDepth": {
           "format": "uint",
+          "maximum": 18446744073709551615,
           "minimum": 1.0,
           "type": [
             "integer",
@@ -49,38 +51,13 @@
       "type": "object"
     },
     "AdditionalNetworkPermissions": {
+      "additionalProperties": false,
       "properties": {
         "enabled": {
           "type": [
             "boolean",
             "null"
           ]
-        }
-      },
-      "type": "object"
-    },
-    "AdditionalPermissionProfile": {
-      "properties": {
-        "fileSystem": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AdditionalFileSystemPermissions"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "network": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AdditionalNetworkPermissions"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Partial overlay used for per-command permission requests."
         }
       },
       "type": "object"
@@ -292,10 +269,7 @@
             "acceptWithExecpolicyAmendment": {
               "properties": {
                 "execpolicy_amendment": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
+                  "$ref": "#/definitions/ExecPolicyAmendment"
                 }
               },
               "required": [
@@ -419,14 +393,15 @@
           "description": "Optional context for a managed-network approval prompt."
         },
         "proposedExecpolicyAmendment": {
-          "description": "Optional proposed execpolicy amendment to allow similar commands without prompting.",
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExecPolicyAmendment"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional proposed execpolicy amendment to allow similar commands without prompting."
         },
         "proposedNetworkPolicyAmendments": {
           "description": "Optional proposed network policy amendments (allow/deny host) for future requests.",
@@ -448,6 +423,8 @@
         "startedAtMs": {
           "description": "Unix timestamp (in milliseconds) when this approval request started.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "threadId": {
@@ -543,6 +520,13 @@
       ],
       "type": "object"
     },
+    "ExecPolicyAmendment": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
     "FileChange": {
       "oneOf": [
         {
@@ -593,6 +577,17 @@
                 "null"
               ]
             },
+            "move_path_uri": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/PathUri"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Canonical destination when the compatibility display path cannot round-trip."
+            },
             "type": {
               "enum": [
                 "update"
@@ -635,6 +630,8 @@
         "startedAtMs": {
           "description": "Unix timestamp (in milliseconds) when this approval request started.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "threadId": {
@@ -665,10 +662,7 @@
       "additionalProperties": false,
       "properties": {
         "default": {
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "type": "boolean"
         },
         "description": {
           "type": "string"
@@ -724,10 +718,7 @@
       "additionalProperties": false,
       "properties": {
         "default": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "description": {
           "type": "string"
@@ -742,10 +733,7 @@
           "items": {
             "type": "string"
           },
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array"
         },
         "title": {
           "type": "string"
@@ -774,10 +762,7 @@
       "additionalProperties": false,
       "properties": {
         "default": {
-          "type": [
-            "number",
-            "null"
-          ]
+          "type": "number"
         },
         "description": {
           "type": "string"
@@ -888,10 +873,7 @@
       "additionalProperties": false,
       "properties": {
         "default": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "description": {
           "type": "string"
@@ -901,12 +883,14 @@
         },
         "maxLength": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "minLength": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         },
         "title": {
@@ -972,10 +956,7 @@
           "items": {
             "type": "string"
           },
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array"
         },
         "description": {
           "type": "string"
@@ -985,12 +966,14 @@
         },
         "maxItems": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "minItems": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "title": {
@@ -1010,10 +993,7 @@
       "additionalProperties": false,
       "properties": {
         "default": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "description": {
           "type": "string"
@@ -1064,10 +1044,7 @@
           "items": {
             "type": "string"
           },
-          "type": [
-            "array",
-            "null"
-          ]
+          "type": "array"
         },
         "description": {
           "type": "string"
@@ -1077,12 +1054,14 @@
         },
         "maxItems": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "minItems": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "title": {
@@ -1102,10 +1081,7 @@
       "additionalProperties": false,
       "properties": {
         "default": {
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string"
         },
         "description": {
           "type": "string"
@@ -1392,7 +1368,7 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Legacy native working directory. For foreign selected environments this is a compatibility fallback; `cwd_uri` is authoritative."
+          "description": "Legacy native working directory. For foreign selected environments this is a compatibility fallback; `cwdUri` is authoritative."
         },
         "cwdUri": {
           "allOf": [
@@ -1424,6 +1400,8 @@
         "startedAtMs": {
           "description": "Unix timestamp (in milliseconds) when this approval request started.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "threadId": {
@@ -1509,7 +1487,8 @@
         "autoResolutionMs": {
           "default": null,
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1593,6 +1572,7 @@
     "V2FileSystemPath": {
       "oneOf": [
         {
+          "additionalProperties": false,
           "properties": {
             "path": {
               "$ref": "#/definitions/LegacyAppPathString"
@@ -1613,6 +1593,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "pattern": {
               "type": "string"
@@ -1633,6 +1614,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "type": {
               "enum": [
@@ -1655,6 +1637,25 @@
       ]
     },
     "V2FileSystemSandboxEntry": {
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "path": {
+            "properties": {
+              "type": {
+                "const": "glob_pattern"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
       "properties": {
         "access": {
           "$ref": "#/definitions/V2FileSystemAccessMode"
@@ -1667,11 +1668,19 @@
         "access",
         "path"
       ],
+      "then": {
+        "properties": {
+          "access": {
+            "const": "deny"
+          }
+        }
+      },
       "type": "object"
     },
     "V2FileSystemSpecialPath": {
       "oneOf": [
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "enum": [
@@ -1687,6 +1696,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "enum": [
@@ -1702,6 +1712,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "enum": [
@@ -1719,10 +1730,11 @@
           "required": [
             "kind"
           ],
-          "title": "KindV2FileSystemSpecialPath",
+          "title": "ProjectRootsV2FileSystemSpecialPath",
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "enum": [
@@ -1738,6 +1750,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "enum": [
@@ -1753,6 +1766,7 @@
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "properties": {
             "kind": {
               "enum": [
@@ -1774,12 +1788,68 @@
             "kind",
             "path"
           ],
+          "title": "UnknownV2FileSystemSpecialPath",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "current_working_directory"
+              ],
+              "type": "string"
+            },
+            "subpath": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "title": "CurrentWorkingDirectoryV2FileSystemSpecialPath",
           "type": "object"
         }
       ]
+    },
+    "W3cTraceContext": {
+      "properties": {
+        "traceparent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tracestate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     }
   },
   "description": "Request initiated from the server and sent to the client.",
+  "not": {
+    "anyOf": [
+      {
+        "required": [
+          "result"
+        ],
+        "title": "ResultServerRequest"
+      },
+      {
+        "required": [
+          "error"
+        ],
+        "title": "ErrorServerRequest"
+      }
+    ]
+  },
   "oneOf": [
     {
       "description": "NEW APIs Sent when approval is requested for a specific command execution. This request is used for Turns started via turn/start.",
@@ -2031,5 +2101,18 @@
       "type": "object"
     }
   ],
+  "properties": {
+    "trace": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/W3cTraceContext"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
+    }
+  },
   "title": "ServerRequest"
 }

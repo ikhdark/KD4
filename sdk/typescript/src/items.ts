@@ -27,6 +27,8 @@ export type CommandExecutionItem = {
     decoding_lossy: boolean;
     display_reduced: boolean;
     search_no_match: boolean;
+    /** An explicit post-launch executor denial, when reported. */
+    sandbox_denied?: boolean;
     failure_cause: string | null;
     raw_output_artifact_id: string | null;
   };
@@ -203,7 +205,8 @@ export type WebSearchAction =
   | { type: "search"; query?: string; queries?: string[] }
   | { type: "open_page"; url?: string }
   | { type: "find_in_page"; url?: string; pattern?: string }
-  | { type: "other" };
+  | { type: "other" }
+  | { type: "unknown"; raw: Record<string, unknown> & { type: string } };
 
 /** Captures a web search request. Completes when results are returned to the agent. */
 export type WebSearchItem = {
@@ -241,6 +244,13 @@ export type TodoListItem = {
   items: TodoItem[];
 };
 
+/** Additive item from a producer newer than the SDK. Its wire payload is preserved. */
+export type UnknownThreadItem = {
+  id: string;
+  type: "unknown";
+  raw: Record<string, unknown> & { id: string; type: string };
+};
+
 /** Canonical union of thread items and their type-specific payloads. */
 export type ThreadItem =
   | AgentMessageItem
@@ -255,4 +265,5 @@ export type ThreadItem =
   | CollabToolCallItem
   | WebSearchItem
   | TodoListItem
-  | ErrorItem;
+  | ErrorItem
+  | UnknownThreadItem;

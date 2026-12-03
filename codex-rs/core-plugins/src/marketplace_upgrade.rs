@@ -9,8 +9,8 @@ pub(crate) use self::activation::installed_marketplace_source_identity;
 use self::activation::read_installed_marketplace_metadata;
 pub(crate) use self::activation::recorded_git_marketplace_source_matches;
 pub(crate) use self::activation::write_installed_marketplace_metadata;
-use self::git::clone_git_source;
-use self::git::git_remote_revision;
+use self::git::acquire_git_revision;
+use self::git::resolve_git_revision;
 use crate::installed_marketplaces::marketplace_install_root;
 use crate::installed_marketplaces::try_lock_marketplace_operation;
 use crate::marketplace::validate_marketplace_root;
@@ -128,33 +128,32 @@ pub fn upgrade_configured_git_marketplaces(
             *record_in_base_config,
         )
     };
-    // Bound both concurrent Git work and the number of private checkouts.
-    // Publish each batch in configured order, after all network work has settled.
-    for batch in jobs.chunks(MARKETPLACE_UPGRADE_PREPARE_CONCURRENCY) {
-        let prepared = if let [job] = batch {
-            vec![prepare(job)]
-        } else {
-            std::thread::scope(|scope| {
-                let prepare = &prepare;
-                let workers = batch
-                    .iter()
-                    .map(|job| std::thread::Builder::new().spawn_scoped(scope, move || prepare(job)))
-                    .collect::<Vec<_>>();
-                workers
-                    .into_iter()
-                    .zip(batch)
-                    .map(|(worker, job)| match worker {
-                        Ok(worker) => worker
-                            .join()
-                            .unwrap_or_else(|_| Err("marketplace upgrade worker panicked".to_string())),
-                        // If the OS cannot start a worker, still process the
-                        // selected marketplace on this blocking caller.
-                        Err(_) => prepare(job),
-                    })
-                    .collect::<Vec<_>>()
-            })
+    // A finished private checkout still occupies a slot until publication.
+    // Preserve configured ordering in the returned roots and errors.
+    let mut results = std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let launch = |index: usize| {
+            let runner = &prepare;
+            let job = &jobs[index];
+            let done = send.clone();
+            let run = move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner(job)))
+                    .unwrap_or_else(|_| Err("marketplace upgrade worker panicked".to_string()));
+                let _ = done.send((index, result));
+            };
+            if jobs.len() == 1 || std::thread::Builder::new().spawn_scoped(scope, run).is_err() {
+                let _ = send.send((index, prepare(job)));
+            }
         };
-        for ((marketplace, record_in_base_config), prepared) in batch.iter().zip(prepared) {
+        let mut next = 0;
+        while next < jobs.len().min(MARKETPLACE_UPGRADE_PREPARE_CONCURRENCY) {
+            launch(next);
+            next += 1;
+        }
+        let mut results = Vec::with_capacity(jobs.len());
+        for _ in 0..jobs.len() {
+            let (index, prepared) = receive.recv().expect("one completion per marketplace job");
+            let (marketplace, record_in_base_config) = &jobs[index];
             let result = prepared.and_then(|prepared| {
                 publish_marketplace_upgrade(
                     codex_home,
@@ -166,14 +165,23 @@ pub fn upgrade_configured_git_marketplaces(
                     prepared,
                 )
             });
-            match result {
-                Ok(Some(upgraded_root)) => upgraded_roots.push(upgraded_root),
-                Ok(None) => {}
-                Err(message) => errors.push(ConfiguredMarketplaceUpgradeError {
-                    marketplace_name: marketplace.name.clone(),
-                    message,
-                }),
+            results.push((index, result));
+            if next < jobs.len() {
+                launch(next);
+                next += 1;
             }
+        }
+        results
+    });
+    results.sort_unstable_by_key(|(index, _)| *index);
+    for (index, result) in results {
+        match result {
+            Ok(Some(upgraded_root)) => upgraded_roots.push(upgraded_root),
+            Ok(None) => {}
+            Err(message) => errors.push(ConfiguredMarketplaceUpgradeError {
+                marketplace_name: jobs[index].0.name.clone(),
+                message,
+            }),
         }
     }
 
@@ -319,7 +327,7 @@ fn prepare_marketplace_upgrade(
 
     // Network lookup and checkout run against private staging, not the live lease.
     check_git_marketplace_metadata_size(source, ref_name, &marketplace.sparse_paths)?;
-    let remote_revision = git_remote_revision(source, ref_name, MARKETPLACE_UPGRADE_GIT_TIMEOUT)?;
+    let (remote_revision, selected_ref) = resolve_git_revision(source, ref_name, MARKETPLACE_UPGRADE_GIT_TIMEOUT)?;
     if existing_root_valid
         && observed_metadata.as_ref().is_some_and(|metadata| metadata.revision == remote_revision)
     {
@@ -347,9 +355,10 @@ fn prepare_marketplace_upgrade(
             )
         })?;
 
-    let activated_revision = clone_git_source(
+    let activated_revision = acquire_git_revision(
         source,
-        Some(&remote_revision),
+        selected_ref.as_deref(),
+        &remote_revision,
         &marketplace.sparse_paths,
         staged_dir.path(),
         MARKETPLACE_UPGRADE_GIT_TIMEOUT,

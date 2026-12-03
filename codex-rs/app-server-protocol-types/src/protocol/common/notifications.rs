@@ -251,6 +251,10 @@ server_notification_definitions! {
     /// Final exit notification for a `process/spawn` session.
     #[experimental("process/exited")]
     ProcessExited => "process/exited" (v2::ProcessExitedNotification),
+    #[delivery(required)]
+    /// Terminal observation failure; no status or cleanup success was confirmed.
+    #[experimental("process/exitUnconfirmed")]
+    ProcessExitUnconfirmed => "process/exitUnconfirmed" (v2::ProcessExitUnconfirmedNotification),
     CommandExecutionOutputDelta => "item/commandExecution/outputDelta" (v2::CommandExecutionOutputDeltaNotification),
     TerminalInteraction => "item/commandExecution/terminalInteraction" (v2::TerminalInteractionNotification),
     FileChangePatchUpdated => "item/fileChange/patchUpdated" (v2::FileChangePatchUpdatedNotification),

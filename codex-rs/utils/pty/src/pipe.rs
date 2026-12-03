@@ -35,9 +35,6 @@ use crate::managed_process::WindowsOperation;
 #[cfg(windows)]
 use crate::managed_process::run_windows_process_operation_before;
 
-#[cfg(unix)]
-use libc;
-
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
@@ -53,8 +50,6 @@ struct PipeChildTerminator {
     managed: Arc<ManagedRootProcess>,
     #[cfg(windows)]
     process: OwnedHandle,
-    #[cfg(unix)]
-    process_group: Arc<crate::process::ProcessGroupControl>,
 }
 
 impl ChildTerminator for PipeChildTerminator {
@@ -71,45 +66,48 @@ impl ChildTerminator for PipeChildTerminator {
     fn signal(&mut self, signal: ProcessSignal) -> io::Result<()> {
         match signal {
             ProcessSignal::Interrupt => {
-                #[cfg(unix)]
-                {
-                    self.process_group.signal(signal)
-                }
-                #[cfg(not(unix))]
-                {
-                    Err(crate::process::unsupported_signal(signal))
-                }
+                Err(crate::process::unsupported_signal(signal))
             }
         }
     }
 
     fn kill(&mut self) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            self.process_group.kill()
-        }
         #[cfg(windows)]
         {
-            self.managed.terminate().map_err(|job_error| {
-                // Killing only the root cannot establish that its descendants stopped.
-                // Keep the tree error visible and the terminator available for retry.
-                let fallback = match terminate_process(&self.process) {
-                    Ok(()) => "succeeded".to_owned(),
-                    Err(error) => format!("also failed: {error}"),
-                };
-                io::Error::other(format!(
-                    "failed to terminate pipe job ({job_error}); root process fallback {fallback}"
-                ))
-            })
+            self.managed.terminate().map_err(|error| self.root_fallback(error))
         }
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(windows))]
         {
             Ok(())
         }
     }
+
+    fn try_kill(&mut self) -> Option<io::Result<()>> {
+        #[cfg(windows)]
+        {
+            let status = self.managed.try_terminate().map_err(|error| self.root_fallback(error));
+            Some(crate::process::require_tree_empty(status))
+        }
+        #[cfg(not(windows))]
+        {
+            Some(self.kill())
+        }
+    }
 }
 
-
+#[cfg(windows)]
+impl PipeChildTerminator {
+    fn root_fallback(&self, job_error: io::Error) -> io::Error {
+        // Killing only the root cannot establish that its descendants stopped.
+        let fallback = match terminate_process(&self.process) {
+            Ok(()) => "succeeded".to_owned(),
+            Err(error) => format!("also failed: {error}"),
+        };
+        io::Error::other(format!(
+            "failed to terminate pipe job ({job_error}); root process fallback {fallback}"
+        ))
+    }
+}
 
 #[cfg(windows)]
 fn duplicate_process_handle(process: RawHandle) -> io::Result<OwnedHandle> {
@@ -349,7 +347,6 @@ async fn spawn_process_with_stdin_mode_reporting_pid(
         );
     }
 
-    #[cfg(not(unix))]
     let _ = inherited_fds;
 
     // Windows resolves a qualified executable before applying current_dir.
@@ -370,32 +367,6 @@ async fn spawn_process_with_stdin_mode_reporting_pid(
     let mut command = Command::new(program_path.as_os_str());
     #[cfg(not(windows))]
     let mut command = Command::new(program);
-    #[cfg(unix)]
-    if let Some(arg0) = arg0 {
-        command.arg0(arg0);
-    }
-    #[cfg(target_os = "linux")]
-    // SAFETY: getpid takes no pointers and has no memory or lifetime preconditions.
-    let parent_pid = unsafe { libc::getpid() };
-    #[cfg(all(unix, not(target_os = "linux")))]
-    let borrows_inherited_fds = !inherited_fds.is_empty();
-    #[cfg(unix)]
-    let mut inherited_fds = inherited_fds.to_vec();
-    #[cfg(unix)]
-    inherited_fds.sort_unstable();
-    #[cfg(unix)]
-    // SAFETY: The child callback uses only native process setup and async-signal-safe
-    // descriptor marking; its descriptor vector is allocated and sorted before fork.
-    unsafe {
-        command.pre_exec(move || {
-            crate::process_group::detach_from_tty()?;
-            #[cfg(target_os = "linux")]
-            crate::process_group::set_parent_death_signal(parent_pid)?;
-            crate::pty::mark_inherited_fds_cloexec_except(&inherited_fds);
-            Ok(())
-        });
-    }
-    #[cfg(not(unix))]
     let _ = arg0;
     command.current_dir(cwd);
     command.env_clear();
@@ -440,43 +411,7 @@ async fn spawn_process_with_stdin_mode_reporting_pid(
         .map_err(PipeSpawnError)?
     }
     #[cfg(not(windows))]
-    {
-        let managed = ManagedRootProcess::reserve_with_reclaim().await?;
-        let spawn = move || {
-            let child = command.spawn()?;
-            finish_pipe_process_setup(child, managed, launch_slot, priority)
-        };
-        #[cfg(all(unix, not(target_os = "linux")))]
-        if !borrows_inherited_fds {
-            return run_unix_spawn(spawn).await;
-        }
-        // A Linux pipe's PR_SET_PDEATHSIG follows the OS thread that forks.
-        // Do not fork on a transient worker or serialize every pipe globally.
-        // Borrowed descriptors on all Unix callers also stay live until fork.
-        spawn()
-    }
-}
-
-#[cfg(unix)]
-pub(crate) async fn run_unix_spawn<T: Send + 'static>(
-    operation: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let (send, receive) = oneshot::channel();
-    let runtime = tokio::runtime::Handle::current();
-    let observation = crate::process_observation::ProcessObservationContext::current();
-    let launch = move || {
-        let _runtime = runtime.enter();
-        crate::process_observation::ProcessObservationContext::scope_sync(observation, || {
-            // Dropping a queued launch waiter must not start a new child.
-            // After fork starts, the closure owns the live setup/session and
-            // an undeliverable result drops its ordinary cancellation owner.
-            if !send.is_closed() {
-                let _ = send.send(operation());
-            }
-        });
-    };
-    tokio::task::spawn_blocking(launch);
-    receive.await?
+    anyhow::bail!("KD4 pipe execution requires Windows");
 }
 
 fn finish_pipe_process_setup(
@@ -538,13 +473,6 @@ fn finish_pipe_process_setup(
             }
         }
     };
-    #[cfg(unix)]
-    let process_group = Arc::new(crate::process::ProcessGroupControl::new(
-        child
-            .id()
-            .ok_or_else(|| io::Error::other("missing child pid"))?,
-    ));
-
     #[cfg(windows)]
     let managed = Arc::new(managed);
     let stdin = child.stdin.take();
@@ -639,56 +567,17 @@ fn finish_pipe_process_setup(
     let wait_managed = Arc::clone(&managed);
     #[cfg(not(windows))]
     let wait_managed = managed;
-    #[cfg(unix)]
-    let wait_group = Arc::clone(&process_group);
-    #[cfg(unix)]
-    let exit_observation_lost = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
-    let wait_observation_lost = Arc::clone(&exit_observation_lost);
     let wait_handle: JoinHandle<()> = tokio::spawn(async move {
-        #[cfg(unix)]
-        let wait = async {
-            match wait_group.disarm_after_exit().await {
-                Ok(()) => child.wait().await,
-                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Err(error),
-                Err(error) => {
-                    log::warn!("failed to observe pipe exit before reaping: {error}");
-                    loop {
-                        match wait_group.try_reap(|| child.try_wait()) {
-                            Ok(Some(status)) => break Ok(status),
-                            Err(error) => break Err(error),
-                            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-                        }
-                    }
-                }
-            }
-        };
-        #[cfg(not(unix))]
         let wait = child.wait();
         let status = match wait.await {
             Ok(status) => status,
             Err(error) => {
-                #[cfg(unix)]
-                if error.raw_os_error() == Some(libc::ECHILD) {
-                    log::warn!("pipe exit status unavailable: {error}");
-                    wait_observation_lost.store(true, std::sync::atomic::Ordering::Release);
-                    return;
-                }
                 log::warn!("failed to observe pipe exit; retaining child and admission: {error}");
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    #[cfg(unix)]
-                    let status = wait_group.try_reap(|| child.try_wait());
-                    #[cfg(not(unix))]
                     let status = child.try_wait();
                     match status {
                         Ok(Some(status)) => break status,
-                        #[cfg(unix)]
-                        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
-                            log::warn!("pipe exit status unavailable: {error}");
-                            wait_observation_lost.store(true, std::sync::atomic::Ordering::Release);
-                            return;
-                        }
                         _ => {}
                     }
                 }
@@ -722,8 +611,6 @@ fn finish_pipe_process_setup(
             managed,
             #[cfg(windows)]
             process: windows_terminator,
-            #[cfg(unix)]
-            process_group,
         }),
         reader_handle,
         reader_abort_handles,
@@ -738,8 +625,6 @@ fn finish_pipe_process_setup(
     .with_stdin_close_request(stdin_close_tx)
     .with_stdin_close_receipt(stdin_receipt_rx)
     .with_deferred_priority_class(deferred_priority_class);
-    #[cfg(unix)]
-    let handle = handle.with_exit_observation_lost(exit_observation_lost);
 
     Ok(SpawnedProcess {
         session: handle,
@@ -760,7 +645,7 @@ pub async fn spawn_process(
     spawn_process_with_inherited_fds(program, args, cwd, env, arg0, &[]).await
 }
 
-/// Spawn with writable pipe input, preserving selected descriptors on Unix.
+/// Spawn with writable pipe input.
 pub async fn spawn_process_with_inherited_fds(
     program: &str,
     args: &[String],

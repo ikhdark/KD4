@@ -8,6 +8,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use futures::StreamExt;
+
 use codex_plugin::PluginSkillRoot;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
@@ -31,7 +33,7 @@ type RootSnapshots = HashMap<(PluginSkillRoot, FileSystemIdentity), Arc<SkillRoo
 /// plugins and passes a clone to skill loading as an optional preload.
 #[derive(Clone)]
 pub struct PluginSkillSnapshots {
-    cache_identity: u64,
+    cache_identity: Arc<AtomicU64>,
     installations: Arc<Mutex<InstallationBindings>>,
     snapshots_by_root: Arc<Mutex<RootSnapshots>>,
     preload_had_retryable_read_failures: Arc<AtomicBool>,
@@ -41,7 +43,9 @@ impl PluginSkillSnapshots {
     /// Creates an empty snapshot collection for a plugin load to populate.
     pub fn for_plugin_load() -> Self {
         Self {
-            cache_identity: NEXT_PLUGIN_SKILL_SNAPSHOT_IDENTITY.fetch_add(1, Ordering::Relaxed),
+            cache_identity: Arc::new(AtomicU64::new(
+                NEXT_PLUGIN_SKILL_SNAPSHOT_IDENTITY.fetch_add(1, Ordering::Relaxed),
+            )),
             installations: Arc::default(),
             snapshots_by_root: Arc::new(Mutex::new(HashMap::new())),
             preload_had_retryable_read_failures: Arc::default(),
@@ -55,10 +59,14 @@ impl PluginSkillSnapshots {
         plugin_id: String,
         acquire_read: Arc<dyn Fn() -> Option<Box<dyn Send + Sync>> + Send + Sync>,
     ) {
-        self.installations
+        let rebound = self.installations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(root, (plugin_id, acquire_read));
+            .insert(root, (plugin_id, acquire_read))
+            .is_some();
+        if rebound {
+            self.invalidate_parsed_roots();
+        }
     }
 
     /// Synchronous publication validation for callers already on a blocking thread.
@@ -125,7 +133,18 @@ impl PluginSkillSnapshots {
     }
 
     pub(crate) fn cache_identity(&self) -> u64 {
-        self.cache_identity
+        self.cache_identity.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn invalidate_parsed_roots(&self) {
+        let mut snapshots = self.snapshots_by_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshots.clear();
+        self.cache_identity.store(
+            NEXT_PLUGIN_SKILL_SNAPSHOT_IDENTITY.fetch_add(1, Ordering::Relaxed),
+            Ordering::Release,
+        );
     }
 }
 
@@ -162,17 +181,24 @@ pub(crate) async fn load_and_merge_skill_roots<I>(
 where
     I: IntoIterator<Item = SkillRoot>,
 {
-    let mut root_snapshots = Vec::new();
-    let mut has_retryable_read_failures = false;
-    for root in roots {
+    // Preserve discovery priority independently of completion order. Limit
+    // concurrent root scans, each of which also bounds per-file work.
+    const MAX_CONCURRENT_ROOTS: usize = 4;
+    let roots = roots.into_iter().collect::<Vec<_>>();
+    let mut results = futures::stream::iter(roots.into_iter().enumerate())
+        .map(|(index, root)| async move {
+        let publication = plugin_skill_snapshots.map(PluginSkillSnapshots::cache_identity);
         // Keep the exact installation leased through the cache lookup or filesystem scan.
         // Never reinterpret a replacement using the old plugin namespace/policy.
         let _installation_read = match (plugin_skill_snapshots, root.plugin_root.as_ref()) {
-            (Some(snapshots), Some(root)) => match snapshots.read_guard_for_root(root).await {
+            (Some(snapshots), Some(installation_root)) => match snapshots.read_guard_for_root(installation_root).await {
                 Ok(lease) => lease,
-                Err(_) => {
-                    has_retryable_read_failures = true;
-                    continue;
+                Err(error) => {
+                    return (index, Err(crate::model::SkillError {
+                        path: root.path.clone(),
+                        message: error.to_string(),
+                        is_warning: false,
+                    }));
                 }
             },
             _ => None,
@@ -211,20 +237,37 @@ where
                     && let Some(plugin_skill_snapshots) = plugin_skill_snapshots
                     && let Some(cache_key) = cache_key
                 {
-                    plugin_skill_snapshots
+                    let mut cache = plugin_skill_snapshots
                         .snapshots_by_root
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(cache_key, Arc::clone(&snapshot));
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if publication == Some(plugin_skill_snapshots.cache_identity()) {
+                        cache.insert(cache_key, Arc::clone(&snapshot));
+                    }
                 }
                 snapshot
             }
         };
-        has_retryable_read_failures |= snapshot.has_retryable_read_failures;
-        root_snapshots.push(snapshot);
-    }
-
+        (index, Ok(snapshot))
+    })
+    .buffer_unordered(MAX_CONCURRENT_ROOTS)
+    .collect::<Vec<_>>().await;
+    results.sort_unstable_by_key(|(index, _)| *index);
+    let mut has_retryable_read_failures = false;
+    let mut lease_errors = Vec::new();
+    let root_snapshots = results.into_iter().filter_map(|(_, result)| match result {
+        Ok(snapshot) => {
+            has_retryable_read_failures |= snapshot.has_retryable_read_failures;
+            Some(snapshot)
+        }
+        Err(error) => {
+            has_retryable_read_failures = true;
+            lease_errors.push(error);
+            None
+        }
+    }).collect();
     let mut outcome = merge_skill_root_snapshots(root_snapshots);
+    outcome.errors.extend(lease_errors);
     outcome.has_retryable_read_failures = has_retryable_read_failures;
     if has_retryable_read_failures && let Some(snapshots) = plugin_skill_snapshots {
         snapshots
@@ -259,6 +302,7 @@ fn merge_skill_root_snapshots(snapshots: Vec<Arc<SkillRootSnapshot>>) -> SkillLo
             root,
             skills,
             errors,
+            discovery_dependencies,
             file_system,
             ..
         } = Arc::unwrap_or_clone(snapshot);
@@ -275,12 +319,16 @@ fn merge_skill_root_snapshots(snapshots: Vec<Arc<SkillRootSnapshot>>) -> SkillLo
         }
         outcome.skills.extend(skills);
         outcome.errors.extend(errors);
+        outcome.discovery_dependencies.extend(discovery_dependencies);
     }
 
     let mut seen = HashMap::new();
     let mut skills = Vec::<crate::SkillMetadata>::new();
     for skill in outcome.skills.drain(..) {
-        let key = (skill.path_to_skills_md.clone(), skill.source.clone());
+        let key = (
+            skill.path_to_skills_md.clone(),
+            skill.source.as_ref().map(|source| source.file_system.clone()),
+        );
         if let Some(&index) = seen.get(&key) {
             let existing: &mut crate::SkillMetadata = &mut skills[index];
             if skill.plugin_id.is_some() && skill.plugin_id != existing.plugin_id {

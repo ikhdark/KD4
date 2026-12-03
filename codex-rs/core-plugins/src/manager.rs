@@ -29,6 +29,7 @@ use crate::marketplace::MarketplaceError;
 use crate::marketplace::MarketplaceInterface;
 use crate::marketplace::MarketplaceListError;
 use crate::marketplace::MarketplaceListOutcome;
+use crate::marketplace::MarketplaceListingMode;
 use crate::marketplace::MarketplacePluginAuthPolicy;
 use crate::marketplace::MarketplacePluginManifestFallback;
 use crate::marketplace::MarketplacePluginPolicy;
@@ -101,17 +102,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::Weak;
-use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::OnceCell;
 use tokio::sync::Semaphore;
+use tokio::sync::watch;
 use tracing::instrument;
 use tracing::warn;
 
-static CURATED_REPO_SYNC_STARTED: AtomicBool = AtomicBool::new(false);
+static CURATED_REPO_SYNC_HOMES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
 const FEATURED_PLUGIN_IDS_CACHE_TTL: std::time::Duration =
     std::time::Duration::from_secs(60 * 60 * 3);
 const RECOMMENDED_PLUGIN_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
@@ -213,13 +217,14 @@ enum RemoteInstalledPluginsCacheRefreshNotify {
 
 #[derive(Default)]
 struct RemoteInstalledPluginsCacheRefreshState {
-    requested: Option<RemoteInstalledPluginsCacheRefreshRequest>,
+    requested: Option<(RemoteInstalledPluginsCacheRefreshRequest, watch::Sender<Option<u64>>)>,
     active: Option<ActiveInstalledPluginsRefresh>,
     in_flight: bool,
 }
 
 struct ActiveInstalledPluginsRefresh {
     authority: RemoteRefreshAuthority,
+    completion: watch::Sender<Option<u64>>,
     ticket: u64,
     notify: RemoteInstalledPluginsCacheRefreshNotify,
     callback: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
@@ -1602,16 +1607,103 @@ impl PluginsManager {
         &self,
         visible_marketplaces: &[&str],
     ) -> Option<Vec<crate::remote::RemoteMarketplace>> {
-        let cache = match self.remote_installed_plugins_cache.read() {
-            Ok(cache) => cache,
-            Err(err) => err.into_inner(),
+        let plugins = self.remote_installed_plugins_at_observation(None, None)?;
+        Some(crate::remote::group_remote_installed_plugins_by_marketplaces(
+            &plugins,
+            visible_marketplaces,
+        ))
+    }
+
+    fn remote_installed_plugins_at_observation(
+        &self,
+        generation: Option<u64>,
+        ticket: Option<u64>,
+    ) -> Option<Arc<[RemoteInstalledPlugin]>> {
+        let cache = self
+            .remote_installed_plugins_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if generation.is_some_and(|generation| {
+            self.remote_installed_plugins_cache_generation.load(Ordering::Acquire) != generation
+        }) || ticket.is_some_and(|ticket| {
+            self.remote_installed_plugins_accepted_fetch.load(Ordering::Acquire) != ticket
+        }) {
+            return None;
+        }
+        cache.clone()
+    }
+
+    pub(crate) async fn remote_installed_plugin_marketplaces_for_suggestions(
+        self: &Arc<Self>,
+        config: &PluginsConfigInput,
+        auth: Option<&CodexAuth>,
+        visible_marketplaces: &[&str],
+    ) -> Option<Vec<crate::remote::RemoteMarketplace>> {
+        let plugins = self.remote_installed_plugins_for_suggestions(config, auth).await?;
+        Some(crate::remote::group_remote_installed_plugins_by_marketplaces(
+            &plugins,
+            visible_marketplaces,
+        ))
+    }
+
+    /// Cold tool suggestions need a complete installed inventory to exclude
+    /// already installed plugins. Join the account's refresh rather than
+    /// treating a missing observation as empty or starting a parallel GET.
+    async fn remote_installed_plugins_for_suggestions(
+        self: &Arc<Self>,
+        config: &PluginsConfigInput,
+        auth: Option<&CodexAuth>,
+    ) -> Option<Arc<[RemoteInstalledPlugin]>> {
+        let auth = auth.filter(|auth| auth.uses_codex_backend())?;
+        if !config.plugins_enabled
+            || !config.remote_plugin_enabled
+            || auth.get_account_id().is_none_or(|id| id.is_empty())
+        {
+            return None;
+        }
+
+        let generation = self.remote_installed_plugins_cache_generation.load(Ordering::Acquire);
+        if let Some(plugins) = self.remote_installed_plugins_at_observation(Some(generation), None) {
+            return Some(plugins);
+        }
+
+        let ticket = if let Some(mut completion) =
+            self.enqueue_missing_remote_installed_plugins(config, auth, generation)
+        {
+            // This bounds the caller's wait, including queue time. The refresh
+            // continues under its existing owner if the caller stops waiting.
+            tokio::time::timeout(
+                crate::remote::REMOTE_INSTALLED_PLUGIN_INVENTORY_TIMEOUT,
+                completion.changed(),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            // Do not consume a different request's published result if this
+            // observation has since been superseded within the same generation.
+            Some((*completion.borrow())?)
+        } else {
+            // Admission found the cache filled or the generation invalidated.
+            None
         };
-        let plugins = cache.as_ref()?;
-        Some(
-            crate::remote::group_remote_installed_plugins_by_marketplaces(
-                plugins,
-                visible_marketplaces,
-            ),
+        self.remote_installed_plugins_at_observation(Some(generation), ticket)
+    }
+
+    fn enqueue_missing_remote_installed_plugins(
+        self: &Arc<Self>,
+        config: &PluginsConfigInput,
+        auth: &CodexAuth,
+        generation: u64,
+    ) -> Option<watch::Receiver<Option<u64>>> {
+        self.enqueue_remote_installed_plugins_cache_refresh(
+            RemoteInstalledPluginsCacheRefreshRequest {
+                service_config: remote_plugin_service_config(config),
+                auth: Some(auth.clone()),
+                generation,
+                notify: RemoteInstalledPluginsCacheRefreshNotify::IfCacheChanged,
+                on_effective_plugins_changed: None,
+            },
+            /*only_if_missing*/ true,
         )
     }
 
@@ -2272,18 +2364,32 @@ impl PluginsManager {
     /// `None` selects the legacy discovery workflow.
     #[instrument(level = "trace", skip_all)]
     pub async fn recommended_plugin_candidates_for_config(
-        &self,
+        self: &Arc<Self>,
         input: RecommendedPluginCandidatesInput<'_>,
     ) -> Option<Vec<DiscoverableTool>> {
-        let mode = self
+        let RecommendedPluginsMode::Endpoint { plugins } = self
             .recommended_plugins_mode_for_config(input.plugins_config, input.auth)
-            .await;
-        self.recommended_candidates_from_mode(input, mode)
+            .await
+        else {
+            return None;
+        };
+        if plugins.is_empty() {
+            return Some(Vec::new());
+        }
+        let Some(installed) = self
+            .remote_installed_plugins_for_suggestions(input.plugins_config, input.auth)
+            .await
+        else {
+            // Keep endpoint mode selected. A failed fetch is not an empty
+            // inventory and must not switch to legacy discovery.
+            return Some(Vec::new());
+        };
+        Some(Self::recommended_candidates(input, plugins, &installed))
     }
 
     /// Read advisory recommendations without making model readiness depend on a fetch.
     pub fn cached_recommended_plugin_candidates_for_config(
-        &self,
+        self: &Arc<Self>,
         input: RecommendedPluginCandidatesInput<'_>,
     ) -> Option<Vec<DiscoverableTool>> {
         if !input.plugins_config.plugins_enabled
@@ -2296,41 +2402,46 @@ impl PluginsManager {
             .recommended_plugins_cache_generation
             .load(Ordering::Acquire);
         let key = recommended_plugins_cache_key(input.plugins_config, input.auth, generation);
-        let mode = self.cached_recommended_plugins_mode(&key)?;
-        self.recommended_candidates_from_mode(input, mode)
-    }
-
-    fn recommended_candidates_from_mode(
-        &self,
-        input: RecommendedPluginCandidatesInput<'_>,
-        mode: RecommendedPluginsMode,
-    ) -> Option<Vec<DiscoverableTool>> {
-        let RecommendedPluginsMode::Endpoint { plugins } = mode else {
+        let RecommendedPluginsMode::Endpoint { plugins } = self.cached_recommended_plugins_mode(&key)?
+        else {
             return None;
         };
         if plugins.is_empty() {
             return Some(Vec::new());
         }
+        let generation = self.remote_installed_plugins_cache_generation.load(Ordering::Acquire);
+        let Some(installed) = self.remote_installed_plugins_at_observation(Some(generation), None)
+        else {
+            // These callers are on the turn readiness path. Start or join the
+            // owned refresh without waiting and show no unfiltered candidates.
+            if let Some(auth) = input.auth
+                && auth.get_account_id().is_some_and(|id| !id.is_empty())
+            {
+                let _ = self.enqueue_missing_remote_installed_plugins(
+                    input.plugins_config, auth, generation,
+                );
+            }
+            return Some(Vec::new());
+        };
+        Some(Self::recommended_candidates(input, plugins, &installed))
+    }
 
+    fn recommended_candidates(
+        input: RecommendedPluginCandidatesInput<'_>,
+        plugins: Vec<crate::remote::RecommendedPlugin>,
+        installed: &[RemoteInstalledPlugin],
+    ) -> Vec<DiscoverableTool> {
         let installed_plugin_ids = input
             .loaded_plugins
             .plugins()
             .iter()
             .map(|plugin| plugin.config_name.as_str())
             .collect::<HashSet<_>>();
-        let installed_remote_plugin_ids = {
-            let cache = match self.remote_installed_plugins_cache.read() {
-                Ok(cache) => cache,
-                Err(err) => err.into_inner(),
-            };
-            cache
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .filter(|plugin| plugin.marketplace_name == REMOTE_GLOBAL_MARKETPLACE_NAME)
-                .map(|plugin| plugin.id.clone())
-                .collect::<HashSet<_>>()
-        };
+        let installed_remote_plugin_ids = installed
+            .iter()
+            .filter(|plugin| plugin.marketplace_name == REMOTE_GLOBAL_MARKETPLACE_NAME)
+            .map(|plugin| plugin.id.as_str())
+            .collect::<HashSet<_>>();
         let disabled_plugin_ids = input
             .disabled_tools
             .iter()
@@ -2357,10 +2468,10 @@ impl PluginsManager {
                 })
             })
             .collect();
-        Some(filter_request_plugin_install_discoverable_tools_for_client(
+        filter_request_plugin_install_discoverable_tools_for_client(
             candidates,
             input.app_server_client_name,
-        ))
+        )
     }
 
     fn cached_recommended_plugins_mode(
@@ -2742,10 +2853,13 @@ impl PluginsManager {
                 }],
             )
             .map_err(anyhow::Error::from)?;
+            let retired = pending_uninstall.commit_with_retired_root();
             if collect_telemetry {
-                Ok(pending_uninstall.commit_with_retired_root())
+                Ok(retired)
             } else {
-                pending_uninstall.commit();
+                if let Some(retired) = retired {
+                    drop(tokio::task::spawn_blocking(move || drop(retired)));
+                }
                 Ok(None)
             }
         })
@@ -2800,6 +2914,7 @@ impl PluginsManager {
             config,
             additional_roots,
             catalog.as_ref(),
+            /*source_identities*/ None,
             &mut MarketplaceDiscoveryCache::default(),
         )?;
         outcome.errors.extend(catalog.and_then(CuratedCatalogListing::into_error));
@@ -2824,7 +2939,9 @@ impl PluginsManager {
         let mut combined = ConfiguredMarketplaceListOutcome::default();
         let mut discovery_cache = MarketplaceDiscoveryCache::for_scope_count(scopes.len());
         let mut seen = HashMap::<String, (usize, usize)>::new();
+        let mut combined_sources = Vec::new();
         for scope in scopes {
+            let mut scope_sources = HashMap::new();
             let outcome = Self::list_marketplaces_with_context(
                 &self.store,
                 self.codex_home.as_path(),
@@ -2832,15 +2949,25 @@ impl PluginsManager {
                 &scope.config,
                 &scope.roots,
                 catalog.as_ref(),
+                Some(&mut scope_sources),
                 &mut discovery_cache,
             )?;
             combined.errors.extend(outcome.errors);
             for mut marketplace in outcome.marketplaces {
                 let marketplace_index = combined.marketplaces.len();
+                let source_identity = scope_sources.remove(&marketplace.path);
                 let had_plugins = !marketplace.plugins.is_empty();
                 let mut plugins = Vec::new();
                 for plugin in marketplace.plugins {
                     if let Some(&(marketplace_index, plugin_index)) = seen.get(&plugin.id) {
+                        if !source_identity.as_ref().is_some_and(|source| {
+                            combined_sources.get(marketplace_index).and_then(Option::as_ref)
+                                == Some(source)
+                        }) {
+                            // Preserve the first declaration without attributing
+                            // another source's installation to it.
+                            continue;
+                        }
                         let previous = &mut combined.marketplaces[marketplace_index].plugins[plugin_index];
                         if !previous.installed && plugin.installed && previous.source.is_install_materialized() {
                             previous.local_version = plugin.local_version.clone();
@@ -2860,6 +2987,7 @@ impl PluginsManager {
                     || (!had_plugins && !combined.marketplaces.iter()
                         .any(|previous| previous.path == marketplace.path))
                 {
+                    combined_sources.push(source_identity);
                     combined.marketplaces.push(marketplace);
                 }
             }
@@ -2919,6 +3047,7 @@ impl PluginsManager {
                     &config,
                     &[],
                     catalog.as_ref(),
+                    /*source_identities*/ None,
                     &mut MarketplaceDiscoveryCache::default(),
                 )?;
                 let snapshot = if retain_curated {
@@ -2945,20 +3074,23 @@ impl PluginsManager {
         config: &PluginsConfigInput,
         additional_roots: &[AbsolutePathBuf],
         catalog: Option<&CuratedCatalogListing>,
+        mut source_identities: Option<&mut HashMap<AbsolutePathBuf, String>>,
         discovery_cache: &mut MarketplaceDiscoveryCache,
     ) -> Result<ConfiguredMarketplaceListOutcome, MarketplaceError> {
         if !config.plugins_enabled {
             return Ok(ConfiguredMarketplaceListOutcome::default());
         }
 
-        let (mut installed_versions, enabled_plugins) =
-            Self::configured_plugin_states(store, codex_home, config);
+        let configured_plugins = configured_plugins_from_stack(&config.config_layer_stack, codex_home);
+        let effective_config = config.config_layer_stack.effective_config();
+        let mode = MarketplaceListingMode::ProductFiltered(restriction_product);
         let marketplace_outcome = Self::list_marketplaces_with_policy(
             codex_home,
             config,
             additional_roots,
             catalog.and_then(CuratedCatalogListing::available_root),
             /*observations*/ None,
+            mode,
             discovery_cache,
         );
         let mut seen_plugin_keys = HashSet::new();
@@ -2967,37 +3099,53 @@ impl PluginsManager {
             .into_iter()
             .filter_map(|marketplace| {
                 let marketplace_name = marketplace.name.clone();
+                let source_identity = marketplace.source_identity;
+                let curated = is_openai_curated_marketplace_name(&marketplace_name);
+                let configured_source = effective_config.get("marketplaces")
+                    .and_then(|marketplaces| marketplaces.get(&marketplace_name))
+                    .filter(|_| !curated)
+                    .map(|marketplace| crate::installed_marketplaces::configured_marketplace_source_identity(
+                        &marketplace_name, marketplace,
+                    ));
                 let plugins = marketplace
                     .plugins
                     .into_iter()
                     .filter_map(|plugin| {
                         let plugin_key = format!("{}@{marketplace_name}", plugin.name);
-                        if !seen_plugin_keys.insert(plugin_key.clone()) {
+                        // Discovery is first-source-wins, including declarations that
+                        // display mode excludes before loading plugin metadata.
+                        if !seen_plugin_keys.insert(plugin_key.clone())
+                            || !mode.includes_metadata(plugin.policy.products.as_deref())
+                        {
                             return None;
                         }
-                        if !match plugin.policy.products.as_deref() {
-                            None => true,
-                            Some([]) => false,
-                            Some(products) => restriction_product.is_some_and(|product| {
-                                product.matches_product_restriction(products)
-                            }),
-                        } {
-                            return None;
-                        }
-                        let plugin_id =
-                            PluginId::new(plugin.name.clone(), marketplace_name.clone()).ok();
-                        let installed_version = installed_versions.remove(&plugin_key);
+                        let configured = configured_plugins.get(&plugin_key);
+                        let installation = configured
+                            .and_then(|_| PluginId::new(plugin.name.clone(), marketplace_name.clone()).ok())
+                            .and_then(|plugin_id| store.read_plugin(&plugin_id).ok())
+                            .filter(|installation| {
+                                curated || (installation.matches_marketplace_source(&source_identity)
+                                    && configured_source.as_ref().is_none_or(|expected| {
+                                        expected.as_ref().is_ok_and(|expected| {
+                                            installation.matches_marketplace_source(expected)
+                                        })
+                                    }))
+                            });
+                        let installed_root = installation.as_ref()
+                            .and_then(|installation| installation.root.as_ref());
+                        let installed_version = installed_root
+                            .and_then(|root| root.as_path().file_name()?.to_str())
+                            .map(str::to_string);
                         let installed = installed_version.is_some();
-                        let enabled = enabled_plugins.contains(&plugin_key);
+                        // Enabled is the configured preference; only the
+                        // installation and its metadata are source-bound.
+                        let enabled = configured.is_some_and(|plugin| plugin.enabled);
                         let mut interface = plugin.interface;
                         let mut local_version = plugin.local_version;
                         let manifest_fallback = plugin.manifest_fallback.clone();
                         if installed
                             && plugin.source.is_install_materialized()
-                            && let Some(plugin_id) = plugin_id.as_ref()
-                            && let Some(plugin_root) = installed_version
-                                .as_deref()
-                                .map(|version| store.plugin_root(plugin_id, version))
+                            && let Some(plugin_root) = installed_root
                             && let Some(manifest) = load_plugin_manifest(plugin_root.as_path())
                         {
                             local_version = manifest.version.clone();
@@ -3011,9 +3159,6 @@ impl PluginsManager {
                         }
 
                         Some(ConfiguredMarketplacePlugin {
-                            // Enabled state is keyed by `<plugin>@<marketplace>`, so duplicate
-                            // plugin entries from duplicate marketplace files intentionally
-                            // resolve to the first discovered source.
                             id: plugin_key,
                             installed_version,
                             installed,
@@ -3029,6 +3174,11 @@ impl PluginsManager {
                     })
                     .collect::<Vec<_>>();
 
+                if !plugins.is_empty()
+                    && let Some(source_identities) = source_identities.as_deref_mut()
+                {
+                    source_identities.insert(marketplace.path.clone(), source_identity);
+                }
                 (!plugins.is_empty()).then_some(ConfiguredMarketplace {
                     name: marketplace.name,
                     path: marketplace.path,
@@ -3092,6 +3242,7 @@ impl PluginsManager {
             additional_roots,
             catalog.as_ref().and_then(CuratedCatalogListing::available_root),
             observations,
+            MarketplaceListingMode::Full,
             &mut MarketplaceDiscoveryCache::default(),
         );
         outcome.errors.extend(catalog.and_then(CuratedCatalogListing::into_error));
@@ -3705,9 +3856,19 @@ impl PluginsManager {
 
     fn schedule_remote_installed_plugins_cache_refresh(
         self: &Arc<Self>,
-        mut request: RemoteInstalledPluginsCacheRefreshRequest,
+        request: RemoteInstalledPluginsCacheRefreshRequest,
     ) {
-        let should_spawn = {
+        let _ = self.enqueue_remote_installed_plugins_cache_refresh(
+            request, /*only_if_missing*/ false,
+        );
+    }
+
+    fn enqueue_remote_installed_plugins_cache_refresh(
+        self: &Arc<Self>,
+        mut request: RemoteInstalledPluginsCacheRefreshRequest,
+        only_if_missing: bool,
+    ) -> Option<watch::Receiver<Option<u64>>> {
+        let (should_spawn, receiver) = {
             let mut state = match self.remote_installed_plugins_cache_refresh_state.write() {
                 Ok(state) => state,
                 Err(err) => err.into_inner(),
@@ -3720,7 +3881,15 @@ impl PluginsManager {
                     .remote_installed_plugins_cache_generation
                     .load(Ordering::Acquire)
             {
-                return;
+                return None;
+            }
+            // Recheck after acquiring the coordinator lock in case a complete
+            // observation was published after the caller saw a miss.
+            if only_if_missing && self.remote_installed_plugins_cache.read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+            {
+                return None;
             }
             let authority = RemoteRefreshAuthority::new(
                 &request.service_config, request.auth.as_ref(), request.generation,
@@ -3738,9 +3907,9 @@ impl PluginsManager {
                 if matches!(request.notify, RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh) {
                     active.notify = request.notify;
                 }
-                return;
+                return Some(active.completion.subscribe());
             }
-            if let Some(existing_request) = state.requested.as_ref()
+            let completion = if let Some((existing_request, completion)) = state.requested.as_ref()
                 && RemoteRefreshAuthority::new(
                     &existing_request.service_config, existing_request.auth.as_ref(), existing_request.generation,
                 ) == authority
@@ -3756,25 +3925,25 @@ impl PluginsManager {
                     request.on_effective_plugins_changed =
                         existing_request.on_effective_plugins_changed.clone();
                 }
-            }
-            state.requested = Some(request);
-            if state.in_flight {
-                false
+                completion.clone()
             } else {
-                state.in_flight = true;
-                true
-            }
+                watch::channel(None).0
+            };
+            let receiver = completion.subscribe();
+            // A different authority replaces the queued request. Dropping its
+            // sender wakes the old waiters without granting access to the new one.
+            state.requested = Some((request, completion));
+            let should_spawn = !state.in_flight;
+            state.in_flight = true;
+            (should_spawn, receiver)
         };
-        if !should_spawn {
-            return;
+        if should_spawn {
+            let manager = Arc::clone(self);
+            tokio::spawn(async move {
+                manager.run_remote_installed_plugins_cache_refresh_loop().await;
+            });
         }
-
-        let manager = Arc::clone(self);
-        tokio::spawn(async move {
-            manager
-                .run_remote_installed_plugins_cache_refresh_loop()
-                .await;
-        });
+        Some(receiver)
     }
 
     fn schedule_global_remote_catalog_cache_refresh(
@@ -3878,14 +4047,32 @@ impl PluginsManager {
         http_client_factory: HttpClientFactory,
         on_effective_plugins_changed: Option<EffectivePluginsChangedNotifier>,
     ) {
-        if CURATED_REPO_SYNC_STARTED.swap(true, Ordering::SeqCst) {
-            return;
-        }
         let manager = Arc::clone(self);
         let codex_home = self.codex_home.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("plugins-curated-repo-sync".to_string())
             .spawn(move || {
+                // Claim the actual destination even when callers use aliases or
+                // the home does not yet exist. Do this off the startup caller.
+                let codex_home = match std::fs::create_dir_all(codex_home.as_path())
+                    .and_then(|()| std::fs::canonicalize(codex_home.as_path()))
+                {
+                    Ok(path) => path,
+                    Err(err) => {
+                        warn!("failed to resolve curated plugin sync home: {err}");
+                        return;
+                    }
+                };
+                let homes = CURATED_REPO_SYNC_HOMES.get_or_init(Mutex::default);
+                if !homes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(codex_home.clone())
+                {
+                    return;
+                }
+                let release_failed_sync = || {
+                    homes.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&codex_home);
+                };
                 match sync_openai_plugins_repo(codex_home.as_path(), http_client_factory) {
                     Ok(curated_plugin_version) => {
                         let configured_curated_plugin_ids =
@@ -3906,19 +4093,18 @@ impl PluginsManager {
                                 manager.publish_installed_plugin_cache_refresh(
                                     on_effective_plugins_changed.as_ref(),
                                 );
-                                CURATED_REPO_SYNC_STARTED.store(false, Ordering::SeqCst);
+                                release_failed_sync();
                                 warn!("failed to refresh curated plugin cache after sync: {err}");
                             }
                         }
                     }
                     Err(err) => {
-                        CURATED_REPO_SYNC_STARTED.store(false, Ordering::SeqCst);
+                        release_failed_sync();
                         warn!("failed to sync curated plugins repo: {err}");
                     }
                 }
             })
         {
-            CURATED_REPO_SYNC_STARTED.store(false, Ordering::SeqCst);
             warn!("failed to start curated plugins repo sync task: {err}");
         }
     }
@@ -3928,12 +4114,13 @@ impl PluginsManager {
             let (request, ticket) = {
                 let mut state = self.remote_installed_plugins_cache_refresh_state.write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(mut request) = state.requested.take() else {
+                let Some((mut request, completion)) = state.requested.take() else {
                     state.in_flight = false;
                     return;
                 };
                 let ticket = self.begin_remote_installed_plugins_fetch();
                 state.active = Some(ActiveInstalledPluginsRefresh {
+                    completion,
                     authority: RemoteRefreshAuthority::new(
                         &request.service_config, request.auth.as_ref(), request.generation,
                     ),
@@ -3946,26 +4133,37 @@ impl PluginsManager {
             let installed_plugins = crate::remote::fetch_remote_installed_plugins(
                 &request.service_config, request.auth.as_ref(),
             ).await;
+            // Keep the attempt joinable through publication, but hold no
+            // coordinator lock while updating the cache.
+            let (changed, accepted_success) = match installed_plugins {
+                Ok(plugins) => {
+                    let accepted = self.accept_remote_installed_plugins(
+                        &request.service_config, request.auth.as_ref(), plugins, request.generation, ticket,
+                    );
+                    (accepted.unwrap_or(false), accepted.is_some())
+                }
+                Err(RemotePluginCatalogError::AuthRequired | RemotePluginCatalogError::UnsupportedAuthMode) => {
+                    let changed = self.clear_remote_installed_plugins_cache_if_generation(request.generation, Some(ticket))
+                        .unwrap_or(false);
+                    (changed, false)
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to refresh remote installed plugins cache");
+                    (false, false)
+                }
+            };
             let active = self.remote_installed_plugins_cache_refresh_state.write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .active.take();
             let Some(active) = active else { continue; };
-            let should_notify = match installed_plugins {
-                Ok(plugins) => {
-                    let Some(changed) = self.accept_remote_installed_plugins(
-                        &request.service_config, request.auth.as_ref(), plugins, request.generation, ticket,
-                    ) else { continue; };
-                    changed || matches!(active.notify, RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh)
-                }
-                Err(RemotePluginCatalogError::AuthRequired | RemotePluginCatalogError::UnsupportedAuthMode) => {
-                    self.clear_remote_installed_plugins_cache_if_generation(request.generation, Some(ticket))
-                        .unwrap_or(false)
-                }
-                Err(err) => {
-                    warn!(error = %err, "failed to refresh remote installed plugins cache");
-                    false
-                }
-            };
+            // Only publication returns a ticket. Closing without one wakes
+            // waiters on failure, invalidation or queued-request replacement.
+            if accepted_success {
+                active.completion.send_replace(Some(ticket));
+            }
+            drop(active.completion);
+            let should_notify = changed || (accepted_success
+                && matches!(active.notify, RemoteInstalledPluginsCacheRefreshNotify::AfterSuccessfulRefresh));
             if should_notify && let Some(callback) = active.callback {
                 callback();
             }
@@ -4054,6 +4252,7 @@ impl PluginsManager {
                         &scope.roots,
                         /*curated_marketplace_path*/ None,
                         /*observations*/ None,
+                        MarketplaceListingMode::Full,
                         &mut discovery_cache,
                     );
                     outcome.errors.extend(discovered.errors);
@@ -4122,45 +4321,13 @@ impl PluginsManager {
         }
     }
 
-    fn configured_plugin_states(
-        store: &PluginStore,
-        codex_home: &Path,
-        config: &PluginsConfigInput,
-    ) -> (HashMap<String, String>, HashSet<String>) {
-        let configured_plugins =
-            configured_plugins_from_stack(&config.config_layer_stack, codex_home);
-        let effective_config = config.config_layer_stack.effective_config();
-        let installed_versions = configured_plugins
-            .keys()
-            .filter_map(|plugin_key| {
-                let plugin_id = PluginId::parse(plugin_key).ok()?;
-                let installation = store.read_plugin(&plugin_id).ok()?;
-                if !is_openai_curated_marketplace_name(plugin_id.marketplace_name())
-                    && let Some(marketplace) = effective_config.get("marketplaces")
-                        .and_then(|marketplaces| marketplaces.get(plugin_id.marketplace_name()))
-                {
-                    let expected = crate::installed_marketplaces::configured_marketplace_source_identity(
-                        plugin_id.marketplace_name(), marketplace,
-                    ).ok()?;
-                    if !installation.matches_marketplace_source(&expected) { return None; }
-                }
-                installation.root.as_ref()?.as_path().file_name()?.to_str()
-                    .map(|version| (plugin_key.clone(), version.to_string()))
-            })
-            .collect::<HashMap<_, _>>();
-        let enabled_plugins = configured_plugins
-            .into_iter()
-            .filter_map(|(plugin_key, plugin)| plugin.enabled.then_some(plugin_key))
-            .collect::<HashSet<_>>();
-        (installed_versions, enabled_plugins)
-    }
-
     fn list_marketplaces_with_policy(
         codex_home: &Path,
         config: &PluginsConfigInput,
         additional_roots: &[AbsolutePathBuf],
         curated_marketplace_path: Option<PathBuf>,
         observations: Option<&mut HashMap<AbsolutePathBuf, ConfiguredMarketplaceRootObservation>>,
+        mode: MarketplaceListingMode,
         discovery_cache: &mut MarketplaceDiscoveryCache,
     ) -> MarketplaceListOutcome {
         // The curated catalog remains an additional root in the same sorted order.
@@ -4183,6 +4350,7 @@ impl PluginsManager {
             },
             observations,
             discover,
+            mode,
             discovery_cache,
         )
     }

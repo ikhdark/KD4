@@ -513,8 +513,26 @@ impl ExecCommandHandler {
                 parse_arguments(&arguments)?
             }
         };
-        context.env_overrides.clone_from(&args.env);
         let environment_is_remote = environment.is_remote();
+        // Only names that differ by case need a target-specific decision.
+        let mut names = std::collections::BTreeSet::new();
+        if args.env.keys().any(|name| !names.insert(name.to_ascii_uppercase())) {
+            let target_windows = if environment_is_remote {
+                environment.info().await
+                    .map_err(|error| command_not_started(format!("could not determine target environment: {error}")))?
+                    .operating_system
+                    .map(|os| os.eq_ignore_ascii_case("windows"))
+                    .or_else(|| native_environment_cwd.infer_path_convention()
+                        .map(|convention| convention == PathConvention::Windows))
+                    .ok_or_else(|| command_not_started("cannot resolve target case sensitivity for colliding command environment names".to_string()))?
+            } else {
+                cfg!(windows)
+            };
+            if target_windows {
+                return Err(command_argument_refusal("Command environment contains case-insensitive duplicate names.".into()));
+            }
+        }
+        context.env_overrides.clone_from(&args.env);
         // PostToolUse reports where a local command ran; remote paths keep the host cwd.
         let hook_tool_cwd = (!environment_is_remote).then(|| cwd.clone());
         let quiet_on_success = args.quiet_on_success;
@@ -564,11 +582,6 @@ impl ExecCommandHandler {
             )
             .await
             .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
-        if let Some(refusal) = crate::validation_task::mode_refusal(
-            &turn, policy_classification,
-        ) {
-            return Ok(boxed_tool_output(refusal));
-        }
         let preflight = preflight_invocation_for_kd4_runtime(
             turn.config.features.enabled(Feature::Kd4Runtime),
             original_invocation,
@@ -598,11 +611,6 @@ impl ExecCommandHandler {
                 )
                 .await
                 .map_err(|error| command_not_started(format!("command policy worker failed: {error}")))?;
-            if let Some(refusal) = crate::validation_task::mode_refusal(
-                &turn, policy_classification,
-            ) {
-                return Ok(boxed_tool_output(refusal));
-            }
             args.replace_command_invocation(&command_invocation);
         }
         let resolved_command = if invocation_changed {
@@ -1143,7 +1151,7 @@ impl ExecCommandHandler {
                 // complete answer or for a no-match result.
                 if nested_search_window && let Some(process_id) = response.process_id {
                     let notice = format!(
-                        "Search still running after {} s: its targets are too large to scan quickly, so this output is partial and is not a no-match result. Stop it with write_stdin({{session_id:{process_id},terminate:true}}) and narrow the paths or globs, or keep waiting with write_stdin({{session_id:{process_id}}}).",
+                        "Search still running after {} s: this output is partial and is not a no-match result. Poll with write_stdin using session_id {process_id} and incarnation from this result's session_capabilities. To stop the search and narrow the scope, use the same two fields with terminate: true.",
                         super::NESTED_SEARCH_EXEC_YIELD_TIME_MS / 1000,
                     );
                     response.repair_notice = Some(match response.repair_notice.take() {
@@ -1152,11 +1160,13 @@ impl ExecCommandHandler {
                     });
                 }
                 if let Some(process_id) = response.process_id {
-                    session
-                        .services
-                        .command_execution
-                        .update_running_artifact(process_id, finalized_artifact)
-                        .await;
+                    if let Some(capabilities) = &response.session_capabilities {
+                        session
+                            .services
+                            .command_execution
+                            .update_running_artifact(process_id, capabilities.incarnation, finalized_artifact)
+                            .await;
+                    }
                 } else if let Some(exit_code) = response.exit_code {
                     let tracked = if let Some((execution_id, parent_tool_execution_id)) =
                         tracked_execution.as_ref()

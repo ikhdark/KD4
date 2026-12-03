@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::sync::LazyLock;
+use std::sync::OnceLock;
 
 use sha2::Digest;
 use sha2::Sha384;
@@ -162,26 +164,59 @@ enum MigrationLineEndings {
     Crlf,
 }
 
-fn migration_checksum(
-    migration: &sqlx::migrate::Migration,
-    line_endings: MigrationLineEndings,
-) -> Vec<u8> {
-    let lf_sql = migration.sql.as_str().replace("\r\n", "\n");
-    let normalized_sql = match line_endings {
-        MigrationLineEndings::Lf => lf_sql,
-        MigrationLineEndings::Crlf => lf_sql.replace('\n', "\r\n"),
-    };
-    Sha384::digest(normalized_sql.as_bytes()).to_vec()
+type MigrationChecksums = [Vec<u8>; 2];
+
+fn build_migration_checksums(sql: &str) -> MigrationChecksums {
+    let lf = sql.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    [
+        Sha384::digest(lf.as_bytes()).to_vec(),
+        Sha384::digest(crlf.as_bytes()).to_vec(),
+    ]
+}
+
+struct EmbeddedChecksumEntry {
+    sql: &'static str,
+    checksums: OnceLock<MigrationChecksums>,
+}
+
+type EmbeddedChecksumIndex = BTreeMap<i64, Vec<EmbeddedChecksumEntry>>;
+
+static EMBEDDED_CHECKSUMS: LazyLock<EmbeddedChecksumIndex> = LazyLock::new(|| {
+    let mut index = EmbeddedChecksumIndex::new();
+    for migrator in [&STATE_MIGRATOR, &LOGS_MIGRATOR, &BUGS_MIGRATOR] {
+        for migration in migrator.migrations.iter() {
+            index.entry(migration.version).or_default().push(EmbeddedChecksumEntry {
+                sql: migration.sql.as_str(),
+                checksums: OnceLock::new(),
+            });
+        }
+    }
+    index
+});
+
+fn migration_checksums(migration: &sqlx::migrate::Migration) -> Cow<'static, [Vec<u8>; 2]> {
+    let sql = migration.sql.as_str();
+    if let Some(entries) = EMBEDDED_CHECKSUMS.get(&migration.version)
+        && let Some(known) = entries.iter().find(|known| std::ptr::eq(known.sql, sql))
+    {
+        // This path only caches the fixed embedded migration buffers; a
+        // custom migrator cannot poison this index or grow it without bound.
+        Cow::Borrowed(known.checksums.get_or_init(|| build_migration_checksums(known.sql)))
+    } else {
+        Cow::Owned(build_migration_checksums(sql))
+    }
 }
 
 fn matching_line_endings(
     migration: &sqlx::migrate::Migration,
     checksum: &[u8],
-) -> Vec<MigrationLineEndings> {
+) -> impl Iterator<Item = MigrationLineEndings> {
+    let checksums = migration_checksums(migration);
+    let matching = [checksums[0] == checksum, checksums[1] == checksum];
     [MigrationLineEndings::Lf, MigrationLineEndings::Crlf]
-        .into_iter()
-        .filter(|line_endings| migration_checksum(migration, *line_endings) == checksum)
-        .collect()
+        .into_iter().zip(matching)
+        .filter_map(|(line_endings, matches)| matches.then_some(line_endings))
 }
 
 
@@ -190,8 +225,10 @@ fn matching_line_endings(
 /// SQLx hashes the migration file bytes, so semantically identical SQL checked
 /// out with different line endings otherwise fails as a modified migration.
 /// Applied rows are never rewritten. Each known version is checked against the
-/// exact embedded hash or its LF/CRLF equivalent. Mixed conventions are valid
-/// when nothing is pending; upgrades still require one unambiguous convention.
+/// exact embedded hash or its LF/CRLF equivalent. For pending migrations, keep
+/// an unambiguous historical convention where possible for compatibility with
+/// older binaries. An ambiguous or mixed history uses LF; a new database uses
+/// the embedded checksums.
 pub(crate) async fn runtime_migrator_for_pool(
     pool: &SqlitePool,
     migrator: &Migrator,
@@ -208,54 +245,58 @@ pub(crate) async fn runtime_migrator_for_pool(
         BTreeMap::new()
     };
 
-    let mut recognized_checksums = BTreeMap::new();
-    let mut recognized_line_endings = BTreeSet::new();
-    for migration in migrator.migrations.iter() {
-        let Some(applied_checksum) = applied.get(&migration.version) else {
-            continue;
-        };
-        let matching = matching_line_endings(migration, applied_checksum);
-        if migration.checksum.as_ref() == applied_checksum.as_slice() || !matching.is_empty() {
-            recognized_checksums.insert(migration.version, applied_checksum.clone());
-            if let [line_endings] = matching.as_slice() {
-                recognized_line_endings.insert(*line_endings);
-            }
-        }
-    }
-
     let has_pending_migrations = migrator
         .migrations
         .iter()
         .any(|migration| !applied.contains_key(&migration.version));
-    let preferred_line_endings = if has_pending_migrations && !applied.is_empty() {
-        match recognized_line_endings.len() {
-            1 => recognized_line_endings.first().copied(),
-            0 => {
-                anyhow::bail!("cannot infer one unambiguous checksum convention for pending migrations");
-            }
-            _ => anyhow::bail!("applied migration history mixes LF and CRLF checksum conventions"),
-        }
-    } else {
-        None
-    };
+    let infer_convention = has_pending_migrations && !applied.is_empty();
 
     let mut compatible = Migrator {
-        migrations: Cow::Owned(migrator.migrations.iter().cloned().collect()),
+        migrations: migrator.migrations.clone(),
         ignore_missing: migrator.ignore_missing,
         locking: migrator.locking,
         no_tx: migrator.no_tx,
         table_name: migrator.table_name.clone(),
         create_schemas: migrator.create_schemas.clone(),
     };
-    for migration in compatible.migrations.to_mut() {
-        if let Some(applied_checksum) = recognized_checksums.get(&migration.version) {
-            migration.checksum = Cow::Owned(applied_checksum.clone());
+    let mut recognized_line_endings = BTreeSet::new();
+    for (index, migration) in migrator.migrations.iter().enumerate() {
+        let Some(applied_checksum) = applied.get(&migration.version) else {
+            continue;
+        };
+        let matches_embedded = migration.checksum.as_ref() == applied_checksum.as_slice();
+        if matches_embedded && !infer_convention {
             continue;
         }
-        if !applied.contains_key(&migration.version)
-            && let Some(line_endings) = preferred_line_endings
-        {
-            migration.checksum = Cow::Owned(migration_checksum(migration, line_endings));
+        let mut matching = matching_line_endings(migration, applied_checksum);
+        if let Some(line_endings) = matching.next() {
+            if !matches_embedded {
+                compatible.migrations.to_mut()[index].checksum = Cow::Owned(applied_checksum.clone());
+            }
+            if matching.next().is_none() {
+                recognized_line_endings.insert(line_endings);
+            }
+        }
+    }
+
+    if infer_convention {
+        let line_endings = if recognized_line_endings.len() == 1 {
+            recognized_line_endings.first().copied()
+        } else {
+            None
+        }
+        .unwrap_or(MigrationLineEndings::Lf);
+        for (index, migration) in migrator.migrations.iter().enumerate() {
+            if !applied.contains_key(&migration.version) {
+                let checksums = migration_checksums(migration);
+                let checksum = &checksums[match line_endings {
+                    MigrationLineEndings::Lf => 0,
+                    MigrationLineEndings::Crlf => 1,
+                }];
+                if migration.checksum.as_ref() != checksum.as_slice() {
+                    compatible.migrations.to_mut()[index].checksum = Cow::Owned(checksum.clone());
+                }
+            }
         }
     }
     Ok(compatible)
@@ -296,7 +337,7 @@ pub(crate) async fn repair_legacy_validation_index_migration_order(
     .fetch_all(pool)
     .await?;
     if !rows.iter().any(|(version, checksum)| {
-        *version == 41 && !matching_line_endings(index_migration, checksum).is_empty()
+        *version == 41 && matching_line_endings(index_migration, checksum).next().is_some()
     }) {
         return Ok(());
     }
@@ -317,13 +358,13 @@ pub(crate) async fn repair_legacy_validation_index_migration_order(
         .iter()
         .find_map(|(version, checksum)| (*version == 42).then_some(checksum.as_slice()));
     let version_41_is_legacy_indexes = checksum_41
-        .is_some_and(|checksum| !matching_line_endings(index_migration, checksum).is_empty());
+        .is_some_and(|checksum| matching_line_endings(index_migration, checksum).next().is_some());
     if !version_41_is_legacy_indexes {
         return Ok(());
     }
 
     let version_42_is_legacy_validation = checksum_42
-        .is_some_and(|checksum| !matching_line_endings(validation_migration, checksum).is_empty());
+        .is_some_and(|checksum| matching_line_endings(validation_migration, checksum).next().is_some());
     if checksum_42.is_some() && !version_42_is_legacy_validation {
         anyhow::bail!(
             "legacy migration 41 checksum matched thread/agent-job indexes, but migration 42 was not the recognized validation-history migration"
@@ -387,7 +428,7 @@ WHERE version = ?
         return Ok(());
     };
     if checksum.as_slice() != recency_migration.checksum.as_ref()
-        && matching_line_endings(recency_migration, &checksum).is_empty()
+        && matching_line_endings(recency_migration, &checksum).next().is_none()
     {
         return Ok(());
     }

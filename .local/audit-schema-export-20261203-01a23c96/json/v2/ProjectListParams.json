@@ -1,0 +1,85 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ProjectSortKey": {
+      "enum": [
+        "position",
+        "recencyAt"
+      ],
+      "type": "string"
+    },
+    "SortDirection": {
+      "enum": [
+        "asc",
+        "desc"
+      ],
+      "type": "string"
+    }
+  },
+  "if": {
+    "properties": {
+      "sortDirection": {
+        "not": {
+          "type": "null"
+        }
+      }
+    },
+    "required": [
+      "sortDirection"
+    ]
+  },
+  "properties": {
+    "cursor": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "limit": {
+      "description": "Defaults to 25 when omitted or null. The server clamps provided values to 1–100.",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "sortDirection": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/SortDirection"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A non-null direction requires a non-null sortKey. Defaults to asc for position and desc for recencyAt."
+    },
+    "sortKey": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ProjectSortKey"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Defaults to position. Recency sorting always places empty projects last."
+    }
+  },
+  "then": {
+    "properties": {
+      "sortKey": {
+        "not": {
+          "type": "null"
+        }
+      }
+    },
+    "required": [
+      "sortKey"
+    ]
+  },
+  "title": "ProjectListParams",
+  "type": "object"
+}

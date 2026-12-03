@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use codex_code_mode::OutputAttribution as NativeOutputAttribution;
 use codex_code_mode::RuntimeResponse;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_tools::ToolOutputOutcome;
@@ -23,7 +24,6 @@ use super::nested_results::nested_result_already_emitted;
 use super::nested_results::nested_result_content_items;
 use super::nested_results::unique_reported_native_failure;
 use super::response_adapter::into_function_call_output_content_items;
-use super::runtime_response::observation_failed;
 use super::runtime_response::runtime_response_cell_id;
 
 pub(super) fn merge_code_mode_signal(mut output: FunctionToolOutput, signal: JsonValue) -> FunctionToolOutput {
@@ -81,6 +81,7 @@ fn fold_nested_required_terminal(
 )]
 pub(super) fn format_runtime_response(
     response: RuntimeResponse,
+    execution_unknown: bool,
     requested_tokens: usize,
     hard_limit: usize,
     original_image_detail_supported: bool,
@@ -103,9 +104,8 @@ pub(super) fn format_runtime_response(
         | RuntimeResponse::Terminated { cell_id, .. }
         | RuntimeResponse::Result { cell_id, .. } => cell_id.to_string(),
     };
-    let execution_unknown = observation_failed(&response);
-    let observed_terminal_result = matches!(&response, RuntimeResponse::Result { .. });
-    let script_status = format_script_status(&response);
+    let observed_terminal_result = !execution_unknown && matches!(&response, RuntimeResponse::Result { .. });
+    let script_status = format_script_status(&response, execution_unknown);
     let output_loss = match &response {
         RuntimeResponse::Result { output_loss, .. } => output_loss.clone(),
         _ => None,
@@ -117,29 +117,29 @@ pub(super) fn format_runtime_response(
     // A yielded cell still owns its work. Publish required failures with its
     // terminal response, even if a nested call finishes just after yielding.
     let required_terminal = if yielded { None } else { required_terminal };
-    let (mut content_items, mut outcome, mut success, mut script_error) = match response {
+    let (mut content_items, mut attribution, mut outcome, mut success, mut script_error) = match response {
         RuntimeResponse::Yielded { content_items, .. }
         | RuntimeResponse::ExplicitYield { content_items, .. } => {
-            let content_items = into_function_call_output_content_items(content_items);
-            (content_items, OutputOutcome::Success, true, None)
+            let (content_items, attribution) = into_function_call_output_content_items(content_items);
+            (content_items, attribution, OutputOutcome::Success, true, None)
         }
         RuntimeResponse::Terminated { content_items, .. } => {
-            let content_items = into_function_call_output_content_items(content_items);
-            (content_items, OutputOutcome::Failure, false, None)
+            let (content_items, attribution) = into_function_call_output_content_items(content_items);
+            (content_items, attribution, OutputOutcome::Failure, false, None)
         }
         RuntimeResponse::Result {
             content_items,
             error_text,
             ..
         } => {
-            let content_items = into_function_call_output_content_items(content_items);
+            let (content_items, attribution) = into_function_call_output_content_items(content_items);
             let success = error_text.is_none();
             let outcome = if success {
                 OutputOutcome::Success
             } else {
                 OutputOutcome::Failure
             };
-            (content_items, outcome, success, error_text)
+            (content_items, attribution, outcome, success, error_text)
         }
     };
     // Only output the script itself produced, before host-generated nested
@@ -162,6 +162,9 @@ pub(super) fn format_runtime_response(
             FunctionCallOutputContentItem::InputText { text }
                 if text.starts_with(prefix) && text.len() as u64 == bytes))?;
         receipt.as_object_mut()?.remove("evidence_prefix");
+        if index < attribution.len() {
+            attribution.remove(index);
+        }
         Some(content_items.remove(index))
     });
     if let Some(receipt) = &mut helper_failure {
@@ -315,6 +318,9 @@ pub(super) fn format_runtime_response(
         // other failures show the diagnostic before the retained results.
         let index = if preserve_emitted_prefix_offsets { content_items.len() } else { 0 };
         content_items.insert(index, FunctionCallOutputContentItem::InputText { text });
+        if index < attribution.len() {
+            attribution.insert(index, None);
+        }
         index
     });
     sanitize_image_detail_items(original_image_detail_supported, &mut content_items);
@@ -375,6 +381,8 @@ pub(super) fn format_runtime_response(
         }
     }
     canonical_content_items.extend(helper_evidence);
+    let canonical_text_only = canonical_content_items.iter().all(|item|
+        matches!(item, FunctionCallOutputContentItem::InputText { .. }));
     let total_lines = line_offset
         + code_mode_text_content(&canonical_content_items)
             .lines()
@@ -394,7 +402,7 @@ pub(super) fn format_runtime_response(
     let whole_limit = recovery_whole_limit.filter(|_| success && !yielded);
     let truncate = |items, budget, hard, whole| truncate_code_mode_result_at_lines(
         items, Some(budget), outcome, hard, diagnostic_index,
-        Some((line_offset, total_lines)), whole,
+        canonical_text_only.then_some((line_offset, total_lines)), whole, &attribution,
     );
     let missing_controls = |items: &[FunctionCallOutputContentItem]| {
         if command_states.is_empty() {
@@ -403,14 +411,14 @@ pub(super) fn format_runtime_response(
         command_control_receipts(command_states, &code_mode_text_content(items), completed_cleanly)
     };
     let packet_token_limit = requested_tokens.min(hard_limit);
-    let fit = |items: Vec<FunctionCallOutputContentItem>, limit, hard, whole, has_recovery| {
+    let fit = |items: Vec<FunctionCallOutputContentItem>, limit: usize, hard: usize, whole: Option<usize>, has_recovery: bool| {
         let initial_controls = missing_controls(&items);
-        if has_recovery {
+        if has_recovery || status_item.is_some() || output_loss_item.is_some() {
             // The final admission notice is attached after rendering. Charge
             // status, loss and command controls before fitting discretionary
             // text into the remaining space; never cut an owned handle.
             fit_code_mode_controls(items, status_item.as_ref(), output_loss_item.as_ref(),
-                limit, initial_controls, truncate, missing_controls)
+                limit.min(hard), initial_controls, truncate, missing_controls)
         } else if command_states.is_empty() {
             (truncate(items, limit, hard, whole), Vec::new())
         } else if initial_controls.is_empty() {
@@ -433,6 +441,7 @@ pub(super) fn format_runtime_response(
         fit(items, limit, limit, Some(limit), true)
     };
     let fits_by_bytes = command_states.is_empty()
+        && status_item.is_none() && output_loss_item.is_none()
         && packet_token_limit > 0
         && content_items.iter().try_fold(0usize, |size, item| {
             let bytes = match item {
@@ -457,9 +466,9 @@ pub(super) fn format_runtime_response(
     // A cut or modified print cannot prove that the entire projection arrived.
     for (projection, diagnostic) in printed_read_duplicates {
         if content_items.iter().any(|item| matches!(item,
-            FunctionCallOutputContentItem::InputText { text } if text == &projection))
+            FunctionCallOutputContentItem::InputText { text } if text.as_str() == projection.as_str()))
             && let Some(index) = content_items.iter().position(|item| matches!(item,
-                FunctionCallOutputContentItem::InputText { text } if text == &diagnostic))
+                FunctionCallOutputContentItem::InputText { text } if text.as_str() == diagnostic.as_str()))
         {
             content_items.remove(index);
         }
@@ -525,6 +534,11 @@ pub(super) fn format_runtime_response(
         );
         let mut omitted_lines = omitted_lines;
         let recovery_selector = match (omitted_lines.is_empty(), helper_recovery_selector) {
+            // Ordinary line coordinates address joined text only. The root
+            // selector works for mixed output without treating byte ranges as
+            // lines or retrieving the wrong text item.
+            (_, _) if visible_output_truncated && !canonical_text_only =>
+                Some(serde_json::json!({"kind":"json_pointer", "pointer":""})),
             (false, Some(helper)) if helper["kind"] == "lines" => {
                 if let (Some(start), Some(end)) = (helper["start"].as_u64(), helper["end"].as_u64()) {
                     omitted_lines.push((start as usize, end as usize));
@@ -589,8 +603,8 @@ fn fit_code_mode_controls(
     ((body, truncated, omitted), all_controls)
 }
 
-fn format_script_status(response: &RuntimeResponse) -> String {
-    if observation_failed(response) {
+fn format_script_status(response: &RuntimeResponse, execution_unknown: bool) -> String {
+    if execution_unknown {
         return format!("Cell execution state unknown after host observation failure (cell ID {})", runtime_response_cell_id(response));
     }
     match response {
@@ -658,11 +672,13 @@ fn truncate_code_mode_result_at_lines(
     diagnostic_index: Option<usize>,
     source_lines: Option<(usize, usize)>,
     recovery_whole_limit: Option<usize>,
+    attribution: &[Option<NativeOutputAttribution>],
 ) -> (
     Vec<FunctionCallOutputContentItem>,
     bool,
     Vec<(usize, usize)>,
 ) {
+    let attribution = |index: usize| attribution.get(index).and_then(Option::as_ref);
     let diagnostic_text = code_mode_text_content(&items);
     let requested_limit =
         max_output_tokens.unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL);
@@ -692,13 +708,14 @@ fn truncate_code_mode_result_at_lines(
     {
         let (offset, total) = source_lines.unwrap_or((0, diagnostic_text.lines().count()));
         let (truncated, omitted_lines) =
-            codex_utils_output_truncation::truncate_model_text_at_lines_with_limits(
+            truncate_code_mode_text(
                 &diagnostic_text,
                 limits.applied_limit,
                 whole_packet_limit,
                 offset,
                 total,
-                Some("{cell_output_artifact_id}"),
+                source_lines.map(|_| "{cell_output_artifact_id}"),
+                attribution(0),
             );
         let omitted = truncated != diagnostic_text;
         // Keep original item boundaries for a fitting packet, including empty
@@ -714,28 +731,64 @@ fn truncate_code_mode_result_at_lines(
     }
 
     if limits.applied_limit != 0
-        && codex_utils_output_truncation::model_token_count(&diagnostic_text) <= whole_packet_limit
+        && codex_utils_output_truncation::model_token_count_capped(
+            &diagnostic_text, whole_packet_limit,
+        ) <= whole_packet_limit
     {
         return (items, false, Vec::new());
     }
     if let Some(error_index) = diagnostic_index {
-        return truncate_code_mode_failure(items, error_index, limits.applied_limit, source_lines);
+        return truncate_code_mode_failure(items, error_index, limits.applied_limit, source_lines, attribution);
     }
-    truncate_code_mode_text_items(items, limits.applied_limit, source_lines)
+    truncate_code_mode_text_items(items, limits.applied_limit, source_lines, attribution)
+}
+
+fn truncate_code_mode_text(
+    text: &str,
+    limit: usize,
+    whole_packet_limit: usize,
+    offset: usize,
+    total: usize,
+    artifact_id: Option<&str>,
+    attribution: Option<&NativeOutputAttribution>,
+) -> (String, Option<(usize, usize)>) {
+    use codex_utils_output_truncation::{OutputAttribution, SearchRecord, SourceFrame};
+    let Some(attribution) = attribution.filter(|a| a.source_frames.len() <= 256 && a.search_records.len() <= 256) else {
+        return codex_utils_output_truncation::truncate_model_text_at_lines_with_limits(
+            text, limit, whole_packet_limit, offset, total, artifact_id,
+        );
+    };
+    let source_frames = attribution.source_frames.iter().map(|frame| SourceFrame {
+        label_start: frame.label_start,
+        body_start: frame.body_start,
+        body_end: frame.body_end,
+    }).collect::<Vec<_>>();
+    let search_records = attribution.search_records.iter().map(|record| SearchRecord {
+        start: record.start,
+        end: record.end,
+        path: &record.path,
+        hits: record.hits,
+    }).collect::<Vec<_>>();
+    codex_utils_output_truncation::truncate_model_text_with_attribution(
+        text, limit, whole_packet_limit, offset, total, artifact_id,
+        OutputAttribution { source_frames: &source_frames, search_records: &search_records },
+    )
 }
 
 /// Preserve each registered text result and its position relative to media.
 /// Complete small results yield their unused share before large ones truncate.
 /// Returns each item's omitted line range separately: lines between two gaps
 /// were shown, so recovery must not name them again.
-fn truncate_code_mode_text_items(
+fn truncate_code_mode_text_items<'a>(
     items: Vec<FunctionCallOutputContentItem>,
     token_limit: usize,
     source_lines: Option<(usize, usize)>,
+    attribution: impl Fn(usize) -> Option<&'a NativeOutputAttribution>,
 ) -> (Vec<FunctionCallOutputContentItem>, bool, Vec<(usize, usize)>) {
     let costs = items.iter().enumerate().filter_map(|(index, item)| match item {
         FunctionCallOutputContentItem::InputText { text } => {
-            Some((index, codex_utils_output_truncation::model_token_count(text)))
+            // Counts above the full pool cannot change any item's share.
+            Some((index, codex_utils_output_truncation::model_token_count_capped(text, token_limit)))
         }
         _ => None,
     }).collect::<Vec<_>>();
@@ -754,8 +807,9 @@ fn truncate_code_mode_text_items(
     let projected = items.into_iter().enumerate().map(|(index, item)| {
         let FunctionCallOutputContentItem::InputText { text } = item else { return item };
         offset += usize::from(seen_text);
-        let (projected, gap) = codex_utils_output_truncation::truncate_model_text_at_lines_with_recovery(
-            &text, budgets[index], offset, total, Some("{cell_output_artifact_id}"),
+        let (projected, gap) = truncate_code_mode_text(
+            &text, budgets[index], budgets[index], offset, total,
+            source_lines.map(|_| "{cell_output_artifact_id}"), attribution(index),
         );
         omitted |= projected != text;
         omitted_lines.extend(gap);
@@ -766,11 +820,12 @@ fn truncate_code_mode_text_items(
     (projected, omitted, omitted_lines)
 }
 
-fn truncate_code_mode_failure(
+fn truncate_code_mode_failure<'a>(
     mut items: Vec<FunctionCallOutputContentItem>,
     error_index: usize,
     token_limit: usize,
     source_lines: Option<(usize, usize)>,
+    attribution: impl Fn(usize) -> Option<&'a NativeOutputAttribution>,
 ) -> (
     Vec<FunctionCallOutputContentItem>,
     bool,
@@ -780,7 +835,7 @@ fn truncate_code_mode_failure(
     else {
         unreachable!("the caller identifies a script-error text item")
     };
-    let error_tokens = codex_utils_output_truncation::model_token_count(&error_text);
+    let error_tokens = codex_utils_output_truncation::model_token_count_capped(&error_text, token_limit);
     let diagnostic_first = error_index == 0;
     let other_text = code_mode_text_content(&items);
     let (offset, total) =
@@ -802,7 +857,8 @@ fn truncate_code_mode_failure(
     let (mut projected, mut omitted, other_gaps) = truncate_code_mode_text_items(
         items,
         other_policy.token_budget(),
-        Some((other_offset, total)),
+        source_lines.map(|_| (other_offset, total)),
+        |index| attribution(index + usize::from(index >= error_index)),
     );
     let mut omitted_lines = Vec::new();
     let error_text = if error_tokens <= reserved_error_tokens {
@@ -814,7 +870,7 @@ fn truncate_code_mode_failure(
             reserved_error_tokens,
             error_offset,
             total,
-            Some("{cell_output_artifact_id}"),
+            source_lines.map(|_| "{cell_output_artifact_id}"),
         );
         omitted_lines.extend(gap);
         text

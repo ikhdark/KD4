@@ -45,13 +45,18 @@ impl RemoteProcess {
         }
     }
 
-    async fn start(
+    pub(crate) async fn start_before(
         &self,
         mut params: ExecParams,
+        deadline: tokio::time::Instant,
     ) -> Result<StartedExecProcess, crate::ExecServerError> {
+        let now = tokio::time::Instant::now();
+        if deadline <= now {
+            return Err(crate::ExecServerError::ProcessStartTimedOut);
+        }
         // A legacy caller cannot re-enable a sandbox through a remote backend.
         params.sandbox = None;
-        let deadline = tokio::time::Instant::now() + crate::client::PROCESS_START_TIMEOUT;
+        let deadline = deadline.min(now + crate::client::PROCESS_START_TIMEOUT);
         let client = match &self.client {
             RemoteProcessClient::Lazy(client) => tokio::time::timeout_at(deadline, client.get())
                 .await
@@ -68,7 +73,10 @@ impl RemoteProcess {
 
 impl ExecBackend for RemoteProcess {
     fn start(&self, params: ExecParams) -> ExecBackendFuture<'_> {
-        Box::pin(RemoteProcess::start(self, params))
+        Box::pin(async move {
+            let deadline = tokio::time::Instant::now() + crate::client::PROCESS_START_TIMEOUT;
+            self.start_before(params, deadline).await
+        })
     }
 }
 

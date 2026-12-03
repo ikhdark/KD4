@@ -149,15 +149,19 @@ pub(crate) fn is_dangerous_powershell_words(words: &[String]) -> bool {
     if is_explicit_executable_spelling(&command) && super::is_dangerous_to_call_with_exec(words) {
         return true;
     }
+    // Strip only the stock module qualifier, not a filesystem path.
+    let cmdlet = command
+        .strip_prefix(r"microsoft.powershell.management\")
+        .unwrap_or(&command);
     if matches!(
-        command.as_str(),
+        cmdlet,
         "start-process" | "start" | "saps" | "invoke-item" | "ii"
     ) && args_have_url(args)
     {
         return true;
     }
     if matches!(
-        command.as_str(),
+        cmdlet,
         "remove-item" | "ri" | "rm" | "del" | "erase" | "rd" | "rmdir"
     ) && args.iter().any(|arg| is_powershell_force_parameter(arg))
     {
@@ -225,10 +229,7 @@ fn has_force_remove_executable(tokens: &[String]) -> bool {
         return false;
     }
     fn force_removes(segment: &[String]) -> bool {
-        segment.iter().enumerate().any(|(index, word)| {
-            is_explicit_executable_spelling(word)
-                && super::is_dangerous_to_call_with_exec(&segment[index..])
-        })
+        super::any_force_remove_suffix(segment, is_explicit_executable_spelling)
     }
     let mut segment = Vec::new();
     for token in tokens {
@@ -285,6 +286,12 @@ fn is_dangerous_cmd(command: &[String]) -> bool {
         let Some(cmd) = segment.first() else {
             return false;
         };
+
+        // These constructs can place an operation after a condition or loop.
+        // This lexer cannot prove the child command position.
+        if cmd.eq_ignore_ascii_case("if") || cmd.eq_ignore_ascii_case("for") {
+            return true;
+        }
 
         // Classic `cmd /c ... start https://...` ShellExecute path.
         if cmd.eq_ignore_ascii_case("start") && args_have_url(segment) {
@@ -357,6 +364,7 @@ fn split_cmd_script(script: &str) -> Option<Vec<Vec<String>>> {
                 quoted = !quoted;
                 started = true;
             }
+            '(' | ')' if !quoted => return None,
             '^' if !quoted => {
                 word.push(chars.next()?);
                 started = true;

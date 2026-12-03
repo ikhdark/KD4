@@ -198,18 +198,49 @@ fn local_personality_messages_for_slug(
 ) -> Option<ModelMessages> {
     match slug {
         "gpt-5.2-codex" | "exp-codex-personality" => Some(ModelMessages {
-            instructions_template: Some(format!(
-                "{PERSONALITY_PLACEHOLDER}\n\n{base_instructions}"
-            )),
-            instructions_variables: Some(ModelInstructionsVariables {
-                personality_default: Some(String::new()),
-                personality_friendly: Some(LOCAL_FRIENDLY_TEMPLATE.to_string()),
-                personality_pragmatic: Some(LOCAL_PRAGMATIC_TEMPLATE.to_string()),
-            }),
+            instructions_template: Some(mirrored_instructions_template(base_instructions)),
+            instructions_variables: Some(local_personality_variables()),
             approvals: None,
         }),
         _ => None,
     }
+}
+
+fn mirrored_instructions_template(base_instructions: &str) -> String {
+    format!("{PERSONALITY_PLACEHOLDER}\n\n{base_instructions}")
+}
+
+fn local_personality_variables() -> ModelInstructionsVariables {
+    ModelInstructionsVariables {
+        personality_default: Some(String::new()),
+        personality_friendly: Some(LOCAL_FRIENDLY_TEMPLATE.to_string()),
+        personality_pragmatic: Some(LOCAL_PRAGMATIC_TEMPLATE.to_string()),
+    }
+}
+
+/// Refresh a live-default prompt and any local mirror of its prior value together.
+pub(crate) fn refresh_default_base_instructions(model: &mut ModelInfo) {
+    let base_instructions = codex_protocol::models::default_base_instructions();
+    if model.base_instructions == base_instructions {
+        return;
+    }
+    if let Some(messages) = model.model_messages.as_mut()
+        && let Some(template) = messages.instructions_template.as_mut()
+        && template
+            .strip_prefix(PERSONALITY_PLACEHOLDER)
+            .and_then(|body| body.strip_prefix("\n\n"))
+            == Some(model.base_instructions.as_str())
+        && messages.instructions_variables.as_ref().is_some_and(|vars| {
+            vars.personality_default.as_deref() == Some("")
+                && vars.personality_friendly.as_deref() == Some(LOCAL_FRIENDLY_TEMPLATE)
+                && vars.personality_pragmatic.as_deref() == Some(LOCAL_PRAGMATIC_TEMPLATE)
+        })
+    {
+        // Match the local mirror's full shape, not just a template whose
+        // neutral body is similar; authored instructions may differ in policy.
+        *template = mirrored_instructions_template(&base_instructions);
+    }
+    model.base_instructions = base_instructions;
 }
 
 pub(crate) fn apply_local_personality_messages(model: &mut ModelInfo, requested_slug: &str) {
@@ -221,7 +252,22 @@ pub(crate) fn apply_local_personality_messages(model: &mut ModelInfo, requested_
         return;
     }
     let Some(mut local_messages) =
-        local_personality_messages_for_slug(requested_slug, &model.base_instructions)
+        local_personality_messages_for_slug(&model.slug, &model.base_instructions).or_else(|| {
+            // Preserve existing exact registrations when the active catalog
+            // only defines a less-specific family (e.g. gpt-5.2).
+            local_personality_messages_for_slug(requested_slug, &model.base_instructions)
+        }).or_else(|| {
+            // Only an accepted catalog alias can reach a registered local
+            // style this way, never an unlisted authoritative discovery ID.
+            if requested_slug == model.slug {
+                return None;
+            }
+            let alias = namespaced_model_suffix(requested_slug).unwrap_or(requested_slug);
+            ["gpt-5.2-codex", "exp-codex-personality"]
+                .into_iter()
+                .find(|slug| matches_model_slug(alias, slug))
+                .and_then(|slug| local_personality_messages_for_slug(slug, &model.base_instructions))
+        })
     else {
         return;
     };

@@ -39,7 +39,7 @@
           "type": "boolean"
         },
         "optOutNotificationMethods": {
-          "description": "Exact notification method names that should be suppressed for this connection (for example `thread/started`).",
+          "description": "App-server notification method names to suppress for this connection (for example `thread/started`). Matching is exact and case-sensitive. Unrecognized names do not suppress any notification; the server logs their positions. Transport control frames are negotiated separately.",
           "items": {
             "type": "string"
           },

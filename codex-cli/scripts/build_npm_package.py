@@ -292,7 +292,9 @@ def compute_platform_package_version(version: str, platform_tag: str) -> str:
     # upstream release numbers, and upstream publishes `<version>-<tag>` under
     # the same package name, so the marker keeps the launcher's alias pin from
     # being satisfied by an upstream native payload from the public registry.
-    return f"{version}-kd4-{platform_tag}"
+    # Keep the marker out of build metadata, which npm ignores for matching.
+    version_core, separator, build = version.partition("+")
+    return f"{version_core}-kd4-{platform_tag}{separator}{build}"
 
 
 def build_codex_package_json(version: str) -> dict:
@@ -529,15 +531,39 @@ def run_npm_pack(
         if not tarball_path.exists():
             raise RuntimeError(f"Expected npm pack output not found: {tarball_path}")
 
-        smoke_test_npm_tarball(tarball_path, native_tarball, cli_tarball=cli_tarball)
+        # npm pack lists the actual entries in the tarball it just wrote.
+        # Only a complete listing with one manifest proves that the first
+        # match also has tarfile's default last-match semantics.
+        files = pack_output[0].get("files")
+        unique_manifest = (
+            isinstance(files, list)
+            and pack_output[0].get("entryCount") == len(files)
+            and sum(
+                entry.get("path") in ("package.json", "package.json/")
+                for entry in files
+                if isinstance(entry, dict)
+            ) == 1
+        )
+        smoke_test_npm_tarball(
+            tarball_path,
+            native_tarball,
+            cli_tarball=cli_tarball,
+            unique_packed_manifest=unique_manifest,
+        )
         tarball_path.replace(output_path)
     return output_path
 
 
-def npm_tarball_manifest(tarball_path: Path) -> dict:
+def npm_tarball_manifest(tarball_path: Path, *, unique_manifest: bool = False) -> dict:
+    manifest_name = "package/package.json"
     with tarfile.open(tarball_path, "r:gz") as tarball:
         try:
-            manifest = tarball.extractfile("package/package.json")
+            if unique_manifest:
+                # Passing the member object avoids indexing the rest of the archive.
+                member = next((entry for entry in tarball if entry.name == manifest_name), None)
+                manifest = tarball.extractfile(member) if member is not None else None
+            else:
+                manifest = tarball.extractfile(manifest_name)
         except KeyError as exc:
             raise RuntimeError(f"npm tarball has no package.json: {tarball_path}") from exc
         if manifest is None:
@@ -550,8 +576,9 @@ def smoke_test_npm_tarball(
     native_tarball: Path | None = None,
     *,
     cli_tarball: Path | None = None,
+    unique_packed_manifest: bool = False,
 ) -> None:
-    packed = npm_tarball_manifest(tarball_path)
+    packed = npm_tarball_manifest(tarball_path, unique_manifest=unique_packed_manifest)
     package_name = packed["name"]
     cli = packed
     local_args = []
@@ -594,34 +621,41 @@ def smoke_test_npm_tarball(
             env.setdefault("NPM_CONFIG_CACHE", str(smoke_dir / "npm-cache"))
         env["CODEX_HOME"] = str(smoke_dir / "codex-home")
         Path(env["CODEX_HOME"]).mkdir()
-        subprocess.run(
-            [
-                resolve_tool("npm"),
-                "install",
-                # Without an explicit prefix npm installs into the nearest ancestor
-                # holding package.json or node_modules, e.g. the user's home.
-                "--prefix",
-                str(smoke_dir),
-                "--force",
-                "--ignore-scripts",
-                "--include=optional" if native_tarball is not None else "--omit=optional",
-                # A paired CLI needs only local files. A paired SDK also has
-                # third-party dependencies and honors npm's offline setting.
-                *(["--offline"] if native_tarball is not None and cli_tarball is None else []),
-                "--no-audit",
-                "--no-fund",
-                "--no-package-lock",
-                str(tarball_path.resolve()),
-                *local_args,
-            ],
-            cwd=smoke_dir,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=env,
-            timeout=120,
-        )
+        try:
+            subprocess.run(
+                [
+                    resolve_tool("npm"),
+                    "install",
+                    # Without an explicit prefix npm installs into the nearest ancestor
+                    # holding package.json or node_modules, e.g. the user's home.
+                    "--prefix",
+                    str(smoke_dir),
+                    "--force",
+                    "--ignore-scripts",
+                    "--include=optional" if native_tarball is not None else "--omit=optional",
+                    # A paired CLI needs only local files. A paired SDK also has
+                    # third-party dependencies and honors npm's offline setting.
+                    *(["--offline"] if native_tarball is not None and cli_tarball is None else []),
+                    "--no-audit",
+                    "--no-fund",
+                    "--no-package-lock",
+                    str(tarball_path.resolve()),
+                    *local_args,
+                ],
+                cwd=smoke_dir,
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+                timeout=120,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            if exc.stdout:
+                tail = exc.stdout[-8192:]
+                if len(tail) < len(exc.stdout):
+                    print("npm smoke install output (last 8192 bytes):", file=sys.stderr)
+                print(tail.decode("utf-8", errors="replace").rstrip(), file=sys.stderr)
+            raise
         installed = smoke_dir / "node_modules" / package_name
         if not (installed / "package.json").is_file():
             raise RuntimeError(

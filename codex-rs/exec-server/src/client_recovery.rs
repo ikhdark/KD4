@@ -734,7 +734,8 @@ impl Inner {
         // map iterator through the spawned recovery future's suspension points.
         let sessions = self
             .sessions
-            .load_full()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .filter(|(_, session)| session.recoverable.load(Ordering::Acquire))
             .map(|(process_id, session)| (process_id.clone(), Arc::clone(session)))

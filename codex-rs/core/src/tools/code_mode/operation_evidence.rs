@@ -52,7 +52,7 @@ pub(super) fn publish(
     runtime_tool_call_id: &str,
     tool_name: &ToolName,
     payload: &ToolPayload,
-    result: &JsonValue,
+    result: Arc<JsonValue>,
     failed: bool,
     duration: Duration,
     exact_result: Option<ExactResultArtifact>,
@@ -111,7 +111,7 @@ pub(super) fn publish_rejection(
     });
     publish_envelope(
         exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name,
-        payload, &result, true, duration, None, preceding,
+        payload, Arc::new(result), true, duration, None, preceding,
     )
 }
 
@@ -123,13 +123,12 @@ fn publish_envelope(
     runtime_tool_call_id: &str,
     tool_name: &ToolName,
     payload: JsonValue,
-    result: &JsonValue,
+    result: Arc<JsonValue>,
     failed: bool,
     duration: Duration,
     exact_result: Option<ExactResultArtifact>,
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
 ) -> Option<futures::future::Shared<futures::future::BoxFuture<'static, ()>>> {
-    let evidence = serde_json::json!({"payload": payload, "result": result});
     let arguments = serde_json::json!({
         "call_id": call_id, "parent_call_id": parent_call_id,
         "parent_cell_id": cell_id.as_str(),
@@ -162,16 +161,16 @@ fn publish_envelope(
                 required.await;
             }
             // Keep the initial view attributable without reopening the result.
-            let command_view = (tool_is_launch && evidence["result"]["delivered_view_bytes"].is_u64()
-                && evidence["result"]["raw_output_artifact_id"].is_string())
+            let command_view = (tool_is_launch && result["delivered_view_bytes"].is_u64()
+                && result["raw_output_artifact_id"].is_string())
                 .then(|| serde_json::json!({
-                    "output_artifact_id": evidence["result"]["raw_output_artifact_id"],
-                    "delivered_view_bytes": evidence["result"]["delivered_view_bytes"],
+                    "output_artifact_id": result["raw_output_artifact_id"],
+                    "delivered_view_bytes": result["delivered_view_bytes"],
                 }));
             let reference_text = exact_result.as_ref().and_then(|slot| slot.get()).and_then(
                 |(id, sha256, bytes)| {
                     let mut reference = serde_json::json!({
-                        "payload": evidence["payload"],
+                        "payload": payload,
                         "result_reference": {
                             "artifact_id": id, "canonical_sha256": sha256, "canonical_bytes": bytes,
                             "recovery": {"tool": "read_tool_output", "arguments": {
@@ -185,9 +184,18 @@ fn publish_envelope(
                     inline_receipt_text(&reference)
                 },
             );
-            let text = if let Some(text) = reference_text.or_else(|| inline_receipt_text(&evidence)) {
+            let text = if let Some(text) = reference_text {
                 text
             } else {
+                // Only an inline or fallback receipt needs the full envelope.
+                let result = Arc::try_unwrap(result).unwrap_or_else(|result| result.as_ref().clone());
+                let evidence = JsonValue::Object([
+                    ("payload".to_owned(), payload),
+                    ("result".to_owned(), result),
+                ].into_iter().collect());
+                if let Some(text) = inline_receipt_text(&evidence) {
+                    text
+                } else {
                 let canonical = codex_tools::CanonicalToolResult::json(evidence);
                 // A producer's stdout artifact is not the native JSON receipt.
                 // Retain this exact envelope with the existing artifact owner.
@@ -221,6 +229,7 @@ fn publish_envelope(
                         "notice": "Native operation receipt retention failed; do not replay effects."})
                 };
                 content.to_string()
+                }
             };
             // Materialized items persist in both legacy and paginated rollouts;
             // a bare DynamicToolCallResponse is transient and would lose this

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use codex_api::AuthProvider;
 use codex_api::SharedAuthProvider;
@@ -15,7 +16,6 @@ use http::HeaderName;
 use http::HeaderValue;
 use http::StatusCode;
 use serde::Deserialize;
-use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::debug;
 use tracing::info;
@@ -40,6 +40,7 @@ use crate::client_api::DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT;
 use crate::client_transport::routed_websocket_connector;
 use crate::noise_relay::noise_relay_websocket_config;
 use crate::relay::HarnessKeyValidator;
+use crate::relay::RendezvousDisconnectReason;
 use crate::relay::run_multiplexed_environment;
 use crate::server::ConnectionProcessor;
 use crate::trace_context::current_trace_context_headers;
@@ -219,6 +220,7 @@ impl EnvironmentRegistryClient {
         }
 
         let status = response.status();
+        let retry_after = registry_retry_after(response.headers(), SystemTime::now());
         let mut body = Vec::new();
         let body_complete = loop {
             let chunk = match response.chunk().await {
@@ -245,7 +247,7 @@ impl EnvironmentRegistryClient {
             return Err(environment_registry_auth_error(status, &body, error));
         }
 
-        Err(environment_registry_http_error(status, &body, error))
+        Err(environment_registry_http_error(status, &body, error, retry_after))
     }
 }
 
@@ -296,6 +298,7 @@ impl HarnessKeyValidator for RegistryHarnessKeyValidator {
                 status,
                 code: None,
                 message: "environment registry harness key validation failed".to_string(),
+                retry_after: None,
             });
         }
         let response = response
@@ -568,9 +571,10 @@ pub async fn run_remote_environment_with_shutdown(
                         noise_reason = disconnect_reason.as_str(),
                         "Noise executor disconnected from rendezvous"
                     );
-                    config
-                        .telemetry
-                        .remote_reconnect(disconnect_reason.as_str());
+                    if disconnect_reason == RendezvousDisconnectReason::LocalShutdown {
+                        return Ok(());
+                    }
+                    config.telemetry.remote_reconnect(disconnect_reason.as_str());
                 }
                 Err(error) => {
                     let registration_rejected = matches!(
@@ -604,7 +608,7 @@ pub async fn run_remote_environment_with_shutdown(
 
             tokio::select! {
                 _ = shutdown.cancelled() => return Ok(()),
-                _ = sleep(backoff) => {}
+                _ = wait_before_retry(backoff, None) => {}
             }
             backoff = (backoff * 2).min(Duration::from_secs(30));
         }
@@ -612,6 +616,32 @@ pub async fn run_remote_environment_with_shutdown(
     .await;
     processor.shutdown().await;
     result
+}
+
+fn registry_retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let value = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        // Honor even an impractically long delay by waiting until shutdown.
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    date.duration_since(now).ok()
+}
+
+async fn wait_before_retry(backoff: Duration, retry_after: Option<Duration>) {
+    let sample = u64::from(uuid::Uuid::new_v4().as_fields().0);
+    let width_ms = (backoff / 4).as_millis() as u64;
+    let jitter = Duration::from_millis(sample % (width_ms + 1));
+    let local = backoff - backoff / 4 + jitter;
+    let delay = match retry_after {
+        Some(floor) => local.max(floor.saturating_add(jitter.min(Duration::from_secs(1)))),
+        None => local,
+    };
+    if let Some(deadline) = tokio::time::Instant::now().checked_add(delay) {
+        tokio::time::sleep_until(deadline).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 
 async fn register_with_retry(
@@ -628,14 +658,19 @@ async fn register_with_retry(
             Ok(response) => return Ok(response),
             Err(error)
                 if matches!(&error,
-                    ExecServerError::EnvironmentRegistryRequest(error) if error.is_connect() || error.is_timeout()
+                    ExecServerError::EnvironmentRegistryRequest(error)
+                        if error.is_connect() || error.is_timeout() || error.is_body()
                 ) || matches!(&error,
                     ExecServerError::EnvironmentRegistryHttp { status, .. }
                         if status.is_server_error() || matches!(status.as_u16(), 408 | 429)
                 ) =>
             {
                 warn!("transient environment registration failure; retrying after backoff");
-                sleep(*backoff).await;
+                let retry_after = match error {
+                    ExecServerError::EnvironmentRegistryHttp { retry_after, .. } => retry_after,
+                    _ => None,
+                };
+                wait_before_retry(*backoff, retry_after).await;
                 *backoff = (*backoff * 2).min(Duration::from_secs(30));
             }
             Err(error) => return Err(error),
@@ -661,25 +696,29 @@ async fn connect_rendezvous(
     tokio_tungstenite::tungstenite::Error,
 > {
     let started_at = Instant::now();
-    let result = tokio::time::timeout(DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT, async {
+    let deadline = tokio::time::Instant::now() + DEFAULT_REMOTE_EXEC_SERVER_CONNECT_TIMEOUT;
+    let result = tokio::time::timeout_at(deadline, async {
         let connector = routed_websocket_connector(http_client_factory.clone()).await?;
         let mut request = url.into_client_request()?;
         request
             .headers_mut()
             .extend(current_trace_context_headers());
-        connector.with_tcp_nodelay().connect(request, noise_relay_websocket_config())
-        .await
-        .map(|(websocket, _)| websocket)
+        connector
+            .with_tcp_nodelay()
+            .connect_with_deadline(request, noise_relay_websocket_config(), deadline)
+            .await
+            .map(|(websocket, _)| websocket)
     })
-    .await
-    .unwrap_or_else(|_| {
-        Err(tokio_tungstenite::tungstenite::Error::Io(
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out connecting to rendezvous",
-            ),
-        ))
-    });
+    .await;
+    let timeout_error = || tokio_tungstenite::tungstenite::Error::Io(
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out connecting to rendezvous"),
+    );
+    let result = match result {
+        Err(_) => Err(timeout_error()),
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Io(error)))
+            if error.kind() == std::io::ErrorKind::TimedOut => Err(timeout_error()),
+        Ok(result) => result,
+    };
     let result_name = if result.is_ok() { "success" } else { "error" };
     tracing::Span::current().record("result", result_name);
     telemetry.remote_rendezvous_completed(result_name, started_at.elapsed());
@@ -779,6 +818,7 @@ fn environment_registry_http_error(
     status: StatusCode,
     body: &str,
     error: Option<RegistryError>,
+    retry_after: Option<Duration>,
 ) -> ExecServerError {
     let (code, message) = error
         .map(|error| {
@@ -803,6 +843,7 @@ fn environment_registry_http_error(
         status,
         code,
         message,
+        retry_after,
     }
 }
 

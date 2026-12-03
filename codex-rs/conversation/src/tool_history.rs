@@ -2,6 +2,7 @@ mod persistence;
 
 pub use persistence::ToolHistoryJournalWriter;
 pub use persistence::ToolHistoryLoadOutcome;
+pub use persistence::archive_operation_attempt;
 pub use persistence::load_tool_history_state_for_fork;
 pub use persistence::load_tool_history_state_for_initialization;
 pub use persistence::persist_tool_history_mutations_with_writer;
@@ -27,9 +28,22 @@ use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::digest_writer::DigestWriter;
 use crate::workspace::SourcePathChangeObservation;
 use crate::workspace::WorkspaceEvidenceIdentity;
 use codex_tool_artifacts::remint_tool_history_artifact_for_thread;
+
+#[derive(Default)]
+struct RetirementCaptureHashes {
+    output_text: BTreeMap<usize, String>,
+    output_item: BTreeMap<usize, Option<String>>,
+}
+
+fn retirement_item_sha256(item: &ResponseItem) -> Option<String> {
+    let mut digest = Sha256::new();
+    serde_json::to_writer(DigestWriter(&mut digest), item).ok()?;
+    Some(hex::encode(digest.finalize()))
+}
 
 const RECEIPT_VERSION: u8 = 2;
 const LEGACY_RECEIPT_VERSION: u8 = 1;
@@ -348,6 +362,16 @@ struct CheckpointPin {
     model_tokens: usize,
 }
 
+fn qualify_stale_pin(text: &str) -> Option<String> {
+    let mut pin = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let fields = pin.as_object_mut()?;
+    if fields.get("source_dependencies_current") == Some(&serde_json::Value::Bool(false)) {
+        return None;
+    }
+    fields.insert("source_dependencies_current".into(), false.into());
+    serde_json::to_string(&pin).ok()
+}
+
 impl CheckpointPin {
     fn new(text: String) -> Self {
         Self {
@@ -363,6 +387,8 @@ struct CheckpointPins {
     original_model_tokens: usize,
     base: CheckpointPin,
     enriched: Option<CheckpointPin>,
+    stale_base: CheckpointPin,
+    stale_enriched: Option<CheckpointPin>,
 }
 
 struct CheckpointArgument<'a> {
@@ -421,6 +447,7 @@ impl ToolHistoryCandidate {
         if !self.artifact_pin_available() {
             return None;
         }
+        let value = serde_json::from_str::<serde_json::Value>(self.bounded_model_output.as_str()).ok();
         Some(serde_json::json!({
             "version": 1,
             "kind": "tool_history_artifact_pin",
@@ -429,8 +456,8 @@ impl ToolHistoryCandidate {
             "semantic_class": self.semantic_class,
             "successful": self.successful,
 
-            "digest": truncate_text_to_token_ceiling(&self.receipt_digest_input(), RECEIPT_DIGEST_TARGET_TOKENS),
-            "evidence": self.receipt_evidence(),
+            "digest": truncate_text_to_token_ceiling(&self.receipt_digest_input(value.as_ref()), RECEIPT_DIGEST_TARGET_TOKENS),
+            "evidence": self.receipt_evidence(value.as_ref()),
             "artifact_id": self.artifact_id,
             "bytes": self.artifact_bytes,
             "sha256": self.artifact_sha256,
@@ -525,6 +552,7 @@ impl ToolHistoryCandidate {
         if !self.complete || !self.projection_eligible {
             return None;
         }
+        let value = serde_json::from_str::<serde_json::Value>(self.bounded_model_output.as_str()).ok();
         let mut receipt = ToolHistoryReceiptV2 {
             version: RECEIPT_VERSION,
             receipt_id: receipt_id.to_string(),
@@ -534,12 +562,12 @@ impl ToolHistoryCandidate {
             successful: self.successful,
             source_dependencies_current: self.source_dependencies_current,
             digest: String::new(),
-            evidence: self.receipt_evidence(),
+            evidence: self.receipt_evidence(value.as_ref()),
             artifact_id: self.artifact_id.clone(),
             bytes: self.artifact_bytes,
             sha256: self.artifact_sha256.clone(),
         };
-        let digest_input = self.receipt_digest_input();
+        let digest_input = self.receipt_digest_input(value.as_ref());
         let mut digest_limit = RECEIPT_DIGEST_TARGET_TOKENS;
         while digest_limit > 0 {
             receipt.digest = truncate_text_to_token_ceiling(&digest_input, digest_limit);
@@ -577,7 +605,7 @@ impl ToolHistoryCandidate {
         None
     }
 
-    fn receipt_evidence(&self) -> Option<serde_json::Value> {
+    fn receipt_evidence(&self, value: Option<&serde_json::Value>) -> Option<serde_json::Value> {
         if !matches!(
             self.tool_identity.rsplit('.').next(),
             Some(
@@ -591,15 +619,15 @@ impl ToolHistoryCandidate {
         ) {
             return None;
         }
-        let value = serde_json::from_str::<serde_json::Value>(self.bounded_model_output.as_str()).ok()?;
+        let value = value?;
         let mut fields = if matches!(
             self.tool_identity.rsplit('.').next(),
             Some("read_file" | "read_tool_output")
         ) {
-            compact_read_evidence(&value)
-                .as_object()
-                .cloned()
-                .unwrap_or_default()
+            match compact_read_evidence(value) {
+                serde_json::Value::Object(fields) => fields,
+                _ => serde_json::Map::new(),
+            }
         } else {
             serde_json::Map::new()
         };
@@ -685,10 +713,9 @@ impl ToolHistoryCandidate {
         (!fields.is_empty()).then(|| fields.into())
     }
 
-    fn receipt_digest_input(&self) -> String {
+    fn receipt_digest_input(&self, value: Option<&serde_json::Value>) -> String {
         let mut facts = Vec::new();
-        let value = serde_json::from_str::<serde_json::Value>(self.bounded_model_output.as_str()).ok();
-        if let Some(value) = &value {
+        if let Some(value) = value {
             // Producer-owned diagnostic and selection fields outrank positional
             // prose. This is an exact projection, not a generated summary.
             for key in [
@@ -1659,8 +1686,14 @@ fn merge_recovered_selectors(ranges: &mut Vec<serde_json::Value>, incoming: &[se
 
 #[derive(Default)]
 struct FailureResolutionIndex<'a> {
-    scanned: std::cell::Cell<usize>,
-    successes: std::cell::OnceCell<BTreeMap<(&'a str, &'a str), Vec<&'a ToolHistoryCandidate>>>,
+    successes: std::cell::OnceCell<LatestSuccessIndex<'a>>,
+}
+
+#[derive(Default)]
+struct LatestSuccessIndex<'a> {
+    turn_rank: BTreeMap<&'a str, usize>,
+    by_turn: BTreeMap<(&'a str, &'a str, &'a str), &'a ToolHistoryCandidate>,
+    authorized: BTreeMap<(&'a str, &'a str), (usize, &'a ToolHistoryCandidate)>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1709,15 +1742,36 @@ struct ReadStatusSnapshotCoverage {
     observed: Option<usize>,
 }
 
+type ReverseSourceObservations<'a> = BTreeMap<&'a str, Vec<&'a WorkspaceEvidenceObservation>>;
+
 impl ToolHistoryState {
     pub fn operation_attempt_advisory(
         &self,
         attempt: &crate::operation_history::OperationAttempt,
-    ) -> serde_json::Value {
+    ) -> crate::operation_history::OperationAttemptAdvisory {
         crate::operation_history::OperationAttempts::advisory_for(
             self.operation_attempts.get(&attempt.operation),
             attempt,
         )
+    }
+
+    /// Private owner API: restore one exact attempt, without giving the model
+    /// access to persisted invocation parameters via a tool-output artifact.
+    pub async fn read_operation_attempt_original(
+        &self,
+        codex_home: &Path,
+        storage_thread_id: &str,
+        origin_thread_id: &str,
+        call_id: &str,
+    ) -> Result<Option<crate::operation_history::OperationAttempt>, String> {
+        let mut matches = self.operation_attempts.values().flat_map(|history| history.iter())
+            .filter(|attempt| attempt.thread_id == origin_thread_id && attempt.call_id == call_id);
+        let Some(attempt) = matches.next() else { return Ok(None) };
+        if matches.next().is_some() {
+            return Err("ambiguous operation attempt origin".into());
+        }
+        persistence::read_operation_attempt_original(codex_home, storage_thread_id, attempt.clone())
+            .await.map(Some)
     }
 
     /// Structural receipt IDs are not authentication of model-supplied claims.
@@ -2004,84 +2058,53 @@ impl ToolHistoryState {
         }
         let action = identity.rsplit_once(':')?.0;
         let consumed = candidate.consumed_by_generation.as_ref()?;
-        let later_consumption = |replacement: &&ToolHistoryCandidate| {
-            replacement
-                .consumed_by_generation
-                .as_ref()
-                .is_some_and(|later| {
-                    if later.turn_id == consumed.turn_id {
-                        later.ordinal > consumed.ordinal
-                    } else if identity.starts_with("authorized-v1:") {
-                        self.consumption_turns
-                            .iter()
-                            .position(|id| id == &consumed.turn_id)
-                            .zip(
-                                self.consumption_turns
-                                    .iter()
-                                    .position(|id| id == &later.turn_id),
-                            )
-                            .is_some_and(|(before, after)| before < after)
-                    } else {
-                        false
-                    }
-                })
-        };
-        // Preserve the allocation-free first lookup and cheap early matches.
-        // Build only after repeated scans have visited a whole ledger's worth.
-        if index.successes.get().is_none() && index.scanned.get() < self.candidates.len() {
-            let mut visited = 0;
-            let result =
-                self.candidates
-                    .values()
-                    .inspect(|_| visited += 1)
-                    .find(|replacement| {
-                        replacement.successful
-                            && replacement.complete
-                            && replacement.projection_eligible
-                            && replacement.source_dependencies_current
-                            && replacement.tool_identity == candidate.tool_identity
-                            && later_consumption(replacement)
-                            && replacement.supersession_identity.as_deref().is_some_and(
-                                |identity| {
-                                    action_bound_supersession_identity(identity)
-                                        && identity
-                                            .rsplit_once(':')
-                                            .is_some_and(|(prefix, _)| prefix == action)
-                                },
-                            )
-                    });
-            index
-                .scanned
-                .set(index.scanned.get().saturating_add(visited));
-            return result;
-        }
-        // Projection-local and lazy: no allocation on the normal no-failure
-        // path, and no cache can outlive consumption or freshness changes.
         let index = index.successes.get_or_init(|| {
-            let mut index = BTreeMap::<_, Vec<_>>::new();
+            let mut index = LatestSuccessIndex::default();
+            for (rank, turn) in self.consumption_turns.iter().enumerate() {
+                index.turn_rank.entry(turn.as_str()).or_insert(rank);
+            }
             for replacement in self.candidates.values() {
-                if replacement.successful
-                    && replacement.complete
-                    && replacement.projection_eligible
-                    && replacement.source_dependencies_current
-                    && replacement.consumed_by_generation.is_some()
-                    && let Some(identity) = replacement.supersession_identity.as_deref()
-                    && action_bound_supersession_identity(identity)
-                    && let Some((action, _)) = identity.rsplit_once(':')
+                if !replacement.successful || !replacement.complete || !replacement.projection_eligible
+                    || self.artifact_pin_source_invalidated(replacement)
                 {
-                    index
-                        .entry((replacement.tool_identity.as_str(), action))
-                        .or_default()
-                        .push(replacement);
+                    continue;
+                }
+                let Some(later) = replacement.consumed_by_generation.as_ref() else { continue; };
+                let Some(identity) = replacement.supersession_identity.as_deref()
+                    .filter(|identity| action_bound_supersession_identity(identity)) else { continue; };
+                let Some((action, _)) = identity.rsplit_once(':') else { continue; };
+                let tool = replacement.tool_identity.as_str();
+                index.by_turn.entry((tool, action, later.turn_id.as_str())).and_modify(|best| {
+                    if best.consumed_by_generation.as_ref().is_some_and(|old| old.ordinal < later.ordinal) {
+                        *best = replacement;
+                    }
+                }).or_insert(replacement);
+                if identity.starts_with("authorized-v1:")
+                    && let Some(&rank) = index.turn_rank.get(later.turn_id.as_str())
+                {
+                    index.authorized.entry((tool, action)).and_modify(|best| {
+                        if best.0 < rank {
+                            *best = (rank, replacement);
+                        }
+                    }).or_insert((rank, replacement));
                 }
             }
             index
         });
-        index
-            .get(&(candidate.tool_identity.as_str(), action))?
-            .iter()
-            .copied()
-            .find(later_consumption)
+        let tool = candidate.tool_identity.as_str();
+        if let Some(&later) = index.by_turn.get(&(tool, action, consumed.turn_id.as_str()))
+            && later.consumed_by_generation.as_ref().is_some_and(|later| later.ordinal > consumed.ordinal)
+        {
+            return Some(later);
+        }
+        if identity.starts_with("authorized-v1:")
+            && let Some(&rank) = index.turn_rank.get(consumed.turn_id.as_str())
+            && let Some(&(later_rank, replacement)) = index.authorized.get(&(tool, action))
+            && later_rank > rank
+        {
+            return Some(replacement);
+        }
+        None
     }
 
     pub fn has_phase_checkpoint(items: &[ResponseItem]) -> bool {
@@ -2119,6 +2142,23 @@ impl ToolHistoryState {
         self.pressure_retirement_decision_excluding(
             items, keep_generations, target_tokens, capture, None, usize::MAX,
         )
+    }
+
+    /// Compute diagnostic alternatives against an immutable item sequence.
+    /// Hash each inspected body at most once across the alternatives; the
+    /// selector, choice and per-alternative wire evidence remain unchanged.
+    pub fn capture_pressure_retirement_alternatives(
+        &self,
+        items: &[ResponseItem],
+        kept_generations: impl IntoIterator<Item = usize>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut hashes = RetirementCaptureHashes::default();
+        kept_generations.into_iter().map(|keep| {
+            let (_, _, decision) = self.pressure_retirement_decision_with_hashes(
+                items, keep, u64::MAX, true, None, usize::MAX, Some(&mut hashes),
+            );
+            (keep.to_string(), decision)
+        }).collect()
     }
 
     /// Charge a rewrite only when the completed logical prompt actually
@@ -2172,6 +2212,22 @@ impl ToolHistoryState {
         exclude: Option<&str>,
         max_calls: usize,
     ) -> (Vec<String>, u64, serde_json::Value) {
+        self.pressure_retirement_decision_with_hashes(
+            items, keep_generations, target_tokens, capture, exclude, max_calls, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pressure_retirement_decision_with_hashes(
+        &self,
+        items: &[ResponseItem],
+        keep_generations: usize,
+        target_tokens: u64,
+        capture: bool,
+        exclude: Option<&str>,
+        max_calls: usize,
+        mut hashes: Option<&mut RetirementCaptureHashes>,
+    ) -> (Vec<String>, u64, serde_json::Value) {
         let reused = crate::tool_occurrence::reused_call_ids(items);
         let retired = items
             .iter()
@@ -2224,7 +2280,14 @@ impl ToolHistoryState {
                         resolution_call_id = self.failure_resolution(candidate, &resolutions).map(|resolved| resolved.call_id.as_str());
                         resolution_call_id.is_none()
                     } { "unresolved_failure" }
-                    else if sha256(output.as_bytes()) != candidate.derived.bounded_model_output_sha256 { "representation_changed" }
+                    else if {
+                        let expected = &candidate.derived.bounded_model_output_sha256;
+                        match &mut hashes {
+                            Some(hashes) => hashes.output_text.entry(index)
+                                .or_insert_with(|| sha256(output.as_bytes())).as_str() != expected,
+                            None => sha256(output.as_bytes()) != *expected,
+                        }
+                    } { "representation_changed" }
                     else if exclude == Some(call_id) { "before_candidate_cut" }
                     else if let Some(replacement) = self.checkpoint_rewrite(candidate, pairs[index].map(|call| (call, &items[call]))) {
                         let reclaim = replacement.saved_tokens_estimate;
@@ -2243,7 +2306,7 @@ impl ToolHistoryState {
             if (capture && (observed < 1024 || reason == "selected"))
                 || (bounded && rewrite.is_some())
             {
-                rows.push((item, call_id, output.len(), candidate, rewrite, resolution_call_id, reason));
+                rows.push((item, call_id, output.len(), candidate, rewrite, resolution_call_id, reason, index));
             }
             observed += 1;
         }
@@ -2279,15 +2342,20 @@ impl ToolHistoryState {
         }
         let decisions = if capture {
             let mut decisions = Vec::new();
-            for (item, call_id, output_bytes, candidate, rewrite, resolution_call_id, reason) in rows {
+            for (item, call_id, output_bytes, candidate, rewrite, resolution_call_id, reason, index) in rows {
                 if decisions.len() >= 1024 && reason != "selected" {
                     continue;
                 }
+                let output_item_sha256 = match &mut hashes {
+                    Some(hashes) => hashes.output_item.entry(index)
+                        .or_insert_with(|| retirement_item_sha256(item)).clone(),
+                    None => retirement_item_sha256(item),
+                };
                 decisions.push(serde_json::json!({
                     "call_id":call_id, "reason":reason,
                     "artifact_id":candidate.map(|candidate| &candidate.artifact_id),
                     "output_sha256":candidate.map(|candidate| &candidate.derived.bounded_model_output_sha256),
-                    "output_item_sha256":serde_json::to_vec(item).ok().map(|bytes| sha256(&bytes)),
+                    "output_item_sha256":output_item_sha256,
                     "model_bytes":output_bytes,
                     "model_tokens_estimate":candidate.map(|candidate| candidate.derived.bounded_model_output_tokens),
                     "pin_tokens_estimate":rewrite.as_ref().map(|rewrite| rewrite.pin.estimated_tokens),
@@ -2356,8 +2424,18 @@ impl ToolHistoryState {
     fn register_candidate(&mut self, mut candidate: ToolHistoryCandidate, derive: bool) {
         // A settled archive can replace the original candidate after a writer
         // invalidated it. Changing its representation cannot refresh its source.
-        if self.candidates.get(&candidate.call_id)
-            .is_some_and(|previous| !previous.source_dependencies_current)
+        if let Some(previous) = self.candidates.get(&candidate.call_id) {
+            candidate.source_dependencies_current &= previous.source_dependencies_current;
+            if candidate.consumed_by_generation.is_none()
+                && previous.artifact_id == candidate.artifact_id
+                && previous.artifact_sha256 == candidate.artifact_sha256
+                && previous.bounded_model_output == candidate.bounded_model_output
+            {
+                candidate.consumed_by_generation = previous.consumed_by_generation.clone();
+            }
+        }
+        if self.workspace_evidence.get(&candidate.call_id)
+            .is_some_and(|observed| !observed.source_dependencies_current)
         {
             candidate.source_dependencies_current = false;
         }
@@ -2481,6 +2559,7 @@ impl ToolHistoryState {
                 changed = true;
             }
         }
+        let mut stale_calls = BTreeSet::new();
         for observation in self.workspace_evidence.values_mut().chain(
             self.code_mode_nested_evidence
                 .values_mut()
@@ -2490,6 +2569,7 @@ impl ToolHistoryState {
                 continue;
             }
             if !observation.source_dependencies_current {
+                stale_calls.insert(observation.call_id.clone());
                 continue;
             }
             let affected = !observation.has_complete_source_scope()
@@ -2502,12 +2582,35 @@ impl ToolHistoryState {
                 });
             if affected {
                 observation.source_dependencies_current = false;
+                stale_calls.insert(observation.call_id.clone());
                 changed = true;
             } else if observation.revision.as_ref() != current_workspace_identity {
                 // An exact, disjoint mutation is the proof that permits this
                 // dependency-scoped result to advance to the new repository
                 // identity. Unobserved external identity changes still fail closed.
                 observation.revision = current_workspace_identity.cloned();
+                changed = true;
+            }
+        }
+        for (parent, children) in &self.code_mode_nested_evidence {
+            if !excluded_call_ids.contains(parent)
+                && children.keys().any(|child| stale_calls.contains(child))
+            {
+                if let Some(observation) = self.workspace_evidence.get_mut(parent) {
+                    changed |= std::mem::replace(&mut observation.source_dependencies_current, false);
+                }
+            }
+        }
+        for (call_id, observation) in &self.workspace_evidence {
+            if !observation.source_dependencies_current && !excluded_call_ids.contains(call_id) {
+                stale_calls.insert(call_id.clone());
+            }
+        }
+        for call_id in stale_calls {
+            if let Some(candidate) = self.candidates.get_mut(&call_id)
+                && std::mem::replace(&mut candidate.source_dependencies_current, false)
+            {
+                candidate.refresh_receipt_after_source_invalidation();
                 changed = true;
             }
         }
@@ -2531,13 +2634,20 @@ impl ToolHistoryState {
         {
             self.observation_order.push(observation.call_id.clone());
         }
-        self.workspace_evidence
-            .entry(observation.call_id.clone())
+        let call_id = observation.call_id.clone();
+        let registered = self.workspace_evidence
+            .entry(call_id.clone())
             .and_modify(|existing| {
                 // Re-registering the same acquired output is not a new read.
                 existing.source_dependencies_current &= observation.source_dependencies_current;
             })
             .or_insert(observation);
+        if !registered.source_dependencies_current
+            && let Some(candidate) = self.candidates.get_mut(&call_id)
+            && std::mem::replace(&mut candidate.source_dependencies_current, false)
+        {
+            candidate.refresh_receipt_after_source_invalidation();
+        }
     }
 
     pub fn register_non_workspace_code_mode_call(&mut self, call_id: String) {
@@ -2833,9 +2943,14 @@ impl ToolHistoryState {
                 let Some(rewrite) = self.checkpoint_rewrite(candidate, call) else { continue };
                 (&rewrite.pin.text, rewrite.argument)
             };
+            let pin_text = if self.artifact_pin_source_invalidated(candidate) {
+                qualify_stale_pin(pin_text).unwrap_or_else(|| pin_text.clone())
+            } else {
+                pin_text.clone()
+            };
             let updated = checkpointed.make_owned();
             if let Some((_, body)) = textual_output_body_mut(&mut updated[index]) {
-                replace_model_visible_output_text(body, pin_text.clone());
+                replace_model_visible_output_text(body, pin_text);
                 if let Some(argument) = argument {
                     match &mut updated[argument.index] {
                         ResponseItem::FunctionCall { arguments, .. } => *arguments = argument.stub,
@@ -3621,10 +3736,11 @@ impl ToolHistoryState {
                 .is_some_and(|observation| !observation.source_dependencies_current)
     }
 
-    fn decorate_artifact_pin_value(
-        &self,
+    fn decorate_artifact_pin_value<'a>(
+        &'a self,
         candidate: &ToolHistoryCandidate,
         mut pin: serde_json::Value,
+        reverse_sources: &std::cell::OnceCell<ReverseSourceObservations<'a>>,
     ) -> serde_json::Value {
         if self.artifact_pin_source_invalidated(candidate) {
             pin["source_dependencies_current"] = false.into();
@@ -3632,7 +3748,7 @@ impl ToolHistoryState {
         // Its receipt names no file either; without the observed paths the
         // handle cannot be matched to a source without recovering it.
         if pin["evidence"].is_null()
-            && let Some(sources) = self.pin_sources(&candidate.call_id)
+            && let Some(sources) = self.pin_sources(&candidate.call_id, reverse_sources)
         {
             pin["sources"] = sources;
         }
@@ -3676,19 +3792,28 @@ impl ToolHistoryState {
                 }
                 reads.push(read);
             }
-            let enriched = if reads.is_empty() {
-                None
+            pin["source_dependencies_current"] = false.into();
+            let stale_base = CheckpointPin::new(serde_json::to_string(&pin).ok()?);
+            if let Some(object) = pin.as_object_mut() {
+                object.remove("source_dependencies_current");
+            }
+            let (enriched, stale_enriched) = if reads.is_empty() {
+                (None, None)
             } else {
                 pin["nested_reads"] = reads.into();
                 if omitted > 0 {
                     pin["nested_reads_omitted"] = omitted.into();
                 }
-                serde_json::to_string(&pin).ok().map(CheckpointPin::new)
+                let enriched = serde_json::to_string(&pin).ok().map(CheckpointPin::new);
+                pin["source_dependencies_current"] = false.into();
+                (enriched, serde_json::to_string(&pin).ok().map(CheckpointPin::new))
             };
             Some(Arc::new(CheckpointPins {
                 original_model_tokens: codex_utils_output_truncation::model_token_count(candidate.bounded_model_output.as_str()),
                 base,
                 enriched,
+                stale_base,
+                stale_enriched,
             }))
         }).as_deref()
     }
@@ -3709,7 +3834,12 @@ impl ToolHistoryState {
                 && saved.saturating_mul(100)
                     >= original.saturating_mul(MINIMUM_RELATIVE_SAVINGS_PERCENT as usize)
         };
-        if !meets_savings(pins.original_model_tokens, pins.base.model_tokens) {
+        let (base, enriched) = if self.artifact_pin_source_invalidated(candidate) {
+            (&pins.stale_base, &pins.stale_enriched)
+        } else {
+            (&pins.base, &pins.enriched)
+        };
+        if !meets_savings(pins.original_model_tokens, base.model_tokens) {
             return None;
         }
         let argument = call.and_then(|(index, item)| checkpoint_argument(index, item));
@@ -3723,10 +3853,10 @@ impl ToolHistoryState {
                 .saturating_sub(pin.estimated_tokens as u64);
             (meets_savings(raw, replacement) && estimate > 0).then_some((raw, replacement, estimate))
         };
-        let enriched = pins.enriched.iter().filter(|pin| {
+        let enriched = enriched.iter().filter(|pin| {
             meets_savings(pins.original_model_tokens, pin.model_tokens)
         });
-        for pin in enriched.chain(std::iter::once(&pins.base)) {
+        for pin in enriched.chain(std::iter::once(base)) {
             if let Some((original_tokens, replacement_tokens, saved_tokens_estimate)) = score(pin, argument.as_ref()) {
                 return Some(CheckpointRewrite { pin, argument, original_tokens, replacement_tokens, saved_tokens_estimate });
             }
@@ -3742,7 +3872,20 @@ impl ToolHistoryState {
 
     /// Paths observed through a call whose own receipt names no source: a
     /// carrier's observation and nested reads, or one nested call's own read.
-    fn pin_sources(&self, call_id: &str) -> Option<serde_json::Value> {
+    fn pin_sources<'a>(
+        &'a self,
+        call_id: &str,
+        reverse_sources: &std::cell::OnceCell<ReverseSourceObservations<'a>>,
+    ) -> Option<serde_json::Value> {
+        let reverse_sources = reverse_sources.get_or_init(|| {
+            let mut observations = ReverseSourceObservations::new();
+            for children in self.code_mode_nested_evidence.values() {
+                for (child, nested) in children {
+                    observations.entry(child.as_str()).or_default().push(&nested.observation);
+                }
+            }
+            observations
+        });
         let paths = self
             .workspace_evidence
             .get(call_id)
@@ -3754,9 +3897,7 @@ impl ToolHistoryState {
                     .flat_map(|calls| calls.values().map(|nested| &nested.observation)),
             )
             .chain(
-                self.code_mode_nested_evidence
-                    .values()
-                    .filter_map(|calls| calls.get(call_id).map(|nested| &nested.observation)),
+                reverse_sources.get(call_id).into_iter().flatten().copied(),
             )
             .flat_map(|observation| observation.source_dependencies.iter())
             .map(|dependency| dependency.path.as_str())
@@ -3773,6 +3914,7 @@ impl ToolHistoryState {
         &self,
         rendered: &mut BTreeMap<String, serde_json::Value>,
     ) -> serde_json::Value {
+        let reverse_sources = std::cell::OnceCell::new();
         let mut pins: Vec<serde_json::Value> = Vec::new();
         let mut positions = BTreeMap::<(String, u64, String), usize>::new();
         let mut add_pin = |identity: (String, u64, String), mut pin: serde_json::Value, candidate: bool| {
@@ -3822,7 +3964,7 @@ impl ToolHistoryState {
                     candidate.artifact_bytes,
                     candidate.artifact_sha256.clone(),
                 ),
-                self.decorate_artifact_pin_value(candidate, raw),
+                self.decorate_artifact_pin_value(candidate, raw, &reverse_sources),
                 true,
             );
         }
@@ -3844,6 +3986,7 @@ impl ToolHistoryState {
     /// prompt. Compaction appends this separately from model-authored prose so retention does not
     /// depend on the model copying a receipt byte-for-byte into its summary.
     pub fn prepare_artifact_pin_payload_for_items(&self, items: &[ResponseItem]) -> Option<PreparedArtifactPins> {
+        let reverse_sources = std::cell::OnceCell::new();
         let ArtifactReferenceScan {
             candidate_positions,
             mut additional_references,
@@ -3944,7 +4087,7 @@ impl ToolHistoryState {
                     minimum = Some((identity, bytes));
                     let raw = candidate.artifact_pin_value()?;
                     rendered_candidates.insert(candidate.call_id.clone(), raw.clone());
-                    self.decorate_artifact_pin_value(candidate, raw)
+                    self.decorate_artifact_pin_value(candidate, raw, &reverse_sources)
                 }
                 PinReference::Internal(id, ArtifactOrigin(call_id, bytes, sha, _)) => {
                     let mut pin = serde_json::json!({
@@ -3953,7 +4096,7 @@ impl ToolHistoryState {
                     if !fits(serde_json::to_string(&pin).ok()?.len(), 0) {
                         continue;
                     }
-                    if let Some(sources) = self.pin_sources(call_id) {
+                    if let Some(sources) = self.pin_sources(call_id, &reverse_sources) {
                         pin["sources"] = sources;
                     }
                     pin
@@ -4188,8 +4331,11 @@ pub async fn remint_tool_history_state_for_fork(
     codex_home: &std::path::Path,
     source_thread_id: &str,
     target_thread_id: &str,
-    state: ToolHistoryState,
-) -> (ToolHistoryState, usize) {
+    mut state: ToolHistoryState,
+) -> Result<(ToolHistoryState, usize), String> {
+    state = persistence::copy_operation_attempt_archive(
+        codex_home, source_thread_id, target_thread_id, state,
+    ).await?;
     let workspace_evidence = state.workspace_evidence;
     let non_workspace_code_mode_calls = state.non_workspace_code_mode_calls;
     let mut code_mode_nested_evidence = state.code_mode_nested_evidence;
@@ -4280,7 +4426,7 @@ pub async fn remint_tool_history_state_for_fork(
 
     };
     reminted_state.rebuild_artifact_index();
-    (reminted_state, dropped_candidates)
+    Ok((reminted_state, dropped_candidates))
 }
 
 fn visit_artifact_reference_objects(
@@ -6193,7 +6339,7 @@ fn plain_command_source_dependencies(
         };
     }
     match program.as_str() {
-        "head" | "tail" if !read_command_has_path_operands(arguments) => {
+        "head" | "tail" if read_command_only_stdin(&program, arguments) => {
             PlainCommandDependencies::Transparent
         }
         "get-childitem" | "gci" => directory_listing_dependencies(arguments, true, cwd),
@@ -6297,7 +6443,7 @@ fn is_transparent_pipeline_stage(program: &str, arguments: &[String], powershell
     // `printf` never do.
     matches!(program, "tr" | "echo" | "printf" | "true" | "false")
         || (matches!(program, "sort" | "uniq" | "wc" | "cut" | "nl" | "column")
-            && !read_command_has_path_operands(arguments))
+            && read_command_only_stdin(program, arguments))
 }
 
 fn is_host_query_command(program: &str) -> bool {
@@ -6353,22 +6499,46 @@ fn arguments_mention_workspace_reader(arguments: &[String]) -> bool {
     })
 }
 
-fn read_command_has_path_operands(arguments: &[String]) -> bool {
-    let mut option_value = false;
-    for argument in arguments {
-        if option_value {
-            option_value = false;
-            continue;
-        }
-        if matches!(argument.as_str(), "-n" | "--lines" | "-c" | "--bytes") {
-            option_value = true;
-            continue;
-        }
-        if !argument.starts_with('-') {
-            return true;
+// Certify transparent stdin use only when the grammar is known. Any path
+// or unsupported switch falls through to the conservative classifier.
+fn read_command_only_stdin(program: &str, arguments: &[String]) -> bool {
+    let mut options = true;
+    let mut input_or_output = 0;
+    let mut args = arguments.iter();
+    while let Some(argument) = args.next() {
+        if options && argument == "--" {
+            options = false;
+        } else if argument == "-" {
+            input_or_output += 1;
+            if matches!(program, "uniq") && input_or_output > 1 {
+                return false;
+            }
+        } else if !options || !argument.starts_with('-') {
+            return false;
+        } else {
+            match program {
+                "wc" if matches!(argument.as_str(), "-c" | "-l" | "-m" | "-w" | "-L" |
+                    "--bytes" | "--lines" | "--chars" | "--words" | "--max-line-length") => {}
+                "sort" if matches!(argument.as_str(), "-n" | "-r" | "-u" | "--numeric-sort" |
+                    "--reverse" | "--unique") => {}
+                "head" | "tail" => {
+                    if matches!(argument.as_str(), "-n" | "--lines" | "-c" | "--bytes") {
+                        if !args.next().is_some_and(|value| value.trim_start_matches(['+', '-'])
+                            .bytes().next().is_some_and(|byte| byte.is_ascii_digit())) {
+                            return false;
+                        }
+                    } else if !argument.strip_prefix('-').is_some_and(|value|
+                        value.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        && value.bytes().all(|byte| byte.is_ascii_digit()))
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
         }
     }
-    false
+    true
 }
 
 fn directory_listing_dependencies(

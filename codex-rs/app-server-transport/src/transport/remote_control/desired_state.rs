@@ -126,6 +126,8 @@ impl RemoteControlHandle {
         &self,
         app_server_client_name: Option<&str>,
     ) -> io::Result<RemoteControlStatusChangedNotification> {
+        // Capture the generation before waiting on the gate. If disable already
+        // published a fresh generation, its persistence is ahead of us in that gate.
         let lifecycle = self.current_enrollment.lifecycle();
         self.run_with_policy(async {
             self.ensure_remote_control_allowed()

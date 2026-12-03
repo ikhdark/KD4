@@ -18,22 +18,36 @@ use crate::FileMetadata;
 use crate::FileSystemReadStream;
 use crate::FileSystemResult;
 use crate::FileSystemSandboxContext;
+use crate::PatchParentPreparation;
+use crate::PatchParentsLease;
 use crate::ReadDirectoryEntry;
 use crate::RemoveOptions;
 use crate::WalkOptions;
 use crate::WalkOutcome;
 use crate::client::LazyRemoteExecServerClient;
+use crate::client::PROCESS_TERMINATION_TIMEOUT;
 use crate::connection::MAX_FILE_PAYLOAD_BYTES;
+use crate::protocol::CapabilitySupport;
+use crate::protocol::FS_CREATE_DIRECTORY_METHOD;
+use crate::protocol::FS_CREATE_PATCH_PARENTS_METHOD;
+use crate::protocol::FS_SETTLE_PATCH_PARENTS_METHOD;
 use crate::protocol::FsCanonicalizeParams;
 use crate::protocol::FsCopyParams;
 use crate::protocol::FsCreateDirectoryParams;
+use crate::protocol::FsCreateDirectoryResponse;
+use crate::protocol::FsCreatePatchParentsParams;
+use crate::protocol::FsCreatePatchParentsResponse;
 use crate::protocol::FsGetMetadataParams;
 use crate::protocol::FsReadDirectoryParams;
 use crate::protocol::FsReadFileBoundedParams;
 use crate::protocol::FsReadFileParams;
 use crate::protocol::FsRemoveParams;
+use crate::protocol::FsSettlePatchParentsParams;
+use crate::protocol::FsSettlePatchParentsResponse;
 use crate::protocol::FsWalkParams;
 use crate::protocol::FsWriteFileParams;
+use crate::protocol::PATCH_PARENTS_LEASE_ID_BYTES;
+use crate::rpc::RpcCallError;
 use crate::rpc::RpcClient;
 
 const INVALID_REQUEST_ERROR_CODE: i64 = -32600;
@@ -683,6 +697,83 @@ impl ExecutorFileSystem for RemoteFileSystem {
         Box::pin(RemoteFileSystem::write_file(self, path, contents, sandbox))
     }
 
+    fn begin_patch_parent_preparation<'a>(
+        &'a self,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentPreparation>>> {
+        Box::pin(async move {
+            let client = self.client.get().await.map_err(map_remote_error)?;
+            let rpc = client.rpc_client().await.map_err(map_remote_error)?;
+            let manifest = match crate::ExecServerClient::capability_manifest_on(&rpc).await {
+                Ok(manifest) => manifest,
+                Err(ExecServerError::Server { code: METHOD_NOT_FOUND_ERROR_CODE, .. }) => {
+                    // Older peers continue to probe actual create support on
+                    // their original on-demand path. This does not create dirs.
+                    return Ok(None);
+                }
+                Err(error) => return Err(map_remote_error(error)),
+            };
+            if manifest.method_support(FS_CREATE_PATCH_PARENTS_METHOD) != CapabilitySupport::Supported {
+                return Ok(None);
+            }
+            if manifest.method_support(FS_SETTLE_PATCH_PARENTS_METHOD) != CapabilitySupport::Supported {
+                return Err(io::Error::new(io::ErrorKind::Unsupported,
+                    "executor advertises patch parent custody without settlement"));
+            }
+            Ok(Some(Box::new(RemotePatchParentPreparation {
+                rpc,
+                sandbox: remote_sandbox_context(sandbox),
+            }) as Box<dyn PatchParentPreparation>))
+        })
+    }
+
+    fn create_patch_parents<'a>(
+        &'a self,
+        path: &'a PathUri,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>> {
+        Box::pin(async move {
+            let client = self.client.get().await.map_err(map_remote_error)?;
+            let rpc = client.rpc_client().await.map_err(map_remote_error)?;
+            let params = FsCreatePatchParentsParams {
+                path: path.clone(),
+                sandbox: remote_sandbox_context(sandbox),
+            };
+
+            // A dropped waiter must not lose the server-generated token. Let the
+            // exact connection task collect it, then release any unclaimed lease.
+            let open = rpc.cleanup_runtime().spawn(open_patch_parents(
+                PatchTransportFallback(Some(Arc::clone(&rpc))),
+                params,
+            ));
+            match open.await.map_err(io::Error::other)? {
+                Ok(lease) => Ok(lease.map(|lease| Box::new(lease) as Box<dyn PatchParentsLease>)),
+                Err(ExecServerError::Server {
+                    code: METHOD_NOT_FOUND_ERROR_CODE,
+                    ..
+                }) => {
+                    // An old peer refused before creating anything. Retain
+                    // ordinary recursive create, but do not reconnect or replay
+                    // after any possibly dispatched custody request.
+                    let _: FsCreateDirectoryResponse = client
+                        .call_rpc(
+                            &rpc,
+                            FS_CREATE_DIRECTORY_METHOD,
+                            &FsCreateDirectoryParams {
+                                path: path.clone(),
+                                recursive: Some(true),
+                                sandbox: remote_sandbox_context(sandbox),
+                            },
+                        )
+                        .await
+                        .map_err(map_remote_error)?;
+                    Ok(None)
+                }
+                Err(error) => Err(map_remote_error(error)),
+            }
+        })
+    }
+
     fn create_directory<'a>(
         &'a self,
         path: &'a PathUri,
@@ -772,6 +863,155 @@ impl ExecutorFileSystem for RemoteFileSystem {
             options,
             sandbox,
         ))
+    }
+}
+
+struct RemotePatchParentPreparation {
+    rpc: Arc<RpcClient>,
+    sandbox: Option<FileSystemSandboxContext>,
+}
+
+impl PatchParentPreparation for RemotePatchParentPreparation {
+    fn prepare_missing_parent<'a>(
+        &'a self,
+        path: &'a PathUri,
+    ) -> ExecutorFileSystemFuture<'a, Option<Box<dyn PatchParentsLease>>> {
+        Box::pin(async move {
+            let response: Result<crate::protocol::FsGetMetadataResponse, RpcCallError> = self.rpc
+                .call(crate::protocol::FS_GET_METADATA_METHOD, &FsGetMetadataParams {
+                    path: path.clone(),
+                    sandbox: self.sandbox.clone(),
+                    include_directory_case_sensitivity: None,
+                })
+                .await;
+            match response {
+                // Holding custody for existing parents is both unnecessary and
+                // would incorrectly charge them against the connection limit.
+                Ok(_) => return Ok(None),
+                Err(error) => {
+                    let error = map_remote_error(error.into());
+                    if error.kind() != io::ErrorKind::NotFound {
+                        return Err(error);
+                    }
+                }
+            }
+            let lease = self.rpc.cleanup_runtime().spawn(open_patch_parents(
+                PatchTransportFallback(Some(Arc::clone(&self.rpc))),
+                FsCreatePatchParentsParams { path: path.clone(), sandbox: self.sandbox.clone() },
+            )).await.map_err(io::Error::other)?.map_err(map_remote_error)?;
+            // Once support has been established for this patch there is never
+            // legacy fallback after an ambiguous response or capability change.
+            Ok(lease.map(|lease| Box::new(lease) as Box<dyn PatchParentsLease>))
+        })
+    }
+}
+
+/// A server-minted lease is meaningful only on the transport that issued it.
+struct RemotePatchParentsLease(Option<(Arc<RpcClient>, String)>);
+
+async fn open_patch_parents(
+    mut fallback: PatchTransportFallback,
+    params: FsCreatePatchParentsParams,
+) -> Result<Option<RemotePatchParentsLease>, ExecServerError> {
+    let rpc = fallback.0.as_ref().expect("patch transport fallback");
+    match rpc.call(FS_CREATE_PATCH_PARENTS_METHOD, &params).await {
+        Ok(FsCreatePatchParentsResponse::NoLease) => {
+            fallback.0 = None;
+            Ok(None)
+        }
+        Ok(FsCreatePatchParentsResponse::Leased(id))
+            if id.len() == PATCH_PARENTS_LEASE_ID_BYTES && uuid::Uuid::parse_str(&id).is_ok() =>
+        {
+            let rpc = fallback.0.take().expect("patch transport fallback");
+            Ok(Some(RemotePatchParentsLease(Some((rpc, id)))))
+        }
+        Ok(FsCreatePatchParentsResponse::Leased(_)) => Err(ExecServerError::Protocol(
+            "invalid patch parent lease ID returned by exec-server".into(),
+        )),
+        Err(error @ RpcCallError::Json(_)) => Err(error.into()),
+        Err(error) => {
+            // This call has no deadline: other errors are pre-dispatch, a
+            // definitive server rejection, or an already-closed connection.
+            fallback.0 = None;
+            Err(error.into())
+        }
+    }
+}
+
+impl PatchParentsLease for RemotePatchParentsLease {
+    fn settle(mut self: Box<Self>, rollback: bool) -> ExecutorFileSystemFuture<'static, ()> {
+        Box::pin(async move {
+            let (rpc, lease_id) = self.0.take().expect("unsettled patch parent lease");
+            let deadline = tokio::time::Instant::now() + PROCESS_TERMINATION_TIMEOUT;
+            settle_patch_parents(
+                PatchTransportFallback(Some(rpc)),
+                lease_id,
+                rollback,
+                deadline,
+            )
+            .await
+        })
+    }
+}
+
+impl Drop for RemotePatchParentsLease {
+    fn drop(&mut self) {
+        let Some((rpc, lease_id)) = self.0.take() else {
+            return;
+        };
+        // A caller that disappears did not authorize rollback. Prearm the
+        // connection fallback before spawning, even if the runtime is stopping.
+        let runtime = rpc.cleanup_runtime();
+        let fallback = PatchTransportFallback(Some(rpc));
+        let deadline = tokio::time::Instant::now() + PROCESS_TERMINATION_TIMEOUT;
+        runtime.spawn(async move {
+            if let Err(error) = settle_patch_parents(fallback, lease_id, false, deadline).await {
+                trace!(%error, "could not explicitly release remote patch parent lease");
+            }
+        });
+    }
+}
+
+async fn settle_patch_parents(
+    mut fallback: PatchTransportFallback,
+    lease_id: String,
+    rollback: bool,
+    deadline: tokio::time::Instant,
+) -> FileSystemResult<()> {
+    let rpc = fallback.0.as_ref().expect("patch transport fallback");
+    let response = crate::ExecServerClient::call_for_cleanup_on_before(
+        rpc,
+        FS_SETTLE_PATCH_PARENTS_METHOD,
+        &FsSettlePatchParentsParams { lease_id, rollback },
+        deadline,
+    )
+    .await;
+    match response {
+        Ok(FsSettlePatchParentsResponse::Settled) => {
+            fallback.0 = None;
+            Ok(())
+        }
+        Ok(FsSettlePatchParentsResponse::SettlementFailed(error)) => {
+            fallback.0 = None; // The native result confirms the lease was consumed.
+            Err(map_remote_error(RpcCallError::Server(error).into()))
+        }
+        Err(error @ ExecServerError::Server { code: NOT_FOUND_ERROR_CODE, .. }) => {
+            fallback.0 = None; // The server confirmed no such lease on this connection.
+            Err(map_remote_error(error))
+        }
+        Err(error) => Err(map_remote_error(error)),
+    }
+}
+
+/// Lost or malformed custody replies cannot be recovered by reconnecting. Close
+/// the exact originating transport so its handler releases the remaining leases.
+struct PatchTransportFallback(Option<Arc<RpcClient>>);
+
+impl Drop for PatchTransportFallback {
+    fn drop(&mut self) {
+        if let Some(rpc) = self.0.take() {
+            rpc.request_transport_close();
+        }
     }
 }
 

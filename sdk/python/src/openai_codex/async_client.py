@@ -5,6 +5,7 @@ import logging
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future
 from contextlib import nullcontext
 from typing import AsyncIterator, Callable, ParamSpec, TypeVar
@@ -65,6 +66,46 @@ def _consume_background_future_result(future: Future[ReturnT]) -> None:
         pass
 
 
+class _RpcWorkers:
+    """Reusable bounded workers that cannot keep Python alive at shutdown."""
+
+    def __init__(self, limit: int, name: str) -> None:
+        self._limit = limit
+        self._name = name
+        self._condition = threading.Condition()
+        self._queued: deque[Callable[[], None]] = deque()
+        self._workers = 0
+        self._running = 0
+
+    def submit(self, operation: Callable[[], None]) -> None:
+        with self._condition:
+            if len(self._queued) >= self._limit:
+                raise CodexError("async worker queue limit exceeded")
+            if self._running + len(self._queued) >= self._workers and self._workers < self._limit:
+                worker = threading.Thread(target=self._run, name=self._name, daemon=True)
+                # Start before enqueueing so failure cannot leave orphaned work.
+                worker.start()
+                self._workers += 1
+            self._queued.append(operation)
+            self._condition.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                if not self._condition.wait_for(lambda: bool(self._queued), timeout=30.0):
+                    self._workers -= 1
+                    return
+                operation = self._queued.popleft()
+                self._running += 1
+            try:
+                operation()
+            finally:
+                with self._condition:
+                    self._running -= 1
+                # Don't keep the last operation, client, or result alive while idle.
+                del operation
+
+
 class AsyncCodexClient:
     """Async wrapper around CodexClient using thread offloading."""
 
@@ -74,6 +115,11 @@ class AsyncCodexClient:
         self._worker_slots = threading.BoundedSemaphore(self._sync.config.max_in_flight_requests)
         self._control_slots = threading.BoundedSemaphore(self._sync.config.max_control_requests)
         self._close_slot = threading.BoundedSemaphore(1)
+        # Submission is gated by the corresponding semaphore, so none of
+        # these internal queues can grow with cancelled or saturated callers.
+        self._workers = _RpcWorkers(self._sync.config.max_in_flight_requests, "codex-async-rpc")
+        self._controls = _RpcWorkers(self._sync.config.max_control_requests, "codex-async-control")
+        self._shutdown = _RpcWorkers(1, "codex-async-close")
 
     @property
     def process_epoch(self) -> int:
@@ -113,7 +159,7 @@ class AsyncCodexClient:
         )
         if not slots.acquire(blocking=False):
             raise CodexError("async worker limit exceeded")
-        operation: Future[ReturnT] = Future()
+        operation: Future[tuple[float, ReturnT]] = Future()
         exited: Future[None] = Future()
         cancelled = threading.Event()
         delivered = threading.Event()
@@ -132,7 +178,7 @@ class AsyncCodexClient:
                     cancelled, rpc_control=control, expected_epoch=expected_epoch, deadline=deadline
                 ) as owner:
                     result = fn()
-                operation.set_result(result)
+                operation.set_result((time.monotonic(), result))
                 if on_cancel is not None:
                     # The same admitted worker owns late-result cleanup. No
                     # unbounded cleanup threads, even if cancellation races delivery.
@@ -167,11 +213,8 @@ class AsyncCodexClient:
                 exited.set_result(None)
 
         try:
-            threading.Thread(
-                target=run_operation,
-                name="codex-async-client-rpc",
-                daemon=True,
-            ).start()
+            executor = self._shutdown if shutdown else self._controls if control else self._workers
+            executor.submit(run_operation)
         except BaseException:
             slots.release()
             raise
@@ -182,9 +225,13 @@ class AsyncCodexClient:
             # particular, cancellation racing a ready result is propagated on
             # Python 3.10, where wait_for can return that result instead.
             done, _ = await asyncio.wait((wrapped,), timeout=max(0.0, deadline - time.monotonic()))
-            if not done:
+            # The concurrent future can already be settled while its result
+            # is still queued for transfer to the event loop.
+            if not done and not operation.done():
                 raise TimeoutError("operation deadline exceeded")
-            result = wrapped.result()
+            completed_at, result = await wrapped
+            if completed_at >= deadline:
+                raise TimeoutError("operation deadline exceeded")
         except (asyncio.CancelledError, TimeoutError):
             cancelled.set()
             # Response waits detach independently; only an ambiguous in-progress
@@ -365,11 +412,11 @@ class AsyncCodexClient:
 
     async def pause_goal(self, thread_id: str) -> ThreadGoalSetResponse:
         """Pause the active goal through the wrapped sync client."""
-        return await self._call_sync(self._sync.pause_goal, thread_id)
+        return await self._run_sync(lambda: self._sync.pause_goal(thread_id), control=True)
 
     async def cancel_goal_operation(self, state: _GoalOperationState) -> None:
         """Stop continuation work after a logical goal operation is cancelled."""
-        await self._call_sync(self._sync.cancel_goal_operation, state)
+        await self._run_sync(lambda: self._sync.cancel_goal_operation(state), control=True)
 
     async def start_goal_operation(
         self,
@@ -433,10 +480,15 @@ class AsyncCodexClient:
             finally:
                 self._sync.unregister_turn_notifications(started.turn.id)
 
-        return await self._run_sync(
-            lambda: self._sync._turn_start_owned(thread_id, input_items, params),
-            cleanup,
-        )
+        try:
+            return await self._run_sync(
+                lambda: self._sync._turn_start_owned(thread_id, input_items, params),
+                cleanup,
+            )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                "turn/start exceeded its deadline; acceptance may be indeterminate"
+            ) from exc
 
     async def turn_interrupt(self, thread_id: str, turn_id: str) -> TurnInterruptResponse:
         """Interrupt a turn using the wrapped sync client."""
@@ -449,10 +501,17 @@ class AsyncCodexClient:
         thread_id: str,
         expected_turn_id: str,
         input_items: list[JsonObject] | JsonObject | str,
+        *,
+        client_user_message_id: str | None = None,
     ) -> TurnSteerResponse:
         """Send steering input to a turn using the wrapped sync client."""
         return await self._run_sync(
-            lambda: self._sync.turn_steer(thread_id, expected_turn_id, input_items),
+            lambda: self._sync.turn_steer(
+                thread_id,
+                expected_turn_id,
+                input_items,
+                client_user_message_id=client_user_message_id,
+            ),
             control=True,
         )
 

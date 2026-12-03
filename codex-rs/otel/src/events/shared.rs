@@ -22,7 +22,13 @@ macro_rules! log_event {
 }
 
 macro_rules! trace_event {
-    ($self:expr, $($fields:tt)*) => {{
+    ($self:expr, labels: ($model:expr, $slug:expr), $($fields:tt)*) => {
+        trace_event!(@emit $self, [$model], [$slug], $($fields)*)
+    };
+    ($self:expr, $($fields:tt)*) => {
+        trace_event!(@emit $self, [%$self.metadata.model], [%$self.metadata.slug], $($fields)*)
+    };
+    (@emit $self:expr, [$($model:tt)+], [$($slug:tt)+], $($fields:tt)*) => {{
         tracing::event!(
             target: $crate::targets::OTEL_TRACE_SAFE_TARGET,
             tracing::Level::INFO,
@@ -33,8 +39,8 @@ macro_rules! trace_event {
             auth_mode = $self.metadata.auth_mode,
             originator = %$self.metadata.originator,
             terminal.type = %$self.metadata.terminal_type,
-            model = %$self.metadata.model,
-            slug = %$self.metadata.slug,
+            model = $($model)+,
+            slug = $($slug)+,
         );
     }};
 }

@@ -21,7 +21,11 @@ use oauth2::RefreshToken;
 use oauth2::Scope;
 use oauth2::TokenResponse;
 use oauth2::basic::BasicTokenType;
+use rmcp::transport::auth::AuthError;
+use rmcp::transport::auth::AuthorizationMetadata;
+use rmcp::transport::auth::CredentialRefreshGuard;
 use rmcp::transport::auth::OAuthTokenResponse;
+use rmcp::transport::auth::StoredCredentials;
 use rmcp::transport::auth::VendorExtraTokenFields;
 use serde::Deserialize;
 use serde::Serialize;
@@ -124,11 +128,13 @@ impl OAuthRequestAuthority {
         state: &CredentialAuthorityRecord,
         claim: &mut OAuthAuthorityClaim,
     ) -> Result<()> {
-        if self
-            .login_attempt
-            .is_some_and(|attempt| state.login_attempt != attempt)
-        {
-            return Err(OAuthAuthorityChanged.into());
+        // Routine refresh may replace committed credentials while login is open.
+        if let Some(attempt) = self.login_attempt {
+            return if state.login_attempt == attempt {
+                Ok(())
+            } else {
+                Err(OAuthAuthorityChanged.into())
+            };
         }
         if state.committed != claim.committed {
             if claim.staged.is_some() && state.committed == claim.staged {
@@ -138,6 +144,37 @@ impl OAuthRequestAuthority {
             }
         }
         Ok(())
+    }
+
+    /// Reserve this identity before dispatch. Keep the reservation until
+    /// publication, including after an ambiguous network or storage result.
+    pub(crate) async fn reserve_refresh(&self) -> Result<()> {
+        self.change_refresh_reservation(true).await
+    }
+
+    pub(crate) async fn release_refresh(&self) -> Result<()> {
+        self.change_refresh_reservation(false).await
+    }
+
+    async fn change_refresh_reservation(&self, reserve: bool) -> Result<()> {
+        let authority = self.clone();
+        tokio::task::spawn_blocking(move || {
+            anyhow::ensure!(authority.login_attempt.is_none(), "interactive OAuth cannot refresh");
+            let paths = &authority.paths;
+            let _writer = paths.lock_writer()?;
+            let mut state = paths.read()?.context("MCP OAuth identity authority is missing")?;
+            authority.validate(&state, &mut authority.lock_claim())?;
+            if reserve && state.refreshing {
+                anyhow::bail!("MCP OAuth refresh is in progress or unconfirmed; sign in again if it did not complete");
+            }
+            if state.refreshing != reserve {
+                state.refreshing = reserve;
+                paths.write(&state)?;
+            }
+            Ok(())
+        })
+        .await
+        .context("MCP OAuth refresh reservation task failed")?
     }
 
     pub(crate) async fn check(&self) -> Result<()> {
@@ -163,6 +200,8 @@ struct CredentialAuthorityRecord {
     pending: Option<CredentialAuthority>,
     login_attempt: u64,
     write_generation: u64,
+    #[serde(default)]
+    refreshing: bool,
     #[serde(default)]
     retired: Vec<RetiredSecureSlot>,
 }
@@ -276,12 +315,11 @@ impl AuthorityPaths {
     }
 
     fn write(&self, state: &CredentialAuthorityRecord) -> Result<()> {
-        let parent = self.record.parent().context("missing OAuth authority directory")?;
-        let mut staged = NamedTempFile::new_in(parent)?;
-        staged.write_all(&serde_json::to_vec(state)?)?;
-        staged.as_file().sync_all()?;
-        staged.persist(&self.record).map_err(|error| error.error)?;
-        Ok(())
+        replace_credential_file(&self.record, &serde_json::to_vec(state)?)?;
+        // The authority directory itself may have just been created.
+        let home = self.record.parent().and_then(Path::parent)
+            .context("missing OAuth credential home")?;
+        sync_credential_directory(home)
     }
 
     fn publish(
@@ -321,13 +359,20 @@ impl AuthorityPaths {
 // the common durable fields represented by both supported storage formats.
 fn credential_fingerprint(tokens: &StoredOAuthTokens) -> Result<String> {
     let response = &tokens.token_response.0;
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "server_name": tokens.server_name, "url": tokens.url, "client_id": tokens.client_id,
         "access_token": response.access_token().secret(),
         "refresh_token": response.refresh_token().map(RefreshToken::secret),
         "scopes": response.scopes().map(|values| values.iter().map(|scope| scope.to_string()).collect::<Vec<_>>()).unwrap_or_default(),
         "expires_at": tokens.expires_at,
     });
+    // Omit missing fields to keep already-committed legacy fingerprints valid.
+    if let Some(binding) = &tokens.authorization_server {
+        payload["authorization_server"] = serde_json::to_value(binding)?;
+    }
+    if let Some(resource) = &tokens.oauth_resource {
+        payload["oauth_resource"] = serde_json::to_value(resource)?;
+    }
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&payload)?)))
 }
 
@@ -339,6 +384,61 @@ pub struct StoredOAuthTokens {
     pub token_response: WrappedOAuthTokenResponse,
     #[serde(default)]
     pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_server: Option<OAuthAuthorizationServer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_received_at: Option<u64>,
+}
+
+/// Providers without issuer metadata are supported without treating all
+/// missing-issuer providers as equivalent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthAuthorizationServer {
+    issuer: Option<String>,
+    authorization_endpoint: String,
+    token_endpoint: String,
+}
+
+impl OAuthAuthorizationServer {
+    pub(crate) fn from_metadata(metadata: &AuthorizationMetadata) -> Self {
+        Self {
+            issuer: metadata.issuer.clone(),
+            authorization_endpoint: metadata.authorization_endpoint.clone(),
+            token_endpoint: metadata.token_endpoint.clone(),
+        }
+    }
+
+    pub(crate) fn matches(&self, metadata: &AuthorizationMetadata) -> bool {
+        match (&self.issuer, &metadata.issuer) {
+            (Some(stored), Some(current)) => stored == current,
+            (None, None) => self.authorization_endpoint == metadata.authorization_endpoint
+                && self.token_endpoint == metadata.token_endpoint,
+            _ => false,
+        }
+    }
+}
+
+impl StoredOAuthTokens {
+    pub(crate) fn sdk_credentials(&self) -> StoredCredentials {
+        let received_at = self.token_received_at.or_else(|| self.expires_at.map(|_| epoch_seconds()));
+        let mut response = self.token_response.0.clone();
+        if let (Some(expires_at), Some(received_at)) = (self.expires_at, received_at) {
+            // Restore the same absolute expiry, not a lifetime measured from startup.
+            let remaining_from_receipt = Duration::from_secs((expires_at / 1000).saturating_sub(received_at));
+            response.set_expires_in(Some(&remaining_from_receipt));
+        }
+        let scopes = response.scopes()
+            .map(|scopes| scopes.iter().map(|scope| AsRef::<str>::as_ref(scope).to_owned()).collect())
+            .unwrap_or_default();
+        StoredCredentials::new(self.client_id.clone(), Some(response), scopes, received_at)
+            .with_issuer(self.authorization_server.as_ref().and_then(|binding| binding.issuer.clone()))
+    }
+}
+
+fn epoch_seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 /// Wrap OAuthTokenResponse to allow for partial equality comparison.
@@ -399,11 +499,13 @@ fn load_oauth_tokens_coordinated<K: KeyringStore + Clone + 'static>(
     let mut state = paths.initialize(codex_home, &key)?;
     let secure = SecureCredentialStore::new(keyring_store, codex_home, server_name, url, &key);
 
-    if state.pending.as_ref().and_then(|pending| pending.backend).is_some_and(|backend| {
+    if state.pending.as_ref().and_then(|pending| pending.backend) == Some(CredentialBackend::File) {
+        recover_pending_write(&paths, &mut state, &secure)?;
+    } else if state.pending.as_ref().and_then(|pending| pending.backend).is_some_and(|backend| {
         secure_backend_for(keyring_backend_kind) == backend
             && store_mode != OAuthCredentialsStoreMode::File
     }) {
-        if let Err(error) = recover_secure_write(&paths, &mut state, &secure) {
+        if let Err(error) = recover_pending_write(&paths, &mut state, &secure) {
             // A failed reconcile has not replaced the former authority. It
             // remains safe to load only the exact formerly committed value.
             warn!(%error, "could not finish publishing staged MCP OAuth credentials");
@@ -518,7 +620,7 @@ pub(crate) fn oauth_token_status(
 }
 
 fn oauth_tokens_are_usable(tokens: &StoredOAuthTokens) -> bool {
-    if tokens.client_id.trim().is_empty() {
+    if tokens.client_id.trim().is_empty() || tokens.authorization_server.is_none() {
         return false;
     }
 
@@ -734,6 +836,7 @@ fn publish_secure_write<K: KeyringStore + Clone + 'static>(
     let mut next = state.clone();
     let candidate = next.pending.take().context("missing MCP OAuth secure write intent")?;
     let previous = next.committed.replace(candidate);
+    next.refreshing = false;
     next.retire(previous);
     paths.publish(&next, authority)?;
     *state = next;
@@ -746,16 +849,48 @@ fn publish_secure_write<K: KeyringStore + Clone + 'static>(
     Ok(())
 }
 
-fn recover_secure_write<K: KeyringStore + Clone + 'static>(
+fn recover_pending_write<K: KeyringStore + Clone + 'static>(
     paths: &AuthorityPaths,
     state: &mut CredentialAuthorityRecord,
     secure: &SecureCredentialStore<'_, K>,
 ) -> Result<()> {
     let Some(pending) = &state.pending else { return Ok(()); };
     let backend = pending.backend.context("missing staged OAuth credential backend")?;
+    if backend == CredentialBackend::File {
+        let tokens = load_oauth_tokens_from_file(secure.home, secure.server, secure.url)?;
+        if tokens.as_ref().is_some_and(|tokens| {
+            validate_committed_tokens(pending, tokens, secure.server, secure.url).is_ok()
+        }) {
+            // An interrupted writer may have stopped immediately after rename.
+            sync_credential_directory(secure.home)?;
+            return publish_file_write(paths, state, secure, None);
+        }
+        if let Some(committed) = state.committed.as_ref().filter(|entry| {
+            entry.backend == Some(CredentialBackend::File)
+        }) {
+            validate_committed_tokens(
+                committed,
+                &tokens.context("committed OAuth credentials are unavailable")?,
+                secure.server,
+                secure.url,
+            )?;
+        }
+        // The candidate was not installed. Keep the preceding authority.
+        let mut next = state.clone();
+        next.pending = None;
+        paths.write(&next)?;
+        *state = next;
+        return Ok(());
+    }
     let slot = pending.secure_slot.context("missing staged OAuth credential slot")?;
     if let Some(tokens) = secure.read(backend, Some(slot))? {
         validate_committed_tokens(pending, &tokens, secure.server, secure.url)?;
+        if backend == CredentialBackend::Secrets {
+            // The previous writer may have stopped after installing ciphertext
+            // but before its durability barrier. Recommit the exact candidate
+            // before the authority can retire the preceding slot.
+            secure.write(backend, slot, &tokens)?;
+        }
         publish_secure_write(paths, state, secure, None)
     } else {
         // No value at this exact generation: the backend write did not complete.
@@ -767,6 +902,26 @@ fn recover_secure_write<K: KeyringStore + Clone + 'static>(
     }
 }
 
+fn publish_file_write<K: KeyringStore + Clone + 'static>(
+    paths: &AuthorityPaths,
+    state: &mut CredentialAuthorityRecord,
+    secure: &SecureCredentialStore<'_, K>,
+    authority: Option<&OAuthRequestAuthority>,
+) -> Result<()> {
+    let mut next = state.clone();
+    let candidate = next.pending.take().context("missing MCP OAuth fallback write intent")?;
+    let previous = next.committed.replace(candidate);
+    next.refreshing = false;
+    next.retire(previous);
+    paths.publish(&next, authority)?;
+    *state = next;
+    // Retire conclusively removed/absent slots on fallback commits too.
+    if let Err(error) = secure.cleanup_retired(paths, state) {
+        warn!(%error, "MCP OAuth fallback credentials were committed but obsolete secure storage cleanup failed");
+    }
+    Ok(())
+}
+
 pub fn save_oauth_tokens(
     codex_home: &Path,
     server_name: &str,
@@ -774,8 +929,10 @@ pub fn save_oauth_tokens(
     store_mode: OAuthCredentialsStoreMode,
     keyring_backend_kind: AuthKeyringBackendKind,
 ) -> Result<()> {
+    let mut tokens = tokens.clone();
+    tokens.token_received_at.get_or_insert_with(epoch_seconds);
     save_oauth_tokens_coordinated(
-        &DefaultKeyringStore, codex_home, keyring_backend_kind, server_name, tokens, store_mode,
+        &DefaultKeyringStore, codex_home, keyring_backend_kind, server_name, &tokens, store_mode,
         None, None,
     )
 }
@@ -794,9 +951,13 @@ pub(crate) async fn begin_oauth_login(
         anyhow::ensure!(active(), "MCP OAuth login is no longer active");
         let mut state = paths.initialize(&home, &key)?;
         let secure = SecureCredentialStore::new(&DefaultKeyringStore, &home, &server, &url, &key);
-        if let Err(error) = recover_secure_write(&paths, &mut state, &secure) {
-            // A newer explicit login may supersede a pending write whose
-            // backend cannot be reached, but a canceled login cannot.
+        if state.pending.as_ref().and_then(|pending| pending.backend) == Some(CredentialBackend::File) {
+            // A transient error must not erase an intent for plaintext that
+            // may already have replaced its preceding authoritative value.
+            recover_pending_write(&paths, &mut state, &secure)?;
+        } else if let Err(error) = recover_pending_write(&paths, &mut state, &secure) {
+            // A newer explicit login may supersede a pending secure write
+            // whose backend cannot be reached, but a canceled login cannot.
             warn!(%error, "new MCP OAuth login supersedes an unresolved secure write");
             let pending = state.pending.take();
             state.retire(pending);
@@ -844,16 +1005,20 @@ fn save_oauth_tokens_coordinated<K: KeyringStore + Clone + 'static>(
 
     let secure = SecureCredentialStore::new(keyring_store, codex_home, server_name, &tokens.url, &key);
     let backend = secure_backend_for(keyring_backend_kind);
-    if expected.is_some() && mode != OAuthCredentialsStoreMode::File
-        && state.pending.as_ref().is_some_and(|pending| pending.backend == Some(backend))
-    {
-        recover_secure_write(&paths, &mut state, &secure)?;
+    if state.pending.as_ref().is_some_and(|pending| {
+        pending.backend == Some(CredentialBackend::File)
+            || expected.is_some() && mode != OAuthCredentialsStoreMode::File
+                && pending.backend == Some(backend)
+    }) {
+        recover_pending_write(&paths, &mut state, &secure)?;
         paths.validate_claim(&state, expected)?;
     }
 
     let revision = next_credential_revision(&state)?;
     let mut tokens = tokens.clone();
-    tokens.expires_at = tokens.expires_at.or_else(|| compute_expires_at_millis(&tokens.token_response.0));
+    tokens.expires_at = tokens.expires_at.or_else(|| {
+        compute_expires_at_millis(&tokens.token_response.0, tokens.token_received_at)
+    });
     // The admission fence has passed. An admitted save must finish or leave
     // enough durable evidence for later reconciliation, even for login.
     anyhow::ensure!(active.is_none_or(|active| active()), "MCP OAuth login is no longer active");
@@ -865,6 +1030,7 @@ fn save_oauth_tokens_coordinated<K: KeyringStore + Clone + 'static>(
             Ok(()) => return publish_secure_write(&paths, &mut state, &secure, expected),
             Err(error)
                 if mode == OAuthCredentialsStoreMode::Keyring
+                    || LocalSecretsBackend::write_may_be_published(&error)
                     || error.downcast_ref::<OAuthStoreLockFailure>().is_some()
                     || error.downcast_ref::<std::io::Error>()
                         .is_some_and(|error| error.kind() == ErrorKind::WouldBlock) =>
@@ -878,18 +1044,25 @@ fn save_oauth_tokens_coordinated<K: KeyringStore + Clone + 'static>(
             }
         }
     };
-    let previous = state.committed.replace(CredentialAuthority {
+    let candidate = CredentialAuthority {
         backend: Some(CredentialBackend::File),
         fingerprint: Some(credential_fingerprint(&tokens)?),
         revision,
         secure_slot: None,
-    });
-    let pending = state.pending.take();
-    state.retire(previous);
-    state.retire(pending);
-    save_oauth_tokens_to_file(codex_home, &tokens, fallback_message.as_deref(), || {
-        paths.publish(&state, expected)
-    })
+    };
+    let superseded = state.pending.replace(candidate.clone());
+    state.retire(superseded);
+    // Persist a token-free intent before replacing the aggregate. Recovery
+    // compares the installed entry with this exact candidate or the old pointer.
+    paths.write(&state).context("prepare MCP OAuth fallback write")?;
+    if let Some(authority) = expected {
+        authority.lock_claim().staged = Some(candidate);
+    }
+    save_oauth_tokens_to_file(codex_home, &tokens).map_err(|error| match fallback_message {
+        Some(message) => error.context(format!("failed to write OAuth tokens to keyring: {message}")),
+        None => error,
+    })?;
+    publish_file_write(&paths, &mut state, &secure, expected)
 }
 
 fn next_credential_revision(state: &CredentialAuthorityRecord) -> Result<u64> {
@@ -924,6 +1097,10 @@ fn delete_oauth_tokens_from_keyring_and_file<K: KeyringStore + Clone + 'static>(
     let mut state = paths.initialize(codex_home, &key)?;
     paths.validate_claim(&state, expected)?;
     let revision = next_credential_revision(&state)?;
+    if expected.is_none() {
+        state.login_attempt = state.login_attempt.checked_add(1)
+            .context("MCP OAuth login generation exhausted")?;
+    }
     let previous = state.committed.replace(CredentialAuthority {
         backend: None,
         fingerprint: None,
@@ -942,6 +1119,7 @@ fn delete_oauth_tokens_from_keyring_and_file<K: KeyringStore + Clone + 'static>(
     if uses_secrets {
         state.record_cleanup(CredentialBackend::Secrets, None);
     }
+    state.refreshing = false;
     // Revoke before potentially slow cleanup, retaining physical cleanup
     // custody in the tombstone if the backend is temporarily unavailable.
     paths.publish(&state, expected)?;
@@ -969,6 +1147,7 @@ pub(crate) struct OAuthPersistor {
 
 struct OAuthPersistorInner {
     credential_store: InMemoryCredentialStore,
+    refresh_lock: Arc<Mutex<()>>,
     persistence: OAuthPersistenceState,
     authority: OAuthRequestAuthority,
     retrying: std::sync::atomic::AtomicBool,
@@ -1080,23 +1259,27 @@ impl OAuthPersistenceState {
 
     async fn persist_with_guard(
         &self,
-        client_id: String,
-        maybe_credentials: Option<OAuthTokenResponse>,
+        credentials: Option<StoredCredentials>,
         operation_guard: tokio::sync::OwnedMutexGuard<()>,
         custody: OAuthPersistor,
     ) -> Result<()> {
-        match maybe_credentials {
-            Some(credentials) => {
+        let credential = credentials.and_then(|stored| {
+            stored.token_response.map(|response| (stored.client_id, response, stored.token_received_at))
+        });
+        match credential {
+            Some((client_id, credentials, token_received_at)) => {
                 let previous = self.last_credentials.lock().await.clone();
-                let new_token_response = WrappedOAuthTokenResponse(credentials.clone());
+                let expires_at = compute_expires_at_millis(&credentials, token_received_at);
+                let new_token_response = WrappedOAuthTokenResponse(credentials);
                 let same_token = previous
                     .as_ref()
-                    .map(|previous| previous.token_response == new_token_response)
+                    .map(|previous| previous.token_response == new_token_response
+                        && previous.token_received_at == token_received_at)
                     .unwrap_or(false);
                 let expires_at = if same_token {
                     previous.as_ref().and_then(|previous| previous.expires_at)
                 } else {
-                    compute_expires_at_millis(&credentials)
+                    expires_at
                 };
                 let stored = StoredOAuthTokens {
                     server_name: self.server_name.clone(),
@@ -1104,6 +1287,9 @@ impl OAuthPersistenceState {
                     client_id,
                     token_response: new_token_response,
                     expires_at,
+                    authorization_server: previous.as_ref().and_then(|tokens| tokens.authorization_server.clone()),
+                    oauth_resource: previous.as_ref().and_then(|tokens| tokens.oauth_resource.clone()),
+                    token_received_at,
                 };
                 if !same_token
                     || !previous.as_ref().is_some_and(|previous| {
@@ -1209,6 +1395,7 @@ impl OAuthPersistor {
         Self {
             inner: Arc::new(OAuthPersistorInner {
                 credential_store,
+                refresh_lock: Arc::default(),
                 authority,
                 retrying: std::sync::atomic::AtomicBool::new(false),
                 retry_generation: std::sync::atomic::AtomicU64::new(0),
@@ -1259,6 +1446,7 @@ impl OAuthPersistor {
                         (Some(admitted), Some(current)) => {
                             current.token_response.as_ref().is_some_and(|token| {
                                 admitted.client_id == current.client_id
+                                    && admitted.token_received_at == current.token_received_at
                                     && admitted.token_response
                                         == WrappedOAuthTokenResponse(token.clone())
                             })
@@ -1335,18 +1523,73 @@ impl OAuthPersistor {
             .await;
         // Sample after write admission, but never join a network refresh just
         // to persist the last committed credentials of a completed operation.
-        let (client_id, maybe_credentials) = self
-            .inner
-            .credential_store
-            .load()
-            .await?
-            .map(|stored| (stored.client_id, stored.token_response))
-            .unwrap_or_default();
+        let credentials = self.inner.credential_store.load().await?;
 
         self.inner
             .persistence
-            .persist_with_guard(client_id, maybe_credentials, operation_guard, self.clone())
+            .persist_with_guard(credentials, operation_guard, self.clone())
             .await
+    }
+}
+
+// rmcp 3.12's CredentialStore uses boxed futures (async_trait). Use its
+// native signatures here so the wrapper needs no separate proc macro dependency.
+type StoreFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T, AuthError>> + Send + 'a>>;
+
+impl CredentialStore for OAuthPersistor {
+    fn load<'a, 'f>(&'a self) -> StoreFuture<'f, Option<StoredCredentials>>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        self.inner.credential_store.load()
+    }
+
+    fn save<'a, 'f>(&'a self, credentials: StoredCredentials) -> StoreFuture<'f, ()>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let previous = self.inner.credential_store.load().await?;
+            let unchanged = previous.is_some_and(|previous| {
+                previous.client_id == credentials.client_id
+                    && previous.token_received_at == credentials.token_received_at
+                    && previous.token_response.map(WrappedOAuthTokenResponse)
+                        == credentials.token_response.clone().map(WrappedOAuthTokenResponse)
+            });
+            self.inner.credential_store.save(credentials).await?;
+            if unchanged {
+                self.inner.authority.release_refresh().await
+                    .map_err(|error| AuthError::CredentialStoreError(error.to_string()))?;
+            } else {
+                // Ensure a canceled or long-running MCP operation cannot lose
+                // custody of a replacement returned by the token endpoint.
+                self.retain_for_retry();
+            }
+            Ok(())
+        })
+    }
+
+    fn clear<'a, 'f>(&'a self) -> StoreFuture<'f, ()>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        self.inner.credential_store.clear()
+    }
+
+    fn acquire_refresh_guard<'a, 'f>(&'a self) -> StoreFuture<'f, Option<CredentialRefreshGuard>>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        Box::pin(async move {
+            // The adapter reserves across processes. This lock additionally
+            // orders the SDK's load/exchange/save within one shared authority.
+            let guard = Arc::clone(&self.inner.refresh_lock).lock_owned().await;
+            Ok(Some(CredentialRefreshGuard::new(guard)))
+        })
     }
 }
 
@@ -1369,6 +1612,12 @@ struct FallbackTokenEntry {
     refresh_token: Option<String>,
     #[serde(default)]
     scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authorization_server: Option<OAuthAuthorizationServer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth_resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_received_at: Option<u64>,
 }
 
 fn load_oauth_tokens_from_file(
@@ -1410,6 +1659,9 @@ fn load_oauth_tokens_from_file(
             client_id: entry.client_id.clone(),
             token_response: WrappedOAuthTokenResponse(token_response),
             expires_at: entry.expires_at,
+            authorization_server: entry.authorization_server.clone(),
+            oauth_resource: entry.oauth_resource.clone(),
+            token_received_at: entry.token_received_at,
         };
         refresh_expires_in_from_timestamp(&mut stored);
 
@@ -1419,60 +1671,13 @@ fn load_oauth_tokens_from_file(
     Ok(None)
 }
 
-/// Holds the File lock from the snapshot through publication or rollback.
-fn save_oauth_tokens_to_file(
-    codex_home: &Path,
-    tokens: &StoredOAuthTokens,
-    fallback_message: Option<&str>,
-    publish_authority: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let update = || -> Result<_> {
-        let store_lock = OAuthStoreLock::acquire(codex_home, OAuthStore::File)?;
-        let previous = read_fallback_file_contents_unlocked(codex_home)?;
-        save_oauth_tokens_to_file_with_lock_held(codex_home, tokens, previous.as_deref())?;
-        Ok((store_lock, previous))
-    };
-    let (_store_lock, previous) = update().map_err(|error| match fallback_message {
-        Some(message) => error.context(format!("failed to write OAuth tokens to keyring: {message}")),
-        None => error,
-    })?;
-
-    if let Err(error) = publish_authority() {
-        // Restore the exact old contents, including unrelated entries and legacy aliases.
-        let path = fallback_file_path(codex_home);
-        let rollback = match previous {
-            Some(contents) => replace_fallback_file_contents(&path, contents.as_bytes()),
-            None => match fs::remove_file(&path) {
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-                result => result.map_err(Error::from),
-            },
-        };
-        return match rollback {
-            Ok(()) => Err(error).context("failed to publish OAuth credential authority"),
-            Err(rollback_error) => Err(error).context(format!(
-                "failed to publish OAuth credential authority and restore the previous fallback file: {rollback_error}"
-            )),
-        };
-    }
-    Ok(())
-}
-
-/// Updates the fallback File from a snapshot taken under the same File lock.
-fn save_oauth_tokens_to_file_with_lock_held(
-    codex_home: &Path,
-    tokens: &StoredOAuthTokens,
-    previous: Option<&str>,
-) -> Result<()> {
+fn save_oauth_tokens_to_file(codex_home: &Path, tokens: &StoredOAuthTokens) -> Result<()> {
+    let _store_lock = OAuthStoreLock::acquire(codex_home, OAuthStore::File)?;
     let key = compute_store_key(&tokens.server_name, &tokens.url)?;
-    let mut store = previous
-        .map(|contents| parse_fallback_file(codex_home, contents))
-        .transpose()?
-        .unwrap_or_default();
+    let mut store = read_fallback_file_unlocked(codex_home)?.unwrap_or_default();
 
     let token_response = &tokens.token_response.0;
-    let expires_at = tokens
-        .expires_at
-        .or_else(|| compute_expires_at_millis(token_response));
+    let expires_at = tokens.expires_at;
     let refresh_token = token_response
         .refresh_token()
         .map(|token| token.secret().to_string());
@@ -1488,6 +1693,9 @@ fn save_oauth_tokens_to_file_with_lock_held(
         expires_at,
         refresh_token,
         scopes,
+        authorization_server: tokens.authorization_server.clone(),
+        oauth_resource: tokens.oauth_resource.clone(),
+        token_received_at: tokens.token_received_at,
     };
 
     remove_fallback_identity(&mut store, &key)?;
@@ -1533,12 +1741,12 @@ fn remove_fallback_identity(store: &mut FallbackFile, key: &str) -> Result<bool>
     Ok(removed)
 }
 
-pub(crate) fn compute_expires_at_millis(response: &OAuthTokenResponse) -> Option<u64> {
+pub(crate) fn compute_expires_at_millis(
+    response: &OAuthTokenResponse,
+    token_received_at: Option<u64>,
+) -> Option<u64> {
     let expires_in = response.expires_in()?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|_| Duration::from_secs(0));
-    let expiry = now.checked_add(expires_in)?;
+    let expiry = Duration::from_secs(token_received_at?).saturating_add(expires_in);
     let millis = expiry.as_millis();
     if millis > u128::from(u64::MAX) {
         Some(u64::MAX)
@@ -1636,7 +1844,8 @@ fn write_fallback_file(codex_home: &Path, store: &FallbackFile) -> Result<()> {
 
     if store.is_empty() {
         if path.exists() {
-            fs::remove_file(path)?;
+            fs::remove_file(&path)?;
+            sync_credential_directory(path.parent().context("credentials path has no parent")?)?;
         }
         return Ok(());
     }
@@ -1646,10 +1855,10 @@ fn write_fallback_file(codex_home: &Path, store: &FallbackFile) -> Result<()> {
     }
 
     let serialized = serde_json::to_string(store)?;
-    replace_fallback_file_contents(&path, serialized.as_bytes())
+    replace_credential_file(&path, serialized.as_bytes())
 }
 
-fn replace_fallback_file_contents(path: &Path, contents: &[u8]) -> Result<()> {
+fn replace_credential_file(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("credentials path has no parent: {}", path.display()))?;
@@ -1658,8 +1867,68 @@ fn replace_fallback_file_contents(path: &Path, contents: &[u8]) -> Result<()> {
     temporary.write_all(contents)?;
     temporary.flush()?;
     temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
+    persist_credential_file(temporary, path)?;
+    sync_credential_directory(parent)
+}
 
+#[cfg(unix)]
+fn sync_credential_directory(path: &Path) -> Result<()> {
+    fs::File::open(path)?.sync_all().context("sync OAuth credential directory")
+}
+
+#[cfg(not(unix))]
+fn sync_credential_directory(_path: &Path) -> Result<()> {
+    // Windows publication requests write-through on the rename itself.
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn persist_credential_file(temporary: NamedTempFile, path: &Path) -> Result<()> {
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn persist_credential_file(mut temporary: NamedTempFile, path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileAttributesW(file: *const u16, attributes: u32) -> i32;
+        fn MoveFileExW(existing_file: *const u16, new_file: *const u16, flags: u32) -> i32;
+    }
+
+    // Canonicalize the directory, not the destination, to preserve replacement
+    // semantics and use a verbatim path for Win32 long-path users.
+    let parent = fs::canonicalize(path.parent().context("credentials path has no parent")?)?;
+    let source = parent.join(temporary.path().file_name().context("temporary file has no filename")?);
+    let destination = parent.join(path.file_name().context("credentials path has no filename")?);
+    let wide = |path: &Path| {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>()
+    };
+    let source = wide(&source);
+    let destination = wide(&destination);
+    // Match tempfile::persist: do not publish a file with TEMPORARY caching semantics.
+    // SAFETY: The path pointer addresses a live NUL-terminated UTF-16 buffer.
+    if unsafe { SetFileAttributesW(source.as_ptr(), FILE_ATTRIBUTE_NORMAL) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("set OAuth credential file attributes");
+    }
+    temporary.as_file().sync_all()?;
+    // SAFETY: Both path pointers address live NUL-terminated UTF-16 buffers.
+    let moved = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error()).context("publish OAuth credential file");
+    }
+    temporary.disable_cleanup(true);
     Ok(())
 }
 

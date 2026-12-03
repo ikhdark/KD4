@@ -27,6 +27,13 @@ impl OrderedCiphertextFrames {
     pub(crate) fn gap_deadline(&self) -> Option<tokio::time::Instant> {
         self.gap_deadline
     }
+    pub(crate) fn exclude_read_pause(&mut self, paused_at: tokio::time::Instant, now: tokio::time::Instant) {
+        for pending in self.pending.values_mut() {
+            pending.received_at += now.saturating_duration_since(paused_at.max(pending.received_at));
+        }
+        self.refresh_gap_deadline();
+    }
+
     /// Accept one relay record and return the newly contiguous ciphertext run.
     ///
     /// Returns nothing for duplicates or while a gap remains. Closing a gap also
@@ -76,13 +83,14 @@ impl OrderedCiphertextFrames {
             self.advance()?;
         }
         // Only records still ahead of the new head can be evidence of this gap.
-        self.gap_deadline = self
-            .pending
-            .values()
-            .map(|pending| pending.received_at)
-            .min()
-            .map(|received_at| received_at + CIPHERTEXT_GAP_TIMEOUT);
+        self.refresh_gap_deadline();
         Ok(ready)
+    }
+
+    fn refresh_gap_deadline(&mut self) {
+        self.gap_deadline = self.pending.values()
+            .map(|pending| pending.received_at + CIPHERTEXT_GAP_TIMEOUT)
+            .min();
     }
 
     fn advance(&mut self) -> Result<(), ExecServerError> {

@@ -8,7 +8,28 @@
     "ProjectRoot": {
       "properties": {
         "path": {
-          "$ref": "#/definitions/AbsolutePathBuf"
+          "allOf": [
+            {
+              "$ref": "#/definitions/AbsolutePathBuf"
+            },
+            {
+              "not": {
+                "anyOf": [
+                  {
+                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
+                  },
+                  {
+                    "not": {
+                      "pattern": "^\\\\\\\\\\?\\\\"
+                    },
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
+                  }
+                ],
+                "type": "string"
+              },
+              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+            }
+          ]
         }
       },
       "required": [
@@ -22,12 +43,14 @@
       "additionalProperties": {
         "type": "string"
       },
+      "description": "Replaces the entire metadata map; an empty object clears it. Omit or pass null to leave metadata unchanged.",
       "type": [
         "object",
         "null"
       ]
     },
     "name": {
+      "description": "Replaces the name after trimming whitespace. A blank name is invalid. Omit or pass null to leave the name unchanged.",
       "type": [
         "string",
         "null"
@@ -37,6 +60,7 @@
       "type": "string"
     },
     "roots": {
+      "description": "Replaces all roots; an empty array clears them. Omit or pass null to leave them unchanged.",
       "items": {
         "$ref": "#/definitions/ProjectRoot"
       },

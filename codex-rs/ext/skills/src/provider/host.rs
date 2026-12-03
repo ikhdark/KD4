@@ -1,7 +1,9 @@
+use std::ffi::OsStr;
+use std::sync::{Arc, Mutex, Weak};
+
+use codex_core_skills::HostSkillsSnapshot;
 use codex_core_skills::SkillLoadOutcome;
 use codex_core_skills::SkillMetadata;
-use codex_core_skills::HostSkillsSnapshot;
-use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::OnceCell;
 
 use crate::catalog::SkillAuthority;
@@ -87,27 +89,30 @@ impl SkillProvider for HostSkillProvider {
                     "host skill provider cannot read this authority",
                 ));
             }
-            if request.package.0.replace('\\', "/") != request.resource.as_str().replace('\\', "/")
-            {
-                return Err(SkillProviderError::new(
-                    "host skill resource does not match its package",
-                ));
-            }
             let Some(host_snapshot) = request.host_snapshot else {
                 return Err(SkillProviderError::new(
                     "host skill provider requires a host skills snapshot",
                 ));
             };
-            let Some(skill) = host_snapshot.outcome().skills.iter().find(|skill| {
-                let skill_path = skill.path_to_skills_md.to_string_lossy();
-                skill_path == request.resource.as_str()
-                    || skill_path.replace('\\', "/") == request.resource.as_str()
-            }) else {
+            let Some(skill) = host_skill_metadata(&host_snapshot, &request.resource) else {
                 return Err(SkillProviderError::new(format!(
                     "host skill resource is not loaded: {}",
                     request.resource.as_str()
                 )));
             };
+
+            let package_matches = if skill.source.is_some() {
+                request.resource.host_catalog_locator() == Some(request.package.0.as_str())
+            } else {
+                request.package.0 == request.resource.as_str()
+                    || find_host_skill(&host_snapshot, &request.package.0)
+                        .is_some_and(|package| std::ptr::eq(package, skill))
+            };
+            if !package_matches {
+                return Err(SkillProviderError::new(
+                    "host skill resource does not match its package",
+                ));
+            }
 
             let contents = match request.max_text_bytes {
                 Some(max_bytes) => host_snapshot.read_skill_text_prefix(skill, max_bytes).await,
@@ -125,6 +130,48 @@ impl SkillProvider for HostSkillProvider {
                 contents,
             })
         })
+    }
+}
+
+pub(crate) fn host_skill_metadata<'a>(
+    snapshot: &'a HostSkillsSnapshot,
+    resource: &SkillResourceId,
+) -> Option<&'a SkillMetadata> {
+    if let Some(locator) = resource.host_catalog_locator() {
+        // A different snapshot may contain the same path under another owner.
+        // An owner-bound handle must not fall back to the replacement path.
+        return snapshot.resolve_catalog_locator(locator);
+    }
+    find_host_skill(snapshot, resource.as_str()).filter(|skill| skill.source.is_none())
+}
+
+fn find_host_skill<'a>(snapshot: &'a HostSkillsSnapshot, path: &str) -> Option<&'a SkillMetadata> {
+    let mut exact = snapshot.outcome().skills.iter().filter(|skill| {
+        skill.path_to_skills_md.as_os_str() == OsStr::new(path)
+    });
+    if let Some(first) = exact.next() {
+        return exact.next().is_none().then_some(first);
+    }
+
+    #[cfg(windows)]
+    {
+        let normalized = path.replace('\\', "/");
+        let mut aliases = snapshot.outcome().skills.iter().filter(|skill| {
+            skill.path_to_skills_md.to_string_lossy().replace('\\', "/") == normalized
+        });
+        let first = aliases.next()?;
+        aliases.next().is_none().then_some(first)
+    }
+
+    #[cfg(not(windows))]
+    {
+        // A path without a UTF-8 representation has only the legacy display
+        // handle. Use it only if it is unique and no exact native match exists.
+        let mut aliases = snapshot.outcome().skills.iter().filter(|skill| {
+            skill.path_to_skills_md.to_string_lossy() == path
+        });
+        let first = aliases.next()?;
+        aliases.next().is_none().then_some(first)
     }
 }
 
@@ -146,23 +193,33 @@ fn catalog_from_outcome(outcome: &SkillLoadOutcome) -> SkillCatalog {
     catalog.extend_entries(
         outcome
             .skills_with_enabled()
-            .map(|(skill, enabled)| catalog_entry_from_skill(skill, enabled)),
+            .enumerate()
+            .map(|(index, (skill, enabled))| catalog_entry_from_skill(skill, enabled, index)),
     );
 
     catalog
 }
 
-fn catalog_entry_from_skill(skill: &SkillMetadata, enabled: bool) -> SkillCatalogEntry {
+fn catalog_entry_from_skill(
+    skill: &SkillMetadata,
+    enabled: bool,
+    index: usize,
+) -> SkillCatalogEntry {
     let skill_path = skill.path_to_skills_md.to_string_lossy().into_owned();
+    #[cfg(windows)]
     let display_path = skill_path.replace('\\', "/");
+    #[cfg(not(windows))]
+    let display_path = skill_path.clone();
+    let locator = format!("skill:{}", codex_core_skills::skill_catalog_id(skill));
+    let package = if skill.source.is_some() { locator.clone() } else { skill_path.clone() };
     let mut entry = SkillCatalogEntry::new(
-        SkillPackageId(skill_path.clone()),
+        SkillPackageId(package),
         SkillAuthority::new(SkillSourceKind::Host, HOST_AUTHORITY_ID),
         skill.name.clone(),
         skill.description.clone(),
-        SkillResourceId::new(skill_path).with_host_catalog_locator(format!(
-            "skill:{}", codex_core_skills::skill_catalog_id(skill),
-        )),
+        SkillResourceId::new(skill_path)
+            .with_host_catalog_locator(locator)
+            .with_host_skill_index(index),
     )
     .with_short_description(skill.short_description.clone())
     .with_display_path(display_path)
@@ -172,13 +229,7 @@ fn catalog_entry_from_skill(skill: &SkillMetadata, enabled: bool) -> SkillCatalo
     entry.selection_paths = skill
         .discovery_paths
         .iter()
-        .flat_map(|path| {
-            let path = path.to_string_lossy().into_owned();
-            // Accept both native paths and the slash form used by skill links.
-            let normalized = path.replace('\\', "/");
-            let normalized = (normalized != path).then_some(normalized);
-            std::iter::once(path).chain(normalized)
-        })
+        .map(|path| path.to_string_lossy().into_owned())
         .collect();
     if !enabled {
         entry = entry.disabled();

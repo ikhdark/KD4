@@ -27,22 +27,25 @@ pub(crate) fn split_valid_utf8_prefix_with_max<'a>(
     }
 
     let max_len = buffer.len().min(max_bytes);
-    let split = match std::str::from_utf8(&buffer[..max_len]) {
-        Ok(_) => max_len,
-        Err(error) => {
-            let valid_up_to = error.valid_up_to();
-            if valid_up_to > 0 {
-                valid_up_to
-            } else if error.error_len().is_some() || flush_incomplete {
-                // Definitively invalid bytes must make progress immediately. At the
-                // end of the stream, treat a permanently incomplete sequence the
-                // same way so every received byte is emitted exactly once.
-                1
-            } else {
-                return None;
+    // Retain raw bytes, including invalid sequences. The only bytes to carry
+    // to another event are an incomplete scalar at this chunk boundary.
+    let split = if flush_incomplete && max_len == buffer.len() {
+        max_len
+    } else {
+        let mut remainder = &buffer[..max_len];
+        loop {
+            match std::str::from_utf8(remainder) {
+                Ok(_) => break max_len,
+                Err(error) => match error.error_len() {
+                    Some(invalid) => remainder = &remainder[error.valid_up_to() + invalid..],
+                    None => break max_len - remainder.len() + error.valid_up_to(),
+                },
             }
         }
     };
+    if split == 0 {
+        return None;
+    }
 
     let (prefix, remaining) = buffer.split_at(split);
     *buffer = remaining;
@@ -149,7 +152,7 @@ impl HeadTailBuffer {
     pub(crate) fn record_output_seam(&mut self) {
         self.stream_ranges = None;
         self.start_offset = None;
-        self.add_loss_seam(self.retained_bytes().saturating_add(self.omitted_bytes));
+        self.add_loss_seam(self.retained_bytes().saturating_add(self.unreported_omitted_bytes));
     }
 
     fn add_loss_seam(&mut self, at: usize) {
@@ -378,7 +381,7 @@ impl HeadTailBuffer {
     }
 
     fn tail_start(&self) -> usize {
-        self.head.len().saturating_add(self.omitted_bytes)
+        self.head.len().saturating_add(self.unreported_omitted_bytes)
     }
 
     pub(crate) fn stream_layout(&self) -> StreamLayout {
@@ -416,7 +419,7 @@ impl HeadTailBuffer {
             }
             _ => target.stream_ranges = None,
         }
-        let target_start = target.retained_bytes().saturating_add(target.omitted_bytes);
+        let target_start = target.retained_bytes().saturating_add(target.unreported_omitted_bytes);
         let omitted = self.take_unreported_omitted_bytes();
         let lagged = self.take_unreported_lagged_chunks();
         let capture_incomplete = std::mem::take(&mut self.unreported_capture_incomplete);

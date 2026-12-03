@@ -50,10 +50,10 @@ impl LocalAgentTaskStore {
         Ok((proof, transaction))
     }
 
-    /// Verify every citation in one task-store write reservation. Keep that
-    /// reservation through the caller's durable plan publication so an amendment
-    /// or verdict cannot supersede any proof. The caller takes its publication
-    /// gate first and must not mutate task state while holding the transaction.
+    /// Verify every citation in one SQLite snapshot. Promote that exact snapshot
+    /// to a writer before returning, and keep it through durable plan publication
+    /// so an amendment or verdict cannot supersede the proof. The caller takes
+    /// its publication gate first and must not mutate task state while guarded.
     pub async fn guard_plan_worker_proofs(
         &self,
         root_session_id: &str,
@@ -67,18 +67,36 @@ impl LocalAgentTaskStore {
             )));
         }
         let repository = repository_identity_async(repository_root).await?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        source_sensitive_write(|eager| {
+            Box::pin(self.prepare_plan_worker_proofs(root_session_id, &repository, targets, eager))
+        }).await
+    }
+
+    async fn prepare_plan_worker_proofs(
+        &self,
+        root_session_id: &str,
+        repository: &RepositoryIdentity,
+        targets: &[PlanWorkerProofTarget],
+        eager: bool,
+    ) -> StoreResult<(Vec<VerifiedPlanWorkerProof>, sqlx::Transaction<'static, sqlx::Sqlite>)> {
+        let mut transaction = self.pool.begin_with(
+            if eager { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" }
+        ).await?;
         let mut proofs = Vec::with_capacity(targets.len());
         for target in targets {
             proofs.push(
                 Self::verify_plan_worker_proof_tx(
                     &mut transaction,
                     root_session_id,
-                    &repository,
+                    repository,
                     target,
                 )
                 .await?,
             );
+        }
+        if !eager {
+            lock_attempt_tx(&mut transaction, targets[0].attempt_id).await
+                .map_err(source_promotion_error)?;
         }
         Ok((proofs, transaction))
     }
@@ -305,6 +323,7 @@ impl AcceptanceSubscription {
             }
         }
         let mut observations = Vec::new();
+        let mut recheck_source_freshness = false;
         for target in &self.targets {
             let assignment = load_assignment_tx(&mut transaction, target.assignment_id).await?;
             if assignment.root_session_id != self.root {
@@ -317,11 +336,6 @@ impl AcceptanceSubscription {
                 return Err(StoreError::AttemptNotActive(target.attempt_id));
             }
             let criteria = effective_criteria(&assignment, attempt.amendment.as_ref());
-            self.recheck_source_freshness |= criteria.iter().any(|criterion|
-                target.criterion_ids.contains(&criterion.id)
-                    && criterion.evidence_policy.as_ref().is_some_and(|policy|
-                        policy.kind == crate::CriterionEvidenceRequirement::SourceInspection
-                            && policy.freshness == crate::EvidenceFreshness::Current));
             for id in &target.criterion_ids {
                 if !criteria.iter().any(|criterion| criterion.id == *id && criterion.evidence_policy.is_some()) {
                     return Err(StoreError::InvalidAssignment(format!(
@@ -330,12 +344,14 @@ impl AcceptanceSubscription {
                 }
             }
             let receipt = load_receipt_tx(&mut transaction, &attempt).await?.map(|(receipt, _)| receipt);
-            let assessed = source_inspection::assess_tx(
+            let (assessed, observes_live_source) = source_inspection::assess_selected_tx(
                 &mut transaction, &assignment, &attempt,
                 receipt.as_ref().map_or(&[], |receipt| receipt.criterion_results.as_slice()),
                 receipt.as_ref().map_or(&[], |receipt| receipt.validation_call_ids.as_slice()),
                 receipt.is_none() && attempt.state == AttemptState::Active,
+                Some(&target.criterion_ids),
             ).await?;
+            recheck_source_freshness |= observes_live_source;
             let selected = target.criterion_ids.iter().map(|id| {
                 assessed.iter().find(|assessment| assessment.criterion_id == *id).cloned()
                     .unwrap_or_else(|| crate::CriterionAssessment {
@@ -349,6 +365,7 @@ impl AcceptanceSubscription {
             observations.push(AcceptanceObservation { target: target.clone(), criteria: selected });
         }
         transaction.rollback().await?;
+        self.recheck_source_freshness = recheck_source_freshness;
         let cursor = hash_bytes(&serde_json::to_vec(&observations)?);
         Ok(AcceptanceReadiness {
             cursor,

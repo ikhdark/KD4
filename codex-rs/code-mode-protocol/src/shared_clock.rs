@@ -25,25 +25,37 @@ pub fn shared_monotonic_now() -> Option<SharedMonotonicNanos> {
 
 #[cfg(windows)]
 mod platform {
+    use std::sync::OnceLock;
     use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
     use windows_sys::Win32::System::Performance::QueryPerformanceFrequency;
 
     /// `QueryPerformanceCounter` is system wide: every process on the machine
     /// reads one counter, and it is unaffected by wall-clock changes.
     pub(super) fn now_nanos() -> Option<u64> {
-        let mut frequency = 0i64;
+        let frequency = performance_frequency()?;
         let mut counter = 0i64;
-        // SAFETY: both calls write one i64 through a valid exclusive pointer.
-        let read = unsafe {
-            QueryPerformanceFrequency(&mut frequency) != 0
-                && QueryPerformanceCounter(&mut counter) != 0
-        };
-        if !read || frequency <= 0 || counter < 0 {
+        // SAFETY: writes one i64 through a valid exclusive pointer.
+        if unsafe { QueryPerformanceCounter(&mut counter) } == 0 {
             return None;
         }
         let counter = u128::try_from(counter).ok()?;
-        let frequency = u128::try_from(frequency).ok()?;
         u64::try_from(counter.checked_mul(1_000_000_000)? / frequency).ok()
+    }
+
+    fn performance_frequency() -> Option<u128> {
+        static FREQUENCY: OnceLock<u128> = OnceLock::new();
+        if let Some(&frequency) = FREQUENCY.get() {
+            return Some(frequency);
+        }
+        let mut frequency = 0i64;
+        // SAFETY: writes one i64 through a valid exclusive pointer.
+        if unsafe { QueryPerformanceFrequency(&mut frequency) } == 0 || frequency <= 0 {
+            return None;
+        }
+        let frequency = u128::try_from(frequency).ok()?;
+        // The frequency is fixed at boot. A concurrent first sample may
+        // have cached it already; a failed query must not poison the cache.
+        Some(*FREQUENCY.get_or_init(|| frequency))
     }
 }
 

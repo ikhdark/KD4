@@ -1,0 +1,31 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Write stdin bytes to a running `process/spawn` session, close stdin, or both.",
+  "properties": {
+    "closeStdin": {
+      "description": "Close input after queued bytes. Unix PTYs drain accepted input and return an error because terminal input cannot be half-closed reliably. No terminal-control bytes are synthesized; use pipe stdin for EOF.",
+      "type": "boolean"
+    },
+    "deltaBase64": {
+      "description": "Optional stdin bytes encoded as standard padded base64.",
+      "not": {
+        "pattern": "[^A-Za-z0-9+/=]",
+        "type": "string"
+      },
+      "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "processHandle": {
+      "description": "Client-supplied, connection-scoped `processHandle` from `process/spawn`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "processHandle"
+  ],
+  "title": "ProcessWriteStdinParams",
+  "type": "object"
+}

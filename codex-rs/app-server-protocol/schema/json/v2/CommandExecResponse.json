@@ -27,6 +27,8 @@
     "exitCode": {
       "description": "Process exit code.",
       "format": "int32",
+      "maximum": 2147483647,
+      "minimum": -2147483648,
       "type": "integer"
     },
     "stderr": {
@@ -35,6 +37,11 @@
     },
     "stderrBase64": {
       "description": "Exact undelivered stderr suffix; same contract as `stdoutBase64`.",
+      "not": {
+        "pattern": "[^A-Za-z0-9+/=]",
+        "type": "string"
+      },
+      "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
       "type": [
         "string",
         "null"
@@ -56,6 +63,11 @@
     },
     "stdoutBase64": {
       "description": "Exact undelivered stdout suffix, appended after streamed raw deltas. When present use these bytes, not the lossy legacy `stdout` projection.",
+      "not": {
+        "pattern": "[^A-Za-z0-9+/=]",
+        "type": "string"
+      },
+      "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
       "type": [
         "string",
         "null"

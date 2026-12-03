@@ -109,6 +109,7 @@ impl ToolExecutor<ToolInvocation> for WriteStdinHandler {
 
 fn completed_process_output(
     mut result: serde_json::Value,
+    args: &WriteStdinArgs,
 ) -> Box<dyn crate::tools::context::ToolOutput> {
     let executor_sandbox_denial = result
         .pointer("/tool_failure/details/permission_denial/source")
@@ -120,6 +121,32 @@ fn completed_process_output(
     } else {
         result["success"].as_bool()
     };
+    let retained_size = result["raw_output_artifact_bytes"].as_u64();
+    let artifact_id = result["raw_output_artifact_id"].as_str().map(str::to_owned);
+    if let (Some(bytes), Some(artifact_id)) = (retained_size, artifact_id) {
+        if bytes > 0 {
+            let cap = args.max_output_tokens
+                .map(|tokens| (tokens as u64).saturating_mul(4))
+                .unwrap_or(4096)
+                .min(bytes);
+            let selector = serde_json::json!({"kind": "bytes", "start": 0, "end": cap});
+            result["recovery_selector"] = selector.clone();
+            result["recovery"] = serde_json::json!({"tool": "read_tool_output", "arguments": {
+                "artifact_id": artifact_id, "selectors": [selector],
+            }});
+        }
+        if args.quiet_on_success && success == Some(true) && result["exit_code"] == 0
+            && result["output_drained"] == true && result["retained_artifact_complete"] == true
+        {
+            result["quiet_on_success_applied"] = true.into();
+        }
+    }
+    // Exact stream recovery requires a stream-indexed owner receipt. A
+    // historical result may contain only a mixed log or checkpoint metadata.
+    if args.recover_streams && result["streams_complete"] != true {
+        result["streams_complete"] = false.into();
+        result["stream_recovery_status"] = "exact separate streams were not retained or have expired; the mixed log is not a substitute".into();
+    }
     let mut retained_signal = result.as_object_mut()
         .and_then(|result| result.remove("_sampling_request_signal"))
         .or_else(|| (success == Some(false)).then(|| serde_json::json!({
@@ -358,8 +385,8 @@ impl WriteStdinHandler {
             && !args.close_stdin
             && let Some(incarnation) = args.incarnation
         {
-            match session.retained_process_result(args.session_id, incarnation).await {
-                Ok(Some(result)) => return Ok(completed_process_output(result)),
+            match session.retained_process_result_with_streams(args.session_id, incarnation, args.recover_streams).await {
+                Ok(Some(result)) => return Ok(completed_process_output(result, &args)),
                 Ok(None) => {}
                 Err(cause) => durable_error = Some(cause),
             }
@@ -568,11 +595,11 @@ impl WriteStdinHandler {
             {
                 match super::bounded_failure_read(
                     failure_bound,
-                    session.retained_process_result(process_id, incarnation),
+                    session.retained_process_result_with_streams(process_id, incarnation, args.recover_streams),
                 )
                 .await
                 {
-                    Ok(Ok(Some(result))) => return Ok(completed_process_output(result)),
+                    Ok(Ok(Some(result))) => return Ok(completed_process_output(result, &args)),
                     Ok(Ok(None)) => {}
                     Ok(Err(cause)) => unreadable_history = Some(cause),
                     Err(_) => unreadable_history = Some("nested handback deadline; receipt availability is unknown".into()),
@@ -659,6 +686,8 @@ impl WriteStdinHandler {
             .command_execution
             .running_process(args.session_id)
             .await
+            && response.session_capabilities.as_ref()
+                .is_some_and(|capabilities| capabilities.incarnation == running.incarnation)
         {
             if let Some(cwd) = running.key.local_cwd() {
                 super::exec_command::attach_hidden_rg_directory_advisory(
@@ -677,7 +706,7 @@ impl WriteStdinHandler {
             session
                 .services
                 .command_execution
-                .update_running_artifact(args.session_id, artifact)
+                .update_running_artifact(args.session_id, running.incarnation, artifact)
                 .await;
             if response.process_id.is_none() {
                 session

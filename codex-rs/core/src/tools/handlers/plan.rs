@@ -330,7 +330,7 @@ impl PlanHandler {
                 ));
             }
             if let Some(packet) = measurements.as_ref() {
-                turn.turn_timing_state.validate_dependency_annotation_capacity(packet)
+                turn.turn_timing_state.validate_measurement_annotation_capacity(packet)
                     .map_err(no_effects)?;
             }
             // Anchor new work to accepted input, not to its checklist summary.
@@ -388,22 +388,25 @@ impl PlanHandler {
                 // ordered, but overlap a bounded number of these read-only checks.
                 let session = session.as_ref();
                 let turn = turn.as_ref();
-                let receipts = futures::stream::iter(receipt_ids)
-                    .map(|call_id| async move {
+                let receipts = futures::stream::iter(receipt_ids.into_iter().enumerate())
+                    .map(|(index, call_id)| async move {
                         let proof = load_plan_validation_receipt(session, turn, &call_id).await?;
                         let result = verify_plan_validation_receipt(turn, &proof, &proof.argv)
                             .await
                             .map(|()| proof.argv)
                             .map_err(str::to_owned);
-                        Some((call_id, result))
+                        Some((index, (call_id, result)))
                     })
-                    .buffered(VALIDATION_RECEIPT_CONCURRENCY)
+                    .buffer_unordered(VALIDATION_RECEIPT_CONCURRENCY)
                     .filter_map(futures::future::ready)
-                    .collect();
-                requested_args.validated_receipts = cancellation_token
+                    .collect::<Vec<_>>();
+                let mut receipts = cancellation_token
                     .run_until_cancelled(receipts)
                     .await
                     .ok_or_else(cancelled)?;
+                receipts.sort_unstable_by_key(|(index, _)| *index);
+                requested_args.validated_receipts =
+                    receipts.into_iter().map(|(_, receipt)| receipt).collect();
             }
             // Keep a guarded task-store observation current through durable
             // plan publication. This locks no task-store state on other paths.
@@ -493,9 +496,7 @@ impl PlanHandler {
                 }
                 return Ok(boxed_tool_output(output));
             }
-            let snapshot = crate::plan_store::plan_snapshot_item(
-                &staged.durable_response(output.message(), output.effect.is_no_progress()),
-            );
+            let snapshot = staged.snapshot_item();
             // Even a no-op may retry an earlier failed publication or migrate a
             // legacy snapshot that had no requirement lineage.
             session

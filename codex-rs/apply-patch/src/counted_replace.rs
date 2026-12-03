@@ -1,23 +1,109 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use crate::ApplyPatchError;
 use crate::SourceHashRef;
 use crate::UpdateFileChunk;
 use crate::UpdateLineKind;
+use crate::check_patch_cancelled;
 use crate::json_edit::bounded_json_error;
 use codex_utils_path_uri::PathUri;
-use sha2::Digest;
-use sha2::Sha256;
 
 pub(crate) const PREFIX: &str = "codex-replace ";
 const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_OPERATIONS: usize = 1024;
+const BASE_SEARCH_BYTES: usize = 256 * 1024 * 1024;
 // Locating a rejected search string is diagnostic work on an already failed
 // patch. Bound it so a refusal never costs more than the match it replaces.
 const MAX_DETAIL_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DETAIL_NEEDLE_BYTES: usize = 256 * 1024;
 const DETAIL_EXCERPT_BYTES: usize = 160;
 const DETAIL_SITES: usize = 8;
+
+/// Search state for one unchanged snapshot, including independent conflict
+/// diagnostics. A large existing file can still support a single literal edit:
+/// its count and materialization require two traversals.
+pub(crate) struct SearchWork<'a> {
+    remaining_bytes: usize,
+    limit: usize,
+    exhausted: bool,
+    is_cancelled: &'a (dyn Fn() -> bool + Sync),
+    counts: HashMap<Arc<str>, usize>,
+    reported_guards: HashSet<String>,
+}
+
+impl<'a> SearchWork<'a> {
+    pub(crate) fn new(source_len: usize, is_cancelled: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        let limit = BASE_SEARCH_BYTES.max(source_len.saturating_mul(2));
+        Self {
+            remaining_bytes: limit,
+            limit,
+            exhausted: false,
+            is_cancelled,
+            counts: HashMap::new(),
+            reported_guards: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    pub(crate) fn already_reported_guard(&self, chunk: &UpdateFileChunk) -> bool {
+        parse_descriptor(chunk)
+            .is_ok_and(|(_, hash)| self.reported_guards.contains(hash.as_str()))
+    }
+
+    fn check_cancelled(&self) -> Result<(), ApplyPatchError> {
+        check_patch_cancelled(self.is_cancelled)
+    }
+
+    fn try_spend(&mut self, bytes: usize) -> bool {
+        let Some(remaining) = self.remaining_bytes.checked_sub(bytes) else {
+            return false;
+        };
+        self.remaining_bytes = remaining;
+        true
+    }
+
+    fn scan(
+        &mut self,
+        bytes: usize,
+        invalid: impl FnOnce(&str) -> ApplyPatchError,
+    ) -> Result<(), ApplyPatchError> {
+        self.check_cancelled()?;
+        if !self.try_spend(bytes) {
+            self.exhausted = true;
+            return Err(invalid(&format!(
+                "aggregate literal search exceeds the {}-byte work limit; split the edit into smaller patches with fresh guards",
+                self.limit
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn parse_descriptor(chunk: &UpdateFileChunk) -> Result<(usize, SourceHashRef), String> {
+    let descriptor = chunk
+        .change_context
+        .as_deref()
+        .and_then(|context| context.strip_prefix(PREFIX))
+        .ok_or("every chunk must be count-guarded; do not mix with line hunks")?;
+    let (count, hash) = descriptor
+        .split_once(" sha256:")
+        .ok_or_else(|| format!("expected COUNT {}", SourceHashRef::FORM))?;
+    if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("expected a nonnegative occurrence count".into());
+    }
+    let hash = SourceHashRef::parse(hash).map_err(|error| error.to_string())?;
+    let count = count
+        .parse::<usize>()
+        .map_err(|_| "occurrence count is too large")?;
+    Ok((count, hash))
+}
 
 fn excerpt(text: &str) -> &str {
     &text[..text.floor_char_boundary(DETAIL_EXCERPT_BYTES.min(text.len()))]
@@ -26,12 +112,23 @@ fn excerpt(text: &str) -> &str {
 /// Name the rejected search string and where it stops matching, so the
 /// correction is one chunk instead of a fresh read of the whole file.
 /// Diagnostic only: it never selects or widens a match.
-fn count_mismatch_detail(source: &str, needle: &str, observed: usize) -> String {
+fn count_mismatch_detail(
+    source: &str,
+    needle: &str,
+    observed: usize,
+    work: &mut SearchWork<'_>,
+) -> Result<String, ApplyPatchError> {
     let head = excerpt(needle);
+    let short = || format!(". Search string starts {head:?}");
     if source.len() > MAX_DETAIL_SOURCE_BYTES || needle.len() > MAX_DETAIL_NEEDLE_BYTES {
-        return format!(". Search string starts {head:?}");
+        return Ok(short());
     }
     if observed != 0 {
+        work.check_cancelled()?;
+        // One pass for match sites and one for line numbers.
+        if !work.try_spend(source.len() * 2) {
+            return Ok(short());
+        }
         let mut line = 1usize;
         let mut cursor = 0usize;
         let mut lines = Vec::new();
@@ -40,11 +137,11 @@ fn count_mismatch_detail(source: &str, needle: &str, observed: usize) -> String 
             cursor = start;
             lines.push(line.to_string());
         }
-        return format!(
+        return Ok(format!(
             ". Search string starts {head:?}; occurrences begin at source lines {}{}",
             lines.join(", "),
             if observed > lines.len() { ", ..." } else { "" }
-        );
+        ));
     }
     // Whether a prefix occurs is monotone in its length: bisect on boundaries.
     let boundaries = needle
@@ -54,6 +151,10 @@ fn count_mismatch_detail(source: &str, needle: &str, observed: usize) -> String 
         .collect::<Vec<_>>();
     let (mut low, mut high) = (0usize, boundaries.len() - 1);
     while low < high {
+        work.check_cancelled()?;
+        if !work.try_spend(source.len()) {
+            return Ok(short());
+        }
         let middle = (low + high).div_ceil(2);
         if source.contains(&needle[..boundaries[middle]]) {
             low = middle;
@@ -62,8 +163,16 @@ fn count_mismatch_detail(source: &str, needle: &str, observed: usize) -> String 
         }
     }
     let matched = boundaries[low];
-    let Some(start) = (matched != 0).then(|| source.find(&needle[..matched])).flatten() else {
-        return format!(". Search string starts {head:?}; not even its first character occurs in the source");
+    if matched == 0 {
+        return Ok(format!(". Search string starts {head:?}; not even its first character occurs in the source"));
+    }
+    work.check_cancelled()?;
+    // Locate the matching prefix, count lines and check the source's newline style.
+    if !work.try_spend(source.len() * 3) {
+        return Ok(short());
+    }
+    let Some(start) = source.find(&needle[..matched]) else {
+        return Ok(short());
     };
     let end = start + matched;
     let line = source[..end].matches('\n').count() + 1;
@@ -72,12 +181,12 @@ fn count_mismatch_detail(source: &str, needle: &str, observed: usize) -> String 
     } else {
         ""
     };
-    format!(
+    Ok(format!(
         ". Search string starts {head:?}; its first {matched} of {} bytes match the source up to line {line}, where the patch expects {:?} but the source continues {:?}.{line_endings}",
         needle.len(),
         excerpt(&needle[matched..]),
         excerpt(&source[end..]),
-    )
+    ))
 }
 
 /// Derive an exact byte-preserving candidate; publication stays with the patch
@@ -85,8 +194,10 @@ fn count_mismatch_detail(source: &str, needle: &str, observed: usize) -> String 
 pub(crate) fn edit(
     path: &PathUri,
     source: &str,
+    current: &str,
     chunks: &[UpdateFileChunk],
     materialize: bool,
+    work: &mut SearchWork<'_>,
 ) -> Result<Option<String>, ApplyPatchError> {
     let invalid = |message: &str| {
         ApplyPatchError::ComputeReplacements(format!(
@@ -94,27 +205,20 @@ pub(crate) fn edit(
             path.inferred_native_path_string()
         ))
     };
-    let current = hex::encode(Sha256::digest(source.as_bytes()));
+    if chunks.len() > MAX_OPERATIONS {
+        work.exhausted = true;
+        return Err(invalid(&format!(
+            "at most {MAX_OPERATIONS} replacements per update; split the edit into smaller patches with fresh guards"
+        )));
+    }
     let mut replacements = Vec::new();
     let mut removed_bytes = 0usize;
     let mut inserted_bytes = 0usize;
     for (index, chunk) in chunks.iter().enumerate() {
-        let descriptor = chunk
-            .change_context
-            .as_deref()
-            .and_then(|context| context.strip_prefix(PREFIX))
-            .ok_or_else(|| invalid("every chunk must be count-guarded; do not mix with line hunks"))?;
-        let (count, hash) = descriptor
-            .split_once(" sha256:")
-            .ok_or_else(|| invalid(&format!("expected COUNT {}", SourceHashRef::FORM)))?;
-        if count.is_empty() || !count.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(invalid("expected a nonnegative occurrence count"));
-        }
-        let hash = SourceHashRef::parse(hash).map_err(|error| invalid(&error.to_string()))?;
-        let expected = count
-            .parse::<usize>()
-            .map_err(|_| invalid("occurrence count is too large"))?;
-        if !hash.matches(&current) {
+        work.check_cancelled()?;
+        let (expected, hash) = parse_descriptor(chunk).map_err(|reason| invalid(&reason))?;
+        if !hash.matches(current) {
+            work.reported_guards.insert(hash.as_str().to_owned());
             return Err(ApplyPatchError::RevisionGuardMismatch(format!(
                 "codex-replace revision guard failed for {}: expected {hash}, current {current}. Re-read and reconcile before submitting a fresh patch.",
                 path.inferred_native_path_string()
@@ -144,12 +248,25 @@ pub(crate) fn edit(
         if needle.is_empty() {
             return Err(invalid("the search string must not be empty"));
         }
-        let observed = source.matches(needle.as_str()).count();
+        let (needle, observed) = if let Some((key, count)) = work.counts.get_key_value(needle.as_str()) {
+            (Arc::clone(key), *count)
+        } else {
+            let count = if needle.len() > source.len() {
+                0
+            } else {
+                work.scan(source.len(), invalid)?;
+                source.matches(needle.as_str()).count()
+            };
+            let key: Arc<str> = needle.into();
+            work.counts.insert(Arc::clone(&key), count);
+            (key, count)
+        };
         if observed != expected {
+            let detail = count_mismatch_detail(source, &needle, observed, work)?;
             return Err(ApplyPatchError::ComputeReplacements(format!(
                 "codex-replace count mismatch for {}: expected {expected} exact non-overlapping occurrences, found {observed}{}",
                 path.inferred_native_path_string(),
-                count_mismatch_detail(source, &needle, observed)
+                detail
             )));
         }
         if observed != 0 {
@@ -186,9 +303,13 @@ pub(crate) fn edit(
         [] => return Ok(materialize.then(|| source.to_owned())),
         [_] if !materialize => return Ok(None),
         [(needle, replacement)] => {
+            work.scan(source.len(), invalid)?;
             let mut result = String::with_capacity(output_bytes);
             let mut cursor = 0;
-            for (start, matched) in source.match_indices(needle.as_str()) {
+            for (index, (start, matched)) in source.match_indices(needle.as_ref()).enumerate() {
+                if index.is_multiple_of(4096) {
+                    work.check_cancelled()?;
+                }
                 result.push_str(&source[cursor..start]);
                 result.push_str(replacement);
                 cursor = start + matched.len();
@@ -201,22 +322,24 @@ pub(crate) fn edit(
 
     // Keep only the next match from each chunk instead of retaining and sorting
     // a record per occurrence. All iterators scan the immutable source.
-    let mut matches = replacements
-        .iter()
-        .map(|(needle, _)| source.match_indices(needle.as_str()))
-        .collect::<Vec<_>>();
-    let mut sites = BinaryHeap::from(
-        matches
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(index, matches)| {
-                matches.next().map(|(start, _)| Reverse((start, index)))
-            })
-            .collect::<Vec<_>>(),
-    );
+    let mut matches = Vec::with_capacity(replacements.len());
+    let mut sites = BinaryHeap::with_capacity(replacements.len());
+    for (index, (needle, _)) in replacements.iter().enumerate() {
+        work.scan(source.len(), invalid)?;
+        let mut occurrences = source.match_indices(needle.as_ref());
+        if let Some((start, _)) = occurrences.next() {
+            sites.push(Reverse((start, index)));
+        }
+        matches.push(occurrences);
+    }
     let mut cursor = 0;
     let mut result = materialize.then(|| String::with_capacity(output_bytes));
+    let mut iteration = 0usize;
     while let Some(Reverse((start, index))) = sites.pop() {
+        if iteration.is_multiple_of(4096) {
+            work.check_cancelled()?;
+        }
+        iteration += 1;
         if start < cursor {
             return Err(invalid("replacement matches overlap across chunks"));
         }

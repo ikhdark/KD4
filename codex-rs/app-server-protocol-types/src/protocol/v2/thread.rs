@@ -101,6 +101,7 @@ pub struct ThreadStartParams {
     /// Exact permission profile for this thread. When both this and the legacy
     /// `sandbox` projection are present, this field is authoritative.
     #[serde(default)]
+    #[schemars(schema_with = "super::permissions::optional_input_permission_profile_schema")]
     #[ts(optional = nullable)]
     pub permission_profile: Option<PermissionProfile>,
     /// Named profile id for this thread. Cannot be combined with `sandbox` or
@@ -236,6 +237,7 @@ pub struct ThreadSettingsUpdateParams {
     /// Does not bypass the independent approval policy.
     #[experimental("thread/settings/update.permissionProfile")]
     #[serde(default)]
+    #[schemars(schema_with = "super::permissions::optional_input_permission_profile_schema")]
     #[ts(optional = nullable)]
     pub permission_profile: Option<PermissionProfile>,
     /// Select a named permissions profile id for subsequent turns. Cannot be
@@ -405,6 +407,7 @@ pub struct ThreadResumeParams {
     /// Exact permission profile for the resumed thread. When both this and the
     /// legacy `sandbox` projection are present, this field is authoritative.
     #[serde(default)]
+    #[schemars(schema_with = "super::permissions::optional_input_permission_profile_schema")]
     #[ts(optional = nullable)]
     pub permission_profile: Option<PermissionProfile>,
     /// Named profile id for the resumed thread. Cannot be combined with
@@ -579,6 +582,7 @@ pub struct ThreadForkParams {
     /// Exact permission profile for the forked thread. When both this and the
     /// legacy `sandbox` projection are present, this field is authoritative.
     #[serde(default)]
+    #[schemars(schema_with = "super::permissions::optional_input_permission_profile_schema")]
     #[ts(optional = nullable)]
     pub permission_profile: Option<PermissionProfile>,
     /// Named profile id for the forked thread. Cannot be combined with

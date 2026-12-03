@@ -10,7 +10,6 @@ use codex_utils_image::PromptImageResizeLimits;
 use codex_utils_image::load_data_url_for_prompt;
 use sha2::Digest;
 use sha2::Sha256;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
@@ -27,7 +26,8 @@ use tracing::warn;
 const PROJECTION_CACHE_BYTES: usize = 32 * 1024 * 1024;
 struct ProjectionEntry {
     source: Arc<[ResponseItem]>,
-    overrides: Arc<BTreeMap<usize, Arc<ResponseItem>>>,
+    formatted: Arc<PromptItemOverrides>,
+    overrides: Arc<PromptItemOverrides>,
     supports_original: bool,
     strip_lite: bool,
     bytes: usize,
@@ -108,48 +108,127 @@ pub fn prepare_response_items(items: &mut [ResponseItem]) {
 }
 
 // Select wire detail after choosing the complete fallback representation.
-// The history stays immutable and shared; only affected image items are copied.
+type PromptItemOverrides = crate::client_common::PromptItemOverrides;
+
 pub fn for_model_image_detail(
     items: Arc<[ResponseItem]>,
     supports_original: bool,
     strip_lite: bool,
 ) -> std::io::Result<codex_api::ResponsesInput> {
-    if supports_original && !strip_lite {
-        return Ok(items.into());
+    project_model_image_detail(
+        items,
+        EMPTY_OVERRIDES.clone(),
+        supports_original,
+        strip_lite,
+        None,
+    )
+}
+
+static EMPTY_OVERRIDES: std::sync::LazyLock<Arc<PromptItemOverrides>> =
+    std::sync::LazyLock::new(Arc::default);
+
+fn cached_image_projection(
+    items: &Arc<[ResponseItem]>,
+    formatted: &Arc<PromptItemOverrides>,
+    supports_original: bool,
+    strip_lite: bool,
+) -> Option<Arc<PromptItemOverrides>> {
+    PROJECTIONS.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter().find(|entry| entry.matches(items, formatted, supports_original, strip_lite))
+        .map(|entry| Arc::clone(&entry.overrides))
+}
+
+// A cold conversion (including a wait on another image flight) never occupies
+// an async worker. Exact immutable projection hits bypass the executor entirely.
+pub(crate) async fn for_model_image_detail_async(
+    items: Arc<[ResponseItem]>,
+    formatted: Arc<PromptItemOverrides>,
+    supports_original: bool,
+    strip_lite: bool,
+) -> std::io::Result<codex_api::ResponsesInput> {
+    if let Some(overrides) = cached_image_projection(&items, &formatted, supports_original, strip_lite) {
+        return Ok(codex_api::ResponsesInput::from(items).with_history_overrides(overrides));
     }
-    let cache = PROJECTIONS.get_or_init(|| Mutex::new(VecDeque::new()));
-    let matches_source = |entry: &ProjectionEntry| {
-        entry.supports_original == supports_original
-            && entry.strip_lite == strip_lite
-            && Arc::ptr_eq(&entry.source, &items)
-    };
-    let cached = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter().find(|entry| matches_source(entry))
-        .map(|entry| Arc::clone(&entry.overrides));
-    if let Some(overrides) = cached {
+    if supports_original || !items.iter().enumerate().any(|(index, item)| {
+        image_needs_replacement(formatted.get(&index).map_or(item, Arc::as_ref),
+            |detail| detail == Some(ImageDetail::Original))
+    }) {
+        return project_model_image_detail(items, formatted, supports_original, strip_lite, None);
+    }
+
+    static IMAGE_PROJECTION_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = IMAGE_PROJECTION_PERMITS.acquire().await.map_err(std::io::Error::other)?;
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let _cancel_on_drop = cancellation.clone().drop_guard();
+    let span = tracing::Span::current();
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _span = span.enter();
+        project_model_image_detail(items, formatted, supports_original, strip_lite, Some(&cancellation))
+    });
+    tokio_util::task::AbortOnDropHandle::new(task).await.map_err(std::io::Error::other)?
+}
+
+impl ProjectionEntry {
+    fn matches(
+        &self,
+        items: &Arc<[ResponseItem]>,
+        formatted: &Arc<PromptItemOverrides>,
+        supports_original: bool,
+        strip_lite: bool,
+    ) -> bool {
+        self.supports_original == supports_original
+            && self.strip_lite == strip_lite
+            && Arc::ptr_eq(&self.source, items)
+            && (Arc::ptr_eq(&self.formatted, formatted)
+                || (self.formatted.is_empty() && formatted.is_empty()))
+    }
+}
+
+fn image_needs_replacement(
+    item: &ResponseItem,
+    needs_replacement: impl Fn(Option<ImageDetail>) -> bool,
+) -> bool {
+    match item {
+        ResponseItem::Message { content, .. } => content.iter().any(|part| {
+            matches!(part, ContentItem::InputImage { detail, .. } if needs_replacement(*detail))
+        }),
+        ResponseItem::FunctionCallOutput { output, .. }
+        | ResponseItem::CustomToolCallOutput { output, .. } => {
+            output.content_items().is_some_and(|content| content.iter().any(|part| {
+                matches!(part, FunctionCallOutputContentItem::InputImage { detail, .. } if needs_replacement(*detail))
+            }))
+        }
+        _ => false,
+    }
+}
+
+fn project_model_image_detail(
+    items: Arc<[ResponseItem]>,
+    formatted: Arc<PromptItemOverrides>,
+    supports_original: bool,
+    strip_lite: bool,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+) -> std::io::Result<codex_api::ResponsesInput> {
+    if supports_original && !strip_lite {
+        return Ok(codex_api::ResponsesInput::from(items).with_history_overrides(formatted));
+    }
+    if let Some(overrides) = cached_image_projection(&items, &formatted, supports_original, strip_lite) {
         return Ok(codex_api::ResponsesInput::from(items).with_history_overrides(overrides));
     }
 
-    let mut overrides = BTreeMap::new();
+    let mut overrides = Arc::clone(&formatted);
     let mut replacement_bytes = 0usize;
-    let needs_downgrade = |detail| !supports_original && detail == Some(ImageDetail::Original);
     let needs_replacement = |detail: Option<ImageDetail>| {
-        needs_downgrade(detail) || (strip_lite && detail.is_some())
+        (!supports_original && detail == Some(ImageDetail::Original))
+            || (strip_lite && detail.is_some())
     };
-    for (index, item) in items.iter().enumerate() {
-        let rewrite = match item {
-            ResponseItem::Message { content, .. } => content.iter().any(|part| {
-                matches!(part, ContentItem::InputImage { detail, .. } if needs_replacement(*detail))
-            }),
-            ResponseItem::FunctionCallOutput { output, .. }
-            | ResponseItem::CustomToolCallOutput { output, .. } => {
-                output.content_items().is_some_and(|content| content.iter().any(|part| {
-                    matches!(part, FunctionCallOutputContentItem::InputImage { detail, .. } if needs_replacement(*detail))
-                }))
-            }
-            _ => false,
-        };
-        if !rewrite {
+    for (index, original) in items.iter().enumerate() {
+        if cancellation.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let item = formatted.get(&index).map_or(original, Arc::as_ref);
+        if !image_needs_replacement(item, needs_replacement) {
             continue;
         }
         let mut projected = item.clone();
@@ -163,17 +242,22 @@ pub fn for_model_image_detail(
         replacement_bytes = replacement_bytes.saturating_add(
             codex_api::response_event_channel::response_item_payload_bytes(&projected),
         );
-        overrides.insert(index, Arc::new(projected));
+        Arc::make_mut(&mut overrides).insert(index, Arc::new(projected));
     }
-    if overrides.is_empty() {
-        return Ok(items.into());
+    if Arc::ptr_eq(&overrides, &formatted) {
+        return Ok(codex_api::ResponsesInput::from(items).with_history_overrides(formatted));
     }
-    let mut overrides = Arc::new(overrides);
-    let bytes = projection_bytes(&items).saturating_add(replacement_bytes);
+    let formatted_bytes = formatted.values().fold(0usize, |bytes, item| {
+        bytes.saturating_add(codex_api::response_event_channel::response_item_payload_bytes(item))
+    });
+    let bytes = projection_bytes(&items).saturating_add(formatted_bytes).saturating_add(replacement_bytes);
     if bytes <= PROJECTION_CACHE_BYTES {
+        let cache = PROJECTIONS.get_or_init(|| Mutex::new(VecDeque::new()));
         let mut evicted = Vec::new();
         let mut entries = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = entries.iter().find(|entry| matches_source(entry)) {
+        if let Some(existing) = entries.iter().find(|entry| {
+            entry.matches(&items, &formatted, supports_original, strip_lite)
+        }) {
             let duplicate = std::mem::replace(&mut overrides, Arc::clone(&existing.overrides));
             drop(entries);
             drop(duplicate);
@@ -187,6 +271,7 @@ pub fn for_model_image_detail(
             }
             entries.push_back(ProjectionEntry {
                 source: Arc::clone(&items),
+                formatted,
                 overrides: Arc::clone(&overrides),
                 supports_original,
                 strip_lite,

@@ -103,6 +103,7 @@ pub use tool_executor::ToolExecutor;
 pub use tool_executor::ToolExecutorFuture;
 pub use tool_executor::ToolExposure;
 pub use tool_output::CanonicalByteRange;
+pub use tool_output::CanonicalJsonIndex;
 pub use tool_output::CanonicalJsonPointer;
 pub use tool_output::CanonicalToolResult;
 pub use tool_output::CanonicalToolResultKind;

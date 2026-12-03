@@ -1,3 +1,8 @@
+/// Exact latest integer sampled by a floating-point histogram.
+pub const EXACT_INTEGER_HISTOGRAM_SAMPLE_METRIC: &str = "codex.histogram.last_sample_i64";
+/// The original histogram name follows this instrumentation scope prefix.
+pub const EXACT_INTEGER_HISTOGRAM_SCOPE_PREFIX: &str = "codex.histogram.exact.";
+
 pub const TOOL_CALL_COUNT_METRIC: &str = "codex.tool.call";
 pub const TOOL_CALL_DURATION_METRIC: &str = "codex.tool.call.duration_ms";
 /// Duration of low-cardinality phases inside the local tool lifecycle.

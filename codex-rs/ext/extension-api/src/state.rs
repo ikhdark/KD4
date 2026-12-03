@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::any::TypeId;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -81,19 +82,24 @@ impl ExtensionData {
 
     /// Returns the attached value of type `T`, inserting one from `init` when absent.
     ///
-    /// The initializer runs under the attachment-map mutex, preserving single-winner initialization.
-    /// It must not access this store directly or indirectly, even for another attachment type, or
-    /// perform blocking or heavyweight work. Resolve stable dependencies before calling this method;
-    /// perform heavyweight lazy initialization inside the attached value after retrieving it.
+    /// On a hit, the unused initializer is dropped after releasing the attachment-map mutex.
+    /// On a miss, the initializer runs under the mutex, preserving single-winner initialization.
+    /// The initializer and any capture destructors it runs on a miss must not access this store
+    /// directly or indirectly, even for another attachment type, or perform blocking or heavyweight
+    /// work. Resolve stable dependencies before calling this method; perform heavyweight lazy
+    /// initialization inside the attached value after retrieving it.
     pub fn get_or_init<T>(&self, init: impl FnOnce() -> T) -> Arc<T>
     where
         T: Any + Send + Sync,
     {
-        let mut entries = self.entries();
-        let value = entries
-            .entry(TypeId::of::<T>())
-            .or_insert_with(|| Arc::new(init()));
-        downcast_data(Arc::clone(value))
+        let value = {
+            let mut entries = self.entries();
+            match entries.entry(TypeId::of::<T>()) {
+                Entry::Occupied(entry) => Arc::clone(entry.get()),
+                Entry::Vacant(entry) => Arc::clone(entry.insert(Arc::new(init()))),
+            }
+        };
+        downcast_data(value)
     }
 
     /// Stores `value` as the attachment of type `T`, returning any previous value.

@@ -18,6 +18,9 @@ use crate::session_runtime::ObserveMode;
 use crate::session_runtime::OutputItem;
 use crate::session_runtime::ToolKind;
 use crate::session_runtime::ToolName;
+use crate::session_runtime::materialize_terminal_parts;
+use crate::session_runtime::output_items_resident_bytes;
+use crate::session_runtime::with_terminal_copy_budget;
 
 pub(crate) type CellEventFuture =
     Pin<Box<dyn Future<Output = Result<CellEvent, CellError>> + Send + 'static>>;
@@ -32,10 +35,10 @@ pub(super) enum CellResponse {
 }
 
 impl CellResponse {
-    pub(super) fn into_event(self) -> CellEvent {
+    pub(super) async fn into_event(self) -> CellEvent {
         match self {
             Self::Yield(event) => event,
-            Self::Terminal(receipt) => receipt.into_event(),
+            Self::Terminal(receipt) => receipt.into_event().await,
         }
     }
 }
@@ -56,11 +59,10 @@ impl TerminalReceipt {
         }
     }
 
-    fn into_event(self) -> CellEvent {
-        prepend_initial_yield(
-            Arc::unwrap_or_clone(self.event),
-            self.pending_initial_yield_items.map(Arc::unwrap_or_clone),
-        )
+    async fn into_event(self) -> CellEvent {
+        let (event, pending_yield) =
+            materialize_terminal_parts(self.event, self.pending_initial_yield_items).await;
+        prepend_initial_yield(event, pending_yield)
     }
 }
 
@@ -120,7 +122,7 @@ pub(crate) trait CellHost: Send + Sync + 'static {
         cell_state: Arc<CellState>,
     ) -> impl Future<Output = CompletionCommit> + Send;
 
-    fn closed(&self, event: Option<CellEvent>) -> impl Future<Output = Option<CellEvent>> + Send;
+    fn closed(&self, state: &CellState) -> impl Future<Output = Option<Arc<CellEvent>>> + Send;
 }
 
 #[derive(Clone)]
@@ -143,10 +145,7 @@ impl CellHandle {
         release: Option<CancellationToken>,
     ) -> CellEventFuture {
         if !self.state.accepting_observations() {
-            return self
-                .state
-                .terminal_event()
-                .map_or_else(closed_event, ready_event);
+            return closed_event();
         }
         let (response_tx, mut response_rx) = oneshot::channel();
         let pending = match self.command_tx.try_send(CellCommand::Observe { mode, response_tx }) {
@@ -155,13 +154,9 @@ impl CellHandle {
                 Some((self.command_tx.clone(), command))
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                return self
-                    .state
-                    .terminal_event()
-                    .map_or_else(closed_event, ready_event);
+                return closed_event();
             }
         };
-        let state = Arc::clone(&self.state);
         Box::pin(async move {
             if let Some((command_tx, command)) = pending {
                 // Until admission the caller still owns this command, and no
@@ -176,7 +171,7 @@ impl CellHandle {
                     command_tx.send(command).await
                 };
                 if sent.is_err() {
-                    return state.terminal_event().ok_or(CellError::Closed);
+                    return Err(CellError::Closed);
                 }
             }
             let event = if let Some(release) = release {
@@ -194,11 +189,19 @@ impl CellHandle {
             } else {
                 response_rx.await.unwrap_or(Err(CellError::Closed))
             };
-            match event {
-                Err(CellError::Closed) => state.terminal_event().ok_or(CellError::Closed),
-                result => result.map(CellResponse::into_event),
-            }
+            Ok(event?.into_event().await)
         })
+    }
+
+    pub(crate) async fn await_terminal_transfer(&self) -> Result<(), CellError> {
+        tokio::select! {
+            _ = self.state.terminal_transferred.cancelled() => return Ok(()),
+            _ = self.state.closed.cancelled() => {}
+        }
+        if self.state.close_failed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(CellError::CleanupFailed);
+        }
+        Ok(())
     }
 
     pub(crate) fn terminate(&self, cause: CancellationCause) -> CellEventFuture {
@@ -215,11 +218,11 @@ impl CellHandle {
                 return Err(CellError::CleanupFailed);
             }
             if matches!(event.event.as_ref(), CellEvent::Terminated { .. })
-                && let Some(finalized) = state.terminal_event()
+                && let Some(finalized) = state.terminal_receipt()
             {
-                return Ok(finalized);
+                return Ok(finalized.into_event().await);
             }
-            Ok(event.into_event())
+            Ok(event.into_event().await)
         })
     }
 }
@@ -240,6 +243,8 @@ pub(crate) struct CellState {
     tool_cancellation: NestedCancellation,
     closed: CancellationToken,
     close_failed: std::sync::atomic::AtomicBool,
+    snapshot_has_initial_yield: std::sync::atomic::AtomicBool,
+    terminal_transferred: CancellationToken,
 }
 
 enum CellPhase {
@@ -266,7 +271,7 @@ pub(super) enum CompletionDelivery {
 #[derive(Debug, PartialEq)]
 pub(crate) enum CompletionCommit {
     Committed,
-    Rejected(CellEvent),
+    Rejected(Arc<CellEvent>),
 }
 
 pub(super) enum ObservationDelivery {
@@ -286,6 +291,8 @@ impl CellState {
             tool_cancellation,
             closed: CancellationToken::new(),
             close_failed: std::sync::atomic::AtomicBool::new(false),
+            snapshot_has_initial_yield: std::sync::atomic::AtomicBool::new(false),
+            terminal_transferred: CancellationToken::new(),
         }
     }
 
@@ -323,7 +330,10 @@ impl CellState {
                 event,
             } => {
                 let receipt = TerminalReceipt::new(event, pending_initial_yield_items);
-                *phase = CellPhase::CompletionClaimed(receipt.clone());
+                *phase = CellPhase::CompletionClaimed(TerminalReceipt::new(
+                    Arc::clone(&receipt.event),
+                    None,
+                ));
                 self.tool_cancellation.cancel_with(CancellationCause::RuntimeShutdown);
                 Box::pin(async move { Ok(receipt) })
             }
@@ -341,6 +351,17 @@ impl CellState {
         pending_initial_yield_items: Option<Vec<OutputItem>>,
         commit: impl FnOnce(CellEvent) -> CellEvent,
     ) -> CompletionCommit {
+        self.commit_shared_completion(Arc::new(event), pending_initial_yield_items, |event| {
+            Arc::new(commit(Arc::unwrap_or_clone(event)))
+        })
+    }
+
+    pub(crate) fn commit_shared_completion(
+        &self,
+        event: Arc<CellEvent>,
+        pending_initial_yield_items: Option<Vec<OutputItem>>,
+        commit: impl FnOnce(Arc<CellEvent>) -> Arc<CellEvent>,
+    ) -> CompletionCommit {
         let mut phase = self
             .phase
             .lock()
@@ -348,7 +369,11 @@ impl CellState {
         if !matches!(*phase, CellPhase::Running) || self.cancellation_token.is_cancelled() {
             return CompletionCommit::Rejected(event);
         }
-        let event = Arc::new(commit(event));
+        let event = commit(event);
+        self.snapshot_has_initial_yield.store(
+            pending_initial_yield_items.is_some(),
+            std::sync::atomic::Ordering::Release,
+        );
         *phase = CellPhase::Completed {
             pending_initial_yield_items,
             event,
@@ -382,15 +407,23 @@ impl CellState {
             };
             return CompletionDelivery::Buffered;
         };
+        if let Some(items) = pending_initial_yield_items {
+            let pending_initial_yield_items = match response_tx.send(Ok(CellResponse::Yield(
+                CellEvent::ExplicitYield { content_items: items },
+            ))) {
+                Ok(()) => None,
+                Err(Ok(CellResponse::Yield(CellEvent::ExplicitYield { content_items }))) =>
+                    Some(content_items),
+                Err(_) => unreachable!("only the sent initial yield can be returned"),
+            };
+            *phase = CellPhase::Completed { pending_initial_yield_items, event };
+            return CompletionDelivery::Buffered;
+        }
         match self.send_completion(response_tx, event) {
-            Ok(()) => {
-                drop(phase);
-                drop(pending_initial_yield_items);
-                CompletionDelivery::Delivered
-            }
+            Ok(()) => CompletionDelivery::Delivered,
             Err(event) => {
                 *phase = CellPhase::Completed {
-                    pending_initial_yield_items,
+                    pending_initial_yield_items: None,
                     event,
                 };
                 CompletionDelivery::Buffered
@@ -417,20 +450,25 @@ impl CellState {
         Ok(())
     }
 
-    /// Refine a receipt after owned I/O, but never rewrite a terminal outcome
-    /// already claimed by termination or delivered to an observer.
-    pub(crate) fn update_unclaimed_completion(&self, completed: CellEvent) {
-        let completed = Arc::new(completed);
-        let retired = {
-            let mut phase = self
-                .phase
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match &mut *phase {
-                CellPhase::Completed { event, .. } => Some(std::mem::replace(event, completed)),
-                _ => None,
+    /// Settlement can replace future replay, but cannot rewrite a receipt
+    /// whose Arc has already been handed to an observer.
+    pub(crate) fn refine_completion(&self, completed: Arc<CellEvent>) {
+        let mut phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let retired = match &mut *phase {
+            CellPhase::Completed { event, .. } => Some(std::mem::replace(event, completed)),
+            CellPhase::CompletionClaimed(receipt) =>
+                Some(std::mem::replace(&mut receipt.event, completed)),
+            CellPhase::Tombstone => {
+                let mut terminal = self.terminal_event.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                terminal.as_mut().and_then(|receipt| {
+                    matches!(receipt.event.as_ref(), CellEvent::Completed { .. })
+                        .then(|| std::mem::replace(&mut receipt.event, completed))
+                })
             }
+            _ => None,
         };
+        drop(phase);
         drop(retired);
     }
 
@@ -531,15 +569,37 @@ impl CellState {
         observer_event.map(CellResponse::Terminal)
     }
 
-    pub(super) fn terminal_event(&self) -> Option<CellEvent> {
+    fn terminal_receipt(&self) -> Option<TerminalReceipt> {
         // A late reader keeps the exact version it acquired, including when
         // close replaces a preliminary termination receipt during conversion.
-        let receipt = self
-            .terminal_event
+        self.terminal_event
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        receipt.map(TerminalReceipt::into_event)
+            .clone()
+    }
+
+    pub(crate) fn shared_terminal_event(&self) -> Option<Arc<CellEvent>> {
+        self.terminal_event.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref().map(|receipt| Arc::clone(&receipt.event))
+    }
+
+    pub(crate) async fn take_terminal_yield(&self) -> Option<Vec<OutputItem>> {
+        let shared = self.terminal_event
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|receipt| receipt.pending_initial_yield_items.take())?;
+        Some(match Arc::try_unwrap(shared) {
+            Ok(items) => items,
+            Err(shared) => {
+                let bytes = output_items_resident_bytes(&shared);
+                with_terminal_copy_budget(bytes, move || Arc::unwrap_or_clone(shared)).await
+            }
+        })
+    }
+
+    pub(crate) fn snapshot_has_initial_yield(&self) -> bool {
+        self.snapshot_has_initial_yield.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn record_terminal_event(&self, receipt: &TerminalReceipt) {
@@ -558,7 +618,17 @@ impl CellState {
                 .phase
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::replace(&mut *phase, CellPhase::Tombstone)
+            match std::mem::replace(&mut *phase, CellPhase::Tombstone) {
+                CellPhase::Completed { pending_initial_yield_items, event } => {
+                    self.record_terminal_event(&TerminalReceipt::new(event, pending_initial_yield_items));
+                    CellPhase::Tombstone
+                }
+                CellPhase::CompletionClaimed(receipt) => {
+                    self.record_terminal_event(&receipt);
+                    CellPhase::Tombstone
+                }
+                previous => previous,
+            }
         };
         drop(retired);
         self.tool_cancellation.cancel_with(CancellationCause::RuntimeShutdown);
@@ -575,6 +645,10 @@ impl CellState {
         self.tool_cancellation.child(self.cancellation_token.child_token())
     }
 
+    pub(crate) fn mark_terminal_transferred(&self) {
+        self.terminal_transferred.cancel();
+    }
+
     pub(crate) fn mark_closed(&self) {
         self.closed.cancel();
     }
@@ -588,9 +662,9 @@ impl CellState {
         self.closed.cancel();
     }
 
-    pub(super) fn finalize_termination_receipt(&self, event: Option<CellEvent>) {
-        if let Some(event @ CellEvent::Terminated { .. }) = event {
-            let receipt = TerminalReceipt::new(Arc::new(event), None);
+    pub(super) fn finalize_termination_receipt(&self, event: Option<Arc<CellEvent>>) {
+        if let Some(event) = event.filter(|event| matches!(event.as_ref(), CellEvent::Terminated { .. })) {
+            let receipt = TerminalReceipt::new(event, None);
             let retired = self
                 .terminal_event
                 .lock()
@@ -647,10 +721,6 @@ pub(super) enum CellCommand {
         mode: ObserveMode,
         response_tx: ObservationSender,
     },
-}
-
-fn ready_event(event: CellEvent) -> CellEventFuture {
-    Box::pin(async move { Ok(event) })
 }
 
 fn closed_event() -> CellEventFuture {

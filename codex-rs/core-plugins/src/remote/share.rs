@@ -175,6 +175,20 @@ async fn save_remote_plugin_share_with_client(
     remote_plugin_id: Option<&str>,
     access_policy: RemotePluginShareAccessPolicy,
 ) -> Result<RemotePluginShareSaveResult, RemotePluginCatalogError> {
+    let home = codex_home.to_path_buf();
+    let path = plugin_path.clone();
+    let owner = remote_plugin_id.map(str::to_owned);
+    let mapping_check = tokio::task::spawn_blocking(move || {
+        let paths = local_paths::load_plugin_share_local_paths(&home)?;
+        local_paths::check_share_path_owner(&paths, &path, owner.as_deref())
+    }).await;
+    // Save/delete retain best-effort local metadata, except when an existing
+    // association proves a different share already owns this path.
+    if let Ok(Err(error)) = mapping_check
+        && error.kind() == io::ErrorKind::AlreadyExists
+    {
+        return Err(RemotePluginCatalogError::UnexpectedResponse(error.to_string()));
+    }
     let finalize_url = if let Some(remote_plugin_id) = remote_plugin_id {
         remote_plugin_service_url(
             config,
@@ -230,7 +244,11 @@ async fn save_remote_plugin_share_with_client(
         response.plugin_id.clone(),
         Some(plugin_path.clone()),
     );
-    let _ = tokio::time::timeout(LOCAL_PATH_UPDATE_WAIT, mapping_update).await;
+    if let Ok(Ok(Err(error))) = tokio::time::timeout(LOCAL_PATH_UPDATE_WAIT, mapping_update).await
+        && error.kind() == io::ErrorKind::AlreadyExists
+    {
+        warn!(remote_plugin_id = response.plugin_id, "remote share saved without an ambiguous local association: {error}");
+    }
 
     Ok(RemotePluginShareSaveResult {
         remote_plugin_id: response.plugin_id,
@@ -253,7 +271,7 @@ pub async fn list_remote_plugin_shares(
     let home = codex_home.to_path_buf();
     let mapping_read =
         tokio::task::spawn_blocking(move || local_paths::load_plugin_share_local_paths(&home));
-    // The installed-state request still owns the error if both operations fail.
+    // The mapping enriches the authoritative remote listing but is not required.
     let installed_by_id = fetch_installed_plugins_for_scope_with_client(
         client,
         config,
@@ -264,20 +282,15 @@ pub async fn list_remote_plugin_shares(
     .into_iter()
     .map(|plugin| (plugin.plugin.id.clone(), plugin))
     .collect::<BTreeMap<_, _>>();
-    let local_plugin_paths = match mapping_read.await.map_err(|err| {
-        RemotePluginCatalogError::UnexpectedResponse(format!(
-            "failed to join plugin share mapping read: {err}"
-        ))
-    })? {
-        Ok(paths) => paths,
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-            warn!("ignoring malformed plugin share local path mapping: {err}");
+    let local_plugin_paths = match mapping_read.await {
+        Ok(Ok(paths)) => paths,
+        Ok(Err(error)) => {
+            warn!("ignoring unavailable plugin share local path mapping: {error}");
             BTreeMap::new()
         }
-        Err(err) => {
-            return Err(RemotePluginCatalogError::UnexpectedResponse(format!(
-                "failed to load plugin share local path mapping: {err}"
-            )));
+        Err(error) => {
+            warn!("plugin share local path mapping read did not complete: {error}");
+            BTreeMap::new()
         }
     };
 
@@ -310,6 +323,7 @@ pub fn load_plugin_share_remote_ids_by_local_path(
 ) -> io::Result<BTreeMap<AbsolutePathBuf, String>> {
     let local_paths = local_paths::load_plugin_share_local_paths(codex_home)?;
     let mut remote_ids = BTreeMap::new();
+    let mut ambiguous = std::collections::BTreeSet::new();
     for (remote_plugin_id, local_plugin_path) in local_paths {
         if !is_valid_remote_plugin_id(&remote_plugin_id) {
             return Err(io::Error::new(
@@ -317,17 +331,13 @@ pub fn load_plugin_share_remote_ids_by_local_path(
                 format!("invalid remote plugin id in share local path mapping: {remote_plugin_id}"),
             ));
         }
-        if remote_ids
-            .insert(local_plugin_path.clone(), remote_plugin_id)
-            .is_some()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "multiple remote plugins map to local path {}",
-                    local_plugin_path.display()
-                ),
-            ));
+        if ambiguous.contains(&local_plugin_path) {
+            continue;
+        }
+        if remote_ids.insert(local_plugin_path.clone(), remote_plugin_id).is_some() {
+            remote_ids.remove(&local_plugin_path);
+            warn!(path = %local_plugin_path.display(), "ignoring ambiguous local plugin share association");
+            ambiguous.insert(local_plugin_path);
         }
     }
     Ok(remote_ids)

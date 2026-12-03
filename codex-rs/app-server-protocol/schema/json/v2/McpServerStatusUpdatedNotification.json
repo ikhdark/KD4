@@ -19,6 +19,7 @@
   },
   "properties": {
     "error": {
+      "description": "Diagnostic for this attempt's failed state, not a previous failure.",
       "type": [
         "string",
         "null"
@@ -32,10 +33,25 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "description": "Typed reason for the failed state, when known."
     },
     "name": {
       "type": "string"
+    },
+    "refreshId": {
+      "description": "Explicit queued refresh that initiated this startup, when applicable.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "startupAttemptId": {
+      "description": "Correlates events from one attempt. A recovered connection may emit a standalone Ready with a new attempt ID. Absent on older servers.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "status": {
       "$ref": "#/definitions/McpServerStartupState"

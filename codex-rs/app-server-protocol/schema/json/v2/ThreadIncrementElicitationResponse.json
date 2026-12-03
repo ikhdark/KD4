@@ -3,8 +3,10 @@
   "description": "Response for `thread/incrementElicitation`.",
   "properties": {
     "count": {
-      "description": "Current active out-of-band elicitation lease count after the acquisition.",
+      "description": "Active out-of-band elicitation lease count at acquisition, including the new lease.",
       "format": "int64",
+      "maximum": 9223372036854775807,
+      "minimum": 1.0,
       "type": "integer"
     },
     "leaseId": {

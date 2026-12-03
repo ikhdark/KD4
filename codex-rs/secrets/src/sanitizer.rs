@@ -7,9 +7,12 @@ static OPENAI_KEY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 static AWS_ACCESS_KEY_ID_REGEX: LazyLock<Regex> =
     LazyLock::new(|| compile_regex(r"\bAKIA[0-9A-Z]{16}\b"));
 static BEARER_TOKEN_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| compile_regex(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}\b"));
+    LazyLock::new(|| compile_regex(r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/\-]+=*"));
 static SECRET_ASSIGNMENT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    compile_regex(r#"(?i)\b(api[_-]?key|token|secret|password)\b(\s*[:=]\s*)(["']?)[^\s"']{8,}"#)
+    compile_regex(concat!(
+        r#"(?i)(\b(?:[a-z0-9]+[_-])*(?:api[_-]?key|token|secret|password)\b["']?[ \t]*[:=][ \t]*)"#,
+        r#"(?:"(?:[^"\\]|\\[\s\S])*(?P<double_end>"|\z)|'(?:[^'\\]|\\[\s\S])*(?P<single_end>'|\z)|[^\s"']{8,})"#,
+    ))
 });
 
 /// Remove secret and keys from a String. This is done on best effort basis following some
@@ -23,11 +26,20 @@ pub fn redact_secrets(input: String) -> String {
         &BEARER_TOKEN_REGEX,
         "Bearer [REDACTED_SECRET]",
     );
-    replace_matches(
-        &mut redacted,
-        &SECRET_ASSIGNMENT_REGEX,
-        "$1$2$3[REDACTED_SECRET]",
-    );
+    if let std::borrow::Cow::Owned(value) =
+        SECRET_ASSIGNMENT_REGEX.replace_all(&redacted, |matched: &regex::Captures<'_>| {
+            let (opening, closing) = if let Some(end) = matched.name("double_end") {
+                ("\"", end.as_str())
+            } else if let Some(end) = matched.name("single_end") {
+                ("'", end.as_str())
+            } else {
+                ("", "")
+            };
+            format!("{}{opening}[REDACTED_SECRET]{closing}", &matched[1])
+        })
+    {
+        redacted = value;
+    }
     redacted
 }
 

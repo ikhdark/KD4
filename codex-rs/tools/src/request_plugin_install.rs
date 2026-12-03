@@ -76,9 +76,25 @@ pub fn all_requested_connectors_picked_up(
     expected_connector_ids: &[String],
     accessible_connectors: &[AppInfo],
 ) -> bool {
-    expected_connector_ids.iter().all(|connector_id| {
-        verified_connector_install_completed(connector_id, accessible_connectors)
-    })
+    if expected_connector_ids.len() <= 1 {
+        return expected_connector_ids.iter().all(|connector_id| {
+            verified_connector_install_completed(connector_id, accessible_connectors)
+        });
+    }
+    // Index only requested IDs, preserving the single-ID helper's first-match semantics.
+    let mut remaining: std::collections::HashSet<&str> =
+        expected_connector_ids.iter().map(String::as_str).collect();
+    for connector in accessible_connectors {
+        if remaining.remove(connector.id.as_str()) {
+            if !connector.is_accessible {
+                return false;
+            }
+            if remaining.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn verified_connector_install_completed(

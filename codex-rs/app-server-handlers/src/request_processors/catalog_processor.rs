@@ -812,12 +812,9 @@ impl CatalogRequestProcessor {
     ) -> Result<SkillsExtraRootsSetResponse, JSONRPCErrorError> {
         let SkillsExtraRootsSetParams { extra_roots } = params;
         self.skills_watcher
-            .register_runtime_extra_roots(&extra_roots)
+            .set_runtime_extra_roots(extra_roots)
             .await
             .map_err(internal_error)?;
-        self.thread_manager
-            .skills_service()
-            .set_extra_roots(extra_roots);
         self.outgoing
             .send_server_notification(ServerNotification::SkillsChanged(
                 codex_app_server_protocol_types::SkillsChangedNotification {},
@@ -1013,7 +1010,15 @@ impl CatalogRequestProcessor {
         self.config_manager.invalidate_load_cache();
         self.thread_manager.plugins_manager().clear_cache();
         self.thread_manager.skills_service().clear_cache();
-        let canonical_path = path.as_ref().and_then(|path| path.canonicalize().ok());
+        let canonical_path = match path.clone() {
+            // Keep AbsolutePathBuf's platform-specific canonicalization and
+            // fall back to the original path if resolution fails.
+            Some(path) => tokio::task::spawn_blocking(move || path.canonicalize().ok())
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
         // A path can identify a project outside the server cwd; a name alone cannot.
         let cwd = path
             .as_ref()

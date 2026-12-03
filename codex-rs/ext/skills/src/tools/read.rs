@@ -96,6 +96,8 @@ impl ToolExecutor<ToolCall> for ReadTool {
                         "skill package has not been discovered; use skills.list and follow next_cursor to retry discovery after repeated pagination. Known skill packages remain readable"
                     } else if catalog.continuation.is_some() {
                         "skill package has not been discovered yet; use skills.list and follow next_cursor to continue incomplete discovery"
+                    } else if !catalog.is_complete() {
+                        "incomplete discovery did not establish whether the requested skill package is available; check provider availability or metadata, then retry skills.list"
                     } else {
                         "skill package is not available from the requested authority"
                     }

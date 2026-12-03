@@ -92,10 +92,13 @@ impl StartupPreparedRouterCache {
         StartupRouterBuild(Arc::clone(&self.building))
     }
 
-    pub(crate) async fn publish(&self, prepared: PreparedStartupRouter) {
+    pub(crate) async fn publish(&self, prepared: PreparedStartupRouter) -> bool {
         let mut state = self.state.lock().await;
         if let StartupPreparedRouterState::Open(slot) = &mut *state {
             *slot = Some(prepared);
+            true
+        } else {
+            false
         }
     }
 
@@ -242,7 +245,7 @@ impl SessionStartupPrewarmHandle {
                 SessionStartupPrewarmResolution::Ready(Box::new(prewarmed_session))
             }
             Ok(Ok(None)) => SessionStartupPrewarmResolution::Unavailable {
-                status: "disabled",
+                status: "transport_not_prepared",
                 prewarm_duration: None,
             },
             Ok(Err(err)) => {
@@ -372,12 +375,11 @@ impl Session {
             let _router_build = router_build;
             let result = tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => Ok(None),
+                _ = cancellation.cancelled() => Ok("cancelled"),
                 result = schedule_startup_prewarm_inner(startup_prewarm_session) => result,
             };
             let status = match &result {
-                Ok(Some(_)) => "ready",
-                Ok(None) => "disabled",
+                Ok(status) => *status,
                 Err(_) => "failed",
             };
             session_telemetry.record_startup_phase(
@@ -390,7 +392,9 @@ impl Session {
                 started_at.elapsed(),
                 &[("status", status)],
             );
-            result
+            // The speculative router and the optional model transport have
+            // independent owners. Do not claim a prewarmed model session here.
+            result.map(|_| None)
         });
         self.set_session_startup_prewarm(SessionStartupPrewarmHandle::new(
             startup_prewarm,
@@ -439,7 +443,7 @@ fn code_mode_prewarm_enabled(turn: &crate::session::turn_context::TurnContext) -
 
 async fn schedule_startup_prewarm_inner(
     session: Arc<Session>,
-) -> CodexResult<Option<ModelClientSession>> {
+) -> CodexResult<&'static str> {
     let _preparation = session
         .startup_timing
         .begin_phase(StartupPhase::PrewarmPreparation);
@@ -492,7 +496,7 @@ async fn schedule_startup_prewarm_inner(
         built_tools_started_at.elapsed(),
         /*status*/ None,
     );
-    if session.services.planning_generation() == planning_generation {
+    let published = if session.services.planning_generation() == planning_generation {
         session
             .startup_prepared_router
             .publish(PreparedStartupRouter {
@@ -501,11 +505,13 @@ async fn schedule_startup_prewarm_inner(
                 dynamic_tools: startup_turn_context.dynamic_tools.clone(),
                 router: Arc::clone(&startup_router),
             })
-            .await;
-    }
+            .await
+    } else {
+        false
+    };
     drop(tools_preparation);
     // Startup is handshake-only. An optional generate=false request would
     // hold a ready socket until its response drained and force first-turn
     // handoff to discard it. Never transfer a socket with in-flight output.
-    Ok(None)
+    Ok(if published { "router_prepared" } else { "router_discarded" })
 }

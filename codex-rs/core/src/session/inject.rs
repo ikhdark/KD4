@@ -12,6 +12,14 @@ use codex_protocol::config_types::ModeKind;
 use codex_protocol::models::ResponseItem;
 use std::sync::Arc;
 
+// Admission clears the owned batch on success and leaves it intact on refusal.
+fn recover_response_items(input: Vec<TurnInput>) -> Vec<ResponseItem> {
+    input.into_iter().map(|item| match item {
+        TurnInput::ResponseItem(item) | TurnInput::InternalResponseItem(item) => item,
+        _ => unreachable!("only response variants are constructed by injection"),
+    }).collect()
+}
+
 impl Session {
     /// Returns the input if there is no active turn to inject into.
     #[expect(
@@ -30,24 +38,16 @@ impl Session {
                 Err(InjectResponseItemsError::NoActiveTurn(input))
             }
             Some(active_turn) => {
-                let pending_input = input
-                    .iter()
-                    .cloned()
-                    .map(TurnInput::ResponseItem)
-                    .collect::<Vec<_>>();
-                self.input_queue
-                    .extend_pending_input_for_active_turn_state(
-                        active_turn.turn_state.as_ref(),
-                        &pending_input,
-                    )
-                    .await
-                    .map_err(
-                        |error| InjectResponseItemsError::PendingInputLimitExceeded {
-                            input,
-                            max_items: error.max_items,
-                            max_bytes: error.max_bytes,
-                        },
-                    )?;
+                let mut pending_input = input.into_iter().map(TurnInput::ResponseItem).collect();
+                if let Err(error) = self.input_queue.extend_pending_input_for_active_turn_state(
+                    active_turn.turn_state.as_ref(), &mut pending_input,
+                ).await {
+                    return Err(InjectResponseItemsError::PendingInputLimitExceeded {
+                        input: recover_response_items(pending_input),
+                        max_items: error.max_items,
+                        max_bytes: error.max_bytes,
+                    });
+                }
                 Ok(())
             }
             None => Err(InjectResponseItemsError::NoActiveTurn(input)),
@@ -72,24 +72,16 @@ impl Session {
                 Err(InjectResponseItemsError::NoActiveTurn(input))
             }
             Some(active_turn) => {
-                let pending_input = input
-                    .iter()
-                    .cloned()
-                    .map(TurnInput::InternalResponseItem)
-                    .collect::<Vec<_>>();
-                self.input_queue
-                    .extend_pending_input_for_turn_state(
-                        active_turn.turn_state.as_ref(),
-                        &pending_input,
-                    )
-                    .await
-                    .map_err(
-                        |error| InjectResponseItemsError::PendingInputLimitExceeded {
-                            input,
-                            max_items: error.max_items,
-                            max_bytes: error.max_bytes,
-                        },
-                    )?;
+                let mut pending_input = input.into_iter().map(TurnInput::InternalResponseItem).collect();
+                if let Err(error) = self.input_queue.extend_pending_input_for_turn_state(
+                    active_turn.turn_state.as_ref(), &mut pending_input,
+                ).await {
+                    return Err(InjectResponseItemsError::PendingInputLimitExceeded {
+                        input: recover_response_items(pending_input),
+                        max_items: error.max_items,
+                        max_bytes: error.max_bytes,
+                    });
+                }
                 Ok(())
             }
             None => Err(InjectResponseItemsError::NoActiveTurn(input)),
@@ -187,17 +179,13 @@ impl Session {
                 input,
             ));
         }
-        let pending_input = input
-            .iter()
-            .cloned()
-            .map(TurnInput::ResponseItem)
-            .collect::<Vec<_>>();
+        let mut pending_input = input.into_iter().map(TurnInput::ResponseItem).collect();
         if let Err(reason) = self
-            .admit_reserved_idle_input(&turn_state, &pending_input)
+            .admit_reserved_idle_input(&turn_state, &mut pending_input)
             .await
         {
             self.clear_reserved_idle_turn(&turn_state).await;
-            return Err(TryStartTurnIfIdleError::new(reason, input));
+            return Err(TryStartTurnIfIdleError::new(reason, recover_response_items(pending_input)));
         }
         let start_result = self
             .start_reserved_task_with_admission(
@@ -224,7 +212,7 @@ impl Session {
     async fn admit_reserved_idle_input(
         &self,
         turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
-        input: &[TurnInput],
+        input: &mut Vec<TurnInput>,
     ) -> Result<(), TryStartTurnIfIdleRejectionReason> {
         // Interrupt recovery takes this same lock before draining a taskless
         // reservation. Keep identity validation and input admission atomic so

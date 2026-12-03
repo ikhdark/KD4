@@ -58,6 +58,8 @@ use crate::telemetry::ExecServerTelemetry;
 use crate::telemetry::ProcessMetricGuard;
 
 const RETAINED_OUTPUT_BYTES_PER_PROCESS: usize = 1024 * 1024;
+// Keep replay metadata bounded independently of the advertised payload budget.
+const RETAINED_OUTPUT_CHUNKS_PER_PROCESS: usize = 4096;
 const PROCESS_EVENT_CHANNEL_CAPACITY: usize = 256;
 const RETAINED_STDIN_WRITE_IDS_PER_PROCESS: usize = 4096;
 // Accepted but unwritten stdin is bounded by the writer's byte custody in
@@ -341,7 +343,7 @@ impl LocalProcess {
                 })
                 .collect::<Vec<_>>()
         };
-        for (process_id, session, mut wake) in remaining {
+        futures::future::join_all(remaining.into_iter().map(|(process_id, session, mut wake)| async move {
             let deadline = tokio::time::Instant::now() + PROCESS_TERMINATION_TIMEOUT;
             // Join the native attempt even if the root observation deadline
             // elapses. Native errors keep the terminator; they are not closure.
@@ -351,7 +353,7 @@ impl LocalProcess {
             {
                 let message = error.message;
                 tracing::error!(%session_id, %process_id, %message, cleanup_outcome = "shutdown_uncertain", "process tree cleanup not confirmed");
-                continue;
+                return;
             }
             let root_exited = session.has_exited()
                 || tokio::time::timeout_at(deadline, async {
@@ -365,7 +367,7 @@ impl LocalProcess {
             } else {
                 tracing::error!(%session_id, %process_id, cleanup_outcome = "shutdown_uncertain", "process tree cleanup confirmed but root exit not observed");
             }
-        }
+        })).await;
     }
 
     pub(crate) fn set_notification_sender(&self, notifications: Option<RpcNotificationSender>) {
@@ -1248,7 +1250,9 @@ async fn stream_output(
                 seq,
                 event: Arc::clone(&event),
             });
-            while process.retained_bytes > RETAINED_OUTPUT_BYTES_PER_PROCESS {
+            while process.retained_bytes > RETAINED_OUTPUT_BYTES_PER_PROCESS
+                || process.output.len() > RETAINED_OUTPUT_CHUNKS_PER_PROCESS
+            {
                 let Some(evicted) = process.output.pop_front() else {
                     break;
                 };
@@ -1282,7 +1286,7 @@ async fn watch_exit(
         Ok(exit_code) => exit_code,
         Err(_) => {
             let message = "process exit observation lost".to_string();
-            {
+            let owner = {
                 let mut processes = inner.processes.lock().await;
                 if let Some(ProcessEntry::Running(process)) = processes.get_mut(&process_id) {
                     process.failure = Some(message.clone());
@@ -1290,12 +1294,36 @@ async fn watch_exit(
                         .events
                         .publish(ExecProcessEvent::Failed(message.clone()));
                     let _ = process.wake_tx.send(process.next_seq);
+                    process.termination_requested.store(true, Ordering::Release);
+                    Some(Arc::clone(&process.session))
+                } else {
+                    None
                 }
-            }
+            };
             output_notify.notify_waiters();
-            // Do not let a blocked notification sink extend the observation lease.
             drop(metrics);
-            // Dropping the observation lease is unknown, not a confirmed exit.
+            if let Some(owner) = owner {
+                let worker_owner = Arc::clone(&owner);
+                // Native control is joined separately from exit observation.
+                // Never synthesize an exit or discard unconfirmed cleanup.
+                let termination = tokio::task::spawn_blocking(move || worker_owner.request_terminate()).await;
+                if !matches!(termination, Ok(Ok(()))) || !owner.termination_is_confirmed() {
+                    tracing::error!(%process_id, ?termination, "native cleanup after lost exit observation is unconfirmed");
+                    return;
+                }
+                owner.finish();
+                tokio::time::sleep(EXITED_PROCESS_RETENTION).await;
+                let retired = {
+                    let mut processes = inner.processes.lock().await;
+                    match processes.entry(process_id) {
+                        Entry::Occupied(entry)
+                            if matches!(entry.get(), ProcessEntry::Running(current)
+                                if Arc::ptr_eq(&current.session, &owner)) => Some(entry.remove()),
+                        _ => None,
+                    }
+                };
+                drop(retired);
+            }
             return;
         }
     };
@@ -1613,6 +1641,11 @@ async fn forward_process_notifications(
             if !matches!(result, Ok(Ok(()))) {
                 tracing::warn!(%process_id, ?result, last_seq, replay_required = true,
                     "process notification delivery failed; retained reads remain authoritative");
+                // Without a connection transition this client has no reason
+                // to read retained events and may wait forever for close.
+                // Cancel only the sink that missed the event; a rebind owns
+                // another child token and recovers through ordered replay.
+                notifications.disconnect_for_replay();
                 failed_notifications = Some(notifications);
             }
         }

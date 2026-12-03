@@ -33,8 +33,14 @@ pub struct LogRow {
 #[derive(Clone, Debug, Default)]
 pub struct LogQuery {
     pub levels_upper: Vec<String>,
+    /// Inclusive lower bound, in Unix seconds.
     pub from_ts: Option<i64>,
+    /// If present, refine the lower bound to this nanosecond within `from_ts`.
+    pub from_ts_nanos: Option<i64>,
+    /// Inclusive upper bound, in Unix seconds.
     pub to_ts: Option<i64>,
+    /// If present, refine the upper bound to this nanosecond within `to_ts`.
+    pub to_ts_nanos: Option<i64>,
     pub module_like: Vec<String>,
     pub file_like: Vec<String>,
     pub thread_ids: Vec<String>,

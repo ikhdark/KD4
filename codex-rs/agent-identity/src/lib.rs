@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::time::Duration;
@@ -22,6 +21,7 @@ use ed25519_dalek::VerifyingKey;
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use http::StatusCode;
+use http::Uri;
 use jsonwebtoken::Algorithm;
 use jsonwebtoken::DecodingKey;
 use jsonwebtoken::Validation;
@@ -124,7 +124,7 @@ pub struct GeneratedAgentKeyMaterial {
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct AgentIdentityJwtClaims {
     pub iss: String,
-    pub aud: String,
+    pub aud: AgentIdentityAudience,
     pub iat: usize,
     pub exp: usize,
     pub agent_runtime_id: String,
@@ -136,6 +136,15 @@ pub struct AgentIdentityJwtClaims {
     pub chatgpt_account_is_fedramp: bool,
 }
 
+/// RFC 7519 permits either form. Signature verification checks membership
+/// in the expected audience before any claims are used for login.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum AgentIdentityAudience {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
 impl fmt::Debug for AgentIdentityJwtClaims {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentIdentityJwtClaims")
@@ -145,12 +154,44 @@ impl fmt::Debug for AgentIdentityJwtClaims {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct AgentAssertionEnvelope {
-    agent_runtime_id: String,
-    task_id: String,
-    timestamp: String,
-    signature: String,
+#[derive(Serialize)]
+struct AgentAssertionEnvelope<'a> {
+    // Retain the previous BTreeMap's wire field order.
+    agent_runtime_id: &'a str,
+    signature: &'a str,
+    task_id: &'a str,
+    timestamp: &'a str,
+}
+
+/// Parsed signing material owned by one immutable agent identity.
+pub struct AgentIdentitySigner(SigningKey);
+
+impl fmt::Debug for AgentIdentitySigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AgentIdentitySigner([REDACTED])")
+    }
+}
+
+impl AgentIdentitySigner {
+    pub fn from_private_key_pkcs8_base64(private_key: &str) -> Result<Self> {
+        signing_key_from_private_key_pkcs8_base64(private_key).map(Self)
+    }
+
+    pub fn authorization_header(&self, agent_runtime_id: &str, task_id: &str) -> Result<String> {
+        let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        let signing_payload = format!("{agent_runtime_id}:{task_id}:{timestamp}");
+        let signature = BASE64_STANDARD.encode(self.0.sign(signing_payload.as_bytes()).to_bytes());
+        let envelope = AgentAssertionEnvelope {
+            agent_runtime_id,
+            signature: &signature,
+            task_id,
+            timestamp: &timestamp,
+        };
+        let payload =
+            serde_json::to_vec(&envelope).context("failed to serialize agent assertion envelope")?;
+        let serialized_assertion = URL_SAFE_NO_PAD.encode(payload);
+        Ok(format!("AgentAssertion {serialized_assertion}"))
+    }
 }
 
 #[derive(Serialize)]
@@ -253,15 +294,8 @@ pub fn authorization_header_for_agent_task(
     key: AgentIdentityKey<'_>,
     task_id: &str,
 ) -> Result<String> {
-    let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-    let envelope = AgentAssertionEnvelope {
-        agent_runtime_id: key.agent_runtime_id.to_string(),
-        task_id: task_id.to_string(),
-        timestamp: timestamp.clone(),
-        signature: sign_agent_assertion_payload(key, task_id, &timestamp)?,
-    };
-    let serialized_assertion = serialize_agent_assertion(&envelope)?;
-    Ok(format!("AgentAssertion {serialized_assertion}"))
+    AgentIdentitySigner::from_private_key_pkcs8_base64(key.private_key_pkcs8_base64)?
+        .authorization_header(key.agent_runtime_id, task_id)
 }
 
 pub async fn fetch_agent_identity_jwks(
@@ -269,7 +303,7 @@ pub async fn fetch_agent_identity_jwks(
     agent_identity_jwt_base_url: &str,
 ) -> Result<JwkSet> {
     let response = client
-        .get(agent_identity_jwks_url(agent_identity_jwt_base_url))
+        .get(agent_identity_jwks_url(agent_identity_jwt_base_url)?)
         .timeout(AGENT_IDENTITY_JWKS_TIMEOUT)
         .send()
         .await
@@ -283,7 +317,7 @@ pub async fn fetch_agent_identity_jwks(
         .context("failed to decode agent identity JWKS")
 }
 
-/// Verify the signature, issuer, audience and expiry before returning identity claims.
+/// Verify the signature, issuer, audience and token validity window before returning identity claims.
 pub fn verify_agent_identity_jwt(jwt: &str, jwks: &JwkSet) -> Result<AgentIdentityJwtClaims> {
     let header = decode_header(jwt).context("failed to decode agent identity JWT header")?;
     let kid = header
@@ -294,6 +328,8 @@ pub fn verify_agent_identity_jwt(jwt: &str, jwks: &JwkSet) -> Result<AgentIdenti
         .with_context(|| format!("agent identity JWT kid {kid} is not trusted"))?;
     let decoding_key = DecodingKey::from_jwk(jwk).context("failed to build JWT decoding key")?;
     let mut validation = Validation::new(Algorithm::RS256);
+    // Apply the existing clock-skew tolerance to the optional activation time as well.
+    validation.validate_nbf = true;
     validation.set_audience(&[AGENT_IDENTITY_JWT_AUDIENCE]);
     validation.set_issuer(&[AGENT_IDENTITY_JWT_ISSUER]);
     validation.required_spec_claims.insert("iss".to_string());
@@ -332,16 +368,12 @@ pub async fn register_agent_task(
     agent_identity_authapi_base_url: &str,
     key: AgentIdentityKey<'_>,
 ) -> Result<String> {
-    anyhow::ensure!(
-        !matches!(key.agent_runtime_id, "." | ".."),
-        "agent runtime id must not be a URL dot segment"
-    );
+    let url = agent_task_registration_url(agent_identity_authapi_base_url, key.agent_runtime_id)?;
     let timestamp = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let request = RegisterTaskRequest {
         signature: sign_task_registration_payload(key, &timestamp)?,
         timestamp,
     };
-    let url = agent_task_registration_url(agent_identity_authapi_base_url, key.agent_runtime_id);
 
     let response = client
         .post(url)
@@ -378,7 +410,7 @@ pub async fn register_agent_identity(
     abom: AgentBillOfMaterials,
     capabilities: Vec<String>,
 ) -> Result<String> {
-    let url = agent_registration_url(agent_identity_authapi_base_url);
+    let url = agent_registration_url(agent_identity_authapi_base_url)?;
     let request = RegisterAgentRequest {
         abom,
         agent_public_key: key_material.public_key_ssh.clone(),
@@ -399,7 +431,7 @@ pub async fn register_agent_identity(
         .send()
         .await
         .with_context(|| format!("failed to send agent identity registration request to {url}"))?;
-    if response.status().is_client_error() || response.status().is_server_error() {
+    if !response.status().is_success() {
         return Err(AgentIdentityRegistrationHttpError::new(
             "agent identity registration",
             response.status(),
@@ -412,21 +444,38 @@ pub async fn register_agent_identity(
         .await
         .with_context(|| format!("failed to parse agent identity response from {url}"))?;
 
+    validate_agent_runtime_id(&response.agent_runtime_id)
+        .context("invalid agent identity registration response")?;
     Ok(response.agent_runtime_id)
+}
+
+fn validate_agent_runtime_id(id: &str) -> Result<()> {
+    anyhow::ensure!(!id.trim().is_empty(), "agent runtime id must not be empty");
+    anyhow::ensure!(
+        !matches!(id, "." | ".."),
+        "agent runtime id must not be a URL dot segment"
+    );
+    Ok(())
 }
 
 fn task_id_from_register_task_response(
     key: AgentIdentityKey<'_>,
     response: RegisterTaskResponse,
 ) -> Result<String> {
-    if let Some(task_id) = response.task_id.or(response.task_id_camel) {
-        return Ok(task_id);
-    }
-    let encrypted_task_id = response
-        .encrypted_task_id
-        .or(response.encrypted_task_id_camel)
-        .context("agent task registration response omitted task id")?;
-    decrypt_task_id_response(key, &encrypted_task_id)
+    let task_id = if let Some(task_id) = response.task_id.or(response.task_id_camel) {
+        task_id
+    } else {
+        let encrypted_task_id = response
+            .encrypted_task_id
+            .or(response.encrypted_task_id_camel)
+            .context("agent task registration response omitted task id")?;
+        decrypt_task_id_response(key, &encrypted_task_id)?
+    };
+    anyhow::ensure!(
+        !task_id.trim().is_empty(),
+        "agent task registration response contains an empty task id"
+    );
+    Ok(task_id)
 }
 
 pub fn decrypt_task_id_response(
@@ -473,38 +522,64 @@ pub fn public_key_ssh_from_private_key_pkcs8_base64(
     Ok(encode_ssh_ed25519_public_key(&signing_key.verifying_key()))
 }
 
-pub fn agent_registration_url(agent_identity_authapi_base_url: &str) -> String {
-    agent_identity_authapi_url(agent_identity_authapi_base_url, "/v1/agent/register")
+pub fn agent_registration_url(agent_identity_authapi_base_url: &str) -> Result<String> {
+    let base = parse_endpoint_base(agent_identity_authapi_base_url)?;
+    Ok(format!("{base}/v1/agent/register"))
 }
 
 pub fn agent_task_registration_url(
     agent_identity_authapi_base_url: &str,
     agent_runtime_id: &str,
-) -> String {
+) -> Result<String> {
+    validate_agent_runtime_id(agent_runtime_id)?;
+    let base = parse_endpoint_base(agent_identity_authapi_base_url)?;
     const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
         .remove(b'-')
         .remove(b'.')
         .remove(b'_')
         .remove(b'~');
     let agent_runtime_id = percent_encoding::utf8_percent_encode(agent_runtime_id, PATH_SEGMENT);
-    agent_identity_authapi_url(
-        agent_identity_authapi_base_url,
-        &format!("/v1/agent/{agent_runtime_id}/task/register"),
-    )
+    Ok(format!("{base}/v1/agent/{agent_runtime_id}/task/register"))
 }
 
-pub fn agent_identity_jwks_url(agent_identity_jwt_base_url: &str) -> String {
-    let trimmed = agent_identity_jwt_base_url.trim_end_matches('/');
-    if trimmed.contains("/backend-api") {
-        format!("{trimmed}/wham/agent-identities/jwks")
+pub fn agent_identity_jwks_url(agent_identity_jwt_base_url: &str) -> Result<String> {
+    let base = parse_endpoint_base(agent_identity_jwt_base_url)?;
+    let route = if base.path.split('/').any(|segment| segment == "backend-api") {
+        "/wham/agent-identities/jwks"
     } else {
-        format!("{trimmed}/agent-identities/jwks")
+        "/agent-identities/jwks"
+    };
+    Ok(format!("{base}{route}"))
+}
+
+struct EndpointBase<'a> {
+    raw: &'a str,
+    path: String,
+}
+
+impl fmt::Display for EndpointBase<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.raw)
     }
 }
 
-fn agent_identity_authapi_url(agent_identity_authapi_base_url: &str, api_path: &str) -> String {
-    let base_url = agent_identity_authapi_base_url.trim_end_matches('/');
-    format!("{base_url}{api_path}")
+fn parse_endpoint_base(base: &str) -> Result<EndpointBase<'_>> {
+    anyhow::ensure!(
+        !base.contains(['?', '#', '\\']),
+        "agent identity endpoint base must not contain a query, fragment, or backslash"
+    );
+    let uri = base
+        .parse::<Uri>()
+        .map_err(|_| anyhow::anyhow!("invalid agent identity endpoint base URL"))?;
+    anyhow::ensure!(
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri.authority().is_some_and(|authority| !authority.as_str().contains('@')),
+        "agent identity endpoint base must be an absolute HTTP(S) URL without userinfo"
+    );
+    Ok(EndpointBase {
+        raw: base.trim_end_matches('/'),
+        path: uri.path().to_owned(),
+    })
 }
 
 pub fn build_abom(session_source: SessionSource) -> AgentBillOfMaterials {
@@ -529,27 +604,6 @@ pub fn encode_ssh_ed25519_public_key(verifying_key: &VerifyingKey) -> String {
     append_ssh_string(&mut blob, b"ssh-ed25519");
     append_ssh_string(&mut blob, verifying_key.as_bytes());
     format!("ssh-ed25519 {}", BASE64_STANDARD.encode(blob))
-}
-
-fn sign_agent_assertion_payload(
-    key: AgentIdentityKey<'_>,
-    task_id: &str,
-    timestamp: &str,
-) -> Result<String> {
-    let signing_key = signing_key_from_private_key_pkcs8_base64(key.private_key_pkcs8_base64)?;
-    let payload = format!("{}:{task_id}:{timestamp}", key.agent_runtime_id);
-    Ok(BASE64_STANDARD.encode(signing_key.sign(payload.as_bytes()).to_bytes()))
-}
-
-fn serialize_agent_assertion(envelope: &AgentAssertionEnvelope) -> Result<String> {
-    let payload = serde_json::to_vec(&BTreeMap::from([
-        ("agent_runtime_id", envelope.agent_runtime_id.as_str()),
-        ("signature", envelope.signature.as_str()),
-        ("task_id", envelope.task_id.as_str()),
-        ("timestamp", envelope.timestamp.as_str()),
-    ]))
-    .context("failed to serialize agent assertion envelope")?;
-    Ok(URL_SAFE_NO_PAD.encode(payload))
 }
 
 fn curve25519_secret_key_from_signing_key(signing_key: &SigningKey) -> Curve25519SecretKey {

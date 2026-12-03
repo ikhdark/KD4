@@ -38,7 +38,8 @@ pub fn normalize_newlines<'a>(
     std::borrow::Cow::Owned(normalized)
 }
 
-/// Format XML text directly into its enclosing output without an escaped copy.
+/// Format XML 1.0 text without an escaped copy. Preserve CR using a character
+/// reference and replace XML-illegal characters with U+FFFD.
 pub fn xml_text(text: &str) -> impl std::fmt::Display + '_ {
     EscapedText {
         text,
@@ -48,21 +49,28 @@ pub fn xml_text(text: &str) -> impl std::fmt::Display + '_ {
 
 /// Count the UTF-8 bytes written by `xml_text` without allocating the escaped string.
 pub fn xml_text_len(text: &str) -> usize {
-    text.bytes().fold(text.len(), |len, byte| {
-        len.saturating_add(xml_text_entity(byte).map_or(0, |entity| entity.len() - 1))
+    text.chars().fold(text.len(), |len, ch| {
+        len.saturating_add(xml_text_replacement(ch).map_or(0, |replacement| {
+            replacement.len() - ch.len_utf8()
+        }))
     })
 }
 
-fn xml_text_entity(byte: u8) -> Option<&'static str> {
-    match byte {
-        b'&' => Some("&amp;"),
-        b'<' => Some("&lt;"),
-        b'>' => Some("&gt;"),
+fn xml_text_replacement(ch: char) -> Option<&'static str> {
+    match ch {
+        '&' => Some("&amp;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        '\r' => Some("&#13;"),
+        '\u{0}'..='\u{8}' | '\u{b}'..='\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {
+            Some("\u{fffd}")
+        }
         _ => None,
     }
 }
 
-/// Format a double-quoted XML attribute, including whitespace character references.
+/// Format a double-quoted XML 1.0 attribute, including whitespace character references.
+/// Replace XML-illegal characters with U+FFFD, as for [`xml_text`].
 pub fn xml_attribute(text: &str) -> impl std::fmt::Display + '_ {
     EscapedText {
         text,
@@ -91,30 +99,21 @@ struct EscapedText<'a> {
 impl std::fmt::Display for EscapedText<'_> {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut start = 0;
-        for (index, byte) in self.text.bytes().enumerate() {
-            let replacement = match (&self.kind, byte) {
-                (EscapeKind::XmlText | EscapeKind::XmlAttribute, byte) => {
-                    if let Some(entity) = xml_text_entity(byte) {
-                        entity
-                    } else if matches!(self.kind, EscapeKind::XmlAttribute) {
-                        match byte {
-                            b'"' => "&quot;",
-                            b'\r' => "&#13;",
-                            b'\n' => "&#10;",
-                            b'\t' => "&#9;",
-                            _ => continue,
-                        }
-                    } else {
-                        continue;
-                    }
-                }
-                (EscapeKind::JsonPointer, b'~') => "~0",
-                (EscapeKind::JsonPointer, b'/') => "~1",
-                _ => continue,
+        for (index, ch) in self.text.char_indices() {
+            let replacement = match (&self.kind, ch) {
+                (EscapeKind::XmlAttribute, '"') => Some("&quot;"),
+                (EscapeKind::XmlAttribute, '\n') => Some("&#10;"),
+                (EscapeKind::XmlAttribute, '\t') => Some("&#9;"),
+                (EscapeKind::XmlText | EscapeKind::XmlAttribute, ch) => xml_text_replacement(ch),
+                (EscapeKind::JsonPointer, '~') => Some("~0"),
+                (EscapeKind::JsonPointer, '/') => Some("~1"),
+                _ => None,
             };
-            output.write_str(&self.text[start..index])?;
-            output.write_str(replacement)?;
-            start = index + 1;
+            if let Some(replacement) = replacement {
+                output.write_str(&self.text[start..index])?;
+                output.write_str(replacement)?;
+                start = index + ch.len_utf8();
+            }
         }
         output.write_str(&self.text[start..])
     }

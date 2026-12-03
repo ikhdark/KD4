@@ -52,6 +52,7 @@ use codex_file_system::AtomicWriteLock;
 use codex_file_system::acquire_atomic_write_lock;
 use codex_file_system::write_bytes_atomically;
 use codex_tools::CanonicalByteRange;
+use codex_tools::CanonicalJsonIndex;
 use codex_tools::CanonicalJsonPointer;
 use codex_tools::CanonicalToolResult;
 use codex_tools::CanonicalToolResultKind;
@@ -636,7 +637,7 @@ struct LogicalArtifactMetadata {
     capture_complete: bool,
     complete: bool,
     unavailable_ranges: Vec<CanonicalByteRange>,
-    json_pointers: BTreeMap<String, CanonicalJsonPointer>,
+    json_pointers: CanonicalJsonIndex,
     sections: Vec<ToolProjectionSection>,
     line_starts: Vec<u64>,
     segments: Vec<LogicalArtifactSegment>,
@@ -885,6 +886,7 @@ struct EvictionBudget {
     removed: usize,
     thread_backlog: bool,
     global_backlog: bool,
+    family_inventory: EvictionFamilyInventory,
 }
 
 impl EvictionBudget {
@@ -896,6 +898,7 @@ impl EvictionBudget {
             removed: 0,
             thread_backlog: false,
             global_backlog: false,
+            family_inventory: EvictionFamilyInventory::default(),
         }
     }
 
@@ -942,8 +945,13 @@ fn lock_retention_registry() -> std::sync::MutexGuard<'static, RetentionRegistry
 // lock. The pending-to-failed transition still has one authority.
 #[derive(Default)]
 struct CanonicalRetentionRegistry {
-    pending_canonical: BTreeSet<PathBuf>,
+    pending_canonical: BTreeMap<PathBuf, CanonicalRetentionOwners>,
     failed_canonical: BTreeMap<PathBuf, String>,
+}
+
+struct CanonicalRetentionOwners {
+    newest: uuid::Uuid,
+    in_flight: usize,
 }
 
 fn lock_canonical_retention_registry() -> std::sync::MutexGuard<'static, CanonicalRetentionRegistry> {
@@ -1958,7 +1966,9 @@ fn retry_artifact_sync_open(
     // invalidation, or be in another process. Give those handles time to
     // close without relaxing their sharing mode. All workers in this barrier
     // share one contention window; queued files cannot each extend it.
-    let deadline = *deadline.get_or_init(|| Instant::now() + Duration::from_secs(1));
+    let deadline = *deadline.get_or_init(|| {
+        Instant::now() + immutable_snapshot_cache::LEASE_TTL + Duration::from_secs(1)
+    });
     let mut delay = Duration::from_millis(10);
     tracing::debug!(artifact = %path.display(), "waiting for tool-output artifact sharing");
     while is_sharing_violation(&result) {
@@ -2057,14 +2067,71 @@ async fn unlock_output_file(file: tokio::fs::File) -> std::io::Result<()> {
     .await
 }
 
-async fn lock_artifact_handle(handle: &Arc<File>, position: SeekFrom) -> std::io::Result<File> {
+#[cfg(windows)]
+fn reopen_artifact_for_replacement(handle: &File) -> std::io::Result<File> {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+    use windows_sys::Win32::Storage::FileSystem::ReOpenFile;
+
+    // Reopen the pinned object, not its potentially rebound pathname. Unlike
+    // DuplicateHandle, this gives the writer its own cursor and lock owner.
+    // SAFETY: the borrowed File keeps the input handle live during this call.
+    let reopened = unsafe {
+        ReOpenFile(
+            handle.as_raw_handle(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if reopened == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: ReOpenFile returned a newly owned, non-invalid file handle.
+    Ok(unsafe { File::from_raw_handle(reopened) })
+}
+
+#[cfg(unix)]
+fn reopen_artifact_for_replacement(handle: &File, path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    configure_no_follow_open(&mut options);
+    let reopened = options.open(path)?;
+    let original = handle.metadata()?;
+    let observed = reopened.metadata()?;
+    if !observed.is_file() || original.dev() != observed.dev() || original.ino() != observed.ino() {
+        return Err(std::io::Error::other("artifact path no longer names the retained file"));
+    }
+    Ok(reopened)
+}
+
+async fn lock_artifact_handle(handle: &Arc<File>, _path: &Path) -> std::io::Result<tokio::fs::File> {
     let handle = Arc::clone(handle);
-    run_blocking_artifact_io(move || {
-        let mut file = handle.try_clone()?;
-        file.seek(position)?;
-        Ok(file)
+    #[cfg(unix)]
+    let path = _path.to_path_buf();
+    let locked = run_blocking_artifact_io(move || {
+        #[cfg(windows)]
+        let file = reopen_artifact_for_replacement(&handle)?;
+        #[cfg(unix)]
+        let file = reopen_artifact_for_replacement(&handle, &path)?;
+        #[cfg(not(any(windows, unix)))]
+        let file = handle.try_clone()?;
+        file.try_lock()?;
+        let mut locked = LockedOutputFile(Some(file));
+        if let Some(file) = locked.0.as_mut() {
+            file.seek(SeekFrom::Start(0))?;
+        }
+        Ok(locked)
     })
-    .await
+    .await?;
+    Ok(tokio::fs::File::from_std(locked.into_file()))
 }
 
 
@@ -2796,9 +2863,7 @@ impl PreparedCanonicalCommit {
     ) -> Result<Self, String> {
         if canonical.sha256.len() != 64
             || !canonical.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || !canonical.json_pointers.values().all(|address| {
-                address.range.start <= address.range.end && address.range.end <= canonical.exact_bytes
-            })
+            || !canonical.json_pointers.all_ranges_within(canonical.exact_bytes)
             || !canonical.sections.iter().all(|section| {
                 section.canonical_range.is_none_or(|range| {
                     range.start <= range.end && range.end <= canonical.exact_bytes
@@ -2834,6 +2899,9 @@ impl PreparedCanonicalCommit {
         let complete = retained_bytes == canonical.exact_bytes && canonical.unavailable_ranges.is_empty();
         let retained_digest = hex::encode(Sha256::digest(retained));
         let digest_matches_canonical = retained_digest == canonical.sha256;
+        if complete && !digest_matches_canonical {
+            return Err("retained bytes do not match the claimed canonical digest".into());
+        }
         let metadata = LogicalArtifactMetadata {
             version: LOGICAL_ARTIFACT_METADATA_VERSION,
             artifact_id: id.to_string(),
@@ -2984,11 +3052,9 @@ async fn admit_artifact_stage_from(
         4096 + 256 + staged_len.saturating_add(1).min(MAX_CANONICAL_LINE_OFFSETS as u64) * 21
             + staged_len.div_ceil(MAX_RAW_OUTPUT_ARTIFACT_BYTES as u64).max(1) * 256
     } else {
-        let records = canonical.json_pointers.len().saturating_add(canonical.sections.len())
-            .saturating_add(canonical.unavailable_ranges.len()) as u64;
-        if records > MAX_CANONICAL_METADATA_BYTES {
-            return Err("artifact metadata exceeds its bounded representation".into());
-        }
+        // Count into a bounded sink before the storage snapshot clones keys,
+        // child directories and section labels.
+        canonical_invariant_metadata_bytes(canonical, 0)?;
         MAX_CANONICAL_METADATA_BYTES
     };
     let charge = staged_len.saturating_mul(2)
@@ -3592,6 +3658,17 @@ fn logical_artifact_family_exists(path: &Path) -> std::io::Result<bool> {
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
+    #[cfg(windows)]
+    {
+        let mut occupied = false;
+        match visit_windows_artifact_family(directory, stem, |_, _| { occupied = true; Ok(()) }) {
+            Ok(true) => return Ok(occupied),
+            Ok(false) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    let prefix = format!("{stem}.");
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -3599,7 +3676,7 @@ fn logical_artifact_family_exists(path: &Path) -> std::io::Result<bool> {
     };
     for entry in entries {
         let name = entry?.file_name();
-        if name.to_string_lossy().starts_with(&format!("{stem}.")) {
+        if name.to_string_lossy().starts_with(&prefix) {
             return Ok(true);
         }
     }
@@ -3980,7 +4057,12 @@ fn largest_fitting_byte_prefix_with_text(
         };
         response_fits_recovery_token_ceiling(&result, token_ceiling)
     };
-    let mut best = 1_u64;
+    let mut best = text
+        .and_then(|value| value.chars().next())
+        .map_or(1, |ch| ch.len_utf8() as u64);
+    if best > range.len() || !fits(best) {
+        return 0;
+    }
     let mut first_failure = range.len();
     while best < range.len() {
         let candidate = best.saturating_mul(2).min(range.len());
@@ -4051,41 +4133,89 @@ pub fn reserve_canonical_retention(
     id: ToolOutputArtifactId,
 ) -> PendingCanonicalRetention {
     let path = home.join("tool-output").join(thread_id).join(format!("{id}.log"));
-    lock_canonical_retention_registry().pending_canonical.insert(path.clone());
-    PendingCanonicalRetention { path, settled: false }
+    let mut registry = lock_canonical_retention_registry();
+    let owner = uuid::Uuid::now_v7();
+    let pending = registry
+        .pending_canonical
+        .entry(path.clone())
+        .or_insert(CanonicalRetentionOwners { newest: owner, in_flight: 0 });
+    pending.newest = owner;
+    pending.in_flight += 1;
+    PendingCanonicalRetention { path, owner, settled: false }
 }
 
 pub struct PendingCanonicalRetention {
     path: PathBuf,
+    owner: uuid::Uuid,
     settled: bool,
 }
 
 impl PendingCanonicalRetention {
     pub fn settle(mut self, artifact: &CanonicalOutputArtifact) {
-        let mut registry = lock_canonical_retention_registry();
-        registry.pending_canonical.remove(&self.path);
-        if !artifact.complete {
-            registry.failed_canonical.insert(self.path.clone(),
-                artifact.error.clone().unwrap_or_else(|| "canonical retention incomplete".into()));
-        }
-        // Failed capabilities have bounded retention, like stored artifacts.
-        while registry.failed_canonical.len() > 4_096 {
-            registry.failed_canonical.pop_first();
-        }
+        let failure = (!artifact.complete).then(|| {
+            artifact.error.clone().unwrap_or_else(|| "canonical retention incomplete".into())
+        });
+        self.finish(failure);
         self.settled = true;
+    }
+
+    fn finish(&self, failure: Option<String>) {
+        let mut registry = lock_canonical_retention_registry();
+        let Some(pending) = registry.pending_canonical.get_mut(&self.path) else {
+            return;
+        };
+        // Until all writers leave, a reader cannot treat absence as expiry.
+        // A superseded owner's late failure cannot mask a newer success.
+        let newest = pending.newest == self.owner;
+        pending.in_flight -= 1;
+        if pending.in_flight == 0 {
+            registry.pending_canonical.remove(&self.path);
+        }
+        if newest {
+            if let Some(error) = failure {
+                registry.failed_canonical.insert(self.path.clone(), error);
+                // Failed capabilities have bounded retention, like stored artifacts.
+                while registry.failed_canonical.len() > 4_096 {
+                    registry.failed_canonical.pop_first();
+                }
+            } else {
+                registry.failed_canonical.remove(&self.path);
+            }
+        }
+    }
+}
+
+fn observe_canonical_retention(path: &Path) -> Result<Option<ReadToolOutputError>, ReadToolOutputError> {
+    let registry = lock_canonical_retention_registry();
+    if registry.pending_canonical.contains_key(path) {
+        return Err(ReadToolOutputError::StillWriting);
+    }
+    Ok(registry.failed_canonical.get(path).map(|error| ReadToolOutputError::Io(format!(
+        "canonical retention failed: {error}; do not replay effects"
+    ))))
+}
+
+fn read_with_canonical_retention_failure<T>(
+    result: Result<T, ReadToolOutputError>,
+    failure: Option<ReadToolOutputError>,
+    is_committed: impl FnOnce(&T) -> bool,
+) -> Result<T, ReadToolOutputError> {
+    // A failed duplicate create is not evidence that an already committed,
+    // authenticated logical generation was lost. Do not fall through to an
+    // unattached raw capture or treat absence as a successful read.
+    match (result, failure) {
+        (Ok(snapshot), Some(error)) if !is_committed(&snapshot) => Err(error),
+        (Err(ReadToolOutputError::Expired), Some(error)) => Err(error),
+        (result, _) => result,
     }
 }
 
 impl Drop for PendingCanonicalRetention {
     fn drop(&mut self) {
         if !self.settled {
-            let mut registry = lock_canonical_retention_registry();
-            registry.pending_canonical.remove(&self.path);
-            registry.failed_canonical.insert(self.path.clone(),
-                "canonical retention owner ended before settlement; do not replay effects".into());
-            while registry.failed_canonical.len() > 4_096 {
-                registry.failed_canonical.pop_first();
-            }
+            self.finish(Some(
+                "canonical retention owner ended before settlement; do not replay effects".into(),
+            ));
         }
     }
 }
@@ -4538,6 +4668,76 @@ fn commit_create_canonical_output_artifact(
             error: Some(format!("failed to reconcile artifact transactions: {err}")),
         });
     }
+    let collision = |error| CanonicalOutputArtifact {
+        id: Some(id),
+        retained_bytes: 0,
+        complete: false,
+        unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
+        error: Some(error),
+    };
+    let occupied = if require_vacant {
+        logical_artifact_family_exists(&path)
+    } else {
+        // Every committed family has a base. A sidecar without a base is
+        // also occupied, but must never be treated as a successful retry.
+        let present = |path: &Path| match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        };
+        present(&path).and_then(|has_base| {
+            if has_base {
+                Ok(true)
+            } else if cfg!(windows) {
+                // A failed publication can leave extra segments without the
+                // base; they still occupy the fixed receipt identity.
+                logical_artifact_family_exists(&path)
+            } else {
+                present(&logical_metadata_path(&path))
+            }
+        })
+    };
+    match occupied {
+        Ok(false) => {}
+        Ok(true) if require_vacant || protection.is_some() => {
+            return Ok(collision("target artifact namespace is already occupied".into()));
+        }
+        Ok(true) => {
+            // Fixed artifact IDs name an immutable receipt, not an overwrite
+            // destination. Verify the established generation before returning
+            // it, and do so before charging quota or starting a transaction.
+            let (metadata, snapshot, _lease) = match load_logical_metadata_with_snapshot(&path, id) {
+                Ok(value) => value,
+                Err(error) => return Ok(collision(error.for_model())),
+            };
+            if snapshot.is_some()
+                || metadata.version != LOGICAL_ARTIFACT_METADATA_VERSION
+                || metadata.canonical_sha256 != canonical.sha256
+                || metadata.canonical_bytes != canonical.exact_bytes
+                || metadata.capture_complete != canonical.complete
+                || metadata.canonical_kind != canonical.kind
+                || canonical.json_pointers != metadata.json_pointers
+                || metadata.sections != canonical.sections
+            {
+                return Ok(collision("fixed artifact ID already names different evidence".into()));
+            }
+            let stored = match load_validated_logical_snapshot(&path, &metadata) {
+                Ok(stored) => stored,
+                Err(error) => return Ok(collision(error.for_model())),
+            };
+            if !canonical.bytes.starts_with(&stored) {
+                return Ok(collision("fixed artifact ID already names different retained bytes".into()));
+            }
+            return Ok(CanonicalOutputArtifact {
+                id: Some(id),
+                retained_bytes: metadata.retained_bytes,
+                complete: metadata.complete,
+                unavailable_ranges: metadata.unavailable_ranges,
+                error: None,
+            });
+        }
+        Err(error) => return Ok(collision(format!("failed to inspect target artifact namespace: {error}"))),
+    }
     // A complete source is protected in this same transaction, so it adds no
     // evictable cache bytes or entries. Do not scan every other thread (or
     // evict its cache) to reserve quota that this source will never consume.
@@ -4608,34 +4808,6 @@ fn commit_create_canonical_output_artifact(
         drop(_retention_permit);
         return staged.prepare_smaller(retained_bytes, deadline);
     }
-    let collision = |error| CanonicalOutputArtifact {
-        id: Some(id),
-        retained_bytes: 0,
-        complete: false,
-        unavailable_ranges: vec![CanonicalByteRange::new(0, canonical.exact_bytes)],
-        error: Some(error),
-    };
-    if require_vacant {
-        match logical_artifact_family_exists(&path) {
-            Ok(false) => {}
-            Ok(true) => return Ok(collision("target artifact namespace is already occupied".into())),
-            Err(error) => return Ok(collision(format!("failed to inspect target artifact namespace: {error}"))),
-        }
-    }
-    // Fixed-ID producer retries may replace an existing generation, but must
-    // respect the family leases used by recovery and history publication.
-    let _previous_family = match open_regular_artifact(&path) {
-        Ok((file, _)) => {
-            if file.try_lock().is_err() {
-                return Ok(collision(ReadToolOutputError::StillWriting.for_model()));
-            }
-            Some(file)
-        }
-        Err(ReadToolOutputError::Expired)
-            if std::fs::symlink_metadata(&path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => None,
-        Err(error) => return Ok(collision(error.for_model())),
-    };
     let retention_token = capture_retention_token(directory);
     let staged_segments = std::mem::take(&mut staged.segments);
     let PreparedCanonicalCommit {
@@ -4852,7 +5024,9 @@ fn stage_attach_canonical_output_artifact(
     // Raw payloads derive recovery addresses from their authenticated snapshot
     // rather than a logical sidecar.
     if let Some(bytes) = &existing_snapshot {
-        metadata.json_pointers = raw_json_pointer_index(bytes).unwrap_or_default();
+        metadata.json_pointers = CanonicalJsonIndex::from_wire_map(
+            raw_json_pointer_index(bytes).unwrap_or_default(),
+        );
         if !metadata.json_pointers.is_empty() {
             metadata.canonical_kind = CanonicalToolResultKind::Json;
         }
@@ -4860,8 +5034,10 @@ fn stage_attach_canonical_output_artifact(
     if (!metadata.sections.is_empty() && metadata.sections != canonical.sections)
         || metadata
             .json_pointers
-            .iter()
-            .any(|(pointer, address)| canonical.json_pointers.get(pointer) != Some(address))
+            .wire_entries()
+            .is_some_and(|entries| entries.iter().any(|(pointer, address)| {
+                !canonical.json_pointers.matches_address(pointer, address)
+            }))
     {
         return Err(CanonicalOutputArtifact {
             id: Some(id),
@@ -4879,7 +5055,7 @@ fn stage_attach_canonical_output_artifact(
         && metadata.canonical_sha256 == canonical.sha256
         && metadata.canonical_kind == canonical.kind
         && metadata.sections == canonical.sections
-        && metadata.json_pointers == canonical.json_pointers
+        && canonical.json_pointers == metadata.json_pointers
     {
         // The family lease pins the metadata and all segments. An exact
         // reattachment needs no staging writes or retention admission.
@@ -5308,7 +5484,9 @@ pub async fn remint_tool_history_artifact_for_thread(
         // recoverable payload and address bounds before carrying them forward.
         let bytes = match snapshot {
             Some(bytes) => {
-                metadata.json_pointers = raw_json_pointer_index(&bytes).unwrap_or_default();
+                metadata.json_pointers = CanonicalJsonIndex::from_wire_map(
+                    raw_json_pointer_index(&bytes).unwrap_or_default(),
+                );
                 if !metadata.json_pointers.is_empty() {
                     metadata.canonical_kind = CanonicalToolResultKind::Json;
                 }
@@ -5420,6 +5598,151 @@ fn rollback_logical_artifact_creation(token: &RetentionIndexToken, path: &Path) 
     }
 }
 
+type EvictionFamilyMembers = Vec<(PathBuf, bool)>;
+
+/// Reuse one bounded listing within a hold of the cooperative retention lock.
+/// A later pass creates a new inventory. Incomplete or oversized observations
+/// fall back to the exact single-family scan, never to an empty family.
+#[derive(Default)]
+struct EvictionFamilyInventory {
+    directories: BTreeMap<PathBuf, Option<BTreeMap<String, EvictionFamilyMembers>>>,
+}
+
+impl EvictionFamilyInventory {
+    fn take(&mut self, path: &Path) -> std::io::Result<EvictionFamilyMembers> {
+        let Some(directory) = path.parent() else { return logical_artifact_family_members(path); };
+        let Some(stem) = path.file_stem().and_then(|part| part.to_str()) else {
+            return logical_artifact_family_members(path);
+        };
+        if stem.parse::<ToolOutputArtifactId>().ok().is_none_or(|id| id.to_string() != stem)
+            || !retention_shared_lock_held(&tool_output_root_for_directory(directory))
+        {
+            return logical_artifact_family_members(path);
+        }
+        if !self.directories.contains_key(directory) && self.directories.len() < 4 {
+            self.directories.insert(directory.to_path_buf(), Self::scan(directory)?);
+        }
+        let Some(Some(families)) = self.directories.get_mut(directory) else {
+            return logical_artifact_family_members(path);
+        };
+        let mut members = families.remove(stem).unwrap_or_default();
+        // Ordinary files and fixed sidecars need no directory listing and are
+        // observed immediately under the selected family's writer lock.
+        for (member, remove) in [
+            (path.to_path_buf(), true),
+            (logical_metadata_path(path), true),
+            (active_tool_history_protection_path(path), true),
+            (path.with_extension(DURABLE_RECEIPT_PROTECTION_EXTENSION), true),
+            (path.with_extension("status"), false),
+        ] {
+            match std::fs::symlink_metadata(&member) {
+                Ok(_) => members.push((member, remove)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(members)
+    }
+
+    fn scan(directory: &Path) -> std::io::Result<Option<BTreeMap<String, EvictionFamilyMembers>>> {
+        let mut families = BTreeMap::<String, EvictionFamilyMembers>::new();
+        let mut charge = 0_usize;
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { return Ok(None); };
+            // Only extra segments require discovery. A large directory full
+            // of small protected receipts should not fill the inventory.
+            if let Some((stem, _)) = name.split_once(".segment-") {
+                let path = entry.path();
+                charge = charge.saturating_add(256 + 2 * path.as_os_str().len() + stem.len());
+                if charge > 1024 * 1024 {
+                    return Ok(None);
+                }
+                families.entry(stem.to_owned()).or_default().push((path, true));
+            }
+        }
+        Ok(Some(families))
+    }
+}
+
+#[cfg(windows)]
+fn visit_windows_artifact_family(
+    directory: &Path,
+    stem: &str,
+    mut visit: impl FnMut(&std::ffi::OsStr, u64) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    use std::mem::MaybeUninit;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        WIN32_FIND_DATAW,
+    };
+
+    if !stem.parse::<ToolOutputArtifactId>().ok().is_some_and(|id| id.to_string() == stem) {
+        // Keep the exact legacy observation for noncanonical names; never
+        // reinterpret their literal filesystem characters as wildcards.
+        return Ok(false);
+    }
+    let prefix = format!("{stem}.");
+    let pattern = std::fs::canonicalize(directory)?.join(format!("{prefix}*"));
+    let encoded: Vec<u16> = pattern.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    if encoded[..encoded.len() - 1].contains(&0) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"));
+    }
+
+    struct SearchHandle(HANDLE);
+    impl Drop for SearchHandle {
+        fn drop(&mut self) {
+            // SAFETY: only the successfully opened enumeration is stored here.
+            unsafe { FindClose(self.0) };
+        }
+    }
+    let mut data = MaybeUninit::<WIN32_FIND_DATAW>::uninit();
+    // SAFETY: the absolute search pattern is NUL terminated, the optional
+    // search filter is unused, and the aligned output buffer is large enough.
+    let handle = unsafe {
+        FindFirstFileExW(encoded.as_ptr(), FindExInfoBasic, data.as_mut_ptr().cast(),
+            FindExSearchNameMatch, std::ptr::null(), 0)
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            return Ok(true); // Existing directory, no files for that family.
+        }
+        if error.kind() == std::io::ErrorKind::Unsupported {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    let handle = SearchHandle(handle);
+    loop {
+        // SAFETY: successful Find{First,Next}FileW initialized the record.
+        let item = unsafe { data.assume_init_ref() };
+        let name = &item.cFileName[..item.cFileName.iter().position(|c| *c == 0)
+            .unwrap_or(item.cFileName.len())];
+        let name = std::ffi::OsString::from_wide(name);
+        // Windows patterns can match case-folded names or aliases. Keep the
+        // original exact family-name rule before the caller sizes or removes.
+        if name.to_string_lossy().starts_with(&prefix) {
+            let bytes = (u64::from(item.nFileSizeHigh) << 32) | u64::from(item.nFileSizeLow);
+            visit(&name, bytes)?;
+        }
+        // SAFETY: the search handle is owned and data is an aligned output buffer.
+        if unsafe { FindNextFileW(handle.0, data.as_mut_ptr()) } == 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                Ok(true)
+            } else {
+                Err(error)
+            };
+        }
+    }
+}
+
 /// One observed family for eviction accounting and removal. The status file
 /// is diagnostic-only; transaction markers are retired last.
 fn logical_artifact_family_members(path: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
@@ -5432,17 +5755,22 @@ fn logical_artifact_family_members(path: &Path) -> std::io::Result<Vec<(PathBuf,
     let receipt = format!("{stem}.{DURABLE_RECEIPT_PROTECTION_EXTENSION}");
     let status = format!("{stem}.status");
     let mut members = Vec::new();
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name == status {
-            members.push((entry.path(), false));
-        } else if name == base || name == meta || name == history || name == receipt
-            || name.starts_with(segments.as_str())
+    let mut observe = |name: &std::ffi::OsStr| {
+        let observed = name.to_string_lossy();
+        if observed == status {
+            members.push((directory.join(name), false));
+        } else if observed == base || observed == meta || observed == history || observed == receipt
+            || observed.starts_with(segments.as_str())
         {
-            members.push((entry.path(), true));
+            members.push((directory.join(name), true));
         }
+    };
+    #[cfg(windows)]
+    if visit_windows_artifact_family(directory, stem, |name, _| { observe(name); Ok(()) })? {
+        return Ok(members);
+    }
+    for entry in std::fs::read_dir(directory)? {
+        observe(&entry?.file_name());
     }
     Ok(members)
 }
@@ -5507,7 +5835,7 @@ impl ArtifactVerificationError {
 
     fn read(error: ReadToolOutputError) -> Self {
         let message = format!("artifact is not retrievable: {}", error.for_model());
-        if error == ReadToolOutputError::Expired {
+        if matches!(error, ReadToolOutputError::Expired | ReadToolOutputError::Corrupt(_)) {
             Self::Invalid(message)
         } else {
             Self::Unavailable(message)
@@ -5552,7 +5880,9 @@ fn verify_tool_history_artifact_blocking(
     }
     if let Some(expected_metadata) = expected_metadata {
         if let Some(bytes) = &snapshot {
-            metadata.json_pointers = raw_json_pointer_index(bytes).unwrap_or_default();
+            metadata.json_pointers = CanonicalJsonIndex::from_wire_map(
+                raw_json_pointer_index(bytes).unwrap_or_default(),
+            );
             if !metadata.json_pointers.is_empty() {
                 metadata.canonical_kind = CanonicalToolResultKind::Json;
             }
@@ -6016,21 +6346,8 @@ pub async fn replace_raw_output_artifact(
         }
     };
 
-    match lock_artifact_handle(handle, SeekFrom::Start(0)).await {
+    match lock_artifact_handle(handle, path).await {
         Ok(file) => {
-            let file = tokio::fs::File::from_std(file);
-            let file = match lock_output_file(file).await {
-                Ok(file) => file,
-                Err(err) => {
-                    return failed_with_owned_path(
-                        path.clone(),
-                        *bytes,
-                        format!("failed to lock `{}` for replacement: {err}", path.display()),
-                        Some(&retention_token),
-                    )
-                    .await;
-                }
-            };
             let retained = &output[..output.len().min(MAX_RAW_OUTPUT_ARTIFACT_BYTES)];
             let truncated = retained.len() != output.len();
             if let Err(error) = invalidate_raw_capture_metadata(path).await {
@@ -6132,7 +6449,7 @@ pub async fn replace_raw_output_artifact(
             failed_with_owned_path(
                 path.clone(),
                 *bytes,
-                format!("failed to open `{}` for replacement: {err}", path.display()),
+                format!("failed to open and lock `{}` for replacement: {err}", path.display()),
                 Some(&retention_token),
             )
             .await
@@ -6172,6 +6489,7 @@ pub enum ReadToolOutputError {
     Expired,
     StillWriting,
     Io(String),
+    Corrupt(String),
     /// The handle is missing here but retained in another thread's namespace.
     /// Reading stays confined to the calling thread; this only names the owner.
     OwnedByOtherThread {
@@ -6186,7 +6504,7 @@ impl ReadToolOutputError {
     pub fn for_model(&self) -> String {
         match self {
             Self::InvalidArtifactId => "artifact_id must be a UUID".to_string(),
-            Self::InvalidRange(message) | Self::Io(message) => message.clone(),
+            Self::InvalidRange(message) | Self::Io(message) | Self::Corrupt(message) => message.clone(),
             Self::Expired => ARTIFACT_EXPIRED_MESSAGE.to_string(),
             Self::StillWriting => ARTIFACT_WRITING_MESSAGE.to_string(),
             // The descendant hint uses the same live-subtree relation that
@@ -6358,7 +6676,7 @@ impl ValidatedJsonPointers {
     }
 
     fn for_selectors(metadata: &LogicalArtifactMetadata, bytes: &[u8], selectors: &[ToolOutputSelector]) -> Self {
-        Self::for_selectors_cancellable(metadata, bytes, selectors, None)
+        Self::for_selectors_cancellable(metadata, bytes, selectors, None, None)
     }
 
     fn for_selectors_cancellable(
@@ -6366,6 +6684,7 @@ impl ValidatedJsonPointers {
         bytes: &[u8],
         selectors: &[ToolOutputSelector],
         cancellation: Option<&CancellationToken>,
+        syntax: Option<&selective_json::SnapshotJsonSyntax>,
     ) -> Self {
         let targets = selectors.iter().filter_map(|selector| match selector {
             ToolOutputSelector::JsonPointer { pointer } => Some(pointer.clone()),
@@ -6376,7 +6695,7 @@ impl ValidatedJsonPointers {
         }
         let cancelled = || cancellation.is_some_and(CancellationToken::is_cancelled);
         let cancelled = cancellation.map(|_| &cancelled as &dyn Fn() -> bool);
-        match selective_json::index_with_sibling_salvage(bytes, &targets, cancelled) {
+        match selective_json::index_with_cached_syntax(bytes, &targets, cancelled, syntax) {
             Ok((index, failed)) => {
                 let mut validated = Self::with_index(metadata, bytes, Some(index), Some(&targets));
                 validated.unavailable_targets = failed.into_iter()
@@ -6426,14 +6745,34 @@ impl ValidatedJsonPointers {
                     })
             };
             let mismatch = !metadata.json_pointers.is_empty()
-                && (metadata
-                    .json_pointers
-                    .iter()
-                    .filter(|(key, _)| targets.is_none() || index.pointers.contains_key(*key))
-                    .any(|(key, entry)| !matches(key, entry))
-                    || index.pointers.keys().any(|key| {
-                        !index.ambiguous(key) && !metadata.json_pointers.contains_key(key)
-                    }));
+                && if targets.is_some() {
+                    // The selective index contains only examined addresses.
+                    // Compare exactly those entries without expanding unrelated
+                    // compact producer addresses or scanning a flat sidecar.
+                    index.pointers.keys().any(|key| {
+                        if index.ambiguous(key) {
+                            return false;
+                        }
+                        if !targets.is_some_and(|targets| targets.contains(key)) {
+                            let actual = &index.pointers[key];
+                            return metadata.json_pointers.extent(key)
+                                != Some((actual.range, actual.exact_bytes));
+                        }
+                        !metadata.json_pointers.address(key)
+                            .is_some_and(|entry| matches(key, &entry))
+                    })
+                } else if let Some(entries) = metadata.json_pointers.wire_entries() {
+                    entries.iter().any(|(key, entry)| !matches(key, entry))
+                        || index.pointers.keys().any(|key| {
+                            !index.ambiguous(key) && !entries.contains_key(key)
+                        })
+                } else {
+                    metadata.json_pointers.entry_count() != index.pointers.len()
+                        || index.pointers.keys().any(|key| {
+                            !metadata.json_pointers.address(key)
+                                .is_some_and(|entry| matches(key, &entry))
+                        })
+                };
             mismatch.then_some("Persisted JSON pointer index does not match the retained bytes; recover bytes instead.")
         } else {
             Some(
@@ -6441,10 +6780,10 @@ impl ValidatedJsonPointers {
             )
         };
         let mut verified = metadata.clone();
-        verified.json_pointers = index
+        verified.json_pointers = CanonicalJsonIndex::from_wire_map(index
             .as_mut()
             .map(|index| std::mem::take(&mut index.pointers))
-            .unwrap_or_default();
+            .unwrap_or_default());
         Self {
             metadata: verified,
             index,
@@ -6628,16 +6967,21 @@ fn load_logical_metadata_with_observation(
     let raw_capture = match metadata_bytes {
         Ok(bytes) => {
             if let Ok(raw) = serde_json::from_slice::<RawCaptureMetadata>(&bytes) {
-                if !matches!(raw.raw_capture_version, 1 | 2) || raw.artifact_id != id.to_string() {
+                if !matches!(raw.raw_capture_version, 1 | 2) {
                     return Err(ReadToolOutputError::Io(
-                        "raw capture metadata version or identity mismatch".to_string(),
+                        "unsupported raw capture metadata version".to_string(),
+                    ));
+                }
+                if raw.artifact_id != id.to_string() {
+                    return Err(ReadToolOutputError::Corrupt(
+                        "raw capture metadata identity mismatch".to_string(),
                     ));
                 }
                 Some(raw)
             } else {
                 let metadata: LogicalArtifactMetadata =
                     serde_json::from_slice(&bytes).map_err(|err| {
-                        ReadToolOutputError::Io(format!("failed to parse artifact metadata: {err}"))
+                        ReadToolOutputError::Corrupt(format!("failed to parse artifact metadata: {err}"))
                     })?;
                 if metadata.version != LOGICAL_ARTIFACT_METADATA_VERSION {
                     return Err(ReadToolOutputError::Io(
@@ -6645,7 +6989,7 @@ fn load_logical_metadata_with_observation(
                     ));
                 }
                 if metadata.artifact_id != id.to_string() {
-                    return Err(ReadToolOutputError::Io(
+                    return Err(ReadToolOutputError::Corrupt(
                         "artifact metadata identity mismatch".to_string(),
                     ));
                 }
@@ -6683,7 +7027,7 @@ fn load_logical_metadata_with_observation(
         limit.check_size(contents.len() as u64)?;
     }
     if contents.len() > MAX_RAW_OUTPUT_ARTIFACT_BYTES {
-        return Err(ReadToolOutputError::Io(
+        return Err(ReadToolOutputError::Corrupt(
             "raw artifact exceeds its retained-byte limit".into(),
         ));
     }
@@ -6692,7 +7036,7 @@ fn load_logical_metadata_with_observation(
         .as_ref()
         .is_some_and(|raw| raw.retained_bytes != bytes)
     {
-        return Err(ReadToolOutputError::Io(
+        return Err(ReadToolOutputError::Corrupt(
             "raw capture size does not match metadata".to_string(),
         ));
     }
@@ -6701,7 +7045,7 @@ fn load_logical_metadata_with_observation(
         && raw.raw_capture_version == 2
         && raw.retained_sha256.as_deref() != Some(sha256.as_str())
     {
-        return Err(ReadToolOutputError::Io(
+        return Err(ReadToolOutputError::Corrupt(
             "raw capture SHA identity does not match metadata".into(),
         ));
     }
@@ -6726,7 +7070,7 @@ fn load_logical_metadata_with_observation(
         capture_complete: raw_capture.is_some_and(|raw| raw.capture_complete),
         complete: true,
         unavailable_ranges: Vec::new(),
-        json_pointers: BTreeMap::new(),
+        json_pointers: CanonicalJsonIndex::default(),
         sections: Vec::new(),
         // Line addressing is optional; authenticated bytes must remain usable
         // when a dense line directory exceeds its independent memory bound.
@@ -6740,12 +7084,13 @@ fn load_logical_metadata_with_observation(
 }
 
 
-fn read_logical_range_with_limit(
+fn visit_logical_range(
     path: &Path,
     metadata: &LogicalArtifactMetadata,
     range: CanonicalByteRange,
     read_limit: Option<&SnapshotReadLimit>,
-) -> Result<Vec<u8>, ReadToolOutputError> {
+    mut visit: impl FnMut(&mut File, u64) -> Result<(), ReadToolOutputError>,
+) -> Result<(), ReadToolOutputError> {
     if let Some(limit) = read_limit {
         limit.check_cancelled()?;
         limit.check_size(range.len())?;
@@ -6757,21 +7102,20 @@ fn read_logical_range_with_limit(
         )));
     }
     if metadata.retained_bytes > MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD.min(MAX_RETAINED_ARTIFACT_BYTES_TOTAL) {
-        return Err(ReadToolOutputError::Io("artifact exceeds its retained-byte limit".into()));
+        return Err(ReadToolOutputError::Corrupt("artifact exceeds its retained-byte limit".into()));
     }
     let mut covered = 0;
     for segment in &metadata.segments {
         if segment.range.start != covered || segment.range.end < covered
             || segment.range.end > metadata.retained_bytes
         {
-            return Err(ReadToolOutputError::Io("artifact segment coverage is invalid".into()));
+            return Err(ReadToolOutputError::Corrupt("artifact segment coverage is invalid".into()));
         }
         covered = segment.range.end;
     }
     if covered != metadata.retained_bytes {
-        return Err(ReadToolOutputError::Io("artifact segments do not cover retained bytes".into()));
+        return Err(ReadToolOutputError::Corrupt("artifact segments do not cover retained bytes".into()));
     }
-    let mut output = Vec::new();
     for segment in &metadata.segments {
         if let Some(limit) = read_limit {
             limit.check_cancelled()?;
@@ -6784,7 +7128,7 @@ fn read_logical_range_with_limit(
         file.try_lock_shared()
             .map_err(|_| ReadToolOutputError::StillWriting)?;
         if actual_bytes != segment.range.len() {
-            return Err(ReadToolOutputError::Io(
+            return Err(ReadToolOutputError::Corrupt(
                 "artifact segment size does not match metadata".to_string(),
             ));
         }
@@ -6795,18 +7139,31 @@ fn read_logical_range_with_limit(
         }
         file.seek(SeekFrom::Start(start - segment.range.start))
             .map_err(|err| ReadToolOutputError::Io(format!("failed to seek artifact: {err}")))?;
-        let length = usize::try_from(end - start)
+        visit(&mut file, end - start)?;
+    }
+    Ok(())
+}
+
+fn read_logical_range_with_limit(
+    path: &Path,
+    metadata: &LogicalArtifactMetadata,
+    range: CanonicalByteRange,
+    read_limit: Option<&SnapshotReadLimit>,
+) -> Result<Vec<u8>, ReadToolOutputError> {
+    let mut output = Vec::new();
+    visit_logical_range(path, metadata, range, read_limit, |file, length| {
+        let length = usize::try_from(length)
             .map_err(|_| ReadToolOutputError::Io("artifact range exceeds addressable memory".into()))?;
         output.try_reserve(length)
             .map_err(|_| ReadToolOutputError::Io("artifact range allocation failed".into()))?;
         let offset = output.len();
         output.resize(offset + length, 0);
-        read_snapshot_payload(&mut file, read_limit, |reader| {
+        read_snapshot_payload(file, read_limit, |reader| {
             reader.read_exact(&mut output[offset..])
-        })?;
-    }
+        })
+    })?;
     if output.len() as u64 != range.len() {
-        return Err(ReadToolOutputError::Io(
+        return Err(ReadToolOutputError::Corrupt(
             "artifact segments do not cover the requested range".to_string(),
         ));
     }
@@ -6820,11 +7177,35 @@ fn load_validated_logical_snapshot(
     load_validated_logical_snapshot_with_limit(path, metadata, None)
 }
 
-fn load_validated_logical_snapshot_with_limit(
-    path: &Path,
+fn verify_logical_payload_digest(
     metadata: &LogicalArtifactMetadata,
-    read_limit: Option<&SnapshotReadLimit>,
-) -> Result<Vec<u8>, ReadToolOutputError> {
+    actual_sha256: &str,
+) -> Result<(), ReadToolOutputError> {
+    let expected_sha256 = metadata.retained_sha256.as_deref().or_else(|| {
+        (metadata.complete && metadata.retained_bytes == metadata.canonical_bytes)
+            .then_some(metadata.canonical_sha256.as_str())
+    });
+    let Some(expected_sha256) = expected_sha256 else {
+        return Err(ReadToolOutputError::Corrupt(
+            "incomplete artifact metadata has no retained SHA identity".to_string(),
+        ));
+    };
+    if actual_sha256 != expected_sha256
+        || (metadata.complete && actual_sha256 != metadata.canonical_sha256)
+        || metadata.canonical_sha256.len() != 64
+        || !metadata
+            .canonical_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(ReadToolOutputError::Corrupt(
+            "artifact SHA identity does not match metadata".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_logical_snapshot_metadata(metadata: &LogicalArtifactMetadata) -> Result<(), ReadToolOutputError> {
     let unavailable_ranges_are_invalid =
         metadata
             .unavailable_ranges
@@ -6844,10 +7225,29 @@ fn load_validated_logical_snapshot_with_limit(
                 || !metadata.unavailable_ranges.is_empty()))
         || (!metadata.complete && metadata.unavailable_ranges.is_empty())
     {
-        return Err(ReadToolOutputError::Io(
+        return Err(ReadToolOutputError::Corrupt(
             "artifact retained and unavailable ranges do not match metadata".to_string(),
         ));
     }
+    let ranges_are_valid = metadata.json_pointers.all_ranges_within(metadata.canonical_bytes) && metadata.sections.iter().all(|section| {
+        section
+            .canonical_range
+            .is_none_or(|range| range.start <= range.end && range.end <= metadata.canonical_bytes)
+    });
+    if !ranges_are_valid {
+        return Err(ReadToolOutputError::Corrupt(
+            "artifact selector index is outside the validated snapshot".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn load_validated_logical_snapshot_with_limit(
+    path: &Path,
+    metadata: &LogicalArtifactMetadata,
+    read_limit: Option<&SnapshotReadLimit>,
+) -> Result<Vec<u8>, ReadToolOutputError> {
+    validate_logical_snapshot_metadata(metadata)?;
     let snapshot = read_logical_range_with_limit(
         path,
         metadata,
@@ -6857,50 +7257,102 @@ fn load_validated_logical_snapshot_with_limit(
     if let Some(limit) = read_limit {
         limit.check_cancelled()?;
     }
-    let expected_sha256 = metadata.retained_sha256.as_deref().or_else(|| {
-        (metadata.complete && metadata.retained_bytes == metadata.canonical_bytes)
-            .then_some(metadata.canonical_sha256.as_str())
-    });
-    let Some(expected_sha256) = expected_sha256 else {
-        return Err(ReadToolOutputError::Io(
-            "incomplete artifact metadata has no retained SHA identity".to_string(),
-        ));
-    };
-    let actual_sha256 = hex::encode(Sha256::digest(&snapshot));
-    if actual_sha256 != expected_sha256
-        || (metadata.complete && actual_sha256 != metadata.canonical_sha256)
-        || metadata.canonical_sha256.len() != 64
-        || !metadata
-            .canonical_sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(ReadToolOutputError::Io(
-            "artifact SHA identity does not match metadata".to_string(),
-        ));
-    }
+    verify_logical_payload_digest(metadata, &hex::encode(Sha256::digest(&snapshot)))?;
     // A newline-dense result stores an empty index, and its line and search
     // selectors fail explicitly. Any stored index must match exactly.
     if !metadata.line_starts.is_empty()
         && canonical_line_starts(&snapshot).ok().as_ref() != Some(&metadata.line_starts)
     {
-        return Err(ReadToolOutputError::Io(
+        return Err(ReadToolOutputError::Corrupt(
             "artifact line index does not match its validated snapshot".to_string(),
         ));
     }
-    let ranges_are_valid = metadata.json_pointers.values().all(|entry| {
-        entry.range.start <= entry.range.end && entry.range.end <= metadata.canonical_bytes
-    }) && metadata.sections.iter().all(|section| {
-        section
-            .canonical_range
-            .is_none_or(|range| range.start <= range.end && range.end <= metadata.canonical_bytes)
-    });
-    if !ranges_are_valid {
-        return Err(ReadToolOutputError::Io(
-            "artifact selector index is outside the validated snapshot".to_string(),
-        ));
-    }
     Ok(snapshot)
+}
+
+// A small comparison still authenticates the entire committed family before
+// yielding any verdict. On a cold logical read, stream that authentication
+// and retain only the requested prefix; do not fill the full snapshot cache.
+async fn load_authenticated_comparison_prefix(
+    home: &Path,
+    thread_id: &str,
+    artifact_id: &str,
+    prefix_bytes: usize,
+    limit: SnapshotReadLimit,
+) -> Result<comparison::Input, ReadToolOutputError> {
+    limit.check_cancelled()?;
+    let id = artifact_id.parse::<ToolOutputArtifactId>()
+        .map_err(|_| ReadToolOutputError::InvalidArtifactId)?;
+    if id.to_string() != artifact_id {
+        return Err(ReadToolOutputError::InvalidArtifactId);
+    }
+    let path = home.join("tool-output").join(thread_id).join(format!("{id}.log"));
+    tokio::task::spawn_blocking(move || {
+        let failure = observe_canonical_retention(&path)?;
+        #[cfg(windows)]
+        if let Some(snapshot) = immutable_snapshot_cache::shared().read_cached(&path, id) {
+            limit.check_cancelled()?;
+            return Ok(comparison::Input::from_logical(
+                &snapshot.metadata, snapshot.bytes[..snapshot.bytes.len().min(prefix_bytes)].to_vec(),
+            ));
+        }
+        let (metadata, stored_raw, _family_lease) = read_with_canonical_retention_failure(
+            load_logical_metadata_with_observation(&path, id, None, Some(&limit)), failure,
+            |(metadata, _, _)| metadata.version == LOGICAL_ARTIFACT_METADATA_VERSION,
+        )?;
+
+        if let Some(mut raw) = stored_raw {
+            raw.truncate(raw.len().min(prefix_bytes));
+            limit.check_cancelled()?;
+            return Ok(comparison::Input::from_logical(&metadata, raw));
+        }
+        validate_logical_snapshot_metadata(&metadata)?;
+        let prefix_capacity = metadata.retained_bytes.min(prefix_bytes as u64) as usize;
+        let mut prefix = Vec::new();
+        prefix.try_reserve_exact(prefix_capacity)
+            .map_err(|_| ReadToolOutputError::Io("comparison prefix allocation failed".into()))?;
+        let mut digest = Sha256::new();
+        let mut offset = 0_u64;
+        let line_starts = &metadata.line_starts;
+        let mut lines = line_starts.iter();
+        let mut valid_lines = line_starts.is_empty()
+            || (line_starts.len() <= MAX_CANONICAL_LINE_OFFSETS && lines.next() == Some(&0));
+        let mut buffer = vec![0_u8; 64 * 1024];
+        visit_logical_range(
+            &path, &metadata, CanonicalByteRange::new(0, metadata.retained_bytes), Some(&limit),
+            |file, length| {
+                let mut remaining = length;
+                while remaining > 0 {
+                    let count = remaining.min(buffer.len() as u64) as usize;
+                    let bytes = &mut buffer[..count];
+                    read_snapshot_payload(&mut *file, Some(&limit), |reader| reader.read_exact(bytes))?;
+                    digest.update(&*bytes);
+                    let copy = (prefix_capacity - prefix.len()).min(count);
+                    prefix.extend_from_slice(&bytes[..copy]);
+                    if valid_lines && !line_starts.is_empty() {
+                        for relative in memchr::memchr_iter(b'\n', bytes) {
+                            let next = offset + relative as u64 + 1;
+                            if next < metadata.retained_bytes && lines.next() != Some(&next) {
+                                valid_lines = false;
+                                break;
+                            }
+                        }
+                    }
+                    offset += count as u64;
+                    remaining -= count as u64;
+                }
+                Ok(())
+            },
+        )?;
+        limit.check_cancelled()?;
+        verify_logical_payload_digest(&metadata, &hex::encode(digest.finalize()))?;
+        if !valid_lines || lines.next().is_some() {
+            return Err(ReadToolOutputError::Corrupt(
+                "artifact line index does not match its validated snapshot".into(),
+            ));
+        }
+        Ok(comparison::Input::from_logical(&metadata, prefix))
+    }).await.map_err(|err| ReadToolOutputError::Io(format!("failed to read artifact: {err}")))?
 }
 
 fn validated_snapshot_range(
@@ -6952,7 +7404,7 @@ fn selector_range(
             {
                 return Err(ToolOutputSelectorStatus::Invalid);
             }
-            metadata.json_pointers.get(pointer).map(|entry| Some(entry.range))
+            metadata.json_pointers.range(pointer).map(Some)
                 .ok_or(ToolOutputSelectorStatus::NotFound)
         }
         ToolOutputSelector::Section { id } => metadata.sections.iter()
@@ -7161,8 +7613,14 @@ pub fn normalize_byte_ranges_with_fit(
     let mut merged_bytes = Vec::<(u64, u64)>::new();
     for (start, end) in byte_ranges {
         match merged_bytes.last_mut() {
-            // Already covered: dropping it removes work without growing a range.
-            Some((_, previous_end)) if end <= *previous_end => {}
+            Some((previous_start, previous_end)) if end <= *previous_end => {
+                // A rejected parent must not erase a usable independent child.
+                if (start, end) != (*previous_start, *previous_end)
+                    && !fits(*previous_start, *previous_end)
+                {
+                    merged_bytes.push((start, end));
+                }
+            }
             Some((previous_start, previous_end)) if start <= *previous_end => {
                 if fits(*previous_start, end) {
                     *previous_end = end;
@@ -7200,7 +7658,13 @@ fn normalize_line_ranges_within_ceiling(
     let mut normalized: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
         match normalized.last_mut() {
-            Some((_, previous_end)) if end <= *previous_end => {}
+            Some((previous_start, previous_end)) if end <= *previous_end => {
+                if (start, end) != (*previous_start, *previous_end)
+                    && !fits(*previous_start, *previous_end)
+                {
+                    normalized.push((start, end));
+                }
+            }
             Some((previous_start, previous_end)) if start <= previous_end.saturating_add(1) => {
                 if fits(*previous_start, end) {
                     *previous_end = end;
@@ -7411,7 +7875,7 @@ impl CommandSearchSnapshot {
             canonical_sha256: String::new(), retained_sha256: None,
             canonical_bytes: bytes.len() as u64, retained_bytes: bytes.len() as u64,
             capture_complete, complete: true, unavailable_ranges: Vec::new(),
-            json_pointers: BTreeMap::new(), sections: Vec::new(),
+            json_pointers: CanonicalJsonIndex::default(), sections: Vec::new(),
             line_starts: canonical_line_starts(&bytes).unwrap_or_default(), segments: Vec::new(),
         };
         Self { bytes, metadata }
@@ -7936,7 +8400,7 @@ fn too_large_result(
         token_ceiling,
     );
     let mut children = Vec::new();
-    if !range.is_empty() {
+    if chunk_bytes != 0 {
         children.push(ToolOutputSelector::Bytes {
             start: range.start,
             end: range.start.saturating_add(chunk_bytes).min(range.end),
@@ -8129,10 +8593,10 @@ fn json_pointer_miss_hint(
     }
 
     let mut end = pointer.len();
-    let (parent, entry) = loop {
+    let (parent, range) = loop {
         end = pointer[..end].rfind('/')?;
-        if let Some(entry) = metadata.json_pointers.get(&pointer[..end]) {
-            break (&pointer[..end], entry);
+        if let Some(range) = metadata.json_pointers.range(&pointer[..end]) {
+            break (&pointer[..end], range);
         }
     };
     let missing = pointer[end + 1..]
@@ -8147,7 +8611,7 @@ fn json_pointer_miss_hint(
     } else {
         format!("the deepest present ancestor {}", quoted(parent))
     };
-    let text = std::str::from_utf8(validated_snapshot_range(snapshot, entry.range).ok()?).ok()?;
+    let text = std::str::from_utf8(validated_snapshot_range(snapshot, range).ok()?).ok()?;
     let text = text.trim_start();
     let array = text.starts_with('[');
     if !array && !text.starts_with('{') {
@@ -8282,6 +8746,49 @@ fn exact_selector_result(
         }
     };
     successful_exact_selector_result(selector, range, children, bytes)
+}
+
+// Price the real JSON envelope and the borrowed exact body independently.
+// Normalization probes and rejected selections never copy or encode the body.
+fn exact_script_fragment_price(
+    metadata: &LogicalArtifactMetadata,
+    snapshot: &[u8],
+    selector: &ToolOutputSelector,
+    budget: usize,
+) -> Option<(CanonicalByteRange, bool)> {
+    if !matches!(selector,
+        ToolOutputSelector::Bytes { .. } | ToolOutputSelector::Lines { .. } | ToolOutputSelector::Section { .. }
+    ) {
+        return None;
+    }
+    let (range, children, _) = selector_range_and_children(selector, metadata).ok()?;
+    let range = range?;
+    let bytes = validated_snapshot_range(snapshot, range).ok()?;
+    if bytes.len() > budget {
+        return Some((range, false));
+    }
+    let mut frame = successful_exact_selector_result(selector.clone(), range, children, &[]);
+    let utf8 = std::str::from_utf8(bytes).is_ok();
+    if !utf8 {
+        frame.text = None;
+        frame.data_base64 = Some(String::new());
+    }
+    let envelope = serde_json::to_vec(&frame).ok()?.len();
+    let remaining = budget.saturating_sub(envelope);
+    let fits = envelope <= budget && if utf8 {
+        let mut wire_bytes = bytes.len();
+        bytes.iter().all(|byte| {
+            wire_bytes += match byte {
+                b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 1,
+                0..=31 => 5,
+                _ => 0,
+            };
+            wire_bytes <= remaining
+        })
+    } else {
+        bytes.len().div_ceil(3).saturating_mul(4) <= remaining
+    };
+    Some((range, fits))
 }
 
 /// Returns the lexical range only when the compact semantic value and its
@@ -8565,19 +9072,12 @@ pub async fn read_complete_canonical_snapshot(
         .join("tool-output")
         .join(thread_id)
         .join(format!("{id}.log"));
-    {
-        let registry = lock_canonical_retention_registry();
-        if registry.pending_canonical.contains(&path) {
-            return Err(ReadToolOutputError::StillWriting);
-        }
-        if let Some(error) = registry.failed_canonical.get(&path) {
-            return Err(ReadToolOutputError::Io(format!(
-                "canonical retention failed: {error}; do not replay effects"
-            )));
-        }
-    }
+    let failure = observe_canonical_retention(&path)?;
     tokio::task::spawn_blocking(move || {
-        let (metadata, snapshot, _family_lease) = load_logical_metadata_with_snapshot(&path, id)?;
+        let (metadata, snapshot, _family_lease) = read_with_canonical_retention_failure(
+            load_logical_metadata_with_snapshot(&path, id), failure,
+            |(metadata, _, _)| metadata.version == LOGICAL_ARTIFACT_METADATA_VERSION,
+        )?;
         if metadata.version == 0
             || !metadata.capture_complete
             || !metadata.complete
@@ -8619,6 +9119,7 @@ pub struct ToolOutputSnapshot {
     metadata: LogicalArtifactMetadata,
     bytes: Vec<u8>,
     indexed_metadata: OnceLock<ValidatedJsonPointers>,
+    json_syntax: selective_json::SnapshotJsonSyntax,
     structured_rows: structured::SnapshotRows,
     selections: ExactResultCache<SnapshotSelectionKey, ReadToolOutputResult>,
 }
@@ -8712,6 +9213,7 @@ impl ToolOutputSnapshot {
                 } else {
                     targeted = ValidatedJsonPointers::for_selectors_cancellable(
                         &snapshot.metadata, &snapshot.bytes, &selectors, cancellation,
+                        Some(&snapshot.json_syntax),
                     );
                     Some(&targeted)
                 }
@@ -8955,23 +9457,16 @@ async fn load_tool_output_snapshot_with_limit(
         // Capabilities are published before a possibly stalled writer creates
         // its metadata file. Consult custody before interpreting a missing file
         // as expiry; no disk or cache lock is held under this registry guard.
-        {
-            let registry = lock_canonical_retention_registry();
-            if registry.pending_canonical.contains(&path) {
-                return Err(ReadToolOutputError::StillWriting);
-            }
-            if let Some(error) = registry.failed_canonical.get(&path) {
-                return Err(ReadToolOutputError::Io(format!(
-                    "canonical retention failed: {error}; do not replay effects"
-                )));
-            }
-        }
+        let failure = observe_canonical_retention(&path)?;
         #[cfg(windows)]
         let snapshot = immutable_snapshot_cache::shared().load_with_metadata(&path, id, |metadata| {
             load_tool_output_snapshot_with_observation(&path, id, metadata, read_limit)
-        })?;
+        });
         #[cfg(not(windows))]
-        let snapshot = load_tool_output_snapshot_with_observation(&path, id, None, read_limit)?;
+        let snapshot = load_tool_output_snapshot_with_observation(&path, id, None, read_limit);
+        let snapshot = read_with_canonical_retention_failure(snapshot, failure,
+            |snapshot| snapshot.metadata.version == LOGICAL_ARTIFACT_METADATA_VERSION,
+        )?;
 
         if let Some(limit) = read_limit {
             // A Windows lease hit skips the cold loader entirely.
@@ -9108,6 +9603,7 @@ fn load_tool_output_snapshot_with_observation(
         metadata,
         bytes,
         indexed_metadata: OnceLock::new(),
+        json_syntax: selective_json::SnapshotJsonSyntax::default(),
         structured_rows: structured::SnapshotRows::default(),
         selections: ExactResultCache::new(4, 1024 * 1024),
     }))
@@ -9687,12 +10183,10 @@ pub fn select_file_snapshot_for_script(
         .map(|bytes| bytes.len())
         .unwrap_or(MAX_SCRIPT_BYTES);
     let selectors = normalize_tool_output_selectors_with_fit(selectors, &metadata, |selector| {
-        let selected = exact_selector_result(&metadata, &canonical.bytes, selector.clone());
-        selected.status == ToolOutputSelectorStatus::Ok
-            && selected.complete
-            && serde_json::to_vec(&selected).is_ok_and(|bytes| {
-                envelope_bytes.saturating_add(bytes.len()) <= MAX_SCRIPT_BYTES - 128 * 1024
-            })
+        exact_script_fragment_price(
+            &metadata, &canonical.bytes, selector,
+            (MAX_SCRIPT_BYTES - 128 * 1024).saturating_sub(envelope_bytes),
+        ).is_some_and(|(_, fits)| fits)
     });
     let mut result_bytes = 0usize;
     for selector in selectors {
@@ -9736,7 +10230,11 @@ pub fn select_file_snapshot_for_script(
             )
         } else if let Some(range) = oversized_json_selection(
             &metadata, &canonical.bytes, &selector, remaining, None,
-        ) {
+        ).or_else(|| {
+            exact_script_fragment_price(&metadata, &canonical.bytes, &selector, remaining)
+                .filter(|(_, fits)| !fits)
+                .map(|(range, _)| range)
+        }) {
             semantic_overflow = true;
             let mut result = ToolOutputSelectorResult::state(
                 selector.clone(), ToolOutputSelectorStatus::SelectorTooLarge,
@@ -9790,6 +10288,7 @@ pub fn select_file_snapshot_for_script(
                         }
                     }
                     selected = best;
+                    semantic_overflow = false;
                     // The common admission path below still checks the hard cap.
                     continue;
                 }
@@ -9800,6 +10299,7 @@ pub fn select_file_snapshot_for_script(
                     CanonicalByteRange::new(0, end as u64),
                     &canonical.bytes[..end],
                 );
+                semantic_overflow = false;
                 continue;
             }
             let mut omitted = selected
@@ -9894,27 +10394,34 @@ pub fn select_file_snapshot_with_ceiling(
         &canonical.bytes,
         token_ceiling,
     );
+    let budget_error = || ReadToolOutputError::InvalidRange(
+        "response budget is too small for the first source fragment".into(),
+    );
+    if page_bytes == 0 && canonical.exact_bytes != 0 {
+        return Err(budget_error());
+    }
     let range = CanonicalByteRange::new(0, page_bytes);
     let continuation = (page_bytes < canonical.exact_bytes).then_some(ToolOutputSelector::Bytes {
         start: page_bytes,
         end: canonical.exact_bytes,
     });
-    Ok((
-        ReadToolOutputResult {
-            artifact_id,
-            canonical_sha256: canonical.sha256.clone(),
-            canonical_bytes: canonical.exact_bytes,
-            retained_bytes: canonical.exact_bytes,
-            capture_complete: true,
-            complete: true,
-            unavailable_ranges: Vec::new(),
-            results: vec![successful_byte_selector_result(
-                range,
-                &canonical.bytes[..page_bytes as usize],
-            )],
-        },
-        continuation,
-    ))
+    let response = ReadToolOutputResult {
+        artifact_id,
+        canonical_sha256: canonical.sha256.clone(),
+        canonical_bytes: canonical.exact_bytes,
+        retained_bytes: canonical.exact_bytes,
+        capture_complete: true,
+        complete: true,
+        unavailable_ranges: Vec::new(),
+        results: vec![successful_byte_selector_result(
+            range,
+            &canonical.bytes[..page_bytes as usize],
+        )],
+    };
+    if !response_fits_recovery_token_ceiling(&response, token_ceiling) {
+        return Err(budget_error());
+    }
+    Ok((response, continuation))
 }
 
 /// Advertise a bounded window of independently readable pages. The original
@@ -10503,10 +11010,13 @@ async fn refresh_indexed_retention_root(root: PathBuf) {
         transactions.extend(listed_transactions);
     }
     let finish_root = root.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        finish_retention_refresh_blocking(&finish_root, generation);
-    })
-    .await;
+    if let Ok(over_limit) = tokio::task::spawn_blocking(move || {
+        finish_retention_refresh_blocking(&finish_root, generation)
+    }).await {
+        // Reuse the existing bounded enforcement owner. It rechecks current
+        // quotas, writer locks and protection after taking its own permit.
+        schedule_normalized_retention_drains(&root, over_limit);
+    }
     // The cost a commit would have paid inline before rescans were deferred.
     tracing::info!(target: "codex_retention_pressure",
         root = %root.display(),
@@ -10614,22 +11124,41 @@ fn refresh_retention_directory_step_blocking(
     None
 }
 
-fn finish_retention_refresh_blocking(root: &Path, generation: u64) {
+fn finish_retention_refresh_blocking(root: &Path, generation: u64) -> BTreeSet<PathBuf> {
     let mut registry = lock_retention_registry();
     let Some(state) = registry.roots.get_mut(root) else {
-        return;
+        return BTreeSet::new();
     };
     if state.generation != generation {
-        return;
+        return BTreeSet::new();
     }
     let RetentionRootMode::Indexed(index) = &mut state.mode else {
-        return;
+        return BTreeSet::new();
     };
     index.logical_mutations_since_reconciliation = 0;
     index.near_limit_reconciled = index.is_near_limit();
     index.near_limit_pending = false;
     index.background_reconciliation_pending = false;
     state.unfinished_deferred_rebuilds = 0;
+
+    let mut over_limit = index.threads.iter()
+        .filter(|(_, thread)| {
+            thread.unprotected > max_retained_artifacts_per_thread()
+                || thread.unprotected_bytes > MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD
+        })
+        .map(|(directory, _)| directory.clone())
+        .collect::<BTreeSet<_>>();
+    // Any indexed thread triggers the global pass. Choose the oldest eligible
+    // family when a root-only overage would otherwise have no drain owner.
+    if over_limit.is_empty()
+        && (index.unprotected > max_retained_artifacts_total()
+            || index.unprotected_bytes > MAX_RETAINED_ARTIFACT_BYTES_TOTAL)
+        && let Some((_, path)) = index.global_order.first()
+        && let Some(record) = index.records.get(path)
+    {
+        over_limit.insert(record.thread_directory.clone());
+    }
+    over_limit
 }
 
 /// Replaces one thread directory's records with its listing. A record that a
@@ -10862,7 +11391,7 @@ fn enforce_indexed_thread_retention_blocking(
         }
         budget.attempted += 1;
         cursor = Some(path.clone());
-        match remove_inactive_output_path_blocking(path.clone(), reason) {
+        match remove_inactive_output_path_blocking(path.clone(), reason, &mut budget.family_inventory) {
             InactiveRemovalOutcome::RemovedOrAbsent => {
                 budget.removed += 1;
                 publish_known_remove(&token, &path, true);
@@ -10934,7 +11463,7 @@ fn enforce_indexed_global_retention_blocking(
         budget.attempted += 1;
         let path = key.1.clone();
         cursor = Some(key);
-        match remove_inactive_output_path_blocking(path.clone(), reason) {
+        match remove_inactive_output_path_blocking(path.clone(), reason, &mut budget.family_inventory) {
             InactiveRemovalOutcome::RemovedOrAbsent => {
                 budget.removed += 1;
                 publish_known_remove(&token, &path, true);
@@ -10963,16 +11492,22 @@ fn lock_retention_drains() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, B
 /// Hands the eviction that a bounded pass left over to a background drain.
 /// Returns false without a runtime, where the caller keeps evicting itself.
 fn schedule_retention_drain(root: &Path, directory: &Path) -> bool {
+    schedule_normalized_retention_drains(root, BTreeSet::from([normalized_retention_path(directory)]))
+}
+
+fn schedule_normalized_retention_drains(root: &Path, directories: BTreeSet<PathBuf>) -> bool {
+    if directories.is_empty() {
+        return true;
+    }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return false;
     };
-    let directory = normalized_retention_path(directory);
     let mut drains = lock_retention_drains();
     if let Some(pending) = drains.get_mut(root) {
-        pending.insert(directory);
+        pending.extend(directories);
         return true;
     }
-    drains.insert(root.to_path_buf(), BTreeSet::from([directory]));
+    drains.insert(root.to_path_buf(), directories);
     drop(drains);
     runtime.spawn(drain_retention_backlog(root.to_path_buf()));
     true
@@ -11822,7 +12357,7 @@ fn enforce_retention_scan_locked_blocking(
             artifact_count_limit: remove_count > 0,
             logical_storage_byte_limit: total_bytes.saturating_add(reserved_bytes) > MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
         };
-        match remove_inactive_output_path_blocking(path, reason) {
+        match remove_inactive_output_path_blocking(path, reason, &mut budget.family_inventory) {
             InactiveRemovalOutcome::RemovedOrAbsent => {
                 budget.removed += 1;
                 remove_count = remove_count.saturating_sub(1);
@@ -11926,7 +12461,7 @@ fn enforce_global_retention_scan_locked_blocking(
                 logical_storage_byte_limit: usage.global_bytes.saturating_add(reserved_bytes) > MAX_RETAINED_ARTIFACT_BYTES_TOTAL,
             };
             let same_thread = path.parent() == Some(directory);
-            match remove_inactive_output_path_blocking(path, reason) {
+            match remove_inactive_output_path_blocking(path, reason, &mut budget.family_inventory) {
                 InactiveRemovalOutcome::RemovedOrAbsent => {
                     budget.removed += 1;
                     remove_count = remove_count.saturating_sub(1);
@@ -12372,7 +12907,11 @@ fn retention_sweep_semaphore(root: &Path) -> Arc<Semaphore> {
 
 
 
-fn remove_inactive_output_path_blocking(path: PathBuf, reason: pressure::EvictionReason) -> InactiveRemovalOutcome {
+fn remove_inactive_output_path_blocking(
+    path: PathBuf,
+    reason: pressure::EvictionReason,
+    inventory: &mut EvictionFamilyInventory,
+) -> InactiveRemovalOutcome {
     // Release completed recovery residency before the existing writer/retention
     // admission probes; otherwise a cache lease would look like active work.
     #[cfg(windows)]
@@ -12408,7 +12947,7 @@ fn remove_inactive_output_path_blocking(path: PathBuf, reason: pressure::Evictio
         }
         Err(err) => return InactiveRemovalOutcome::Ambiguous(err),
     }
-    let members = match logical_artifact_family_members(&path) {
+    let members = match inventory.take(&path) {
         Ok(members) => members,
         Err(error) => {
             pressure::record_eviction(&path, reason, serde_json::json!({
@@ -12460,25 +12999,31 @@ fn logical_artifact_disk_bytes(path: &Path) -> std::io::Result<u64> {
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
-    let entries = std::fs::read_dir(directory)?;
     let mut bytes = 0_u64;
     let base_name = format!("{stem}.log");
     let metadata_name = format!("{stem}.meta.json");
     let segment_prefix = format!("{stem}.segment-");
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
+    let counted = |name: &std::ffi::OsStr| {
         let name = name.to_string_lossy();
-        if name == base_name
-            || name == metadata_name
-            || name.starts_with(segment_prefix.as_str())
-        {
-            bytes = bytes.checked_add(entry.metadata()?.len()).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "logical artifact byte total overflowed",
-                )
-            })?;
+        name == base_name || name == metadata_name || name.starts_with(segment_prefix.as_str())
+    };
+    let mut charge = |len| -> std::io::Result<()> {
+        bytes = bytes.checked_add(len).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "logical artifact byte total overflowed")
+        })?;
+        Ok(())
+    };
+    #[cfg(windows)]
+    if visit_windows_artifact_family(directory, stem, |name, len| {
+        if counted(name) { charge(len)?; }
+        Ok(())
+    })? {
+        return Ok(bytes);
+    }
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        if counted(&entry.file_name()) {
+            charge(entry.metadata()?.len())?;
         }
     }
     Ok(bytes)

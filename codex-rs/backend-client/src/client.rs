@@ -48,7 +48,6 @@ pub use chatgpt_turn_cost::ChatgptTurnCost;
 pub use thread_usage::ThreadUsage;
 pub use thread_usage::ThreadUsageBreakdownGroup;
 
-#[derive(Debug)]
 pub enum RequestError {
     LocalAuth(anyhow::Error),
     InvalidResponse(anyhow::Error),
@@ -60,9 +59,11 @@ pub enum RequestError {
     },
     UnexpectedStatus {
         method: String,
+        /// Diagnostic URL with userinfo, query and fragment removed for client-produced errors.
         url: String,
         status: StatusCode,
         content_type: String,
+        /// Bounded response body for callers that explicitly inspect it. Do not log it.
         body: String,
         retry_after: Option<codex_http_client::RetryAfter>,
     },
@@ -91,6 +92,42 @@ impl RequestError {
     }
 }
 
+impl fmt::Debug for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalAuth(err) => f.debug_tuple("LocalAuth").field(err).finish(),
+            Self::InvalidResponse(err) => f.debug_tuple("InvalidResponse").field(err).finish(),
+            Self::Other(err) => f.debug_tuple("Other").field(err).finish(),
+            Self::IncompleteResponse {
+                method,
+                status,
+                source,
+            } => f
+                .debug_struct("IncompleteResponse")
+                .field("method", method)
+                .field("status", status)
+                .field("source", source)
+                .finish(),
+            Self::UnexpectedStatus {
+                method,
+                url,
+                status,
+                content_type,
+                body,
+                retry_after,
+            } => f
+                .debug_struct("UnexpectedStatus")
+                .field("method", method)
+                .field("url", &diagnostic_url(url))
+                .field("status", status)
+                .field("content_type", content_type)
+                .field("body_bytes", &body.len())
+                .field("retry_after", retry_after)
+                .finish(),
+        }
+    }
+}
+
 impl fmt::Display for RequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -107,7 +144,9 @@ impl fmt::Display for RequestError {
                 ..
             } => write!(
                 f,
-                "{method} {url} failed: {status}; content-type={content_type}; body={body}"
+                "{method} {} failed: {status}; content-type={content_type}; diagnostic_body_bytes={}",
+                diagnostic_url(url),
+                body.len()
             ),
             Self::Other(err) | Self::LocalAuth(err) | Self::InvalidResponse(err) => {
                 write!(f, "{err}")
@@ -185,10 +224,23 @@ pub enum PathStyle {
 
 impl PathStyle {
     pub fn from_base_url(base_url: &str) -> Self {
-        if url::Url::parse(base_url).is_ok_and(|url| has_backend_api_path(&url)) {
-            PathStyle::ChatGptApi
+        url::Url::parse(base_url)
+            .as_ref()
+            .map_or(PathStyle::CodexApi, Self::from_url)
+    }
+
+    fn from_url(url: &url::Url) -> Self {
+        if has_backend_api_path(url) {
+            Self::ChatGptApi
         } else {
-            PathStyle::CodexApi
+            Self::CodexApi
+        }
+    }
+
+    fn segments(self) -> &'static [&'static str] {
+        match self {
+            Self::CodexApi => &["api", "codex"],
+            Self::ChatGptApi => &["wham"],
         }
     }
 }
@@ -198,84 +250,101 @@ fn has_backend_api_path(url: &url::Url) -> bool {
         .is_some_and(|mut segments| segments.any(|segment| segment == "backend-api"))
 }
 
-fn normalize_backend_base_url(base_url: &str) -> String {
-    let base_url = base_url.trim_end_matches('/');
-    let Ok(mut url) = url::Url::parse(base_url) else {
-        return base_url.to_owned();
-    };
+/// Retain only the HTTP(S) origin and path. Never format the input on a parse failure.
+fn diagnostic_url(input: &str) -> String {
+    match url::Url::parse(input) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {
+            format!("{}{}", url.origin().ascii_serialization(), url.path())
+        }
+        _ => "<invalid HTTP URL>".to_owned(),
+    }
+}
+
+fn backend_request_base(base_url: &str) -> std::result::Result<url::Url, &'static str> {
+    let mut url =
+        url::Url::parse(base_url.trim_end_matches('/')).map_err(|_| "Invalid backend base URL")?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("Backend base URL must have an HTTP(S) origin");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("Backend base URL must not contain a query or fragment");
+    }
     if url.scheme() == "https"
         && matches!(url.host_str(), Some("chatgpt.com" | "chat.openai.com"))
         && url.username().is_empty()
         && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none()
         && !has_backend_api_path(&url)
     {
         let path = format!("{}/backend-api", url.path().trim_end_matches('/'));
         url.set_path(&path);
-        url.into()
-    } else {
-        base_url.to_owned()
     }
-}
-
-fn backend_request_base(base_url: &str) -> Result<url::Url> {
-    let url = url::Url::parse(base_url)?;
-    anyhow::ensure!(
-        url.query().is_none() && url.fragment().is_none(),
-        "Backend base URL must not contain a query or fragment"
-    );
     Ok(url)
 }
 
 /// Resolve an existing backend-relative route against the shared base URL.
 pub fn backend_request_url(base_url: &str, path: &str) -> Result<String> {
-    let base_url = normalize_backend_base_url(base_url);
-    backend_request_base(&base_url)?;
-    Ok(format!("{base_url}/{}", path.trim_start_matches('/')))
+    let base_url = backend_request_base(base_url).map_err(|message| anyhow::anyhow!(message))?;
+    // The existing route can contain pre-encoded segments and a query.
+    Ok(format!(
+        "{}/{}",
+        base_url.as_str().trim_end_matches('/'),
+        path.trim_start_matches('/')
+    ))
 }
 
 /// Build the task details URL with the same routing and ID validation as Client.
 pub fn task_details_url(base_url: &str, task_id: &str) -> Result<String> {
-    let base_url = normalize_backend_base_url(base_url);
-    let style = PathStyle::from_base_url(&base_url);
-    task_url(&base_url, style, task_id, None)
+    let base_url = backend_request_base(base_url).map_err(|message| anyhow::anyhow!(message))?;
+    let style = PathStyle::from_url(&base_url);
+    task_url(&base_url, style, task_id, None).map(Into::into)
+}
+
+fn backend_route_url<'route>(
+    base_url: &url::Url,
+    style: PathStyle,
+    route: impl IntoIterator<Item = &'route str>,
+) -> Result<url::Url> {
+    let mut url = base_url.clone();
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("Invalid backend base URL"))?
+        .pop_if_empty()
+        .extend(style.segments().iter().copied())
+        .extend(route);
+    Ok(url)
+}
+
+fn valid_task_id(task_id: &str) -> bool {
+    !matches!(task_id, "" | "." | "..")
 }
 
 fn task_url(
-    base_url: &str,
+    base_url: &url::Url,
     style: PathStyle,
     task_id: &str,
     sibling_turn_id: Option<&str>,
-) -> Result<String> {
+) -> Result<url::Url> {
     anyhow::ensure!(
-        !matches!(task_id, "" | "." | ".."),
+        valid_task_id(task_id),
         "Task ID must not be empty or a URL dot segment"
     );
-    let mut url = backend_request_base(base_url)?;
-    {
-        let mut segments = url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("Invalid backend base URL"))?;
-        segments.pop_if_empty();
-        match style {
-            PathStyle::CodexApi => segments.extend(["api", "codex"]),
-            PathStyle::ChatGptApi => segments.push("wham"),
-        };
-        segments.extend(["tasks", task_id]);
-        if let Some(turn_id) = sibling_turn_id {
-            anyhow::ensure!(
-                !matches!(turn_id, "" | "." | ".."),
-                "Turn ID must not be empty or a URL dot segment"
-            );
-            segments.extend(["turns", turn_id, "sibling_turns"]);
-        }
+    if let Some(turn_id) = sibling_turn_id {
+        anyhow::ensure!(
+            !matches!(turn_id, "" | "." | ".."),
+            "Turn ID must not be empty or a URL dot segment"
+        );
+        backend_route_url(
+            base_url,
+            style,
+            ["tasks", task_id, "turns", turn_id, "sibling_turns"],
+        )
+    } else {
+        backend_route_url(base_url, style, ["tasks", task_id])
     }
-    Ok(url.into())
 }
 
 #[derive(Clone)]
 pub struct Client {
-    base_url: String,
+    base_url: std::result::Result<url::Url, &'static str>,
     http: RouteAwareClientPool,
     auth_provider: SharedAuthProvider,
     user_agent: Option<HeaderValue>,
@@ -288,7 +357,13 @@ pub struct Client {
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
-            .field("base_url", &self.base_url)
+            .field(
+                "base_url",
+                &self
+                    .base_url
+                    .as_ref()
+                    .map(|url| diagnostic_url(url.as_str())),
+            )
             .field("auth_provider", &"<provider>")
             .field("user_agent", &self.user_agent)
             .field("chatgpt_account_id", &self.chatgpt_account_id)
@@ -324,8 +399,11 @@ impl Client {
     }
 
     fn with_http(base_url: String, http: RouteAwareClientPool) -> Self {
-        let base_url = normalize_backend_base_url(&base_url);
-        let path_style = PathStyle::from_base_url(&base_url);
+        // Constructors remain infallible; no base-derived route can dispatch with an error.
+        let base_url = backend_request_base(&base_url);
+        let path_style = base_url
+            .as_ref()
+            .map_or(PathStyle::CodexApi, PathStyle::from_url);
         Self {
             base_url,
             http,
@@ -409,6 +487,16 @@ impl Client {
         Ok(h)
     }
 
+    fn base_url(&self) -> Result<&url::Url> {
+        self.base_url
+            .as_ref()
+            .map_err(|&message| anyhow::anyhow!(message))
+    }
+
+    fn route_url(&self, route: &str) -> Result<url::Url> {
+        backend_route_url(self.base_url()?, self.path_style, route.split('/'))
+    }
+
     fn request(&self, method: Method, url: &str) -> RouteAwareRequestBuilder {
         let request = self.http.request(method, url);
         match self.request_timeout {
@@ -439,7 +527,7 @@ impl Client {
             req.send(),
         )
         .await
-        .map_err(anyhow::Error::from)?;
+        .map_err(|source| anyhow::Error::new(source.without_url()))?;
         let status = res.status();
         let content_type = res
             .headers()
@@ -454,7 +542,7 @@ impl Client {
                 .unwrap_or_else(|| "[HTTP error body unavailable]".to_string());
             return Err(RequestError::UnexpectedStatus {
                 method: method.to_string(),
-                url: url.to_string(),
+                url: diagnostic_url(url),
                 status,
                 content_type,
                 body,
@@ -479,7 +567,8 @@ impl Client {
                 // Callers log this text and return it over RPC. The untyped
                 // body can hold account or managed-config data; keep its size.
                 anyhow::bail!(
-                    "Decode error for {url}: {:?} at line {} column {}; content-type={ct}; body_bytes={}",
+                    "Decode error for {}: {:?} at line {} column {}; content-type={ct}; body_bytes={}",
+                    diagnostic_url(url),
                     e.classify(),
                     e.line(),
                     e.column(),
@@ -505,41 +594,34 @@ impl Client {
     pub async fn get_accounts_check(
         &self,
     ) -> std::result::Result<AccountsCheckResponse, RequestError> {
-        let url = match self.path_style {
-            PathStyle::CodexApi => format!("{}/api/codex/accounts/check", self.base_url),
-            PathStyle::ChatGptApi => format!("{}/wham/accounts/check", self.base_url),
-        };
-        let req = self.request(Method::GET, &url).headers(self.headers()?);
-        let (body, _) = self.exec_request_detailed(req, "GET", &url).await?;
+        let url = self.route_url("accounts/check")?;
+        let url = url.as_str();
+        let req = self.request(Method::GET, url).headers(self.headers()?);
+        let (body, _) = self.exec_request_detailed(req, "GET", url).await?;
         serde_json::from_str(&body)
             .map_err(|_| RequestError::Other(anyhow::anyhow!("Invalid accounts response.")))
     }
 
     pub async fn get_token_usage_profile(&self) -> Result<TokenUsageProfile> {
-        let url = self.token_usage_profile_url();
-        let req = self.request(Method::GET, &url).headers(self.headers()?);
-        let (body, ct) = self.exec_request(req, "GET", &url).await?;
-        self.decode_json(&url, &ct, &body)
-    }
-
-    fn token_usage_profile_url(&self) -> String {
-        match self.path_style {
-            PathStyle::CodexApi => format!("{}/api/codex/profiles/me", self.base_url),
-            PathStyle::ChatGptApi => format!("{}/wham/profiles/me", self.base_url),
-        }
+        let url = self.route_url("profiles/me")?;
+        let url = url.as_str();
+        let req = self.request(Method::GET, url).headers(self.headers()?);
+        let (body, ct) = self.exec_request(req, "GET", url).await?;
+        self.decode_json(url, &ct, &body)
     }
 
     pub async fn send_add_credits_nudge_email(
         &self,
         credit_type: AddCreditsNudgeCreditType,
     ) -> std::result::Result<(), RequestError> {
-        let url = self.send_add_credits_nudge_email_url();
+        let url = self.route_url("accounts/send_add_credits_nudge_email")?;
+        let url = url.as_str();
         let req = self
-            .request(Method::POST, &url)
+            .request(Method::POST, url)
             .headers(self.headers()?)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .json(&SendAddCreditsNudgeEmailRequest { credit_type });
-        self.exec_request_detailed(req, "POST", &url).await?;
+        self.exec_request_detailed(req, "POST", url).await?;
         Ok(())
     }
 
@@ -551,20 +633,17 @@ impl Client {
         cursor: Option<&str>,
     ) -> Result<PaginatedListTaskListItem> {
         let url = self.list_tasks_url(limit, task_filter, environment_id, cursor)?;
-        let req = self.request(Method::GET, &url).headers(self.headers()?);
-        let (body, ct) = self.exec_request(req, "GET", &url).await?;
-        self.decode_json::<PaginatedListTaskListItem>(&url, &ct, &body)
+        let url = url.as_str();
+        let req = self.request(Method::GET, url).headers(self.headers()?);
+        let (body, ct) = self.exec_request(req, "GET", url).await?;
+        self.decode_json::<PaginatedListTaskListItem>(url, &ct, &body)
     }
 
     pub async fn list_cloud_environments(
         &self,
         repo: Option<(&str, &str)>,
     ) -> Result<Vec<crate::CloudEnvironment>> {
-        let prefix = match self.path_style {
-            PathStyle::CodexApi => "api/codex",
-            PathStyle::ChatGptApi => "wham",
-        };
-        let mut url = url::Url::parse(&format!("{}/{prefix}/environments", self.base_url))?;
+        let mut url = self.route_url("environments")?;
         if let Some((owner, repo)) = repo {
             url.path_segments_mut().map_err(|_| anyhow::anyhow!("invalid environment base URL"))?
                 .extend(["by-repo", "github", owner, repo]);
@@ -581,16 +660,12 @@ impl Client {
         task_filter: Option<&str>,
         environment_id: Option<&str>,
         cursor: Option<&str>,
-    ) -> Result<String> {
-        let url = match self.path_style {
-            PathStyle::CodexApi => format!("{}/api/codex/tasks/list", self.base_url),
-            PathStyle::ChatGptApi => format!("{}/wham/tasks/list", self.base_url),
-        };
+    ) -> Result<url::Url> {
+        let mut url = self.route_url("tasks/list")?;
         if limit.is_none() && task_filter.is_none() && environment_id.is_none() && cursor.is_none()
         {
             return Ok(url);
         }
-        let mut url = url::Url::parse(&url)?;
         {
             let mut query = url.query_pairs_mut();
             if let Some(limit) = limit {
@@ -606,7 +681,7 @@ impl Client {
                 query.append_pair("environment_id", environment_id);
             }
         }
-        Ok(url.to_string())
+        Ok(url)
     }
 
     pub async fn get_task_details(&self, task_id: &str) -> Result<CodeTaskDetailsResponse> {
@@ -618,10 +693,11 @@ impl Client {
         &self,
         task_id: &str,
     ) -> Result<(CodeTaskDetailsResponse, String, String)> {
-        let url = task_url(&self.base_url, self.path_style, task_id, None)?;
-        let req = self.request(Method::GET, &url).headers(self.headers()?);
-        let (body, ct) = self.exec_request(req, "GET", &url).await?;
-        let parsed: CodeTaskDetailsResponse = self.decode_json(&url, &ct, &body)?;
+        let url = task_url(self.base_url()?, self.path_style, task_id, None)?;
+        let url = url.as_str();
+        let req = self.request(Method::GET, url).headers(self.headers()?);
+        let (body, ct) = self.exec_request(req, "GET", url).await?;
+        let parsed: CodeTaskDetailsResponse = self.decode_json(url, &ct, &body)?;
         parsed.validate_task_id(task_id)?;
         Ok((parsed, body, ct))
     }
@@ -631,10 +707,11 @@ impl Client {
         task_id: &str,
         turn_id: &str,
     ) -> Result<TurnAttemptsSiblingTurnsResponse> {
-        let url = task_url(&self.base_url, self.path_style, task_id, Some(turn_id))?;
-        let req = self.request(Method::GET, &url).headers(self.headers()?);
-        let (body, ct) = self.exec_request(req, "GET", &url).await?;
-        self.decode_json::<TurnAttemptsSiblingTurnsResponse>(&url, &ct, &body)
+        let url = task_url(self.base_url()?, self.path_style, task_id, Some(turn_id))?;
+        let url = url.as_str();
+        let req = self.request(Method::GET, url).headers(self.headers()?);
+        let (body, ct) = self.exec_request(req, "GET", url).await?;
+        self.decode_json::<TurnAttemptsSiblingTurnsResponse>(url, &ct, &body)
     }
 
     /// Fetch the selected cloud-managed config bundle from codex-backend.
@@ -644,13 +721,11 @@ impl Client {
     pub async fn get_config_bundle(
         &self,
     ) -> std::result::Result<ConfigBundleResponse, RequestError> {
-        let url = match self.path_style {
-            PathStyle::CodexApi => format!("{}/api/codex/config/bundle", self.base_url),
-            PathStyle::ChatGptApi => format!("{}/wham/config/bundle", self.base_url),
-        };
-        let req = self.request(Method::GET, &url).headers(self.headers()?);
-        let (body, ct) = self.exec_request_detailed(req, "GET", &url).await?;
-        self.decode_json::<ConfigBundleResponse>(&url, &ct, &body)
+        let url = self.route_url("config/bundle")?;
+        let url = url.as_str();
+        let req = self.request(Method::GET, url).headers(self.headers()?);
+        let (body, ct) = self.exec_request_detailed(req, "GET", url).await?;
+        self.decode_json::<ConfigBundleResponse>(url, &ct, &body)
             .map_err(RequestError::InvalidResponse)
     }
 
@@ -661,29 +736,31 @@ impl Client {
     pub async fn get_user_settings(
         &self,
     ) -> std::result::Result<CodexUserSettingsResponse, RequestError> {
-        let url = self.user_settings_url();
+        let url = self.route_url("settings/user")?;
+        let url = url.as_str();
         let req = self
-            .request(Method::GET, &url)
+            .request(Method::GET, url)
             .headers(self.headers()?)
             .header(
                 CACHE_CONTROL,
                 HeaderValue::from_static("no-cache, no-store"),
             );
-        let (body, ct) = self.exec_request_detailed(req, "GET", &url).await?;
-        self.decode_json::<CodexUserSettingsResponse>(&url, &ct, &body)
+        let (body, ct) = self.exec_request_detailed(req, "GET", url).await?;
+        self.decode_json::<CodexUserSettingsResponse>(url, &ct, &body)
             .map_err(RequestError::from)
     }
 
     pub async fn list_workspace_messages(
         &self,
     ) -> std::result::Result<CodexWorkspaceMessagesResponse, RequestError> {
-        let url = self.workspace_messages_url();
+        let url = self.route_url("workspace-messages")?;
+        let url = url.as_str();
         let req = self
-            .request(Method::GET, &url)
+            .request(Method::GET, url)
             .headers(self.headers()?)
             .header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        let (body, ct) = self.exec_request_detailed(req, "GET", &url).await?;
-        self.decode_json::<CodexWorkspaceMessagesResponse>(&url, &ct, &body)
+        let (body, ct) = self.exec_request_detailed(req, "GET", url).await?;
+        self.decode_json::<CodexWorkspaceMessagesResponse>(url, &ct, &body)
             .map_err(RequestError::from)
     }
 
@@ -693,16 +770,16 @@ impl Client {
         &self,
         request_body: serde_json::Value,
     ) -> std::result::Result<String, CreateTaskError> {
-        let url = match self.path_style {
-            PathStyle::CodexApi => format!("{}/api/codex/tasks", self.base_url),
-            PathStyle::ChatGptApi => format!("{}/wham/tasks", self.base_url),
-        };
+        let url = self
+            .route_url("tasks")
+            .map_err(|error| CreateTaskError::Request(error.into()))?;
+        let url = url.as_str();
         let req = self
-            .request(Method::POST, &url)
+            .request(Method::POST, url)
             .headers(self.headers().map_err(CreateTaskError::Request)?)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .json(&request_body);
-        let (body, ct) = self.exec_request_detailed(req, "POST", &url).await.map_err(|error| {
+        let (body, ct) = self.exec_request_detailed(req, "POST", url).await.map_err(|error| {
             // A send error used here can occur after transmission. Neither a
             // lost response nor a gateway error establishes that creation failed.
             if matches!(error, RequestError::Other(_) | RequestError::IncompleteResponse { .. })
@@ -716,16 +793,16 @@ impl Client {
                 CreateTaskError::Request(error)
             }
         })?;
-        let value = self.decode_json::<serde_json::Value>(&url, &ct, &body)
+        let value = self.decode_json::<serde_json::Value>(url, &ct, &body)
             .map_err(CreateTaskError::OutcomeUnknown)?;
         let id = value.get("task")
             .and_then(|task| task.get("id"))
             .and_then(serde_json::Value::as_str)
             .or_else(|| value.get("id").and_then(serde_json::Value::as_str));
         match id {
-            Some(id) if !id.trim().is_empty() => Ok(id.to_owned()),
+            Some(id) if valid_task_id(id) && !id.trim().is_empty() => Ok(id.to_owned()),
             Some(_) => Err(CreateTaskError::OutcomeUnknown(anyhow::anyhow!(
-                "POST returned an empty task id"
+                "POST returned an unusable task ID"
             ))),
             None => Err(CreateTaskError::OutcomeUnknown(anyhow::anyhow!(
                 "POST succeeded but no task id found; content-type={ct}; body_bytes={}",
@@ -833,35 +910,6 @@ impl Client {
         }
     }
 
-    fn send_add_credits_nudge_email_url(&self) -> String {
-        match self.path_style {
-            PathStyle::CodexApi => format!(
-                "{}/api/codex/accounts/send_add_credits_nudge_email",
-                self.base_url
-            ),
-            PathStyle::ChatGptApi => {
-                format!(
-                    "{}/wham/accounts/send_add_credits_nudge_email",
-                    self.base_url
-                )
-            }
-        }
-    }
-
-    fn workspace_messages_url(&self) -> String {
-        match self.path_style {
-            PathStyle::CodexApi => format!("{}/api/codex/workspace-messages", self.base_url),
-            PathStyle::ChatGptApi => format!("{}/wham/workspace-messages", self.base_url),
-        }
-    }
-
-    fn user_settings_url(&self) -> String {
-        match self.path_style {
-            PathStyle::CodexApi => format!("{}/api/codex/settings/user", self.base_url),
-            PathStyle::ChatGptApi => format!("{}/wham/settings/user", self.base_url),
-        }
-    }
-
     fn map_rate_limit_window(
         window: Option<Option<Box<crate::types::RateLimitWindowSnapshot>>>,
     ) -> Option<RateLimitWindow> {
@@ -869,7 +917,7 @@ impl Client {
 
         let used_percent = f64::from(snapshot.used_percent);
         let window_minutes = Self::window_minutes_from_seconds(snapshot.limit_window_seconds);
-        let resets_at = Some(i64::from(snapshot.reset_at));
+        let resets_at = Some(snapshot.reset_at);
         Some(RateLimitWindow {
             used_percent,
             window_minutes,
@@ -894,7 +942,7 @@ impl Client {
             limit: details.limit,
             used: details.used,
             remaining_percent: details.remaining_percent,
-            resets_at: i64::from(details.reset_at),
+            resets_at: details.reset_at,
         }
     }
 

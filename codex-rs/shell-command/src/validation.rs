@@ -289,7 +289,7 @@ pub enum ValidationClassification {
 }
 
 /// Launch admission, not receipt evidence. Opaque work is intentionally distinct
-/// from recognized validation so callers need not ban unrelated scripts.
+/// from recognized validation so callers need not reserve unrelated scripts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationPolicyClassification {
     Unrelated,
@@ -318,9 +318,10 @@ fn combine_policy_classifications(
 ) -> ValidationPolicyClassification {
     use ValidationPolicyClassification as Policy;
     classifications.into_iter().reduce(|left, right| {
-        // Preserve prohibited work even beside opaque, benchmark or tooling leaves.
-        for prohibited in [Policy::Tests, Policy::Checks] {
-            if left == prohibited || right == prohibited { return prohibited; }
+        // A test or check leaf decides the launch even beside opaque, benchmark
+        // or tooling leaves, so it never takes the compile-only path.
+        for decisive in [Policy::Tests, Policy::Checks] {
+            if left == decisive || right == decisive { return decisive; }
         }
         // A mixed launch is not compile-only, nor does it inherit a
         // benchmark/tooling classification from just one visible child.
@@ -330,9 +331,12 @@ fn combine_policy_classifications(
         {
             return Policy::Restricted;
         }
-        // Never lose a recognized prohibited command behind an opaque sibling.
-        for candidate in [Policy::Restricted, Policy::Benchmark, Policy::Tooling, Policy::TargetedCompilation, Policy::Opaque, Policy::ReadOnly,
-            ] {
+        // A read-only sibling must not erase unclassified work, even when
+        // this result is merged again by an enclosing script or runner.
+        for candidate in [
+            Policy::Restricted, Policy::Benchmark, Policy::Tooling, Policy::TargetedCompilation,
+            Policy::Opaque, Policy::Unrelated, Policy::ReadOnly,
+        ] {
             if left == candidate || right == candidate {
                 return candidate;
             }
@@ -364,7 +368,11 @@ pub fn classify_powershell_script_with_runners(
     let executable = crate::PowershellAnalysisScope::selected_executable();
     let Some(analysis) = crate::command_safety::try_parse_powershell_ast_analysis(&executable, script)
     else {
-        return simple;
+        return if script.contains(['<', '>']) {
+            classify_powershell_redirection_candidates(&executable, script, 0, runners)
+        } else {
+            simple
+        };
     };
     // For a single literal Cargo invocation under modern PowerShell argv
     // semantics, an unquoted Windows path is data. Like the literal path,
@@ -438,6 +446,35 @@ pub fn combine_validation_classifications(
                 && exit_code_is_authoritative
                 && !saw_opaque,
         }
+    }
+}
+
+fn classify_powershell_redirection_candidates(
+    executable: &str,
+    script: &str,
+    depth: usize,
+    runners: &[RepositoryRunner],
+) -> ValidationClassification {
+    // The exact parser rejects redirection, but the AST-based fallback
+    // separates command elements from redirection targets. Its argv prefixes
+    // are intent only: they can be incomplete or from unexecuted branches.
+    let possible = crate::command_safety::possible_powershell_ast_commands(executable, script);
+    let mut classification = combine_validation_classifications(
+        possible.commands.iter().filter_map(|argv| {
+            let (program, args) = argv.split_first()?;
+            Some(classify_argv_at_depth(program, args, depth + 1, runners))
+        }),
+    );
+    if let ValidationClassification::Validation {
+        has_unclassified_targets,
+        exit_code_is_authoritative,
+        ..
+    } = &mut classification {
+        *has_unclassified_targets = true;
+        *exit_code_is_authoritative = false;
+        classification
+    } else {
+        ValidationClassification::Opaque
     }
 }
 
@@ -527,7 +564,7 @@ fn classify_simple_script(
     }
     // The fast path is deliberately literal. A flattened AST may recover
     // intent for expansion/comments but does not supply an exit proof.
-    if script.contains(['$', '#', '`', '\\']) {
+    if script.contains(['$', '#', '`', '\\', '<', '>']) {
         return ValidationClassification::Opaque;
     }
     classify_literal_script(script, depth, runners, powershell)
@@ -902,12 +939,17 @@ fn classify_argv_at_depth(
         // wrapper. A profile or an older/default host is not this proof.
         if matches!(simple, ValidationClassification::Opaque)
             && let Some((shell, _)) = crate::powershell::extract_noprofile_powershell_command(&command)
-            && let Some(candidate) =
+        {
+            if let Some(candidate) =
                 crate::command_safety::try_parse_powershell_ast_analysis(shell, script)
                     .and_then(|analysis| analysis.direct_argv)
-            && let Some((program, args)) = literal_cargo_argv(&candidate.argv)
-        {
-            return classify_argv_at_depth(program, args, depth + 1, runners);
+            {
+                if let Some((program, args)) = literal_cargo_argv(&candidate.argv) {
+                    return classify_argv_at_depth(program, args, depth + 1, runners);
+                }
+            } else if script.contains(['<', '>']) {
+                return classify_powershell_redirection_candidates(shell, script, depth + 1, runners);
+            }
         }
         return simple;
     }
@@ -942,18 +984,25 @@ fn classification_from_operations(
             ValidationClassification::NonValidation
         }
     } else {
+        let leaves: Vec<_> = operations
+            .into_iter()
+            .map(|operation| ValidationCommandDescriptor {
+                operation,
+                mode: execution_mode(binary, args, operation),
+            })
+            .collect();
+        let exit_code_is_authoritative = !has_unclassified_targets
+            && !(is_python_launcher(binary) && python_interactive(args))
+            && (!matches!(binary, "mvn" | "mvnw")
+                || !maven_test_options(args).ignores_failures
+                    && leaves.iter().all(|leaf| leaf.mode != ValidationExecutionMode::Unknown))
+            && (binary != "go"
+                || !args.first().is_some_and(|arg| arg == "test")
+                || go_test_options(&args[1..]).has_known_execution_envelope());
         ValidationClassification::Validation {
-            leaves: operations
-                .into_iter()
-                .map(|operation| ValidationCommandDescriptor {
-                    operation,
-                    mode: execution_mode(binary, args, operation),
-                })
-                .collect(),
+            leaves,
             has_unclassified_targets,
-            exit_code_is_authoritative: !has_unclassified_targets
-                && !(is_python_launcher(binary) && python_interactive(args))
-                && !(matches!(binary, "mvn" | "mvnw") && runner_flags(binary, args).iter().any(|flag| matches!(*flag, "-fn" | "--fail-never"))),
+            exit_code_is_authoritative,
         }
     }
 }
@@ -984,6 +1033,39 @@ fn option_flags<'a>(args: &'a [String], value_options: &[&str]) -> Vec<&'a str> 
         index += if !inline && value_options.contains(&flag) { 2 } else { 1 };
     }
     flags
+}
+
+fn pytest_args<'a>(binary: &str, args: &'a [String]) -> Option<&'a [String]> {
+    if binary == "pytest" {
+        Some(args)
+    } else if is_python_launcher(binary) {
+        let (module, tail) = python_module(args)?;
+        (module == "pytest").then_some(tail)
+    } else {
+        None
+    }
+}
+
+fn pytest_options(args: &[String]) -> Vec<&str> {
+    let options = args.split(|arg| arg == "--").next().unwrap_or_default();
+    option_flags(options, &[
+        "-k", "-m", "-c", "-o", "-p", "-r", "-W", "--config-file", "--override-ini", "--confcutdir",
+        "--rootdir", "--basetemp", "--ignore", "--ignore-glob", "--deselect", "--import-mode",
+        "--tb", "--capture", "--color", "--code-highlight", "--junitxml", "--junit-xml",
+        "--junitprefix", "--junit-prefix", "--log-level", "--log-format", "--log-date-format",
+        "--log-cli-level", "--log-cli-format", "--log-cli-date-format", "--log-file",
+        "--log-file-mode", "--log-file-level", "--log-file-format", "--log-file-date-format",
+        "--log-auto-indent", "--assert", "--durations", "--durations-min", "--maxfail",
+    ])
+}
+
+fn pytest_info_only(flags: &[&str]) -> bool {
+    flags.iter().any(|flag| matches!(*flag, "--help" | "-h" | "--version" | "-V"))
+}
+
+fn unittest_info_only(args: &[String]) -> bool {
+    args.iter().take_while(|arg| arg.as_str() != "--")
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version"))
 }
 
 /// Resolve only an interpreter's actual script operand, never `-c` program data.
@@ -1100,9 +1182,22 @@ fn execution_mode(
 ) -> ValidationExecutionMode {
     use ValidationExecutionMode as Mode;
     if matches!(binary, "mvn" | "mvnw") {
-        let flags = runner_flags(binary, args);
-        if flags.iter().any(|flag| matches!(*flag, "--help" | "-h" | "--version" | "-v")) {
+        let options = maven_test_options(args);
+        if options.listing {
             return Mode::Listing;
+        }
+        if operation == ValidationOperation::Test {
+            if options.skip_test_compilation {
+                return Mode::DryRun;
+            }
+            if options.skip_unit_tests {
+                // A Surefire skip is not proof that Failsafe is disabled.
+                if jvm_task_names(binary, args).any(maven_may_run_integration_tests) {
+                    return Mode::Unknown;
+                }
+                return Mode::DryRun;
+            }
+            return Mode::Execution;
         }
     }
     if binary == "dotnet" {
@@ -1135,12 +1230,11 @@ fn execution_mode(
         }
         return Mode::Execution;
     }
-    if binary == "pytest" || is_python_launcher(binary)
-        && args.windows(2).any(|pair| pair[0] == "-m" && pair[1] == "pytest")
-    {
-        let flags = option_flags(args, &["-k", "-m", "--override-ini", "-o", "--confcutdir", "--rootdir", "--basetemp", "--ignore", "--ignore-glob", "--deselect", "--import-mode", "--tb", "--capture",
-            ],
-        );
+    if is_python_launcher(binary) && python_interactive(args) {
+        return Mode::Unknown;
+    }
+    if let Some(args) = pytest_args(binary, args) {
+        let flags = pytest_options(args);
         if flags.contains(&"--setup-only") {
             // Fixture setup is side-effectful runtime work, not compilation.
             return Mode::Unknown;
@@ -1171,9 +1265,6 @@ fn execution_mode(
         };
     }
     let has = |flags: &[&str]| args.iter().any(|arg| flags.contains(&arg.as_str()));
-    if is_python_launcher(binary) && python_interactive(args) {
-        return Mode::Unknown;
-    }
     if binary == "just"
         && has(&[
             "--show",
@@ -1195,19 +1286,8 @@ fn execution_mode(
     if operation == ValidationOperation::Lint && has(&["--fix", "--write"]) {
         return Mode::Mutation;
     }
-    if binary == "go" {
-        let flags = option_flags(args, &["-run", "-test.run", "-bench", "-test.bench", "-count", "-test.count", "-timeout", "-test.timeout", "-cpu", "-test.cpu", "-o", "-coverprofile", "-benchtime", "-test.benchtime",
-            ],
-        );
-        if flags.iter().any(|flag| {
-            matches!(*flag, "-list" | "-test.list" | "-h" | "--help" | "-help" | "-test.help")
-        })
-        {
-            return Mode::Listing;
-        }
-        if has(&["-n"]) {
-            return Mode::DryRun;
-        }
+    if binary == "go" && args.first().is_some_and(|arg| arg == "test") {
+        return go_test_options(&args[1..]).mode();
     }
     if matches!(binary, "gradle" | "gradlew") {
         if has(&["--version", "-v", "--help", "-h"]) {
@@ -1224,8 +1304,7 @@ fn execution_mode(
     if has(&["--dry-run", "--dry", "--dryrun"])
         || matches!(binary, "just" | "make" | "task") && has(&["-n"])
         || matches!(binary, "gradle" | "gradlew") && has(&["-m"])
-        || matches!(binary, "mvn" | "mvnw")
-            && has(&["-DskipTests", "-DskipTests=true", "-Dmaven.test.skip=true"])
+
     {
         return Mode::DryRun;
     }
@@ -1239,7 +1318,7 @@ fn execution_mode(
     ]) {
         return Mode::Listing;
     }
-    if has(&["--no-run"]) || binary == "go" && has(&["-c"]) {
+    if has(&["--no-run"]) {
         return Mode::CompilationOnly;
     }
     if binary == "cargo"
@@ -1446,7 +1525,14 @@ fn is_shell_assignment(argument: &str) -> bool {
 fn recognize_operations(binary: &str, args: &[String]) -> (Vec<ValidationOperation>, bool) {
     match binary {
         "cargo" => cargo_operations(args),
-        "pytest" | "vitest" | "jest" => (
+        "pytest" => (
+            (!pytest_info_only(&pytest_options(args)))
+                .then_some(ValidationOperation::Test)
+                .into_iter()
+                .collect(),
+            false,
+        ),
+        "vitest" | "jest" => (
             if args
                 .iter()
                 .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version"))
@@ -1537,10 +1623,15 @@ fn cargo_subcommand_index(args: &[String]) -> Result<Option<usize>, ()> {
     {
         return Ok(None);
     }
+    cargo_global_arguments(args).map(|(subcommand, _)| subcommand)
+}
+
+fn cargo_global_arguments(args: &[String]) -> Result<(Option<usize>, bool), ()> {
     let mut index = 0;
+    let mut changes_directory = false;
     while let Some(argument) = args.get(index) {
-        if matches!(argument.as_str(), "--version" | "-V" | "--list") {
-            return Ok(None);
+        if matches!(argument.as_str(), "--version" | "-V" | "--list" | "--help" | "-h") {
+            return Ok((None, changes_directory));
         }
         if matches!(
             argument.as_str(),
@@ -1557,6 +1648,7 @@ fn cargo_subcommand_index(args: &[String]) -> Result<Option<usize>, ()> {
             if args.get(index + 1).is_none() {
                 return Err(());
             }
+            changes_directory |= argument == "-C";
             index += 2;
             continue;
         }
@@ -1565,15 +1657,141 @@ fn cargo_subcommand_index(args: &[String]) -> Result<Option<usize>, ()> {
             || argument.starts_with("-Z") && argument.len() > 2
             || argument.starts_with("-C") && argument.len() > 2
         {
+            changes_directory |= argument.starts_with("-C");
             index += 1;
             continue;
         }
         if argument.starts_with('-') {
             return Err(());
         }
-        return Ok(Some(index));
+        return Ok((Some(index), changes_directory));
     }
-    Ok(None)
+    Ok((None, changes_directory))
+}
+
+fn cargo_uses_caller_cwd(args: &[String]) -> bool {
+    matches!(cargo_global_arguments(args), Ok((_, false)))
+}
+
+#[derive(Default)]
+struct GoTestOptions<'a> {
+    run: Option<&'a str>,
+    bench: Option<&'a str>,
+    fuzz: Option<&'a str>,
+    list: Option<&'a str>,
+    custom_executor: bool,
+    uncertain: bool,
+    help: bool,
+    dry_run: bool,
+    compile_only: bool,
+}
+
+impl GoTestOptions<'_> {
+    fn has_known_execution_envelope(&self) -> bool {
+        !self.uncertain && !self.custom_executor
+    }
+
+    fn has_fuzz_request(&self) -> bool {
+        self.fuzz.is_some_and(|value| !value.is_empty())
+    }
+
+    fn is_benchmark_only(&self) -> bool {
+        self.run == Some("^$")
+            && self.bench.is_some_and(|value| !value.is_empty())
+            && !self.has_fuzz_request()
+    }
+
+    fn mode(&self) -> ValidationExecutionMode {
+        use ValidationExecutionMode as Mode;
+        if !self.has_known_execution_envelope() {
+            Mode::Unknown
+        } else if self.help {
+            Mode::Listing
+        } else if self.list.is_some_and(|value| !value.is_empty()) {
+            Mode::Listing
+        } else if self.dry_run {
+            Mode::DryRun
+        } else if self.compile_only {
+            Mode::CompilationOnly
+        } else {
+            Mode::Execution
+        }
+    }
+}
+
+fn go_test_options(args: &[String]) -> GoTestOptions<'_> {
+    let mut options = GoTestOptions::default();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if !arg.starts_with('-') {
+            // Packages can precede or follow known Go test flags.
+            continue;
+        }
+        let raw = arg.strip_prefix("--").unwrap_or(&arg[1..]);
+        let (raw, inline) = raw
+            .split_once('=')
+            .map_or((raw, None), |(flag, value)| (flag, Some(value)));
+        let (flag, test_alias) = raw
+            .strip_prefix("test.")
+            .map_or((raw, false), |name| (name, true));
+        match flag {
+            // Go's test.* aliases update the same effective flag values.
+            "run" | "bench" | "fuzz" | "list" | "benchtime" | "blockprofile"
+            | "blockprofilerate" | "count" | "coverprofile" | "cpu" | "cpuprofile"
+            | "fuzzminimizetime" | "fuzztime" | "memprofile" | "memprofilerate"
+            | "mutexprofile" | "mutexprofilefraction" | "outputdir" | "parallel"
+            | "shuffle" | "skip" | "timeout" | "trace" => {
+                let Some(value) = inline.or_else(|| args.next()) else {
+                    options.uncertain = true;
+                    break;
+                };
+                match flag {
+                    "run" => options.run = Some(value),
+                    "bench" => options.bench = Some(value),
+                    "fuzz" => options.fuzz = Some(value),
+                    "list" => options.list = Some(value),
+                    _ => {}
+                }
+            }
+            "exec" | "o" | "asmflags" | "buildmode" | "compiler" | "covermode" | "coverpkg"
+            | "gcflags" | "gccgoflags" | "installsuffix" | "ldflags" | "mod" | "modfile"
+            | "overlay" | "p" | "pgo" | "tags" | "toolexec" if !test_alias => {
+                options.custom_executor |= matches!(flag, "exec" | "toolexec");
+                if inline.or_else(|| args.next()).is_none() {
+                    options.uncertain = true;
+                    break;
+                }
+            }
+            "h" | "help" if !test_alias && inline.is_none() => {
+                options.help = true;
+                break;
+            }
+            "benchmem" | "failfast" | "fullpath" | "short" | "v" => {}
+            "a" | "asan" | "c" | "cover" | "json" | "msan" | "n" | "race" | "trimpath"
+            | "work" | "x" if !test_alias => {
+                let enabled = match inline {
+                    None | Some("1" | "t" | "T" | "TRUE" | "true" | "True") => true,
+                    Some("0" | "f" | "F" | "FALSE" | "false" | "False") => false,
+                    _ => {
+                        options.uncertain = true;
+                        break;
+                    }
+                };
+                match flag {
+                    "n" => options.dry_run = enabled,
+                    "c" => options.compile_only = enabled,
+                    _ => {}
+                }
+            }
+            _ => {
+                // --, -args and unmodeled flags can forward arguments directly
+                // to the test binary. They cannot prove benchmark-only work.
+                options.uncertain = true;
+                break;
+            }
+        }
+    }
+    options
 }
 
 fn cargo_operation(argument: &str) -> Option<ValidationOperation> {
@@ -1589,11 +1807,65 @@ fn cargo_operation(argument: &str) -> Option<ValidationOperation> {
 
 fn python_operation(args: &[String]) -> Option<ValidationOperation> {
     let (module, tail) = python_module(args)?;
-    if tail.iter().take_while(|arg| arg.as_str() != "--")
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version")) {
-        return None;
+    match module {
+        "pytest" if !pytest_info_only(&pytest_options(tail)) => Some(ValidationOperation::Test),
+        "unittest" if !unittest_info_only(tail) => Some(ValidationOperation::Test),
+        _ => None,
     }
-    matches!(module, "pytest" | "unittest").then_some(ValidationOperation::Test)
+}
+
+#[derive(Default)]
+struct MavenTestOptions {
+    listing: bool,
+    ignores_failures: bool,
+    skip_test_compilation: bool,
+    skip_unit_tests: bool,
+}
+
+fn maven_test_options(args: &[String]) -> MavenTestOptions {
+    let mut options = MavenTestOptions::default();
+    let mut fail_never = false;
+    let mut ignore_test_failures = false;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        let property = match flag {
+            "-D" | "--define" => inline.or_else(|| args.next()),
+            _ if arg.starts_with("-D") => Some(&arg[2..]),
+            _ => {
+                options.listing |= matches!(flag, "--help" | "-h" | "--version" | "-v");
+                fail_never |= matches!(flag, "--fail-never" | "-fn");
+                if inline.is_none() {
+                    for _ in 0..runner_option_value_count("mvn", flag) {
+                        let _ = args.next();
+                    }
+                }
+                continue;
+            }
+        };
+        let Some(property) = property else { break; };
+        // Bare definitions are true, and later user definitions replace earlier ones.
+        let (name, value) = property.split_once('=').unwrap_or((property, "true"));
+        let enabled = value.eq_ignore_ascii_case("true");
+        match name {
+            "maven.test.skip" => options.skip_test_compilation = enabled,
+            "skipTests" => options.skip_unit_tests = enabled,
+            "maven.test.failure.ignore" => ignore_test_failures = enabled,
+            _ => {}
+        }
+    }
+    options.ignores_failures = fail_never || ignore_test_failures;
+    options
+}
+
+fn maven_may_run_integration_tests(task: &str) -> bool {
+    matches!(task, "pre-integration-test" | "integration-test" | "post-integration-test"
+        | "verify" | "install" | "deploy")
 }
 
 fn jvm_task_names<'a>(binary: &'a str, args: &'a [String]) -> impl Iterator<Item = &'a str> {
@@ -2198,6 +2470,9 @@ fn validation_cwd_is_unambiguous(
         {
             return false;
         }
+        if binary == "cargo" {
+            return cargo_uses_caller_cwd(args);
+        }
         if binary == "just" {
             let mut index = 0;
             while let Some(arg) = args.get(index) {
@@ -2210,6 +2485,18 @@ fn validation_cwd_is_unambiguous(
                 }
                 index += 1 + if arg.contains('=') { 0 } else { just_option_value_count(arg) };
             }
+            if let Some((program, args)) = args.get(index..)
+                .and_then(just_lane_child)
+                .and_then(|child| child.split_first())
+            {
+                return argv(program, args, depth + 1, allow_lane_sequence);
+            }
+        }
+        if is_python_launcher(&binary)
+            && let Some((program, args)) = rust_build_status_lane_child(args)
+                .and_then(|child| child.split_first())
+        {
+            return argv(program, args, depth + 1, allow_lane_sequence);
         }
         if binary == "uv" && args.first().is_some_and(|arg| arg == "run") {
             return args.get(1).filter(|arg| !arg.starts_with('-'))
@@ -2230,11 +2517,12 @@ fn is_cwd_stable_lane_command(command: &[String]) -> bool {
         return false;
     };
     match program.to_ascii_lowercase().as_str() {
-        "cargo" | "cargo.exe" => true,
+        "cargo" | "cargo.exe" => cargo_uses_caller_cwd(args),
         "just" | "just.exe" => match args.first().map(String::as_str) {
             Some("cargo-lane" | "cargo-lane-isolated-home") => {
                 args.get(1).is_some_and(|lane| literal_package_selector(lane))
-                    && just_lane_child(args).is_some()
+                    && just_lane_child(args).and_then(|child| child.split_first())
+                        .is_some_and(|(program, args)| validation_resource_cwd_is_unambiguous(program, args))
             }
             Some("check-lane" | "clippy-lane") => {
                 args.get(1).is_some_and(|lane| literal_package_selector(lane))
@@ -2243,15 +2531,25 @@ fn is_cwd_stable_lane_command(command: &[String]) -> bool {
             _ => false,
         },
         "python" | "python.exe" | "python3" | "python3.exe" | "py" | "py.exe" => {
-            python_script_index(args).is_some_and(|index| {
-                let script = args[index].replace('\\', "/");
-                (script == "scripts/build/rust_build_status.py"
-                    || script.ends_with("/scripts/build/rust_build_status.py"))
-                    && args.get(index + 1).is_some_and(|arg| arg == "run-lane")
-            })
+            rust_build_status_lane_child(args).and_then(|child| child.split_first())
+                .is_some_and(|(program, args)| validation_resource_cwd_is_unambiguous(program, args))
         }
         _ => false,
     }
+}
+
+fn rust_build_status_lane_child(args: &[String]) -> Option<&[String]> {
+    let index = python_script_index(args)?;
+    let script = args[index].replace('\\', "/");
+    if !(script == "scripts/build/rust_build_status.py"
+        || script.ends_with("/scripts/build/rust_build_status.py"))
+        || args.get(index + 1).is_none_or(|arg| arg != "run-lane")
+    {
+        return None;
+    }
+    let tail = &args[index + 2..];
+    let separator = tail.iter().position(|arg| arg == "--")?;
+    Some(&tail[separator + 1..])
 }
 
 pub fn analyze_validation_policy_script_with_runners(
@@ -2428,7 +2726,9 @@ fn policy_script_with_selection(
             {
                 return policy_script(body, runners, false, depth + 1, leaves);
             }
-            return policy_possible_commands(crate::bash::possible_command_argvs(script), depth, leaves);
+            return policy_possible_commands(
+                crate::bash::possible_command_argvs_from_tree(&tree, script), depth, leaves,
+            );
         };
         commands
     };
@@ -2621,17 +2921,20 @@ fn policy_argv_inner(
     if let Some(policy) = policy_language_tool(&binary, args) {
         return policy;
     }
-    let help_options = if is_python_launcher(&binary) || binary == "pytest" {
-        option_flags(args, &["-m", "-W", "-X", "-k", "--override-ini", "-o", "--rootdir", "--basetemp", "--ignore", "--deselect",
-            ],
-        )
-    } else {
-        runner_flags(&binary, args)
-    };
-    let known_python_module = is_python_launcher(&binary)
-        && python_module(args).is_some_and(|(module, _)| matches!(module, "pytest" | "unittest"));
-    if (known_python_module || matches!(binary.as_str(), "pytest" | "vitest" | "jest" | "make" | "task" | "go" | "dotnet" | "mvn" | "mvnw" | "gradle" | "gradlew" | "cmake" | "ninja" | "msbuild" | "npm" | "pnpm" | "yarn"))
-        && help_options.iter().any(|flag| matches!(*flag, "--help" | "-h" | "--version"))
+    let module_info_only = pytest_args(&binary, args)
+        .is_some_and(|tail| pytest_info_only(&pytest_options(tail)))
+        || is_python_launcher(&binary)
+            && python_module(args)
+                .is_some_and(|(module, tail)| module == "unittest" && unittest_info_only(tail));
+    if module_info_only {
+        return if is_python_launcher(&binary) && python_interactive(args) {
+            Policy::Restricted
+        } else {
+            Policy::ReadOnly
+        };
+    }
+    if matches!(binary.as_str(), "vitest" | "jest" | "make" | "task" | "go" | "dotnet" | "mvn" | "mvnw" | "gradle" | "gradlew" | "cmake" | "ninja" | "msbuild" | "npm" | "pnpm" | "yarn")
+        && runner_flags(&binary, args).iter().any(|flag| matches!(*flag, "--help" | "-h" | "--version"))
     {
         return Policy::ReadOnly;
     }
@@ -2647,7 +2950,7 @@ fn policy_argv_inner(
     {
         return Policy::Restricted;
     }
-    if matches!(binary.as_str(), "python" | "py" | "pytest" | "vitest" | "jest" | "go" | "dotnet" | "npm" | "pnpm" | "yarn")
+    if matches!(binary.as_str(), "python" | "py" | "vitest" | "jest" | "go" | "dotnet" | "npm" | "pnpm" | "yarn")
         && args.first().is_some_and(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V"))
     {
         return Policy::ReadOnly;
@@ -2692,19 +2995,14 @@ fn policy_language_tool(binary: &str, args: &[String]) -> Option<ValidationPolic
         return Some(Policy::Benchmark);
     }
     if binary == "go" && args.first().is_some_and(|arg| arg == "test") {
-        let value = |flag: &str| {
-            args.iter().enumerate().filter_map(|(index, arg)| {
-            if arg == flag { args.get(index + 1).map(String::as_str) }
-            else { arg.split_once('=').filter(|(key, _)| *key == flag).map(|(_, value)| value) }
-        }).next_back()
-        };
-        if value("-run") == Some("^$") && value("-bench").is_some_and(|value| !value.is_empty()) && value("-fuzz").is_none()
-            && !args.iter().any(|arg| {
-                matches!(arg.as_str(), "--" | "-args" | "-test.run") || arg.starts_with("-test.run=")
-            })
-        {
-            return Some(Policy::Benchmark);
-        }
+        use ValidationExecutionMode as Mode;
+        let options = go_test_options(&args[1..]);
+        return Some(match options.mode() {
+            Mode::Execution if options.is_benchmark_only() => Policy::Benchmark,
+            Mode::Execution | Mode::Unknown => Policy::Tests,
+            Mode::Listing if options.help => Policy::ReadOnly,
+            _ => Policy::Restricted,
+        });
     }
     if is_python_launcher(binary) && !python_interactive(args)
         && let Some((module, tail)) = python_module(args)
@@ -2725,7 +3023,7 @@ fn policy_language_tool(binary: &str, args: &[String]) -> Option<ValidationPolic
     if matches!(binary, "mvn" | "mvnw" | "gradle" | "gradlew")
         && jvm_task_names(binary, args).any(|task| {
             if matches!(binary, "mvn" | "mvnw") {
-                matches!(task, "verify" | "integration-test" | "package" | "install" | "deploy")
+                task == "package" || maven_may_run_integration_tests(task)
             } else { matches!(task, "build" | "check") || (task.starts_with("test") || task.ends_with("Test")) && !task.ends_with("Classes") }
         })
         && matches!(execution_mode(binary, args, ValidationOperation::Test), ValidationExecutionMode::Execution | ValidationExecutionMode::Unknown)
@@ -3094,8 +3392,8 @@ fn policy_just(args: &[String], runners: &[RepositoryRunner], depth: usize, leav
         leaves.push(std::iter::once("just".to_owned()).chain(tail.iter().cloned()).collect(),
         );
         let policy = policy_lint(&tail[1..]);
-        // Only these recipes delegate the whole check to the permitted lane
-        // script; cargo-shear and the mixed lint-rust recipe are not exempt.
+        // Only these recipes delegate the whole check to the lane script;
+        // cargo-shear and the mixed lint-rust recipe stay checks.
         return if policy == Policy::Checks && matches!(recipe.as_str(), "clippy" | "clippy-lane")
             && owner.is_some_and(|runner| {
                 runner.admission_runner.as_deref() == Some("rust_build_status")
@@ -3376,7 +3674,7 @@ fn policy_python_code(
         policies.push(if shell_list && !matches!(policy, Policy::Tests | Policy::Checks) {
             // Windows serializes lists using CRT quoting before COMSPEC /c;
             // shell metacharacters are not inert argv. Do not grant compile-
-            // only or readonly authority from that list. Keep visible bans.
+            // only or readonly authority from that list. Keep visible tests and checks.
             Policy::Restricted
         } else if safe_options || matches!(policy, Policy::Restricted | Policy::Tests | Policy::Checks) {
             policy

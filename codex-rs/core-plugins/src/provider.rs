@@ -103,28 +103,24 @@ impl ExecutorPluginProvider {
         }
     }
 
+    pub fn capture_binding(
+        &self,
+        selected_root: &SelectedCapabilityRoot,
+    ) -> Result<codex_exec_server::ResolvedSelectedCapabilityRoot, ExecutorPluginProviderError> {
+        let CapabilityRootLocation::Environment { environment_id, .. } = &selected_root.location;
+        self.environment_manager.capture_selected_capability_root(selected_root)
+            .ok_or_else(|| ExecutorPluginProviderError::UnavailableEnvironment {
+                root_id: selected_root.id.clone(),
+                environment_id: environment_id.clone(),
+            })
+    }
+
     /// Resolves a plugin and retains the exact filesystem used for package access.
     pub async fn resolve_bound(
         &self,
         selected_root: &SelectedCapabilityRoot,
     ) -> Result<Option<ResolvedExecutorPlugin>, ExecutorPluginProviderError> {
-        let root_id = &selected_root.id;
-        let plugin_root = selected_plugin_root(selected_root);
-        let CapabilityRootLocation::Environment { environment_id, .. } = &selected_root.location;
-        let environment = self
-            .environment_manager
-            .get_environment(environment_id)
-            .ok_or_else(|| ExecutorPluginProviderError::UnavailableEnvironment {
-                root_id: root_id.clone(),
-                environment_id: environment_id.clone(),
-            })?;
-        let file_system = environment.get_filesystem();
-        let plugin = resolve_plugin_root(selected_root, plugin_root, file_system.as_ref()).await?;
-
-        Ok(plugin.map(|plugin| ResolvedExecutorPlugin {
-            plugin,
-            file_system,
-        }))
+        self.resolve_captured(&self.capture_binding(selected_root)?).await
     }
 
     /// Resolves metadata through the exact owner captured by the sampling step.
@@ -207,8 +203,12 @@ async fn resolve_plugin_root(
         return Ok(None);
     };
     let contents = file_system
-        .read_file_text(&manifest_uri, /*sandbox*/ None)
+        .read_file_bounded(&manifest_uri, crate::manifest::MAX_MANIFEST_BYTES, /*sandbox*/ None)
         .await
+        .and_then(|bytes| bytes.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "plugin manifest exceeds size limit or changed during read")
+        }))
+        .and_then(|bytes| String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)))
         .map_err(|source| ExecutorPluginProviderError::ReadManifest {
             root_id: root_id.clone(),
             path: manifest_uri.clone(),

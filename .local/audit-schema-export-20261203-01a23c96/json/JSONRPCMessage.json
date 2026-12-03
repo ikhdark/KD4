@@ -1,0 +1,306 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "anyOf": [
+    {
+      "allOf": [
+        {
+          "$ref": "#/definitions/JSONRPCRequest"
+        },
+        {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "result"
+                ],
+                "title": "ResultJSONRPCMessage"
+              },
+              {
+                "required": [
+                  "error"
+                ],
+                "title": "ErrorJSONRPCMessage"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "allOf": [
+        {
+          "$ref": "#/definitions/JSONRPCNotification"
+        },
+        {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "id"
+                ],
+                "title": "IdJSONRPCMessage"
+              },
+              {
+                "required": [
+                  "result"
+                ],
+                "title": "ResultJSONRPCMessage"
+              },
+              {
+                "required": [
+                  "error"
+                ],
+                "title": "ErrorJSONRPCMessage"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "allOf": [
+        {
+          "$ref": "#/definitions/JSONRPCResponse"
+        },
+        {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "method"
+                ],
+                "title": "MethodJSONRPCMessage"
+              },
+              {
+                "required": [
+                  "error"
+                ],
+                "title": "ErrorJSONRPCMessage"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "allOf": [
+        {
+          "$ref": "#/definitions/JSONRPCError"
+        },
+        {
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "method"
+                ],
+                "title": "MethodJSONRPCMessage"
+              },
+              {
+                "required": [
+                  "result"
+                ],
+                "title": "ResultJSONRPCMessage"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "definitions": {
+    "JSONRPCError": {
+      "description": "A response to a request that indicates an error occurred.",
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "method"
+            ],
+            "title": "MethodJSONRPCError"
+          },
+          {
+            "required": [
+              "result"
+            ],
+            "title": "ResultJSONRPCError"
+          }
+        ]
+      },
+      "properties": {
+        "error": {
+          "$ref": "#/definitions/JSONRPCErrorError"
+        },
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        }
+      },
+      "required": [
+        "error",
+        "id"
+      ],
+      "type": "object"
+    },
+    "JSONRPCErrorError": {
+      "properties": {
+        "code": {
+          "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "data": true,
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "JSONRPCNotification": {
+      "description": "A notification which does not expect a response.",
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "id"
+            ],
+            "title": "IdJSONRPCNotification"
+          },
+          {
+            "required": [
+              "result"
+            ],
+            "title": "ResultJSONRPCNotification"
+          },
+          {
+            "required": [
+              "error"
+            ],
+            "title": "ErrorJSONRPCNotification"
+          }
+        ]
+      },
+      "properties": {
+        "method": {
+          "type": "string"
+        },
+        "params": true
+      },
+      "required": [
+        "method"
+      ],
+      "type": "object"
+    },
+    "JSONRPCRequest": {
+      "description": "A request that expects a response.",
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "result"
+            ],
+            "title": "ResultJSONRPCRequest"
+          },
+          {
+            "required": [
+              "error"
+            ],
+            "title": "ErrorJSONRPCRequest"
+          }
+        ]
+      },
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "type": "string"
+        },
+        "params": true,
+        "trace": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/W3cTraceContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
+        }
+      },
+      "required": [
+        "id",
+        "method"
+      ],
+      "type": "object"
+    },
+    "JSONRPCResponse": {
+      "description": "A successful (non-error) response to a request.",
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "method"
+            ],
+            "title": "MethodJSONRPCResponse"
+          },
+          {
+            "required": [
+              "error"
+            ],
+            "title": "ErrorJSONRPCResponse"
+          }
+        ]
+      },
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "result": true
+      },
+      "required": [
+        "id",
+        "result"
+      ],
+      "type": "object"
+    },
+    "RequestId": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "format": "int64",
+          "maximum": 9007199254740991.0,
+          "minimum": -9007199254740991.0,
+          "type": "integer"
+        }
+      ],
+      "description": "A request identifier. Numeric IDs must be integers in the inclusive range -9007199254740991 to 9007199254740991 (JavaScript safe integers). Use a string ID outside this range to preserve identity in JavaScript clients."
+    },
+    "W3cTraceContext": {
+      "properties": {
+        "traceparent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tracestate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "description": "Refers to any valid JSON-RPC object that can be decoded off the wire, or encoded to be sent.",
+  "title": "JSONRPCMessage"
+}

@@ -1,8 +1,8 @@
-use base64::Engine;
 use serde_json::Value as JsonValue;
 use url::Url;
 
 use crate::server::DEFAULT_ISSUER;
+use crate::token_data::decode_jwt_payload;
 
 pub const CODEX_OPEN_APP_URL: &str = "https://chatgpt.com/codex/open-app";
 
@@ -85,13 +85,16 @@ pub(crate) fn compose_success_url(
         "https://platform.api.openai.org"
     };
     let mut params = vec![
-        ("id_token", id_token.to_string()),
         ("needs_setup", needs_setup.to_string()),
         ("org_id", org_id.to_string()),
         ("project_id", project_id.to_string()),
         ("plan_type", plan_type.to_string()),
         ("platform_url", platform_url.to_string()),
     ];
+    if needs_setup {
+        // The existing platform handoff consumes this only for setup.
+        params.push(("id_token", id_token.to_string()));
+    }
     if codex_streamlined_login {
         params.push(("codex_streamlined_login", "true".to_string()));
     }
@@ -104,36 +107,14 @@ pub(crate) fn compose_success_url(
 }
 
 pub(crate) fn jwt_auth_claims(jwt: &str) -> serde_json::Map<String, serde_json::Value> {
-    let mut parts = jwt.split('.');
-    let (_header, payload, _signature) = match (parts.next(), parts.next(), parts.next()) {
-        (Some(header), Some(payload), Some(signature))
-            if !header.is_empty() && !payload.is_empty() && !signature.is_empty() =>
-        {
-            (header, payload, signature)
-        }
-        _ => {
-            eprintln!("Invalid JWT format while extracting claims");
-            return serde_json::Map::new();
-        }
-    };
-    match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) {
-        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-            Ok(mut value) => {
-                if let Some(claims) = value
-                    .get_mut("https://api.openai.com/auth")
-                    .and_then(JsonValue::as_object_mut)
-                {
-                    return claims.clone();
-                }
-                eprintln!("JWT payload missing expected 'https://api.openai.com/auth' object");
+    match decode_jwt_payload::<serde_json::Map<String, JsonValue>>(jwt) {
+        Ok(mut claims) => {
+            if let Some(JsonValue::Object(auth)) = claims.remove("https://api.openai.com/auth") {
+                return auth;
             }
-            Err(error) => {
-                eprintln!("Failed to parse JWT JSON payload: {error}");
-            }
-        },
-        Err(error) => {
-            eprintln!("Failed to base64url-decode JWT payload: {error}");
+            eprintln!("JWT payload missing expected 'https://api.openai.com/auth' object");
         }
+        Err(error) => eprintln!("Failed to decode JWT claims: {error}"),
     }
     serde_json::Map::new()
 }

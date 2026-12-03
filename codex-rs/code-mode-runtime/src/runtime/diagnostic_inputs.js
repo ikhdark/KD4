@@ -8,9 +8,13 @@ function schema_fixture(root, {string = ""} = {}) {
     const annotations = new Set(["$schema","definitions","$defs","description","title","$comment","default"]);
     const primitives = {string, integer:0, number:0, boolean:false, null:null};
     let remaining = 1024, bytes = 65536;
-    function charge(value) {
-        bytes -= new TextEncoder().encode(JSON.stringify(value)).length;
+    const encoder = new TextEncoder();
+    function chargeBytes(count) {
+        bytes -= count;
         if (bytes < 0) throw new RangeError("fixture output budget exceeded");
+    }
+    function charge(value) {
+        chargeBytes(encoder.encode(JSON.stringify(value)).length);
         return value;
     }
     function visit(node, depth, stack) {
@@ -42,12 +46,14 @@ function schema_fixture(root, {string = ""} = {}) {
                 new Set(required).size !== required.length ||
                 required.some(k => typeof k !== "string" || !Object.hasOwn(properties,k)))
                 throw new TypeError("invalid required fixture fields");
+            chargeBytes(2 + required.length + Math.max(0, required.length - 1)); // braces, colons, commas
             return Object.fromEntries(required.map(k => [charge(k), visit(properties[k], depth + 1, stack)]));
         }
         if (node.type === "array" && keys.every(k => ["type","items","minItems"].includes(k))) {
             const count = Object.hasOwn(node, "minItems") ? node.minItems : 0;
             if (!Number.isInteger(count) || count < 0 || count > 32 || !record(node.items))
                 throw new TypeError("expected array item schema and minItems in 0..32");
+            chargeBytes(2 + Math.max(0, count - 1)); // brackets, commas
             return Array.from({length:count}, () => visit(node.items, depth+1, stack));
         }
         if (keys.length === 1 && keys[0] === "type" && Object.hasOwn(primitives, node.type) && typeof node.type === "string")

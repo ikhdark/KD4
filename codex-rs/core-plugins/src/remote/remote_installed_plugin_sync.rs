@@ -42,7 +42,7 @@ use tracing::warn;
 
 const MAX_CONCURRENT_BUNDLE_INSTALLS: usize = 4;
 
-static REMOTE_PLUGIN_CACHE_ROOTS: OnceLock<Mutex<HashMap<PathBuf, Arc<RemotePluginCacheRoot>>>> =
+static REMOTE_PLUGIN_CACHE_ROOTS: OnceLock<Mutex<HashMap<PathBuf, std::sync::Weak<RemotePluginCacheRoot>>>> =
     OnceLock::new();
 
 type LocalCacheChanged = Arc<dyn Fn() + Send + Sync + 'static>;
@@ -132,7 +132,6 @@ struct ActiveSync {
     accepting: bool,
     listeners: SyncListeners,
     wake: Arc<Notify>,
-    has_snapshot_observer: bool,
 }
 
 struct RemoteInstalledPluginBundleSyncGuard {
@@ -141,24 +140,33 @@ struct RemoteInstalledPluginBundleSyncGuard {
     generation: u64,
     wake: Arc<Notify>,
     admitted_publication: AtomicBool,
+    reported_publication: AtomicBool,
 }
 
 impl Drop for RemoteInstalledPluginBundleSyncGuard {
     fn drop(&mut self) {
-        let ready = {
+        let (ready, notify) = {
             let mut state = self.root.lock_state();
-            // Arc registrations outlive cancellation until every blocking owner
-            // of the old pass (including commit/rollback) has released it.
-            if self.authority_epoch != state.authority_epoch
-                && self.admitted_publication.load(Ordering::Relaxed)
+            // The final registration owner cannot run until all admitted
+            // blocking commits or rollbacks have settled.
+            let mut notify = None;
+            if self.admitted_publication.load(Ordering::Relaxed)
+                && !self.reported_publication.load(Ordering::Relaxed)
             {
-                // A superseded pass can lose its result after an already-admitted
-                // blocking commit. Let the replacement invalidate derived caches.
                 state.refresh_local_cache = true;
+                if self.authority_epoch == state.authority_epoch {
+                    notify = state.active.as_ref().and_then(|active| active.listeners.on_local_cache_changed.clone());
+                    if notify.is_some() {
+                        state.refresh_local_cache = false;
+                    }
+                }
             }
             state.active = None;
-            self.root.take_ready_sync(&mut state)
+            (self.root.take_ready_sync(&mut state), notify)
         };
+        if let Some(notify) = notify {
+            notify();
+        }
         if let Some(ready) = ready {
             spawn_remote_installed_plugin_bundle_sync(ready);
         }
@@ -182,7 +190,6 @@ impl RemotePluginCacheRoot {
         state.active = Some(ActiveSync {
             generation: state.generation,
             accepting: true,
-            has_snapshot_observer: request.listeners.on_installed_snapshot.is_some(),
             listeners: request.listeners,
             wake: Arc::clone(&wake),
         });
@@ -194,6 +201,7 @@ impl RemotePluginCacheRoot {
                 generation: state.generation,
                 wake,
                 admitted_publication: AtomicBool::new(false),
+                reported_publication: AtomicBool::new(false),
             }),
         })
     }
@@ -337,10 +345,10 @@ fn enqueue_remote_installed_plugin_bundle_sync(mut request: SyncRequest) {
         if let Some(active) = state.active.as_mut()
             && active.accepting
             && active.generation == generation
-            && (request.listeners.on_installed_snapshot.is_none() || active.has_snapshot_observer)
+            && request.listeners.on_installed_snapshot.is_none()
         {
-            // A newer observation ticket cannot vouch for this pass's bytes.
-            request.listeners.on_installed_snapshot = None;
+            // A new observation ticket must get a fresh pass, not bytes from a
+            // different admission (including a pass whose callback already ran).
             active.listeners.append(request.listeners);
             None
         } else {
@@ -389,7 +397,24 @@ fn spawn_remote_installed_plugin_bundle_sync(ready: ReadySync) {
         );
         let result = tokio::select! {
             biased;
-            _ = cancelled => return,
+            _ = cancelled => {
+                let stale = {
+                    let state = registration.root.lock_state();
+                    if state.authority_epoch == registration.authority_epoch
+                        && state.generation != registration.generation
+                    {
+                        state.active.as_ref().is_some_and(|active| active.listeners.wanted())
+                    } else { false }
+                };
+                if stale {
+                    // Transfer live listeners before the blocking publication
+                    // owner releases the active registration.
+                    finish_remote_installed_plugin_bundle_sync(
+                        inputs, &registration, Err(RemoteInstalledPluginBundleSyncError::Superseded),
+                    );
+                }
+                return;
+            }
             result = sync => result,
         };
         finish_remote_installed_plugin_bundle_sync(inputs, &registration, result);
@@ -437,6 +462,9 @@ fn finish_remote_installed_plugin_bundle_sync(
         active.accepting = false;
         listeners = std::mem::take(&mut active.listeners);
         let changed = outcome.is_some_and(RemoteInstalledPluginBundleSyncOutcome::changed_local_cache);
+        if outcome.is_some() {
+            registration.reported_publication.store(true, Ordering::Relaxed);
+        }
         if changed {
             state.refresh_local_cache = true;
         }
@@ -619,17 +647,11 @@ fn inspect_cached_bundle(
     }) {
         return None;
     }
-    // The entry lock protects these preparatory reads. Root publication custody
-    // is necessary only for the legacy identity backfill that can change disk.
+    // Equal version strings are not provenance. Reacquire a verified
+    // bundle instead of attributing unidentified cached bytes to the inventory.
     match store.remote_plugin_id(&candidate.local_id) {
-        Ok(Some(existing)) if existing != candidate.plugin.id => None,
-        Ok(Some(_)) => Some(Ok(())),
-        Ok(None) => {
-            let Ok(_publication) = registration.lock_for_publication() else {
-                return Some(Ok(()));
-            };
-            Some(store.write_remote_plugin_id(&candidate.local_id, &candidate.plugin.id))
-        }
+        Ok(Some(existing)) if existing == candidate.plugin.id => Some(Ok(())),
+        Ok(_) => None,
         Err(err) => Some(Err(err)),
     }
 }
@@ -724,18 +746,23 @@ async fn sync_remote_installed_plugin_bundles_inner(
         let mut failed = Vec::new();
         for group in candidates.into_values() {
             let mut group = group.into_iter();
-            while let Some(candidate) = group.next() {
-                match inspect_cached_bundle(&store, &candidate, &cache_registration) {
-                    Some(result) => {
-                        if let Err(error) = result {
-                            record_identity_failure(&candidate, &error, &mut failed);
-                        }
-                    }
-                    None => {
-                        misses.push((candidate, group.collect::<Vec<_>>()));
-                        break;
-                    }
-                }
+            let Some(candidate) = group.next() else { continue; };
+            let conflicts = group.filter(|other| {
+                candidate.plugin.id != other.plugin.id
+                    || candidate.release_version() != other.release_version()
+            }).collect::<Vec<_>>();
+            if !conflicts.is_empty() {
+                // Multiple desired identities for one local slot are an
+                // inventory conflict, not a chain of successive replacements.
+                warn!(local_plugin_id = %candidate.local_id.as_key(), "conflicting remote plugin declarations; keeping the existing committed bundle");
+                failed.push(candidate.plugin.id);
+                failed.extend(conflicts.into_iter().map(|other| other.plugin.id));
+                continue;
+            }
+            match inspect_cached_bundle(&store, &candidate, &cache_registration) {
+                Some(Ok(())) => {}
+                Some(Err(error)) => record_identity_failure(&candidate, &error, &mut failed),
+                None => misses.push(candidate),
             }
         }
         Ok::<_, PluginStoreError>((store, (misses, failed)))
@@ -749,15 +776,14 @@ async fn sync_remote_installed_plugin_bundles_inner(
     let mut install_error = None;
     loop {
         while tasks.len() < MAX_CONCURRENT_BUNDLE_INSTALLS {
-            let Some((first, remainder)) = queued.next() else {
+            let Some(candidate) = queued.next() else {
                 break;
             };
             tasks.spawn(install_bundle_group(
                 store.clone(),
                 config.clone(),
                 Arc::clone(&registration),
-                first,
-                remainder,
+                candidate,
             ));
         }
         let Some(result) = tasks.join_next().await else {
@@ -827,80 +853,54 @@ async fn install_bundle_group(
     store: PluginStore,
     config: RemotePluginServiceConfig,
     registration: Arc<RemoteInstalledPluginBundleSyncGuard>,
-    first: BundleCandidate,
-    remainder: Vec<BundleCandidate>,
+    candidate: BundleCandidate,
 ) -> (Vec<String>, Vec<String>, Option<tokio::task::JoinError>) {
     let mut installed = Vec::new();
     let mut failed = Vec::new();
-    for (index, candidate) in std::iter::once(first).chain(remainder).enumerate() {
-        if !registration.is_current() {
-            break;
+    if !registration.is_current() {
+        return (installed, failed, None);
+    }
+    let plugin = &candidate.plugin;
+    let marketplace = candidate.local_id.marketplace_name();
+    let bundle = match crate::remote_bundle::validate_remote_plugin_bundle(
+        &plugin.id,
+        marketplace,
+        &plugin.name,
+        candidate.release_version(),
+        plugin.release.bundle_download_url.as_deref(),
+        plugin.release.app_manifest.clone(),
+    ) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            warn!(
+                remote_plugin_id = %plugin.id, plugin = %plugin.name, %marketplace, %error,
+                "skipping remote installed plugin bundle download"
+            );
+            failed.push(plugin.id.clone());
+            return (installed, failed, None);
         }
-        // Only colliding declarations need an intervening reinspection; the
-        // preceding attempt may have updated exactly this bundle destination.
-        let candidate = if index == 0 {
-            candidate
-        } else {
-            let store = store.clone();
-            let registration = Arc::clone(&registration);
-            match tokio::task::spawn_blocking(move || {
-                let inspection = inspect_cached_bundle(&store, &candidate, &registration);
-                (candidate, inspection)
-            })
-            .await
-            {
-                Ok((candidate, None)) => candidate,
-                Ok((candidate, Some(result))) => {
-                    if let Err(error) = result {
-                        record_identity_failure(&candidate, &error, &mut failed);
-                    }
-                    continue;
-                }
-                Err(error) => return (installed, failed, Some(error)),
-            }
-        };
-        let plugin = &candidate.plugin;
-        let marketplace = candidate.local_id.marketplace_name();
-        let bundle = match crate::remote_bundle::validate_remote_plugin_bundle(
-            &plugin.id,
-            marketplace,
-            &plugin.name,
-            candidate.release_version(),
-            plugin.release.bundle_download_url.as_deref(),
-            plugin.release.app_manifest.clone(),
-        ) {
-            Ok(bundle) => bundle,
-            Err(error) => {
-                warn!(
-                    remote_plugin_id = %plugin.id, plugin = %plugin.name, %marketplace, %error,
-                    "skipping remote installed plugin bundle download"
-                );
-                failed.push(plugin.id.clone());
-                continue;
-            }
-        };
-        let mutation = acquire_remote_plugin_cache_mutation(
-            Arc::clone(&registration.root),
-            marketplace,
-            &plugin.name,
-            Some(Arc::clone(&registration)),
-        );
-        match crate::remote_bundle::download_and_install_remote_plugin_bundle_with_guard(
-            store.codex_home().as_path().to_path_buf(),
-            bundle,
-            &config.http_clients,
-            mutation,
-        )
-        .await
-        {
-            Ok(result) => installed.push(result.plugin_id.as_key()),
-            Err(error) => {
-                warn!(
-                    remote_plugin_id = %plugin.id, plugin = %plugin.name, %marketplace, %error,
-                    "failed to download remote installed plugin bundle"
-                );
-                failed.push(plugin.id.clone());
-            }
+    };
+    let mutation = acquire_remote_plugin_cache_mutation(
+        Arc::clone(&registration.root),
+        marketplace,
+        &plugin.name,
+        Some(Arc::clone(&registration)),
+    );
+    match crate::remote_bundle::download_and_install_remote_plugin_bundle_with_guard(
+        store.codex_home().as_path().to_path_buf(),
+        bundle,
+        &config.http_clients,
+        mutation,
+    )
+    .await
+    {
+        Ok(result) => installed.push(result.plugin_id.as_key()),
+        Err(error) => {
+            warn!(
+                remote_plugin_id = %plugin.id, plugin = %plugin.name, %marketplace, %error,
+                "failed to download remote installed plugin bundle"
+            );
+            failed.push(plugin.id.clone());
         }
     }
     (installed, failed, None)
@@ -937,6 +937,10 @@ fn acquire_remote_plugin_cache_mutation(
         if invalidates_snapshot {
             state.generation = state.generation.wrapping_add(1);
             state.independent_in_flight += 1;
+            if let Some(active) = state.active.as_mut() {
+                active.accepting = false;
+                active.wake.notify_one();
+            }
         }
         *state.in_flight.entry(key.clone()).or_default() += 1;
     }
@@ -1158,7 +1162,14 @@ fn cache_root_state(codex_home: &Path) -> Arc<RemotePluginCacheRoot> {
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(roots.entry(remote_plugin_cache_root(codex_home)).or_default())
+    roots.retain(|_, root| root.strong_count() != 0);
+    let key = remote_plugin_cache_root(codex_home);
+    if let Some(root) = roots.get(&key).and_then(std::sync::Weak::upgrade) {
+        return root;
+    }
+    let root = Arc::new(RemotePluginCacheRoot::default());
+    roots.insert(key, Arc::downgrade(&root));
+    root
 }
 
 pub(crate) fn invalidate_remote_installed_plugin_bundle_sync(codex_home: &Path) {

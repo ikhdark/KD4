@@ -8,6 +8,7 @@ use crate::tools::handlers::multi_agents_spec::create_wait_agent_tool_v2;
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::AssignmentAdmissionOrigin;
 use codex_agent_task_store::AssignmentId;
+use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::AttemptState;
 use codex_agent_task_store::MAX_WAKE_EVENTS_PER_READ;
 use codex_agent_task_store::MAX_WAKE_EVENTS_PER_ROOT;
@@ -270,6 +271,13 @@ impl Handler {
             let mut previous_delivery_at_start = None;
             let mut folded_admission_events = 0_usize;
             let mut folded_completion_events = 0_usize;
+            macro_rules! input_only {
+                ($outcome:expr, $cursor:expr) => {{
+                    let mut result = input_only_result(&turn, $outcome, $cursor, wait_started);
+                    result.previous_delivery = previous_delivery_at_start.clone();
+                    return Ok(result);
+                }};
+            }
             macro_rules! timed_out {
                 ($cursor:expr) => {{
                     let mut result = input_only_result(&turn, WaitOutcome::TimedOut, $cursor, wait_started);
@@ -302,7 +310,7 @@ impl Handler {
                         _ = cancellation_token.cancelled() => return Err(wait_cancelled()),
                         outcome = input.next() => {
                             delivery_checkpoint!($cursor);
-                            return Ok(input_only_result(&turn, outcome, $cursor, wait_started));
+                            input_only!(outcome, $cursor);
                         },
                         _ = wait_until_deadline(deadline) => timed_out!($cursor),
                         result = $future => {
@@ -333,7 +341,7 @@ impl Handler {
                 return Err(wait_cancelled());
             }
             if let Some(outcome) = pending_input!(parsed_cursor) {
-                return Ok(input_only_result(&turn, outcome, parsed_cursor, wait_started));
+                input_only!(outcome, parsed_cursor);
             }
             if args.mailbox_only {
                 // Quiet/slot waits depend on new input, not descendant task
@@ -347,7 +355,7 @@ impl Handler {
                     }
                 };
                 delivery_checkpoint!(parsed_cursor);
-                return Ok(input_only_result(&turn, outcome, parsed_cursor, wait_started));
+                input_only!(outcome, parsed_cursor);
             }
             let coordinator = session.services.agent_control.task_coordinator();
             // Already-pending input does not need durable task-store state. Avoid
@@ -445,21 +453,15 @@ impl Handler {
                         "wait_agent could not initialize its automatic cursor",
                         error,
                     );
-                    if deadline.is_some() {
-                        let prepared = before_delivery!(store.prepare_automatic_wake_cursor(
-                            root_session_id.to_string(), consuming_agent_path.clone(),
-                        ), parsed_cursor).map_err(acquisition_error)?;
-                        let (cursor, previous_delivery) = prepared.commit().await.map_err(acquisition_error)?;
-                        // Only committed or observed cursors can be returned on timeout.
-                        previous_delivery_at_start = previous_delivery
-                            .and_then(|value| serde_json::from_str(&value).ok());
-                        delivery_checkpoint!(cursor);
-                        cursor
-                    } else {
-                        before_delivery!(store.automatic_wake_cursor(
-                            root_session_id.to_string(), consuming_agent_path.clone(),
-                        ), parsed_cursor).map_err(acquisition_error)?
-                    }
+                    let prepared = before_delivery!(store.prepare_automatic_wake_cursor(
+                        root_session_id.to_string(), consuming_agent_path.clone(),
+                    ), parsed_cursor).map_err(acquisition_error)?;
+                    let (cursor, previous_delivery) = prepared.commit().await.map_err(acquisition_error)?;
+                    previous_delivery_at_start = previous_delivery
+                        .map(|value| serde_json::from_str(&value)).transpose()
+                        .map_err(|error| FunctionCallError::RespondToModel(format!("wait_agent prior delivery is invalid: {error}")))?;
+                    delivery_checkpoint!(cursor);
+                    cursor
                 }
                 _ => parsed_cursor,
             };
@@ -471,10 +473,9 @@ impl Handler {
             let mut drained_event_pages = 0_u32;
             let (outcome, wake_read, hydrated_assignments, settled_revision) = 'wait_owner: loop {
                 if let Some(outcome) = pending_input!(cursor) {
-                    return Ok(input_only_result(&turn, outcome, cursor, wait_started));
+                    input_only!(outcome, cursor);
                 }
-                {
-                    let current = before_delivery!(read_wake_events(store.as_ref(), root_session_id.as_deref(), scan_cursor), cursor)
+                let current = before_delivery!(read_wake_events(store.as_ref(), root_session_id.as_deref(), scan_cursor), cursor)
                         .map_err(|error| {
                             task_store_context_error(
                                 "wait_agent",
@@ -482,7 +483,7 @@ impl Handler {
                                 error,
                             )
                         })?;
-                    if current.updated_agents.is_empty() {
+                if current.updated_agents.is_empty() {
                         let revision = match (store.as_ref(), root_session_id.as_deref()) {
                             (Some(store), Some(root)) => before_delivery!(store.task_state_revision_for_root(root), cursor).ok(),
                             _ => None,
@@ -498,7 +499,7 @@ impl Handler {
                             break 'wait_owner (WaitOutcome::MaintenanceActivity, current, owners, revision);
                         }
                     }
-                }
+                let (mut outcome, mut wake_read) = if current.updated_agents.is_empty() {
                 let wait = wait_for_activity(
                     &mut input,
                     deadline,
@@ -507,7 +508,7 @@ impl Handler {
                     root_session_id.as_deref(),
                     scan_cursor,
                 );
-                let (mut outcome, mut wake_read) = tokio::select! {
+                tokio::select! {
                     biased;
                     _ = cancellation_token.cancelled() => {
                         turn.turn_timing_state
@@ -529,7 +530,11 @@ impl Handler {
                         "wait_agent could not read durable typed-task progress",
                         error,
                     )
-                })?;
+                })?
+                } else {
+                    delivery_checkpoint!(cursor);
+                    (WaitOutcome::DurableActivity, current)
+                };
 
                 if outcome == WaitOutcome::TimedOut {
                     timed_out!(cursor);
@@ -607,10 +612,10 @@ impl Handler {
                 }
 
                 if let Some(outcome) = pending_input!(cursor) {
-                    return Ok(input_only_result(&turn, outcome, cursor, wait_started));
+                    input_only!(outcome, cursor);
                 }
                 if matches!(outcome, WaitOutcome::Steered | WaitOutcome::MailboxActivity | WaitOutcome::DeferredCompletion) {
-                    return Ok(input_only_result(&turn, outcome, cursor, wait_started));
+                    input_only!(outcome, cursor);
                 }
                 if !wake_read.updated_agents.is_empty() {
                     prove_durable_forward_progress(scan_cursor, &wake_read).map_err(|message| {
@@ -909,7 +914,7 @@ impl Handler {
                         outcome = input.next() => {
                             turn.turn_timing_state
                                 .record_internally_drained_waits(drained_event_pages);
-                            return Ok(input_only_result(&turn, outcome, cursor, wait_started));
+                            input_only!(outcome, cursor);
                         }
                         _ = wait_until_deadline(deadline) => timed_out!(cursor),
                         _ = tokio::time::sleep(COMPLETION_MAIL_GRACE) => {}
@@ -921,7 +926,7 @@ impl Handler {
                 .record_internally_drained_waits(drained_event_pages);
             let mut typed_deltas = Vec::with_capacity(wake_read.updated_agents.len());
             if let Some(outcome) = pending_input!(cursor) {
-                return Ok(input_only_result(&turn, outcome, cursor, wait_started));
+                input_only!(outcome, cursor);
             }
             // Reuse the settled payload only behind a cross-connection fence.
             // Active/expiring leases are time-dependent and are never cached.
@@ -966,6 +971,24 @@ impl Handler {
                     &event.created_at,
                     &turn.session_telemetry,
                 );
+                if task.current_attempt.attempt_id != event.attempt_id {
+                    typed_deltas.push(json!({
+                        "event_id": event.event_id,
+                        "assignment_id": event.assignment_id,
+                        "attempt_id": event.attempt_id,
+                        "reason": event.reason,
+                        "summary": event.summary,
+                        "created_at": event.created_at,
+                        "historical": true,
+                        "receipt": {
+                            "source": "get_agent_task",
+                            "assignment_id": event.assignment_id,
+                            "attempt_id": event.attempt_id,
+                            "availability": "not_observed"
+                        },
+                    }));
+                    continue;
+                }
                 if task.receipt.is_some() {
                     coordinator
                         .record_root_receipt_hydration_once(event.attempt_id, &turn.session_telemetry);
@@ -982,6 +1005,7 @@ impl Handler {
                     "receipt": durable_receipt_pointer(
                         event.assignment_id.to_string(),
                         task.receipt.is_some(),
+                        Some(event.attempt_id),
                     ),
                     "last_progress_at": task.workspace_status.last_progress_at,
                     "lease_state": task.workspace_status.lease_state,
@@ -994,7 +1018,7 @@ impl Handler {
             failures.extend(owner_assignments.failures.clone());
             for (assignment_id, error) in failures {
                 typed_deltas.push(json!({"assignment_id": assignment_id, "health": "unavailable",
-                    "obligation_resolved": false, "receipt": durable_receipt_pointer(assignment_id.to_string(), false),
+                    "obligation_resolved": false, "receipt": durable_receipt_pointer(assignment_id.to_string(), false, None),
                     "error": error}));
             }
             let unresolved_descendants = coordinator.unavailable_descendants();
@@ -1362,11 +1386,12 @@ fn record_delivered_wait(
     );
 }
 
-fn durable_receipt_pointer(assignment_id: String, available: bool) -> JsonValue {
+fn durable_receipt_pointer(assignment_id: String, available: bool, attempt_id: Option<AttemptId>) -> JsonValue {
     json!({
         "available": available,
         "source": "get_agent_task",
         "assignment_id": assignment_id,
+        "attempt_id": attempt_id,
     })
 }
 

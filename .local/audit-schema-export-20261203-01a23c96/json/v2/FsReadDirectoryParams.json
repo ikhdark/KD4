@@ -1,0 +1,63 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "AbsolutePathBuf": {
+      "description": "A path that is guaranteed to be absolute and normalized (though it is not guaranteed to be canonicalized or exist on the filesystem).\n\nIMPORTANT: When deserializing an `AbsolutePathBuf`, a base path must be set using [AbsolutePathBufGuard::new]. If no base path is set, the deserialization will fail unless the path being deserialized is already absolute.",
+      "type": "string"
+    },
+    "FsReadDirectoryPageParams": {
+      "additionalProperties": false,
+      "description": "Options for one opt-in directory page.",
+      "properties": {
+        "cursor": {
+          "description": "Opaque cursor from the previous page of this exact path on this server.",
+          "maxLength": 6144,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Maximum names considered per page, from 1 through 1024; defaults to 256. A name-byte budget and unavailable entries may reduce the returned count. Names that cannot be represented as UTF-8 are not listed. The server may enumerate all direct children to select the next page.",
+          "format": "uint32",
+          "maximum": 1024.0,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "description": "List direct child names for a directory.",
+  "properties": {
+    "pagination": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/FsReadDirectoryPageParams"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Set to an object (including `{}`) to opt into lexicographic pages. Omit or set to null for a non-paged listing; exceeding the response budget returns an error."
+    },
+    "path": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/AbsolutePathBuf"
+        }
+      ],
+      "description": "Absolute directory path to read. Accepts a native path or a `file:` URI."
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "title": "FsReadDirectoryParams",
+  "type": "object"
+}

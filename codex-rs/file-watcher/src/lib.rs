@@ -1315,10 +1315,7 @@ impl FileWatcher {
         Ok(())
     }
 
-    /// The vendored Windows backend removes one exact path and acknowledges only
-    /// after its callback owner stops. Pure disjoint retirement can therefore
-    /// leave unrelated native registrations untouched. Other backends retain
-    /// replacement semantics until their subtree-unwatch behavior is established.
+    /// Windows acknowledges exact retirement. Keep the fast path disjoint.
     #[cfg(windows)]
     fn retire_disjoint_native_paths(
         guard: &mut FileWatcherInner,
@@ -2004,6 +2001,7 @@ impl FileWatcher {
         }
 
         let mut inner_guard: Option<std::sync::MutexGuard<'_, FileWatcherInner>> = None;
+        let mut promoted_watches = Vec::new();
         for (subscriber_id, subscriber_watch, old_actual, new_actual, new_matched, count) in
             actual_watch_moves
         {
@@ -2027,9 +2025,7 @@ impl FileWatcher {
                     watch_state.last_exists = new_matched.path.exists();
                     watch_state.matched = new_matched;
                 }
-                state
-                    .pending_requests
-                    .remove(&(subscriber_id, subscriber_watch));
+                promoted_watches.push((subscriber_id, subscriber_watch));
             } else {
                 subscriber.tx.mark_rescan_required();
                 state
@@ -2087,6 +2083,31 @@ impl FileWatcher {
                     if let Some(reconcile_tx) = reconcile_tx {
                         request_reconciliation(reconcile_tx);
                     }
+                }
+            }
+        }
+        // A fallback ancestor may not have observed an alias retarget between
+        // resolution and installation. Re-read after *all* target and guard
+        // moves have been installed, regardless of their iteration order.
+        for (subscriber_id, key) in promoted_watches {
+            let stable = state
+                .subscribers
+                .get(&subscriber_id)
+                .and_then(|subscriber| subscriber.watched_paths.get(&key))
+                .is_some_and(|watch| {
+                    let (actual, matched, _) = actual_watch_path(&key.requested);
+                    watch.actual == actual && watch.matched == matched
+                });
+            filter_changed = true;
+            if stable {
+                state.pending_requests.remove(&(subscriber_id, key));
+            } else {
+                state.pending_requests.insert((subscriber_id, key));
+                if let Some(subscriber) = state.subscribers.get(&subscriber_id) {
+                    subscriber.tx.mark_rescan_required();
+                }
+                if let Some(tx) = reconcile_tx {
+                    request_reconciliation(tx);
                 }
             }
         }
@@ -2268,6 +2289,18 @@ impl RawEventAdmission {
                     }
                     if watch.fallback {
                         namespaces.children.insert(watch.actual.path.clone());
+                    }
+                    // A covered case-insensitive Windows guard must admit
+                    // child spellings other than those in the request. The
+                    // event worker still matches only the requested leaf.
+                    #[cfg(windows)]
+                    if key.namespace_guard
+                        && matches!(
+                            codex_file_system::directory_case_sensitive(matched),
+                            Ok(Some(false))
+                        )
+                    {
+                        namespaces.children.insert(matched.to_path_buf());
                     }
                     // Guard aliases can report a watched namespace component
                     // under the canonical name of its containing directory
@@ -2541,7 +2574,8 @@ fn guard_aliases(
         .filter_map(|(key, watch)| {
             let requested = key.requested.path.as_path();
             let canonical = watch.matched.path.as_path();
-            (key.namespace_guard && requested != canonical).then_some((requested, canonical))
+            (key.namespace_guard && (cfg!(windows) || requested != canonical))
+                .then_some((requested, canonical))
         })
         .collect()
 }
@@ -2585,14 +2619,49 @@ fn guard_mapped_event_paths<'a>(
             {
                 mapped.entry(requested.to_path_buf()).or_default().push(path);
             }
-            if let Some(path) =
-                canonical_guard_child(&guards, requested).and_then(|path| event_paths.exact(&path))
-            {
-                mapped.entry(requested.to_path_buf()).or_default().push(path);
+            if let Some(projected) = canonical_guard_child(&guards, requested) {
+                if let Some(path) = event_paths.exact(&projected) {
+                    mapped.entry(requested.to_path_buf()).or_default().push(path);
+                }
+                #[cfg(windows)]
+                if let Some(parent) = projected.parent()
+                    && let Some(name) = projected.file_name()
+                {
+                    let mut variants = event_paths.children(parent).iter().copied().filter(|event| {
+                        *event != projected && event.file_name().is_some_and(|event_name| {
+                            windows_child_names_match(name, event_name)
+                        })
+                    }).peekable();
+                    if variants.peek().is_some()
+                        && matches!(
+                            codex_file_system::directory_case_sensitive(parent),
+                            Ok(Some(false))
+                        )
+                    {
+                        mapped.entry(requested.to_path_buf()).or_default().extend(variants);
+                    }
+                }
             }
         }
     }
     mapped
+}
+
+#[cfg(windows)]
+fn windows_child_names_match(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::CSTR_EQUAL;
+    use windows_sys::Win32::Globalization::CompareStringOrdinal;
+
+    let left: Vec<_> = left.encode_wide().collect();
+    let right: Vec<_> = right.encode_wide().collect();
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+    else {
+        return false;
+    };
+    // SAFETY: both UTF-16 buffers live through the call, with explicit lengths.
+    let result = unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) };
+    result == CSTR_EQUAL
 }
 
 /// Per-batch lexical index: Path ordering is component-based so a subtree is

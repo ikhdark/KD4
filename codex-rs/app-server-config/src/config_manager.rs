@@ -38,7 +38,6 @@ use tracing::warn;
 /// without turning the manager into a long-lived authority over config files.
 const CONFIG_LOAD_CACHE_TTL: Duration = Duration::from_millis(250);
 const CONFIG_LOAD_CACHE_ENTRIES: usize = 8;
-const CONFIG_LOAD_TRACKED_FLIGHTS: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
 #[error("configuration changed before managed policy admission; retry the request")]
@@ -54,18 +53,105 @@ struct ConfigLoadCacheKey {
 
 #[derive(Debug, Clone)]
 struct ConfigLoadCacheEntry {
-    key: ConfigLoadCacheKey,
+    key: Arc<ConfigLoadCacheKey>,
     generation: u64,
     loaded_at: Instant,
-    config: Config,
+    config: Arc<Config>,
 }
 
 #[derive(Default)]
 struct ConfigLoadCache {
     ready: VecDeque<ConfigLoadCacheEntry>,
-    // A canceled builder releases its gate. A waiting caller can then retry;
-    // there is no detached producer or failed result retained indefinitely.
-    flights: Vec<(ConfigLoadCacheKey, u64, Weak<tokio::sync::Mutex<()>>)>,
+    // Track every admitted key. Weak entries do not extend a flight's lifetime,
+    // and distinct keys already load concurrently.
+    flights: Vec<(Arc<ConfigLoadCacheKey>, u64, Weak<ConfigLoadFlight>)>,
+}
+
+impl ConfigLoadCache {
+    fn ready_config(&self, key: &ConfigLoadCacheKey, generation: u64) -> Option<Arc<Config>> {
+        self.ready.iter().find_map(|entry| {
+            (entry.generation == generation
+                && entry.key.as_ref() == key
+                && entry.loaded_at.elapsed() <= CONFIG_LOAD_CACHE_TTL)
+                .then(|| Arc::clone(&entry.config))
+        })
+    }
+}
+
+enum ConfigLoadLookup {
+    Ready(Arc<Config>),
+    InFlight(Arc<ConfigLoadFlight>),
+}
+
+struct ConfigLoadFlight {
+    // A canceled builder drops the guard without a result, and a joined caller
+    // can take over. The build is never detached from its callers.
+    result: tokio::sync::Mutex<Option<Result<Arc<Config>, SharedConfigLoadError>>>,
+    cache: Weak<RwLock<ConfigLoadCache>>,
+}
+
+impl ConfigLoadFlight {
+    // Completed flights are unregistered before delivering their result. Only
+    // joined callers retain it, so subsequent independent calls can retry.
+    fn retire(&self, ready: Option<ConfigLoadCacheEntry>) {
+        let Some(cache) = self.cache.upgrade() else {
+            return;
+        };
+        let mut cache = cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.flights.retain(|(_, _, flight)| !std::ptr::eq(flight.as_ptr(), self));
+        if let Some(ready) = ready {
+            cache.ready.retain(|entry| {
+                entry.generation == ready.generation
+                    && entry.loaded_at.elapsed() <= CONFIG_LOAD_CACHE_TTL
+                    && entry.key != ready.key
+            });
+            cache.ready.push_back(ready);
+            while cache.ready.len() > CONFIG_LOAD_CACHE_ENTRIES {
+                cache.ready.pop_front();
+            }
+        }
+    }
+}
+
+impl Drop for ConfigLoadFlight {
+    fn drop(&mut self) {
+        if self.result.get_mut().is_none() {
+            self.retire(None);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SharedConfigLoadError(Arc<std::io::Error>);
+
+impl SharedConfigLoadError {
+    fn to_io_error(&self) -> std::io::Error {
+        if let Some(code) = self.0.raw_os_error() {
+            std::io::Error::from_raw_os_error(code)
+        } else if self.0.get_ref().is_none() {
+            std::io::Error::from(self.0.kind())
+        } else {
+            std::io::Error::new(self.0.kind(), self.clone())
+        }
+    }
+}
+
+impl std::fmt::Display for SharedConfigLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for SharedConfigLoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        // RPC error mapping follows the source chain to find managed-policy
+        // errors; do not flatten the original into a display string.
+        self.0
+            .get_ref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
+    }
 }
 
 #[derive(Default)]
@@ -482,6 +568,36 @@ impl ConfigManager {
             .map_err(std::io::Error::other)
     }
 
+    /// Commit a staged write and publish its new generation under one policy
+    /// fence. The caller already holds the file lock and must own both actions
+    /// even if the request that started the commit is canceled.
+    pub(crate) fn commit_config_with_current_policy<T>(
+        &self,
+        generation: u64,
+        commit: impl FnOnce() -> anyhow::Result<Option<T>>,
+    ) -> std::io::Result<anyhow::Result<Option<T>>> {
+        let loader = self
+            .cloud_config_bundle
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.policy_generation() != generation {
+            return Err(std::io::Error::other(ConfigGenerationChanged));
+        }
+
+        let mut committed = false;
+        let result = loader.bundle.publish_if_current(|| {
+            let result = commit();
+            committed = matches!(&result, Ok(Some(_)));
+            result
+        });
+        // The auth fence is released; keep the exclusive policy fence until
+        // both the persisted config and the cache generation are visible.
+        if committed {
+            self.invalidate_load_cache_locked("explicit_policy_invalidation");
+        }
+        result.map_err(std::io::Error::other)
+    }
+
     pub async fn complete_auth_transition(
         &self,
         auth_manager: Arc<AuthManager>,
@@ -706,7 +822,7 @@ impl ConfigManager {
     #[instrument(level = "trace", skip_all)]
     #[expect(
         clippy::await_holding_invalid_type,
-        reason = "Single-flight gate: equal concurrent loads wait for the first build and reuse its cached config"
+        reason = "Single-flight gate: equal concurrent loads share the first completed build result"
     )]
     async fn load_with_cli_overrides_inner(
         &self,
@@ -748,17 +864,16 @@ impl ConfigManager {
                 )
             })?);
         }
-        let merged_cli_overrides = cli_overrides
-            .iter()
-            .cloned()
-            .chain(
-                request_overrides
-                    .into_iter()
-                    .collect::<BTreeMap<_, _>>()
-                    .into_iter()
-                    .map(|(key, value)| (key, json_to_toml(value))),
-            )
-            .collect::<Vec<_>>();
+        let mut merged_cli_overrides = cli_overrides.to_vec();
+        for (key, value) in request_overrides.into_iter().collect::<BTreeMap<_, _>>() {
+            let value = json_to_toml(value).map_err(|err| {
+                std::io::Error::new(
+                    err.kind(),
+                    format!("invalid configuration override {key:?}: {err}"),
+                )
+            })?;
+            merged_cli_overrides.push((key, value));
+        }
 
         let cache_key = ConfigLoadCacheKey {
             cli_overrides: merged_cli_overrides.clone(),
@@ -767,40 +882,52 @@ impl ConfigManager {
             ignore_project_config,
         };
         let generation = self.load_generation.load(Ordering::Acquire);
-        self.validate_policy_generation(generation)?;
         if let Some(config) = self.cached_config(&cache_key, generation) {
+            let config = Config::clone(&config);
             return self.with_current_policy(generation, || config);
         }
 
-        let flight = self.with_current_policy(generation, || {
+        let cache_key = Arc::new(cache_key);
+        let lookup = self.with_current_policy(generation, || {
             let mut cache = self
                 .load_cache
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.flights.retain(|(_, entry_generation, gate)| {
-                *entry_generation == generation && gate.strong_count() > 0
-            });
-            if let Some(gate) = cache.flights.iter().find_map(|(key, entry_generation, gate)| {
+            // Recheck under the registration lock: a successful build may have
+            // published and retired after the fast path missed.
+            if let Some(config) = cache.ready_config(&cache_key, generation) {
+                return ConfigLoadLookup::Ready(config);
+            }
+            if let Some(flight) = cache.flights.iter().find_map(|(key, entry_generation, flight)| {
                 (key == &cache_key && *entry_generation == generation)
-                    .then(|| gate.upgrade())
+                    .then(|| flight.upgrade())
                     .flatten()
             }) {
-                gate
-            } else {
-                let gate = Arc::new(tokio::sync::Mutex::new(()));
-                if cache.flights.len() < CONFIG_LOAD_TRACKED_FLIGHTS {
-                    cache.flights.push((cache_key.clone(), generation, Arc::downgrade(&gate)));
-                }
-                gate
+                return ConfigLoadLookup::InFlight(flight);
             }
-        })?;
-        let _flight = flight.lock().await;
-        self.validate_policy_generation(generation)?;
-        if let Some(config) = self.cached_config(&cache_key, generation) {
-            return self.with_current_policy(generation, || config);
-        }
 
-        let mut config = codex_core::config::ConfigBuilder::default()
+            let flight = Arc::new(ConfigLoadFlight {
+                result: tokio::sync::Mutex::new(None),
+                cache: Arc::downgrade(&self.load_cache),
+            });
+            cache.flights.push((Arc::clone(&cache_key), generation, Arc::downgrade(&flight)));
+            ConfigLoadLookup::InFlight(flight)
+        })?;
+        let flight = match lookup {
+            ConfigLoadLookup::Ready(config) => return Ok(Config::clone(&config)),
+            ConfigLoadLookup::InFlight(flight) => flight,
+        };
+        let mut result = flight.result.lock().await;
+        if let Some(completed) = result.as_ref() {
+            let completed = self.with_current_policy(generation, || completed.clone())?;
+            drop(result);
+            return completed
+                .map(|config| Config::clone(&config))
+                .map_err(|err| err.to_io_error());
+        }
+        self.validate_policy_generation(generation)?;
+
+        let loaded = codex_core::config::ConfigBuilder::default()
             .codex_home(self.codex_home.clone())
             .cli_overrides(merged_cli_overrides)
             .loader_overrides(self.loader_overrides.clone())
@@ -811,37 +938,35 @@ impl ConfigManager {
             .thread_config_loader(self.current_thread_config_loader())
             .ignore_project_config(ignore_project_config)
             .build()
-            .await?;
+            .await;
+        let mut config = match loaded {
+            Ok(config) => config,
+            Err(err) => {
+                let err = SharedConfigLoadError(Arc::new(err));
+                let returned = err.to_io_error();
+                *result = Some(Err(err));
+                flight.retire(None);
+                return Err(returned);
+            }
+        };
         self.apply_runtime_feature_enablement(&mut config);
         self.apply_arg0_paths(&mut config);
         self.with_current_policy(generation, || {
-            if let Ok(mut cache) = self.load_cache.write() {
-                cache.ready.retain(|entry| {
-                    entry.generation == generation
-                        && entry.loaded_at.elapsed() <= CONFIG_LOAD_CACHE_TTL
-                        && entry.key != cache_key
-                });
-                cache.ready.push_back(ConfigLoadCacheEntry {
-                    key: cache_key,
-                    generation,
-                    loaded_at: Instant::now(),
-                    config: config.clone(),
-                });
-                while cache.ready.len() > CONFIG_LOAD_CACHE_ENTRIES {
-                    cache.ready.pop_front();
-                }
-            }
+            let config = Arc::new(config);
+            *result = Some(Ok(Arc::clone(&config)));
+            flight.retire(Some(ConfigLoadCacheEntry {
+                key: cache_key,
+                generation,
+                loaded_at: Instant::now(),
+                config: Arc::clone(&config),
+            }));
             config
         })
+        .map(|config| Config::clone(&config))
     }
 
-    fn cached_config(&self, key: &ConfigLoadCacheKey, generation: u64) -> Option<Config> {
-        self.load_cache.read().ok()?.ready.iter().find_map(|entry| {
-            (entry.generation == generation
-                && &entry.key == key
-                && entry.loaded_at.elapsed() <= CONFIG_LOAD_CACHE_TTL)
-                .then(|| entry.config.clone())
-        })
+    fn cached_config(&self, key: &ConfigLoadCacheKey, generation: u64) -> Option<Arc<Config>> {
+        self.load_cache.read().ok()?.ready_config(key, generation)
     }
 
     pub async fn load_config_layers_for_cwd(

@@ -10,6 +10,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
 
+from plugin_files import reject_json_constant, validate_plugin_name
+
 
 TODO_MARKER = "[TODO:"
 SEMVER_RE = re.compile(
@@ -59,7 +61,7 @@ def load_json_object(path: Path, errors: list[str]) -> dict[str, Any] | None:
         errors.append("missing `.codex-plugin/plugin.json`")
         return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
     except (OSError, UnicodeDecodeError):
         errors.append("unable to read `.codex-plugin/plugin.json`")
         return None
@@ -72,18 +74,28 @@ def load_json_object(path: Path, errors: list[str]) -> dict[str, Any] | None:
     return payload
 
 
-def reject_todo_markers(value: Any, path: str, errors: list[str]) -> None:
+def reject_todo_markers(
+    value: Any, path: str, errors: list[str], seen: set[int] | None = None
+) -> None:
     if isinstance(value, str):
         if TODO_MARKER in value:
             errors.append(f"{path} still contains a `[TODO: ...]` placeholder")
         return
+    if not isinstance(value, (list, dict)):
+        return
+    # YAML anchors can reference the same collection, including itself.
+    if seen is None:
+        seen = set()
+    if id(value) in seen:
+        return
+    seen.add(id(value))
     if isinstance(value, list):
         for index, item in enumerate(value):
-            reject_todo_markers(item, f"{path}[{index}]", errors)
-        return
-    if isinstance(value, dict):
+            reject_todo_markers(item, f"{path}[{index}]", errors, seen)
+    else:
         for key, item in value.items():
-            reject_todo_markers(item, f"{path}.{key}", errors)
+            reject_todo_markers(key, f"{path} key {key!r}", errors, seen)
+            reject_todo_markers(item, f"{path}.{key}", errors, seen)
 
 
 def validate_manifest_shape(
@@ -110,7 +122,21 @@ def validate_manifest_shape(
         errors.append(f"plugin.json field `{key}` is not accepted by plugin validation")
 
     validate_optional_non_empty_string(manifest, "id", errors)
-    require_non_empty_string(manifest, "name", errors)
+    name = require_non_empty_string(manifest, "name", errors)
+    if name is not None:
+        try:
+            validate_plugin_name(name)
+        except ValueError as exc:
+            errors.append(str(exc))
+        if name != plugin_root.name:
+            errors.append("plugin.json field `name` must match the plugin directory name")
+    for key in ("homepage", "repository", "license"):
+        if key in manifest and not isinstance(manifest[key], str):
+            errors.append(f"plugin.json field `{key}` must be a string")
+    if "keywords" in manifest:
+        keywords = manifest["keywords"]
+        if not isinstance(keywords, list) or any(not isinstance(item, str) for item in keywords):
+            errors.append("plugin.json field `keywords` must be an array of strings")
     version = require_non_empty_string(manifest, "version", errors)
     if version is not None and SEMVER_RE.fullmatch(version) is None:
         errors.append("plugin.json field `version` must be strict semver")
@@ -411,13 +437,14 @@ def load_companion_json_object(
         errors.append(f"{label} is required when its plugin.json field is present")
         return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         errors.append(f"{label} must contain valid JSON")
         return None
     if not isinstance(payload, dict):
         errors.append(f"{label} must contain a JSON object")
         return None
+    reject_todo_markers(payload, label, errors)
     return payload
 
 
@@ -469,6 +496,7 @@ def validate_skill_manifest(skill_root: Path, errors: list[str]) -> None:
     if not isinstance(frontmatter, dict):
         errors.append(f"skill `{skill_root.name}` frontmatter must be an object")
         return
+    reject_todo_markers(frontmatter, f"skill `{skill_root.name}` frontmatter", errors)
     skill_name = frontmatter.get("name")
     if not isinstance(skill_name, str) or not skill_name.strip():
         errors.append(
@@ -517,6 +545,7 @@ def validate_skill_agent_manifest(
         errors.append(f"skill `{skill_root.name}` agent YAML must be an object")
         return
 
+    reject_todo_markers(payload, f"skill `{skill_root.name}` agent YAML", errors)
     reject_skill_agent_unknown_fields(
         payload,
         {"interface", "policy", "dependencies"},
@@ -660,12 +689,16 @@ def validate_asset_path(
     ):
         errors.append(f"{label} must stay inside the plugin archive")
         return
-    resolved_path = (base_dir / candidate.as_posix()).resolve()
-    if not resolved_path.is_relative_to(allowed_root.resolve()):
-        errors.append(f"{label} must stay inside the plugin archive")
-        return
-    if not resolved_path.is_file():
-        errors.append(f"{label} points to a missing file")
+    try:
+        resolved_path = (base_dir / candidate.as_posix()).resolve()
+        root = allowed_root.resolve()
+        if not resolved_path.is_relative_to(root):
+            errors.append(f"{label} must stay inside the plugin archive")
+            return
+        if not resolved_path.is_file():
+            errors.append(f"{label} points to a missing file")
+    except (OSError, RuntimeError, ValueError):
+        errors.append(f"{label} is not a resolvable path")
 
 
 if __name__ == "__main__":

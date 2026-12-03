@@ -50,6 +50,23 @@ impl AgentGraphStore for LocalAgentGraphStore {
         })
     }
 
+    fn list_indexed_reconciled_thread_spawn_edges<'a>(
+        &'a self,
+        root: ThreadId,
+        retained: &'a std::collections::HashMap<ThreadId, Vec<ThreadId>>,
+        extra: &'a std::collections::HashMap<ThreadId, Vec<ThreadId>>,
+    ) -> AgentGraphStoreFuture<'a, Vec<(ThreadId, ThreadId)>> {
+        Box::pin(async move {
+            self.state_db
+                .list_indexed_reconciled_thread_spawn_edges(root, |parent| {
+                    retained.get(&parent).into_iter().flatten()
+                        .chain(extra.get(&parent).into_iter().flatten()).copied().collect()
+                })
+                .await
+                .map_err(|err| internal_error("reconcile indexed thread-spawn edges", err))
+        })
+    }
+
     fn upsert_thread_spawn_edge(
         &self,
         parent_thread_id: ThreadId,

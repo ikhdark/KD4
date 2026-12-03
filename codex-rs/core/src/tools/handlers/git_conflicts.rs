@@ -11,6 +11,7 @@ use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::git_inspection::git_observation_output;
+use crate::tools::handlers::git_inspection::native_limit_retry;
 use crate::tools::handlers::git_inspection::prepare_git_read;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::registry::CoreToolRuntime;
@@ -90,16 +91,25 @@ impl ToolExecutor<ToolInvocation> for GitConflictsHandler {
                 .to_abs_path()
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
                 .to_path_buf();
+            let max_files = args.max_files.unwrap_or(50);
+            let max_markers = args.max_markers.unwrap_or(20);
             let result = tokio::select! {
                 _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel("git_conflicts cancelled; no repository writes were requested".into())),
-                result = codex_git_utils::inspect_conflicts(cwd, args.paths, args.max_files.unwrap_or(50), args.max_markers.unwrap_or(20)) => result.map_err(FunctionCallError::RespondToModel)?,
+                result = codex_git_utils::inspect_conflicts(cwd, args.paths, max_files, max_markers) => result.map_err(FunctionCallError::RespondToModel)?,
             };
             let mut guidance = Vec::new();
             if result.truncated {
-                guidance.push("Conflicted paths cap at 1000. Partition by nonoverlapping literal paths, or discover the complete index inventory with an authorized read-only Git ls-files --unmerged -z -- operation. A fresh observation can differ from this one.");
+                let retry = native_limit_retry("max_files", max_files, 1000);
+                guidance.push(format!("Conflicted paths cap at 1000.{retry} If the native limit is insufficient, partition by nonoverlapping literal paths, or discover the complete index inventory with an authorized read-only Git ls-files --unmerged -z -- operation. A fresh observation can differ from this one."));
             }
             if result.files.iter().any(|file| file.marker_scan.markers_truncated) {
-                guidance.push("Marker locations are bounded per file and to 1000 across the response. Narrow the literal path selection or use read_file line ranges on the relevant worktree file; marker lines are advisory, and index stages remain authoritative.");
+                let returned = result.files.iter().map(|file| file.marker_scan.markers.len()).sum::<usize>();
+                let retry = if returned < 1000 {
+                    native_limit_retry("max_markers", max_markers, 1000)
+                } else {
+                    String::new()
+                };
+                guidance.push(format!("Marker locations are bounded per file and to 1000 across the response.{retry} If the native limit is insufficient, narrow the literal path selection or use read_file line ranges on the worktree file; marker lines are advisory, and index stages remain authoritative."));
             }
             let mut output = serde_json::to_value(result)
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;

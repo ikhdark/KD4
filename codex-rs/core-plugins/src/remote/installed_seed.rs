@@ -96,7 +96,7 @@ pub(crate) fn remote_installed_plugins_seed_path(
 pub(crate) fn load_remote_installed_plugins_seed(
     path: &Path,
 ) -> Option<Vec<RemoteInstalledPluginSeedEntry>> {
-    let bytes = match std::fs::read(path) {
+    let bytes = match super::cache_io::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(err) => {
@@ -124,10 +124,12 @@ pub(crate) fn write_remote_installed_plugins_seed(
     path: &Path,
     plugins: &[RemoteInstalledPluginSeedEntry],
 ) -> std::io::Result<()> {
-    let contents = serde_json::to_string(&RemoteInstalledPluginsSeedFileRef {
-        schema_version: REMOTE_INSTALLED_PLUGINS_SEED_SCHEMA_VERSION,
-        plugins,
-    })
-    .map_err(std::io::Error::other)?;
-    codex_file_system::write_atomically(path, &contents)
+    super::cache_io::write(
+        path,
+        &RemoteInstalledPluginsSeedFileRef {
+            schema_version: REMOTE_INSTALLED_PLUGINS_SEED_SCHEMA_VERSION,
+            plugins,
+        },
+        /*pretty*/ false,
+    )
 }

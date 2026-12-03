@@ -1,0 +1,46 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "McpServerElicitationAction": {
+      "enum": [
+        "accept",
+        "decline",
+        "cancel"
+      ],
+      "type": "string"
+    }
+  },
+  "if": {
+    "properties": {
+      "action": {
+        "enum": [
+          "decline",
+          "cancel"
+        ]
+      }
+    }
+  },
+  "properties": {
+    "_meta": {
+      "description": "MCP result metadata is an object whose values may be any JSON. The opt-in openai/form extension may return opaque JSON metadata."
+    },
+    "action": {
+      "$ref": "#/definitions/McpServerElicitationAction"
+    },
+    "content": {
+      "description": "Accepted MCP forms return an object matching the originating requestedSchema. The opt-in openai/form extension can return any JSON. Omit or set to null on decline, cancellation, or MCP URL-mode acceptance."
+    }
+  },
+  "required": [
+    "action"
+  ],
+  "then": {
+    "properties": {
+      "content": {
+        "type": "null"
+      }
+    }
+  },
+  "title": "McpServerElicitationRequestResponse",
+  "type": "object"
+}

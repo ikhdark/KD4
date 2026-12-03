@@ -1,7 +1,6 @@
 //! Authenticated account analytics reads. Attribution and missing amounts remain unmodified.
 
 use super::Client;
-use super::PathStyle;
 use super::RequestError;
 use crate::analytics_models as models;
 use http::Method;
@@ -31,7 +30,10 @@ pub enum AnalyticsResponse {
 }
 
 impl Client {
-    /// Fetches one report for an inclusive UTC date range supplied by the caller.
+    /// Fetches one report, requesting the supplied inclusive UTC date range where supported.
+    ///
+    /// `Credits` returns the backend's credit-usage event response as-is; this
+    /// request neither sends the date bounds nor filters the response locally.
     pub async fn get_account_analytics(
         &self,
         report: AnalyticsReport,
@@ -49,12 +51,7 @@ impl Client {
             AnalyticsReport::Plugins { .. } => "analytics/daily-plugin-usage-metrics",
             AnalyticsReport::Skills { .. } => "analytics/daily-skill-usage-metrics",
         };
-        let prefix = match self.path_style {
-            PathStyle::CodexApi => "api/codex",
-            PathStyle::ChatGptApi => "wham",
-        };
-        let mut url = url::Url::parse(&format!("{}/{prefix}/{route}", self.base_url))
-            .map_err(anyhow::Error::from)?;
+        let mut url = self.route_url(route)?;
         if report != AnalyticsReport::Credits {
             url.query_pairs_mut()
                 .append_pair("start_date", start_date)

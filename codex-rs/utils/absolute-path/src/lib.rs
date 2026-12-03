@@ -49,6 +49,9 @@ impl AbsolutePathBuf {
     }
 
     /// Resolve a path without consulting the process working directory.
+    /// A relative Windows drive prefix uses the explicit same-drive base, or
+    /// that drive's root for a different base. Use the checked form to reject
+    /// a drive-relative path for which the caller has no matching base.
     ///
     /// # Panics
     /// Panics if the supplied path and base do not resolve to an absolute path.
@@ -63,6 +66,33 @@ impl AbsolutePathBuf {
         let resolved = absolutize::absolutize_from(expanded.as_ref(), base_path.as_ref());
         assert!(resolved.is_absolute(), "path base must be absolute");
         Self(resolved)
+    }
+
+    /// Resolve a user-supplied path, refusing Windows drive-relative paths
+    /// for which the explicit base is on a different drive.
+    pub fn try_resolve_path_against_base<P: AsRef<Path>, B: AsRef<Path>>(
+        path: P,
+        base_path: B,
+    ) -> std::io::Result<Self> {
+        let expanded = Self::maybe_expand_home_directory(path.as_ref());
+        Self::try_resolve_literal_path_against_base(expanded, base_path)
+    }
+
+    /// Checked, literal variant for native filesystem inputs.
+    pub fn try_resolve_literal_path_against_base<P: AsRef<Path>, B: AsRef<Path>>(
+        path: P,
+        base_path: B,
+    ) -> std::io::Result<Self> {
+        let path = normalize_path_for_platform(path.as_ref());
+        let base = normalize_path_for_platform(base_path.as_ref());
+        if absolutize::drive_relative_without_base(path.as_ref(), base.as_ref()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "drive-relative path requires a base on the same drive",
+            ));
+        }
+        let resolved = absolutize::absolutize_from(path.as_ref(), base.as_ref());
+        Self::from_absolute_path_checked(resolved)
     }
 
     /// Resolve a native filesystem payload literally, without expanding `~`.
@@ -107,14 +137,7 @@ impl AbsolutePathBuf {
     /// Construct an absolute path from `path`, resolving relative paths against
     /// the process current working directory.
     pub fn relative_to_current_dir<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
-        if path.as_ref().is_absolute() {
-            return Self::from_absolute_path(path);
-        }
-
-        Ok(Self::resolve_path_against_base(
-            path,
-            std::env::current_dir()?,
-        ))
+        Self::from_absolute_path(path)
     }
 
     pub fn join<P: AsRef<Path>>(&self, path: P) -> Self {
@@ -259,7 +282,40 @@ fn is_windows_drive_absolute_path(path: &str) -> bool {
 
 /// Return whether `path` is absolute according to Windows path syntax.
 pub fn is_windows_absolute_path(path: &str) -> bool {
-    is_windows_drive_absolute_path(path) || path.starts_with(r"\\") || path.starts_with("//")
+    if is_windows_drive_absolute_path(path) {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    let is_sep = |ch| matches!(ch, b'\\' | b'/');
+    let [first, second, ..] = bytes else {
+        return false;
+    };
+    if !is_sep(*first) || !is_sep(*second) {
+        return false;
+    }
+    let has_unc_components = |tail: &[u8], sep: fn(u8) -> bool| {
+        let mut parts = tail.split(|&ch| sep(ch));
+        parts.next().is_some_and(|part| !part.is_empty())
+            && parts.next().is_some_and(|part| !part.is_empty())
+    };
+    // In the verbatim namespace a forward slash is not a separator.
+    if let Some(tail) = path.strip_prefix(r"\\?\") {
+        if let Some(unc) = tail.strip_prefix(r"UNC\") {
+            return has_unc_components(unc.as_bytes(), |ch| ch == b'\\');
+        }
+        if let [drive, b':', rest @ ..] = tail.as_bytes()
+            && drive.is_ascii_alphabetic()
+        {
+            return rest.first() == Some(&b'\\');
+        }
+        return !tail.is_empty() && !tail.starts_with('\\');
+    }
+    if let [b'.', sep, tail @ ..] = &bytes[2..]
+        && is_sep(*sep)
+    {
+        return tail.first().is_some_and(|&ch| !is_sep(ch));
+    }
+    has_unc_components(&bytes[2..], is_sep)
 }
 
 /// Canonicalize a path when possible, but preserve the logical absolute path
@@ -293,7 +349,7 @@ fn canonicalize_with_symlink_policy(
     let input = if expanded.is_absolute() {
         expanded.into_owned()
     } else {
-        absolutize::path_with_base(expanded.as_ref(), &std::env::current_dir()?)
+        absolutize::path_with_process_base(expanded.as_ref(), &std::env::current_dir()?)?
     };
     let logical = absolutize::absolutize_from(&input, Path::new("/"));
     let canonical = match dunce::canonicalize(&input) {
@@ -315,6 +371,7 @@ fn canonicalize_with_symlink_policy(
     // Removing `symlink/..` lexically can name a different (or missing) file.
     // In that case only the canonical result establishes filesystem identity.
     if canonical != logical
+        && normalize_path_for_platform(&canonical).as_ref() != logical.as_path()
         && !input
             .components()
             .any(|part| part == std::path::Component::ParentDir)
@@ -435,7 +492,7 @@ impl<'de> Deserialize<'de> for AbsolutePathBuf {
         let path = PathBuf::deserialize(deserializer)?;
         let base = ABSOLUTE_PATH_BASES.with(|bases| bases.borrow().last().cloned());
         match base {
-            Some(base) => Ok(Self::resolve_path_against_base(path, &base)),
+            Some(base) => Self::try_resolve_path_against_base(path, &base).map_err(SerdeError::custom),
             None if path.is_absolute() => {
                 Self::from_absolute_path(path).map_err(SerdeError::custom)
             }

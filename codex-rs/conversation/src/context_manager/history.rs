@@ -33,7 +33,6 @@ use codex_protocol::protocol::TokenUsageInfo;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::WorldStateItem;
 use codex_utils_cache::BlockingLruCache;
-use codex_utils_cache::sha1_digest;
 use codex_utils_image::MAX_PROMPT_IMAGE_SOURCE_BYTES;
 use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_output_truncation::approx_bytes_for_tokens;
@@ -74,17 +73,15 @@ pub struct PreparedHistoryPolicy {
 const PRESSURE_RETIREMENT_KEPT_REASONING_GENERATIONS: usize = 3;
 
 #[derive(Debug)]
-enum PreparedPromptItemsSource {
-    Shared(Arc<[ResponseItem]>),
-    Appended {
-        prefix: PreparedPromptItems,
-        suffix: Arc<[ResponseItem]>,
-    },
+struct PreparedPromptItemsAppend {
+    prefix: PreparedPromptItems,
+    suffix: Arc<[ResponseItem]>,
 }
 
 #[derive(Debug)]
 struct PreparedPromptItemsInner {
-    source: PreparedPromptItemsSource,
+    // This node relinquishes the chunks after creating its flat array.
+    source: StdMutex<Option<PreparedPromptItemsAppend>>,
     len: usize,
     flattened: OnceLock<Arc<[ResponseItem]>>,
 }
@@ -97,12 +94,10 @@ struct PreparedPromptItems(Arc<PreparedPromptItemsInner>);
 
 impl PreparedPromptItems {
     fn from_shared(items: Arc<[ResponseItem]>) -> Self {
-        let flattened = OnceLock::new();
-        let _ = flattened.set(Arc::clone(&items));
         Self(Arc::new(PreparedPromptItemsInner {
             len: items.len(),
-            source: PreparedPromptItemsSource::Shared(items),
-            flattened,
+            source: StdMutex::new(None),
+            flattened: OnceLock::from(items),
         }))
     }
 
@@ -112,15 +107,10 @@ impl PreparedPromptItems {
         }
         Self(Arc::new(PreparedPromptItemsInner {
             len: self.0.len.saturating_add(suffix.len()),
-            source: PreparedPromptItemsSource::Appended {
-                // A materialized prefix already owns every item we need. Do not
-                // retain its ancestors and all their earlier flattened copies.
-                prefix: self.0.flattened.get().map_or_else(
-                    || self.clone(),
-                    |items| Self::from_shared(Arc::clone(items)),
-                ),
+            source: StdMutex::new(Some(PreparedPromptItemsAppend {
+                prefix: self.clone(),
                 suffix,
-            },
+            })),
             flattened: OnceLock::new(),
         }))
     }
@@ -138,7 +128,14 @@ impl PreparedPromptItems {
             for (chunk, len) in chunks {
                 flattened.extend_from_slice(&chunk[..len]);
             }
-            flattened.into()
+            let flattened = flattened.into();
+            // No fallible work remains before OnceLock publishes the array.
+            // A traversal that sees the emptied slot waits for publication;
+            // it never holds the source lock while visiting a prefix.
+            self.0.source.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            flattened
         })
     }
 
@@ -146,23 +143,27 @@ impl PreparedPromptItems {
         let mut current = self.clone();
         let mut remaining = len.min(self.0.len);
         let mut reversed = Vec::new();
-        loop {
-            match &current.0.source {
-                PreparedPromptItemsSource::Shared(items) => {
-                    if remaining > 0 {
-                        reversed.push((Arc::clone(items), remaining));
-                    }
+        while remaining > 0 {
+            let next = {
+                if let Some(items) = current.0.flattened.get() {
+                    reversed.push((Arc::clone(items), remaining));
                     break;
                 }
-                PreparedPromptItemsSource::Appended { prefix, suffix } => {
-                    let suffix_len = remaining.saturating_sub(prefix.0.len).min(suffix.len());
-                    if suffix_len > 0 {
-                        reversed.push((Arc::clone(suffix), suffix_len));
-                    }
-                    remaining = remaining.min(prefix.0.len);
-                    current = prefix.clone();
+                let source = current.0.source.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(appended) = source.as_ref() else {
+                    drop(source);
+                    reversed.push((Arc::clone(current.0.flattened.wait()), remaining));
+                    break;
+                };
+                let suffix_len = remaining.saturating_sub(appended.prefix.0.len);
+                if suffix_len > 0 {
+                    reversed.push((Arc::clone(&appended.suffix), suffix_len));
                 }
-            }
+                remaining = remaining.min(appended.prefix.0.len);
+                appended.prefix.clone()
+            };
+            current = next;
         }
         chunks.extend(reversed.into_iter().rev());
     }
@@ -419,37 +420,55 @@ struct ToolCallClassification {
 #[derive(Clone, Debug, Default)]
 struct ToolCallClassificationIndex {
     source: Weak<Vec<ResponseItem>>,
-    calls: HashMap<String, ToolCallClassification>,
+    // Function (including legacy shell) and custom occurrences are independent.
+    // Ambiguous owners cannot confer exemptions, but still protect exact claims.
+    pending: [HashMap<String, ToolCallClassification>; 2],
 }
 
 impl ToolCallClassificationIndex {
     fn refresh(&mut self, items: &Arc<Vec<ResponseItem>>) {
         if !weak_ptr_eq_arc(&self.source, items) {
-            self.calls.clear();
+            self.pending = Default::default();
             for item in items.iter() {
-                self.record_call(item);
+                self.observe(item);
             }
             self.source = Arc::downgrade(items);
         }
     }
 
-    fn record_call(&mut self, item: &ResponseItem) {
-        if let ResponseItem::FunctionCall { call_id, name, namespace, .. }
-            | ResponseItem::CustomToolCall { call_id, name, namespace, .. } = item
-        {
-            let class = self.calls.entry(call_id.clone()).or_default();
-            // Exact-read classification uses the latest matching call;
-            // legacy exec/wait ownership intentionally matches any occurrence.
-            class.exact_read = namespace.is_none()
-                && matches!(name.as_str(), "read_file" | "read_tool_output");
-            class.code_mode_budget |= namespace.is_none()
-                && matches!(name.as_str(), "exec" | "wait");
+    fn observe(&mut self, item: &ResponseItem) -> ToolCallClassification {
+        let Some((kind, is_call, id)) = crate::tool_occurrence::history_identity(item) else {
+            return ToolCallClassification::default();
+        };
+        let Some(pending) = self.pending.get_mut(usize::from(kind)) else {
+            return ToolCallClassification::default();
+        };
+        if !is_call {
+            return pending.remove(id).unwrap_or_default();
         }
+        let class = match item {
+            ResponseItem::FunctionCall { name, namespace: None, .. }
+            | ResponseItem::CustomToolCall { name, namespace: None, .. } => ToolCallClassification {
+                exact_read: matches!(name.as_str(), "read_file" | "read_tool_output"),
+                code_mode_budget: matches!(name.as_str(), "exec" | "wait"),
+            },
+            _ => ToolCallClassification::default(),
+        };
+        pending.entry(id.to_owned()).and_modify(|old| {
+            old.code_mode_budget = false;
+            old.exact_read |= class.exact_read;
+        }).or_insert(class);
+        ToolCallClassification::default()
     }
 
+    // Workspace-evidence preparation is a preview; only recording consumes
+    // the occurrence, so recording the same item observes the same budget.
     fn output_class(&self, item: &ResponseItem) -> ToolCallClassification {
-        crate::tool_history::item_call_id(item)
-            .and_then(|id| self.calls.get(id))
+        let Some((kind, false, id)) = crate::tool_occurrence::history_identity(item) else {
+            return ToolCallClassification::default();
+        };
+        self.pending.get(usize::from(kind))
+            .and_then(|pending| pending.get(id))
             .copied()
             .unwrap_or_default()
     }
@@ -462,6 +481,9 @@ pub struct ContextManager {
     /// Snapshots share the vector until a caller needs to mutate it, avoiding
     /// deep copies while session state is locked.
     items: Arc<Vec<ResponseItem>>,
+    /// Positions of retained evidence advice in this exact raw history.
+    /// Shared snapshots keep their own index across append or replacement.
+    evidence_advisory_items: Arc<Vec<usize>>,
     /// Bumped whenever history is rewritten, such as compaction or rollback.
     history_version: u64,
     projection_revision: u64,
@@ -479,6 +501,9 @@ pub struct ContextManager {
     sampling_projection_anchor: Arc<StdMutex<Option<SamplingProjectionCacheEntry>>>,
     item_token_estimates:
         Arc<StdMutex<HashMap<ItemTokenEstimateCacheNamespace, HashMap<usize, i64>>>>,
+    /// Diagnostic tokenizer counts by immutable raw output position. No output
+    /// bytes are retained by this cache.
+    tool_result_token_counts: Arc<StdMutex<HashMap<usize, u64>>>,
     token_info: Option<TokenUsageInfo>,
     /// A history replacement invalidates the server's active-context count, not
     /// the usage receipts or cumulative billing totals.
@@ -502,10 +527,21 @@ pub struct ContextManager {
     pressure_reasoning_retirement: bool,
 }
 
+fn evidence_advisory_text(item: &ResponseItem) -> Option<&str> {
+    let ResponseItem::Message { role, content, .. } = item else {
+        return None;
+    };
+    let [ContentItem::InputText { text }] = content.as_slice() else {
+        return None;
+    };
+    (role == "developer" && text.starts_with("<evidence_memory_advisory id=\"")).then_some(text.as_str())
+}
+
 impl ContextManager {
     pub fn new() -> Self {
         Self {
             items: Arc::new(Vec::new()),
+            evidence_advisory_items: Arc::default(),
             history_version: 0,
             projection_revision: 0,
             tool_history: Arc::new(ToolHistoryState::default()),
@@ -515,6 +551,7 @@ impl ContextManager {
             local_compaction_items: Arc::new(StdMutex::new(None)),
             sampling_projection_anchor: Arc::new(StdMutex::new(None)),
             item_token_estimates: Arc::new(StdMutex::new(HashMap::new())),
+            tool_result_token_counts: Default::default(),
             token_info: TokenUsageInfo::new_or_append(
                 &None, &None, /*model_context_window*/ None,
             ),
@@ -626,12 +663,7 @@ impl ContextManager {
                 if !is_api_message(item) {
                     return None;
                 }
-                index.record_call(item);
-                let class = if is_classified_tool_output(item) {
-                    index.output_class(item)
-                } else {
-                    ToolCallClassification::default()
-                };
+                let class = index.observe(item);
                 Some(Self::process_classified_item(item, policy, class))
             })
             .collect::<Vec<_>>();
@@ -693,8 +725,25 @@ impl ContextManager {
         } else {
             self.hypothetical_sampling_estimate = Default::default();
         }
+        // The cache is keyed to a complete transcript, so it cannot extend
+        // across appends. Leave older snapshots' slots alone.
+        self.local_compaction_items = Default::default();
         index.source = Weak::new();
+        // Two writable snapshots can append different items at the same raw
+        // position. A reader can only contribute counts for the shared prefix.
+        if Arc::strong_count(&self.items) > 1 {
+            let counts = self.tool_result_token_counts.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            self.tool_result_token_counts = Arc::new(StdMutex::new(counts));
+        }
         let append_start = self.items.len();
+        let mut advisory_positions = appended.iter().enumerate()
+            .filter_map(|(offset, item)| evidence_advisory_text(item).map(|_| append_start + offset))
+            .peekable();
+        if advisory_positions.peek().is_some() {
+            Arc::make_mut(&mut self.evidence_advisory_items).extend(advisory_positions);
+        }
         Arc::make_mut(&mut self.items).extend(appended);
         index.source = Arc::downgrade(&self.items);
         *index_slot = index;
@@ -839,7 +888,7 @@ impl ContextManager {
                     && !crate::compact::is_compaction_summary_item(item)
                     && !crate::stable_context::is_trusted_stable_context_item(item)
             }) {
-                crate::stable_context::project_sampling_history_with_receipt(normalized_items.into())
+                crate::stable_context::project_sampling_history_with_receipt(normalized_items)
             } else {
                 project_stable_context(normalized_items.into(), StableContextTarget::FailOpen)
             }
@@ -849,8 +898,11 @@ impl ContextManager {
         };
         debug_assert_eq!(projection.items, projection.fallback_items);
         let items = projection.items;
-        let prompt_provenance =
+        let mut prompt_provenance =
             PromptProvenanceSidecar::from_assembled_items(&items, &projection.manifest);
+        prompt_provenance.set_tool_result_token_source(
+            source_items.clone(), Arc::clone(&self.tool_result_token_counts),
+        );
         let fingerprint =
             PreparedHistoryFingerprint::new(&items, &projection.manifest, policy).ok();
         let projected_items = items;
@@ -1181,6 +1233,13 @@ impl ContextManager {
 
     pub fn raw_items(&self) -> &[ResponseItem] {
         &self.items
+    }
+
+    /// Retained advice only; projection-only clones do not search raw output.
+    pub fn retained_evidence_advisories(&self) -> impl Iterator<Item = &str> {
+        self.evidence_advisory_items.iter().filter_map(|&index| {
+            self.items.get(index).and_then(evidence_advisory_text)
+        })
     }
 
     /// Returns raw items in the history and consumes the snapshot.
@@ -1571,6 +1630,9 @@ impl ContextManager {
     pub fn replace(&mut self, mut items: Vec<ResponseItem>) {
         items.retain(is_api_message);
         Arc::make_mut(&mut self.tool_history).retain_for_history(&items);
+        self.evidence_advisory_items = Arc::new(items.iter().enumerate()
+            .filter_map(|(index, item)| evidence_advisory_text(item).map(|_| index))
+            .collect());
         self.items = Arc::new(items);
         // Initial reconstruction may still seed its first persisted receipt.
         // An existing receipt describes the input before this replacement.
@@ -1955,6 +2017,21 @@ fn project_update_plan_history(items: &mut Vec<ResponseItem>) {
     let Some((latest_call_index, latest_output_index, mut authoritative_output)) = latest else {
         return;
     };
+    // The relay preserves dispatch order, not durable plan-publication
+    // order. Distinct status updates from the same sampling step can both
+    // commit. Overlapping successful calls therefore have no authoritative
+    // order in the model-visible transcript; leave their receipts unchanged.
+    if update_calls.iter().any(|(call_index, _)| {
+        *call_index != latest_call_index
+            && *call_index < latest_output_index
+            && counterparts[*call_index].is_none_or(|output_index| {
+                output_index > latest_call_index
+                    && matches!(&items[output_index], ResponseItem::FunctionCallOutput { output, .. }
+                        if output.success != Some(false))
+            })
+    }) {
+        return;
+    }
     let Some(output_object) = authoritative_output.as_object_mut() else {
         return;
     };
@@ -2233,10 +2310,13 @@ impl ContextManager {
         };
         let fingerprint = entry.prepared.fingerprint.as_ref()?.append(&append).ok()?;
         let preserved_policy = entry.prepared.policy;
-        let prompt_provenance = entry
+        let mut prompt_provenance = entry
             .prepared
             .prompt_provenance
             .with_appended_items(&append, &entry.prepared.stable_context_manifest);
+        prompt_provenance.set_tool_result_token_source(
+            Arc::downgrade(&self.items), Arc::clone(&self.tool_result_token_counts),
+        );
         *self
             .prepared_history
             .lock()
@@ -2270,8 +2350,10 @@ impl ContextManager {
         // this revision's caches instead of waiting for that snapshot's cache locks
         // while a tool dispatch holds the session state lock.
         self.prepared_history = Arc::new(StdMutex::new(None));
+        self.local_compaction_items = Default::default();
         self.hypothetical_sampling_estimate = Default::default();
         self.item_token_estimates = Arc::new(StdMutex::new(HashMap::new()));
+        self.tool_result_token_counts = Default::default();
         self.clear_sampling_projection_anchor();
     }
 }
@@ -2383,11 +2465,12 @@ fn apply_tool_history_projection(
             };
             Some((provenance, fingerprint))
         });
+    let mut prompt_provenance;
     if let Some((provenance, fingerprint)) = metadata {
-        prepared.prompt_provenance = provenance;
+        prompt_provenance = provenance;
         prepared.fingerprint = Some(fingerprint);
     } else {
-        prepared.prompt_provenance = PromptProvenanceSidecar::from_assembled_items(
+        prompt_provenance = PromptProvenanceSidecar::from_assembled_items(
             prepared.items.as_slice(),
             &prepared.stable_context_manifest,
         );
@@ -2398,6 +2481,8 @@ fn apply_tool_history_projection(
         )
         .ok();
     }
+    prompt_provenance.inherit_tool_result_token_source(&prepared.prompt_provenance);
+    prepared.prompt_provenance = prompt_provenance;
     input
 }
 
@@ -2515,7 +2600,7 @@ const ORIGINAL_IMAGE_PATCH_SIZE: u32 = 32;
 const ORIGINAL_IMAGE_MAX_PATCHES: usize = 10_000;
 const ORIGINAL_IMAGE_ESTIMATE_CACHE_SIZE: usize = 32;
 
-static ORIGINAL_IMAGE_ESTIMATE_CACHE: LazyLock<BlockingLruCache<[u8; 20], Option<i64>>> =
+static ORIGINAL_IMAGE_ESTIMATE_CACHE: LazyLock<BlockingLruCache<[u8; 32], Option<i64>>> =
     LazyLock::new(|| {
         BlockingLruCache::new(
             NonZeroUsize::new(ORIGINAL_IMAGE_ESTIMATE_CACHE_SIZE).unwrap_or(NonZeroUsize::MIN),
@@ -2605,7 +2690,7 @@ fn estimate_response_item_model_visible_bytes(item: &ResponseItem) -> i64 {
             result,
             ..
         } => text_bytes(revised_prompt.as_deref().unwrap_or_default()).saturating_add(
-            if result.as_ref().is_none_or(String::is_empty) {
+            if result.as_ref().is_none_or(|result| result.is_empty()) {
                 0
             } else {
                 RESIZED_IMAGE_BYTES_ESTIMATE
@@ -2659,43 +2744,61 @@ fn serialized_json_len<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<u
 }
 
 /// Extracts inline image bytes for the original-detail dimension estimate.
-fn parse_base64_image_data_url(url: &str) -> Option<&str> {
-    if !url
-        .get(.."data:".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
-    {
-        return None;
+const IMAGE_MEASUREMENT_CHUNK_BYTES: usize = 64 * 1024;
+
+fn parse_base64_image_data_url<'a>(
+    url: &'a str,
+    checkpoint: &impl Fn() -> serde_json::Result<()>,
+) -> serde_json::Result<Option<&'a str>> {
+    let Some(data) = url.get("data:".len()..) else { return Ok(None) };
+    if !url.as_bytes()[.."data:".len()].eq_ignore_ascii_case(b"data:") {
+        return Ok(None);
     }
-    let comma_index = url.find(',')?;
-    let metadata = &url[..comma_index];
-    let payload = &url[comma_index + 1..];
-    // Parse the media type and parameters without decoding. This keeps the
-    // estimator cheap while ensuring we only apply the fixed-cost image
-    // heuristic to image-typed base64 data URLs.
-    let metadata_without_scheme = &metadata["data:".len()..];
-    let mut metadata_parts = metadata_without_scheme.split(';');
-    let mime_type = metadata_parts.next().unwrap_or_default();
-    let has_base64_marker = metadata_parts.any(|part| part.eq_ignore_ascii_case("base64"));
-    if !mime_type
-        .get(.."image/".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
-    {
-        return None;
+    let mut mime_end = None;
+    let mut parameter_start = 0;
+    let mut has_base64 = false;
+    let mut base = 0;
+    for chunk in data.as_bytes().chunks(IMAGE_MEASUREMENT_CHUNK_BYTES) {
+        checkpoint()?;
+        for found in memchr::memchr2_iter(b';', b',', chunk) {
+            let end = base + found;
+            if mime_end.is_none() {
+                mime_end = Some(end);
+            } else {
+                has_base64 |= data.as_bytes()[parameter_start..end].eq_ignore_ascii_case(b"base64");
+            }
+            if chunk[found] == b',' {
+                let mime = &data.as_bytes()[..mime_end.unwrap_or(end)];
+                let is_image = mime.get(.."image/".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"image/"));
+                return Ok((has_base64 && is_image).then(|| &data[end + 1..]));
+            }
+            parameter_start = end + 1;
+        }
+        base += chunk.len();
     }
-    if !has_base64_marker {
-        return None;
-    }
-    Some(payload)
+    Ok(None)
 }
 
-fn estimate_original_image_bytes(image_url: &str) -> Option<i64> {
-    let key = sha1_digest(image_url.as_bytes());
-    ORIGINAL_IMAGE_ESTIMATE_CACHE.get_or_insert_with(key, || {
-        let payload = match parse_base64_image_data_url(image_url) {
+fn estimate_original_image_bytes(
+    image_url: &str,
+    checkpoint: &impl Fn() -> serde_json::Result<()>,
+) -> serde_json::Result<Option<i64>> {
+    let mut hasher = Sha256::new();
+    for chunk in image_url.as_bytes().chunks(IMAGE_MEASUREMENT_CHUNK_BYTES) {
+        checkpoint()?;
+        hasher.update(chunk);
+    }
+    let key: [u8; 32] = hasher.finalize().into();
+    if let Some(estimate) = ORIGINAL_IMAGE_ESTIMATE_CACHE.get(&key) {
+        return Ok(estimate);
+    }
+    let estimate = (|| {
+        let payload = match parse_base64_image_data_url(image_url, checkpoint)? {
             Some(payload) => payload,
             None => {
                 tracing::trace!(target: "codex_core::context_manager::history", "skipping original-detail estimate for non-base64 image data URL");
-                return None;
+                return Ok(None);
             }
         };
         let max_encoded_len = MAX_PROMPT_IMAGE_SOURCE_BYTES
@@ -2704,26 +2807,47 @@ fn estimate_original_image_bytes(image_url: &str) -> Option<i64> {
             .saturating_mul(4);
         if payload.len() > max_encoded_len {
             tracing::trace!(target: "codex_core::context_manager::history",
-                payload_bytes = payload.len(),
-                "skipping oversized original-detail image estimate"
-            );
-            return None;
+                payload_bytes = payload.len(), "skipping oversized original-detail image estimate");
+            return Ok(None);
         }
-        let bytes = match BASE64_STANDARD.decode(payload) {
-            Ok(bytes) => bytes,
-            Err(error) => {
+        let mut bytes = Vec::with_capacity(payload.len().saturating_div(4).saturating_mul(3));
+        let mut chunks = payload.as_bytes().chunks(IMAGE_MEASUREMENT_CHUNK_BYTES).peekable();
+        while let Some(chunk) = chunks.next() {
+            checkpoint()?;
+            // A padded non-final chunk is not a valid continuation of the URL.
+            if chunks.peek().is_some() && chunk.contains(&b'=') {
+                return Ok(None);
+            }
+            if let Err(error) = BASE64_STANDARD.decode_vec(chunk, &mut bytes) {
                 tracing::trace!(target: "codex_core::context_manager::history", "failed to decode original-detail image payload: {error}");
-                return None;
+                return Ok(None);
+            }
+        }
+        if bytes.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES {
+            return Ok(None);
+        }
+        checkpoint()?;
+        let rejected = std::cell::RefCell::new(None);
+        let checkpoint_io = || match checkpoint() {
+            Ok(()) if rejected.borrow().is_none() => Ok(()),
+            Ok(()) => Err(std::io::Error::other("image measurement checkpoint rejected")),
+            Err(error) => {
+                if rejected.borrow().is_none() {
+                    rejected.replace(Some(error));
+                }
+                Err(std::io::Error::other("image measurement checkpoint rejected"))
             }
         };
-        if bytes.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES {
-            return None;
+        let dimensions = codex_utils_image::prompt_image_dimensions_with_checkpoint(&bytes, &checkpoint_io);
+        if let Some(error) = rejected.into_inner() {
+            return Err(error);
         }
-        let dimensions = match codex_utils_image::prompt_image_dimensions(&bytes) {
+        checkpoint()?;
+        let dimensions = match dimensions {
             Ok(dimensions) => dimensions,
             Err(error) => {
                 tracing::trace!(target: "codex_core::context_manager::history", "failed to inspect original-detail image bytes: {error}");
-                return None;
+                return Ok(None);
             }
         };
         let width = i64::from(dimensions.0);
@@ -2734,16 +2858,33 @@ fn estimate_original_image_bytes(image_url: &str) -> Option<i64> {
         let patch_count = patches_wide.saturating_mul(patches_high);
         let patch_count = usize::try_from(patch_count).unwrap_or(usize::MAX);
         let patch_count = patch_count.min(ORIGINAL_IMAGE_MAX_PATCHES);
-        Some(i64::try_from(approx_bytes_for_tokens(patch_count)).unwrap_or(i64::MAX))
-    })
+        Ok::<_, serde_json::Error>(Some(
+            i64::try_from(approx_bytes_for_tokens(patch_count)).unwrap_or(i64::MAX),
+        ))
+    })()?;
+    checkpoint()?;
+    ORIGINAL_IMAGE_ESTIMATE_CACHE.insert(key, estimate);
+    Ok(estimate)
 }
 
 pub fn estimate_image_bytes(image_url: &str, detail: Option<ImageDetail>) -> i64 {
-    match detail {
-        Some(ImageDetail::Original) => {
-            estimate_original_image_bytes(image_url).unwrap_or(RESIZED_IMAGE_BYTES_ESTIMATE)
+    ContextManager::estimate_image_bytes_with_checkpoint(image_url, detail, &|| Ok(()))
+        .expect("the image checkpoint cannot fail")
+}
+
+impl ContextManager {
+    pub(crate) fn estimate_image_bytes_with_checkpoint(
+        image_url: &str,
+        detail: Option<ImageDetail>,
+        checkpoint: &impl Fn() -> serde_json::Result<()>,
+    ) -> serde_json::Result<i64> {
+        match detail {
+            Some(ImageDetail::Original) => Ok(
+                estimate_original_image_bytes(image_url, checkpoint)?
+                    .unwrap_or(RESIZED_IMAGE_BYTES_ESTIMATE),
+            ),
+            _ => Ok(RESIZED_IMAGE_BYTES_ESTIMATE),
         }
-        _ => RESIZED_IMAGE_BYTES_ESTIMATE,
     }
 }
 

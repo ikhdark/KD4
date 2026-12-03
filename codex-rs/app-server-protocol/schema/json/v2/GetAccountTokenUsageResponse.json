@@ -8,6 +8,8 @@
         },
         "tokens": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": 0.0,
           "type": "integer"
         }
       },
@@ -21,6 +23,8 @@
       "properties": {
         "currentStreakDays": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": 0.0,
           "type": [
             "integer",
             "null"
@@ -28,13 +32,18 @@
         },
         "lifetimeTokens": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": 0.0,
           "type": [
             "integer",
             "null"
           ]
         },
         "longestRunningTurnSec": {
+          "description": "Historical maximum, not a typical latency or a timing breakdown.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": 0.0,
           "type": [
             "integer",
             "null"
@@ -42,6 +51,8 @@
         },
         "longestStreakDays": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": 0.0,
           "type": [
             "integer",
             "null"
@@ -49,6 +60,8 @@
         },
         "peakDailyTokens": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": 0.0,
           "type": [
             "integer",
             "null"
@@ -69,7 +82,12 @@
       ]
     },
     "summary": {
-      "$ref": "#/definitions/AccountTokenUsageSummary"
+      "allOf": [
+        {
+          "$ref": "#/definitions/AccountTokenUsageSummary"
+        }
+      ],
+      "description": "Aggregate account statistics, not request-level input, cached input, or output usage."
     }
   },
   "required": [

@@ -185,8 +185,6 @@ pub fn load_for_prompt_bytes(
     let image = (move || {
         let guessed_format = image::guess_format(&file_bytes)
             .map_err(|source| ImageProcessingError::decode_error(&path_buf, source))?;
-        check_png_icc_budget(&file_bytes)
-            .map_err(|source| ImageProcessingError::decode_error(&path_buf, source))?;
         let format = match guessed_format {
             ImageFormat::Png => Some(ImageFormat::Png),
             ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
@@ -204,6 +202,12 @@ pub fn load_for_prompt_bytes(
         let mut decoder = reader
             .into_decoder()
             .map_err(|source| ImageProcessingError::decode_error(&path_buf, source))?;
+        let png_profile = if guessed_format == ImageFormat::Png {
+            validated_png_profile(&file_bytes, &mut decoder, &|| Ok(()))
+                .map_err(|source| ImageProcessingError::decode_error(&path_buf, source))?
+        } else {
+            None
+        };
         // Match ImageReader::decode: into_decoder alone does not reserve the
         // decoded pixel buffer against the allocation limit.
         let mut decode_limits = image::Limits::default();
@@ -261,14 +265,20 @@ pub fn load_for_prompt_bytes(
         // intentionally not copied.
         let metadata = if transform {
             ImageMetadata {
-                // Only RGB profiles are safe across every re-encoding path. For example, JPEG decoding
-                // can convert CMYK/YCCK pixels to RGB while retaining the source profile; copying it
-                // would mislabel the output. Bytes 16..20 are the ICC data color space signature.
-                icc_profile: decoder
-                    .icc_profile()
-                    .ok()
-                    .flatten()
-                    .filter(|profile| profile.get(16..20) == Some(b"RGB ")),
+                // Retain a profile only for the pixel layout used by the
+                // output encoder; WebP represents grayscale as RGB.
+                icc_profile: if guessed_format == ImageFormat::Png {
+                    png_profile
+                } else {
+                    decoder.icc_profile().ok().flatten()
+                }.filter(|profile| {
+                    let signature = profile.get(16..20);
+                    if color.has_color() {
+                        signature == Some(b"RGB ")
+                    } else {
+                        guessed_format != ImageFormat::WebP && signature == Some(b"GRAY")
+                    }
+                }),
                 exif: decoder.exif_metadata().ok().flatten(),
                 png_color_chunks: if guessed_format == ImageFormat::Png {
                     png_color_chunks(&file_bytes)
@@ -469,12 +479,49 @@ fn resize_with_alpha(image: &DynamicImage, opaque: bool, width: u32, height: u32
 
 /// Dimension-only probes share the constructor metadata bound with preparation.
 pub fn prompt_image_dimensions(bytes: &[u8]) -> image::ImageResult<(u32, u32)> {
-    check_png_icc_budget(bytes)?;
-    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    prompt_image_dimensions_with_checkpoint(bytes, &|| Ok(()))
+}
+
+/// Keep dimension probes responsive without changing decoder formats or limits.
+/// The decoder retains its existing allocation bound; input and ICC expansion
+/// have bounded spans between checkpoints.
+pub fn prompt_image_dimensions_with_checkpoint(
+    bytes: &[u8],
+    checkpoint: &impl Fn() -> std::io::Result<()>,
+) -> image::ImageResult<(u32, u32)> {
+    checkpoint()?;
+    let input = CheckpointImageInput { cursor: Cursor::new(bytes), checkpoint };
+    let mut reader = ImageReader::new(std::io::BufReader::new(input)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_IMAGE_METADATA_BYTES);
     reader.limits(limits);
-    reader.into_dimensions()
+    let mut decoder = reader.into_decoder()?;
+    if bytes.starts_with(PNG_SIGNATURE) {
+        validated_png_profile(bytes, &mut decoder, checkpoint)?;
+    }
+    let dimensions = decoder.dimensions();
+    checkpoint()?;
+    Ok(dimensions)
+}
+
+struct CheckpointImageInput<'a, F> {
+    cursor: Cursor<&'a [u8]>,
+    checkpoint: &'a F,
+}
+
+impl<F: Fn() -> std::io::Result<()>> std::io::Read for CheckpointImageInput<'_, F> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        (self.checkpoint)()?;
+        let len = output.len().min(64 * 1024);
+        std::io::Read::read(&mut self.cursor, &mut output[..len])
+    }
+}
+
+impl<F: Fn() -> std::io::Result<()>> std::io::Seek for CheckpointImageInput<'_, F> {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        (self.checkpoint)()?;
+        std::io::Seek::seek(&mut self.cursor, position)
+    }
 }
 
 pub fn prompt_image_dimensions_from_path(path: &Path) -> image::ImageResult<(u32, u32)> {
@@ -703,34 +750,62 @@ fn png_chunks(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8], &[u8])> {
         let size = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
         let chunk = rest.get(..size.checked_add(12)?)?;
         let kind = &chunk[4..8];
-        rest = &rest[chunk.len()..];
+        rest = if kind == b"IEND" { &[] } else { &rest[chunk.len()..] };
         Some((kind, &chunk[8..8 + size], chunk))
     })
 }
 
-// The png decoder bounds ICC expansion but silently drops an oversized profile.
-// Reject that source explicitly, including byte-preserving and dimension-only
-// paths, without allocating its decompressed profile a second time.
-fn check_png_icc_budget(bytes: &[u8]) -> image::ImageResult<()> {
-    use std::io::Read;
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Ok(());
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+fn validated_png_profile(
+    bytes: &[u8],
+    decoder: &mut impl ImageDecoder,
+    checkpoint: &impl Fn() -> std::io::Result<()>,
+) -> image::ImageResult<Option<Vec<u8>>> {
+    let mut before_idat = true;
+    let mut chunks = png_chunks(bytes)
+        .enumerate()
+        .filter_map(|(index, (kind, data, chunk))| {
+            // Keep large chunk tables interruptible, even when no iCCP is found.
+            if (index % 1024 == 0 || kind == b"iCCP")
+                && let Err(error) = checkpoint()
+            {
+                return Some(Err(error));
+            }
+            if kind == b"IDAT" {
+                before_idat = false;
+            }
+            (kind == b"iCCP").then_some(Ok((data, chunk, before_idat)))
+        });
+    let Some(first) = chunks.next().transpose()? else {
+        return Ok(None);
+    };
+    let profile = decoder.icc_profile().ok().flatten();
+    let second = chunks.next().transpose()?;
+    if profile.is_some() && second.is_none() {
+        // The allocation-limited PNG decoder already bounded this profile.
+        return Ok(profile);
     }
+
+    // png 0.18 only expands the first CRC-valid iCCP before IDAT; it
+    // silently drops expansion errors. Reuse its accepted size and audit
+    // every other candidate, including ignored chunks, against the same
+    // cumulative budget.
+    let mut accepted_size = profile.as_ref().map(|profile| profile.len() as u64);
     let mut total = 0;
-    for (kind, data, _) in png_chunks(bytes) {
-        if kind != b"iCCP" {
-            continue;
-        }
-        let Some(name_end) = data.iter().position(|byte| *byte == 0) else {
-            continue;
-        };
-        if !(1..=79).contains(&name_end) || data.get(name_end + 1) != Some(&0) {
-            continue;
-        }
+    for candidate in std::iter::once(Ok(first)).chain(second.map(Ok)).chain(chunks) {
+        let (data, chunk, before_idat) = candidate?;
         let remaining = MAX_IMAGE_METADATA_BYTES - total;
-        let mut decoder =
-            flate2::bufread::ZlibDecoder::new(&data[name_end + 2..]).take(remaining + 1);
-        let expanded = std::io::copy(&mut decoder, &mut std::io::sink())?;
+        let expanded = if let Some(size) = accepted_size
+            && before_idat
+            && data.len() <= i32::MAX as usize
+            && png_icc_crc_matches(chunk, checkpoint)?
+        {
+            accepted_size = None;
+            size
+        } else {
+            png_icc_expanded_size(data, remaining, checkpoint)?
+        };
         if expanded > remaining {
             return Err(image::ImageError::Limits(
                 image::error::LimitError::from_kind(
@@ -740,21 +815,71 @@ fn check_png_icc_budget(bytes: &[u8]) -> image::ImageResult<()> {
         }
         total += expanded;
     }
-    Ok(())
+    Ok(profile)
+}
+
+fn png_icc_crc_matches(
+    chunk: &[u8],
+    checkpoint: &impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    let (body, expected) = chunk.split_at(chunk.len() - 4);
+    let mut crc = flate2::Crc::new();
+    for block in body[4..].chunks(64 * 1024) {
+        checkpoint()?;
+        crc.update(block);
+    }
+    Ok(crc.sum().to_be_bytes() == expected)
+}
+
+fn png_icc_expanded_size(
+    data: &[u8],
+    remaining: u64,
+    checkpoint: &impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<u64> {
+    use std::io::Read;
+
+    let Some(name_end) = data.iter().take(80).position(|byte| *byte == 0) else {
+        return Ok(0);
+    };
+    if !(1..=79).contains(&name_end) || data.get(name_end + 1) != Some(&0) {
+        return Ok(0);
+    }
+    let input = CheckpointImageInput {
+        cursor: Cursor::new(&data[name_end + 2..]),
+        checkpoint,
+    };
+    let mut decoder =
+        flate2::bufread::ZlibDecoder::new(std::io::BufReader::new(input)).take(remaining + 1);
+    let mut expanded = 0;
+    let mut output = [0_u8; 8 * 1024];
+    loop {
+        checkpoint()?;
+        let count = decoder.read(&mut output)?;
+        if count == 0 {
+            return Ok(expanded);
+        }
+        expanded += count as u64;
+    }
 }
 
 fn png_color_chunks(bytes: &[u8]) -> Vec<u8> {
     let mut result = Vec::new();
     let mut seen = 0u8;
     for (kind, data, chunk) in png_chunks(bytes) {
-        let (bit, size) = match kind {
-            b"gAMA" => (1, 4),
-            b"cHRM" => (2, 32),
-            b"sRGB" => (4, 1),
-            b"cICP" => (8, 4),
+        let bit = match kind {
+            b"PLTE" | b"IDAT" | b"IEND" => break,
+            b"gAMA" if data.len() == 4 && data != [0; 4] => 1,
+            b"cHRM" if data.len() == 32 => 2,
+            b"sRGB" if matches!(data, [0..=3]) => 4,
+            b"cICP" if matches!(data, [_, _, 0, 0..=1]) => 8,
             _ => continue,
         };
-        if seen & bit == 0 && data.len() == size {
+        if seen & bit == 0 {
+            let mut crc = flate2::Crc::new();
+            crc.update(&chunk[4..chunk.len() - 4]);
+            if crc.sum().to_be_bytes() != chunk[chunk.len() - 4..] {
+                continue;
+            }
             result.extend_from_slice(chunk);
             seen |= bit;
         }
@@ -768,7 +893,10 @@ fn image_has_animation(bytes: &[u8], format: ImageFormat) -> bool {
             png_chunks(bytes).any(|(kind, data, _)| kind == b"acTL" && data.len() == 8)
         }
         ImageFormat::WebP => {
-            let mut rest = bytes.get(12..).unwrap_or_default();
+            let Some(riff_end) = bytes.get(4..8).and_then(|size| size.try_into().ok())
+                .map(u32::from_le_bytes).and_then(|size| (size as usize).checked_add(8))
+            else { return false };
+            let mut rest = bytes.get(12..riff_end).unwrap_or_default();
             while let Some(header) = rest.first_chunk::<8>() {
                 let [_, _, _, _, size_bytes @ ..] = *header;
                 let size = u32::from_le_bytes(size_bytes) as usize;

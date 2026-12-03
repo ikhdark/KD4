@@ -211,15 +211,16 @@ impl DbOutcomeTags {
 }
 
 fn classify_error(err: &anyhow::Error) -> &'static str {
+    let mut fallback = "unknown";
     for cause in err.chain() {
         if let Some(sqlx_err) = cause.downcast_ref::<sqlx::Error>() {
-            return classify_sqlx_error(sqlx_err);
+            let kind = classify_sqlx_error(sqlx_err);
+            if kind != "unknown" {
+                return kind;
+            }
         }
-        if cause
-            .downcast_ref::<sqlx::migrate::MigrateError>()
-            .is_some()
-        {
-            return "migration";
+        if cause.is::<sqlx::migrate::MigrateError>() {
+            fallback = "migration";
         }
         if cause.downcast_ref::<serde_json::Error>().is_some() {
             return "serde";
@@ -228,7 +229,7 @@ fn classify_error(err: &anyhow::Error) -> &'static str {
             return "io";
         }
     }
-    "unknown"
+    fallback
 }
 
 fn classify_sqlx_error(err: &sqlx::Error) -> &'static str {

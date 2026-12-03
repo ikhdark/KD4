@@ -56,6 +56,9 @@ impl FunctionCallError {
     }
 
     pub fn model_message(&self) -> String {
-        self.failure().model_message()
+        match self {
+            Self::Structured(failure) => failure.model_message(),
+            _ => self.failure().model_message(),
+        }
     }
 }

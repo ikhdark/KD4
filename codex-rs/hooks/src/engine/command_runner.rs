@@ -164,8 +164,44 @@ async fn run_owned_command(
             "spawn_error",
         );
     };
-    // Approved plugin contents are re-verified within the hook's own deadline, so a
-    // script changed after discovery cannot run under the earlier approval.
+    #[cfg(windows)]
+    let plugin_snapshot = if let Some(trust) = plugin_trust {
+        // Literal install paths would reopen the mutable bundle. The supported
+        // plugin-root variables instead resolve to the exact approved copy.
+        let normalized = |value: &std::ffi::OsStr| {
+            value.to_string_lossy().replace('/', "\\").to_lowercase()
+        };
+        let installed = normalized(trust.root.as_path().as_os_str());
+        if command.as_std().get_args().any(|arg| normalized(arg).contains(&installed)) {
+            return finish_command_error(
+                started_at, started,
+                "trusted plugin command refers to its mutable install path; use PLUGIN_ROOT or CLAUDE_PLUGIN_ROOT".to_string(),
+                "trust_error",
+            );
+        }
+        let version = match timeout_at(timeout_deadline, trust.verified_version()).await {
+            Ok(Ok(version)) => version,
+            Ok(Err(error)) => {
+                return finish_command_error(started_at, started, error.to_string(), "trust_error");
+            }
+            Err(_) => return finish_timeout(started_at, started, timeout_sec),
+        };
+        let new_cwd = command.as_std().get_current_dir().and_then(|cwd| {
+            cwd.strip_prefix(trust.root.as_path()).ok()
+                .map(|relative| version.root().as_path().join(relative))
+        });
+        if let Some(cwd) = new_cwd {
+            command.current_dir(cwd);
+        }
+        // The data variables and all other approved environment settings are
+        // untouched. Only source loading follows the retained version.
+        command.env("PLUGIN_ROOT", version.root().as_path());
+        command.env("CLAUDE_PLUGIN_ROOT", version.root().as_path());
+        Some(version)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
     if let Some(trust) = plugin_trust {
         match timeout_at(timeout_deadline, trust.verify()).await {
             Ok(Ok(())) => {}
@@ -182,12 +218,6 @@ async fn run_owned_command(
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(WINDOWS_CREATE_SUSPENDED);
-    #[cfg(unix)]
-    // SAFETY: the callback only invokes the async-signal-safe setsid/setpgid
-    // syscalls before exec and captures no state from the parent process.
-    unsafe {
-        command.pre_exec(codex_utils_pty::process_group::detach_from_tty);
-    }
 
     let managed = match timeout_at(timeout_deadline, reservation).await {
         Ok(Ok(managed)) => managed,
@@ -213,27 +243,21 @@ async fn run_owned_command(
     let observation = ProcessObservationContext::current();
     let mut launch = tokio::task::spawn_blocking(move || {
         let spawn = || {
-            // On Unix, creating the process can execute user code. On Windows
-            // the same boundary is later, just before resuming its threads.
-            #[cfg(not(windows))]
-            begin_hook_launch(&launch_state, timeout_deadline)?;
+            // The process stays suspended until the launch fence permits execution.
             #[cfg(windows)]
             if TokioInstant::now() >= timeout_deadline
                 || launch_state.load(Ordering::Acquire) != HOOK_LAUNCH_PENDING
             {
                 return Err(HookLaunchError::Deadline);
             }
-            // Keep the Unix native child handle even if configuring its Tokio
-            // pipes fails. Tokio Command::spawn combines those two operations
-            // and cannot return the child on a post-spawn setup error.
-            #[cfg(unix)]
-            let child = command.as_std_mut().spawn().map_err(|err| {
-                launch_state.store(HOOK_LAUNCH_FAILED_BEFORE_EXEC, Ordering::Release);
-                HookLaunchError::Spawn(err)
-            })?;
-            #[cfg(not(unix))]
             let child = command.spawn().map_err(HookLaunchError::Spawn)?;
-            let process = HookProcess::new(child, managed, runtime);
+            let process = HookProcess::new(
+                child,
+                managed,
+                runtime,
+                #[cfg(windows)]
+                plugin_snapshot,
+            );
             #[cfg(windows)]
             {
                 let owned = process.running();
@@ -254,10 +278,7 @@ async fn run_owned_command(
             }
             Ok(process)
         };
-        #[cfg(windows)]
-        return ProcessObservationContext::scope_sync(observation, spawn);
-        #[cfg(not(windows))]
-        spawn()
+        ProcessObservationContext::scope_sync(observation, spawn)
     });
     let launched = timeout_at(timeout_deadline, &mut launch).await;
     // Finish the launch fence *before* returning or doing pipe I/O. On
@@ -429,8 +450,6 @@ async fn run_owned_command(
 const HOOK_LAUNCH_PENDING: u8 = 0;
 const HOOK_LAUNCH_ENTERED: u8 = 1;
 const HOOK_LAUNCH_CANCELLED: u8 = 2;
-#[cfg(unix)]
-const HOOK_LAUNCH_FAILED_BEFORE_EXEC: u8 = 3;
 
 struct HookLaunchFence<'a> {
     state: Arc<AtomicU8>,
@@ -486,28 +505,9 @@ fn begin_hook_launch(state: &AtomicU8, deadline: TokioInstant) -> Result<(), Hoo
     Ok(())
 }
 
-#[cfg(unix)]
-struct HookProcessGroupGuard(Option<u32>);
-
-#[cfg(unix)]
-impl Drop for HookProcessGroupGuard {
-    fn drop(&mut self) {
-        if let Some(process_group_id) = self.0
-            && let Err(err) = codex_utils_pty::process_group::kill_process_group(process_group_id)
-        {
-            tracing::warn!(
-                "failed to kill cancelled hook process group {process_group_id}: {err:?}"
-            );
-        }
-    }
-}
-
 // This wrapper is transferred from the blocking spawn worker to the waiter.
 // Dropping either side without accepting the handoff starts retained cleanup;
 // admission does not get released merely because the caller stopped waiting.
-#[cfg(unix)]
-type HookChild = std::process::Child;
-#[cfg(not(unix))]
 type HookChild = tokio::process::Child;
 
 struct HookProcess {
@@ -520,16 +520,15 @@ impl HookProcess {
         child: HookChild,
         managed: codex_utils_pty::ManagedRootProcess,
         runtime: tokio::runtime::Handle,
+        #[cfg(windows)] plugin_snapshot: Option<Arc<super::plugin_snapshot::PluginSnapshot>>,
     ) -> Self {
         Self {
             running: Some(RunningHook {
-                #[cfg(unix)]
-                process_group: HookProcessGroupGuard(Some(child.id())),
                 child,
                 #[cfg(windows)]
                 managed: HookJobTermination::new(managed),
-                #[cfg(not(windows))]
-                _managed: managed,
+                #[cfg(windows)]
+                _plugin_snapshot: plugin_snapshot,
             }),
             runtime,
         }
@@ -582,15 +581,12 @@ impl Drop for HookProcess {
 }
 
 struct RunningHook {
-    // Drop the Unix guard before the child so its PID is still owned when
-    // falling back to a best-effort process-group kill during runtime shutdown.
-    #[cfg(unix)]
-    process_group: HookProcessGroupGuard,
     child: HookChild,
     #[cfg(windows)]
     managed: HookJobTermination,
-    #[cfg(not(windows))]
-    _managed: codex_utils_pty::ManagedRootProcess,
+    // The exact version survives a cancelled caller and retained Job cleanup.
+    #[cfg(windows)]
+    _plugin_snapshot: Option<Arc<super::plugin_snapshot::PluginSnapshot>>,
 }
 
 struct HookPipes {
@@ -612,12 +608,6 @@ impl RunningHook {
             .stderr
             .take()
             .ok_or_else(|| io::Error::other("stderr was unavailable"))?;
-        #[cfg(unix)]
-        let (stdin, stdout, stderr) = (
-            stdin.map(ChildStdin::from_std).transpose()?,
-            ChildStdout::from_std(stdout)?,
-            ChildStderr::from_std(stderr)?,
-        );
         Ok(HookPipes {
             stdin,
             stdout,
@@ -626,19 +616,7 @@ impl RunningHook {
     }
 
     async fn wait_for_tree(&mut self, root_status: &mut Option<ExitStatus>) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            let pid = self.child.id();
-            codex_utils_pty::process_group::wait_for_exit_without_reaping(pid).await?;
-            codex_utils_pty::process_group::kill_process_group(pid)?;
-            self.process_group.0 = None;
-            // waitid above proved that reaping this native child will not block.
-            *root_status = Some(self.child.wait()?);
-        }
-        #[cfg(not(unix))]
-        {
-            *root_status = Some(self.child.wait().await?);
-        }
+        *root_status = Some(self.child.wait().await?);
         #[cfg(windows)]
         self.managed.terminate().await?;
         Ok(())
@@ -648,38 +626,6 @@ impl RunningHook {
         // Send the root kill immediately, rather than waiting out the Job
         // termination budget before trying the fallback. Waiting for both
         // operations happens under one caller budget; this task retains custody.
-        #[cfg(unix)]
-        let status = if let Some(pid) = self.process_group.0.take() {
-            if let Err(err) = codex_utils_pty::process_group::kill_process_group(pid) {
-                tracing::warn!("failed to kill hook process group {pid}: {err:?}");
-            }
-            Self::log_root_kill(self.child.kill());
-            match codex_utils_pty::process_group::wait_for_exit_without_reaping(pid).await {
-                Ok(()) => self.child.wait(),
-                Err(err) => {
-                    // If async exit observation itself fails, keep custody
-                    // while waiting off the async worker rather than dropping
-                    // a native child which std does not reap on Drop.
-                    tracing::warn!("failed to observe hook process exit: {err:?}");
-                    return tokio::task::spawn_blocking(move || {
-                        self.reap_after_observation_error()
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                }
-            }
-        } else {
-            // The normal waiter already killed the group and reaped the child.
-            // std::process::Child keeps the result of its completed wait.
-            self.child.wait()
-        };
-        #[cfg(unix)]
-        let status = status
-            .inspect_err(|err| tracing::warn!("failed to reap hook process: {err:?}"))
-            .ok();
-
-        #[cfg(not(unix))]
         let status = {
             // On Windows forced termination can report an ordinary-looking
             // numeric exit code. Only a status observed before our kill is
@@ -696,16 +642,6 @@ impl RunningHook {
             before_kill
         };
         status
-    }
-
-    #[cfg(unix)]
-    fn reap_after_observation_error(mut self) -> Option<ExitStatus> {
-        self.child
-            .wait()
-            .inspect_err(|err| {
-                tracing::warn!("failed to reap hook process: {err:?}");
-            })
-            .ok()
     }
 
     fn log_root_kill(result: io::Result<()>) {
@@ -982,7 +918,7 @@ fn build_command(shell: &CommandShell, handler: &ConfiguredHandler) -> Command {
     } else {
         Command::new(&shell.program)
     };
-    let script = plugin_command_for_shell(shell, handler);
+    let script = plugin_command_for_shell(command.as_std().get_program(), handler);
     if shell.program.is_empty() {
         append_shell_command(&mut command, &script, true);
     } else {
@@ -1000,13 +936,13 @@ fn build_command(shell: &CommandShell, handler: &ConfiguredHandler) -> Command {
 
 // Keep plugin paths in the environment. Substituting their values into shell
 // source causes legal path characters to be interpreted as executable syntax.
-fn plugin_command_for_shell(shell: &CommandShell, handler: &ConfiguredHandler) -> String {
-    let program = Path::new(&shell.program)
+fn plugin_command_for_shell(shell_program: &std::ffi::OsStr, handler: &ConfiguredHandler) -> String {
+    let program = Path::new(shell_program)
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let cmd = (shell.program.is_empty() && cfg!(windows)) || program == "cmd";
+    let cmd = program == "cmd";
     let powershell = program == "powershell" || program == "pwsh";
     let mut script = handler.command.clone();
     for key in [
@@ -1039,11 +975,6 @@ fn append_shell_command(command: &mut Command, script: &str, use_raw_argument: b
     }
 }
 
-#[cfg(not(windows))]
-fn append_shell_command(command: &mut Command, script: &str, _use_raw_argument: bool) {
-    command.arg(script);
-}
-
 #[cfg(windows)]
 fn default_shell_command() -> Command {
     let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
@@ -1052,13 +983,3 @@ fn default_shell_command() -> Command {
     command
 }
 
-#[cfg(not(windows))]
-fn default_shell_command() -> Command {
-    let shell = std::env::var("SHELL")
-        .ok()
-        .filter(|shell| !shell.trim().is_empty())
-        .unwrap_or_else(|| "/bin/sh".to_string());
-    let mut command = Command::new(shell);
-    command.arg("-c");
-    command
-}

@@ -54,9 +54,10 @@
       "description": "How much item detail to include for each returned turn; defaults to summary."
     },
     "limit": {
-      "description": "Optional turn page size.",
+      "description": "Optional turn page size; defaults to 25. Zero is treated as 1 and values above 100 as 100.",
       "format": "uint32",
-      "minimum": 0.0,
+      "maximum": 4294967295,
+      "minimum": 0,
       "type": [
         "integer",
         "null"

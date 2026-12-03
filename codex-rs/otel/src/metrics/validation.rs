@@ -50,7 +50,7 @@ fn validate_tag_component(value: &str, label: &str, accepts: impl Fn(char) -> bo
 }
 
 fn is_metric_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')
 }
 
 fn is_tag_char(c: char) -> bool {

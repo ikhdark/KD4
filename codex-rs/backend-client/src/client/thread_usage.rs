@@ -1,7 +1,6 @@
 //! Authoritative estimated credit and dollar usage for bounded batches of Codex threads.
 
 use super::Client;
-use super::PathStyle;
 use super::RequestError;
 use anyhow::anyhow;
 use http::Method;
@@ -72,13 +71,14 @@ impl Client {
                 "expected 1–100 distinct thread IDs"
             )));
         }
-        let url = self.thread_usage_url();
+        let url = self.route_url("usage/thread_usage/query")?;
+        let url = url.as_str();
         let request = self
-            .request(Method::POST, &url)
+            .request(Method::POST, url)
             .headers(self.headers()?)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .json(&ThreadUsageQueryRequest { thread_ids });
-        let (body, _) = self.exec_request_detailed(request, "POST", &url).await?;
+        let (body, _) = self.exec_request_detailed(request, "POST", url).await?;
         let response: ThreadUsageQueryResponse = serde_json::from_str(&body)
             .map_err(|_| RequestError::Other(anyhow!("Invalid thread usage response.")))?;
         let mut seen = std::collections::HashSet::new();
@@ -92,17 +92,6 @@ impl Client {
             )));
         }
         Ok(response.threads)
-    }
-
-    fn thread_usage_url(&self) -> String {
-        match self.path_style {
-            PathStyle::CodexApi => {
-                format!("{}/api/codex/usage/thread_usage/query", self.base_url)
-            }
-            PathStyle::ChatGptApi => {
-                format!("{}/wham/usage/thread_usage/query", self.base_url)
-            }
-        }
     }
 }
 

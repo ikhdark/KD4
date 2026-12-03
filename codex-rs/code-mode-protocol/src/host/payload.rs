@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::num::TryFromIntError;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -13,6 +15,7 @@ use crate::CodeModeToolKind;
 use crate::ExecuteRequest;
 use crate::FunctionCallOutputContentItem;
 use crate::ImageDetail;
+use crate::OutputAttribution;
 use crate::RuntimeResponse;
 use crate::SharedMonotonicNanos;
 use crate::ToolDefinition;
@@ -119,19 +122,33 @@ pub struct WireToolDefinition {
     pub default_timeout_ms: Option<u64>,
 }
 
+// V1 hosts reject unknown fields. Keep namespace guidance embedded in the
+// existing description until a capability negotiates the structured field.
+fn embedded_namespace_description<'a>(
+    description: &'a str,
+    namespace_description: Option<&str>,
+) -> Cow<'a, str> {
+    if let Some(guidance) = namespace_description.map(str::trim).filter(|text| !text.is_empty()) {
+        let guidance = if guidance.contains('\u{1e}') {
+            Cow::Owned(guidance.replace('\u{1e}', " "))
+        } else {
+            Cow::Borrowed(guidance)
+        };
+        if !description
+            .strip_prefix(guidance.as_ref())
+            .is_some_and(|rest| rest.starts_with("\n\n"))
+        {
+            return Cow::Owned(format!("{guidance}\n\n{description}"));
+        }
+    }
+    Cow::Borrowed(description)
+}
+
 impl From<ToolDefinition> for WireToolDefinition {
     fn from(value: ToolDefinition) -> Self {
-        // V1 hosts reject unknown fields. Keep namespace guidance embedded in
-        // the existing description until a future wire capability negotiates
-        // the optional structured metadata.
-        let guidance = value.namespace_description.as_deref().map(str::trim)
-            .map(|text| text.replace('\u{1e}', " "));
-        let description = match guidance.as_deref() {
-            Some(guidance) if !guidance.is_empty()
-                && !value.description.strip_prefix(guidance).is_some_and(|rest| rest.starts_with("\n\n")) => {
-                format!("{guidance}\n\n{}", value.description).into()
-            }
-            _ => value.description,
+        let description = match embedded_namespace_description(&value.description, value.namespace_description.as_deref()) {
+            Cow::Owned(text) => text.into(),
+            Cow::Borrowed(_) => Arc::clone(&value.description),
         };
         Self {
             name: value.name,
@@ -148,12 +165,13 @@ impl From<ToolDefinition> for WireToolDefinition {
 
 impl From<WireToolDefinition> for ToolDefinition {
     fn from(value: WireToolDefinition) -> Self {
-        let guidance = value.namespace_description.as_deref().map(str::trim)
-            .map(|text| text.replace('\u{1e}', " "));
-        let description = guidance.as_deref()
-            .filter(|guidance| !guidance.is_empty())
-            .map(|guidance| format!("{guidance}\n\n{}", value.description).into())
-            .unwrap_or_else(|| value.description.clone());
+        let description = match embedded_namespace_description(
+            &value.description,
+            value.namespace_description.as_deref(),
+        ) {
+            Cow::Owned(text) => text.into(),
+            Cow::Borrowed(_) => Arc::clone(&value.description),
+        };
         Self {
             name: value.name,
             tool_name: value.tool_name.into(),
@@ -165,6 +183,176 @@ impl From<WireToolDefinition> for ToolDefinition {
             default_timeout_ms: value.default_timeout_ms,
         }
     }
+}
+
+#[derive(PartialEq, Serialize)]
+struct WireToolNameRef<'a> {
+    name: &'a str,
+    namespace: Option<&'a str>,
+}
+
+#[derive(PartialEq, Serialize)]
+struct WireToolDefinitionRef<'a> {
+    name: &'a str,
+    tool_name: WireToolNameRef<'a>,
+    description: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    namespace_description: Option<&'a str>,
+    kind: WireToolKind,
+    input_schema: &'a Option<JsonValue>,
+    output_schema: &'a Option<JsonValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_timeout_ms: Option<u64>,
+}
+
+impl<'a> From<&'a ToolDefinition> for WireToolDefinitionRef<'a> {
+    fn from(value: &'a ToolDefinition) -> Self {
+        Self {
+            name: &value.name,
+            tool_name: WireToolNameRef {
+                name: &value.tool_name.name,
+                namespace: value.tool_name.namespace.as_deref(),
+            },
+            description: embedded_namespace_description(
+                &value.description,
+                value.namespace_description.as_deref(),
+            ),
+            namespace_description: None,
+            kind: value.kind.into(),
+            input_schema: &value.input_schema,
+            output_schema: &value.output_schema,
+            default_timeout_ms: value.default_timeout_ms,
+        }
+    }
+}
+
+impl<'a> From<&'a WireToolDefinition> for WireToolDefinitionRef<'a> {
+    fn from(value: &'a WireToolDefinition) -> Self {
+        Self {
+            name: &value.name,
+            tool_name: WireToolNameRef {
+                name: &value.tool_name.name,
+                namespace: value.tool_name.namespace.as_deref(),
+            },
+            description: Cow::Borrowed(&value.description),
+            namespace_description: value.namespace_description.as_deref(),
+            kind: value.kind,
+            input_schema: &value.input_schema,
+            output_schema: &value.output_schema,
+            default_timeout_ms: value.default_timeout_ms,
+        }
+    }
+}
+
+/// Tool definitions carried by a V1 execute request. Incoming frames own their
+/// decoded values; outgoing frames serialize a borrowed view of a shared catalog.
+#[derive(Clone, Debug)]
+pub enum WireToolDefinitions {
+    Received(Vec<WireToolDefinition>),
+    Shared(Arc<[ToolDefinition]>),
+}
+
+impl WireToolDefinitions {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Received(tools) => tools.is_empty(),
+            Self::Shared(tools) => tools.is_empty(),
+        }
+    }
+
+    fn into_runtime(self) -> Arc<[ToolDefinition]> {
+        match self {
+            Self::Received(tools) => tools.into_iter().map(Into::into).collect(),
+            Self::Shared(tools) if tools.iter().all(|tool| tool.namespace_description.is_none()) => {
+                tools
+            }
+            // In-memory round trips (without a frame) must still apply the
+            // same V1 compatibility conversion as real serialization.
+            Self::Shared(tools) => tools
+                .iter()
+                .cloned()
+                .map(|tool| WireToolDefinition::from(tool).into())
+                .collect(),
+        }
+    }
+}
+
+impl Default for WireToolDefinitions {
+    fn default() -> Self {
+        Self::Received(Vec::new())
+    }
+}
+
+impl From<Vec<WireToolDefinition>> for WireToolDefinitions {
+    fn from(tools: Vec<WireToolDefinition>) -> Self {
+        Self::Received(tools)
+    }
+}
+
+impl Serialize for WireToolDefinitions {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Received(tools) => tools.serialize(serializer),
+            Self::Shared(tools) => {
+                serializer.collect_seq(tools.iter().map(WireToolDefinitionRef::from))
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WireToolDefinitions {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::deserialize(deserializer).map(Self::Received)
+    }
+}
+
+impl PartialEq for WireToolDefinitions {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Received(a), Self::Received(b)) => a == b,
+            (Self::Shared(a), Self::Shared(b)) => Arc::ptr_eq(a, b)
+                || a.iter().map(WireToolDefinitionRef::from).eq(b.iter().map(WireToolDefinitionRef::from)),
+            (Self::Received(a), Self::Shared(b)) | (Self::Shared(b), Self::Received(a)) =>
+                a.iter().map(WireToolDefinitionRef::from).eq(b.iter().map(WireToolDefinitionRef::from)),
+        }
+    }
+}
+
+/// Retained definition-heap charge, independent of wire size. Charge strings
+/// and parsed JSON nodes, including excess array capacity and map entry storage.
+/// This is an admission weight, not a measurement of allocator or process RSS.
+pub fn retained_tool_catalog_bytes(tools: &[ToolDefinition]) -> usize {
+    fn json_storage(value: &JsonValue) -> usize {
+        use std::mem::size_of;
+        match value {
+            JsonValue::String(text) => text.capacity(),
+            JsonValue::Array(items) => items.iter().fold(
+                items.capacity().saturating_mul(size_of::<JsonValue>()),
+                |bytes, item| bytes.saturating_add(json_storage(item)),
+            ),
+            JsonValue::Object(entries) => entries.iter().fold(
+                0_usize,
+                |bytes, (key, item)| bytes
+                    .saturating_add(4 * size_of::<(String, JsonValue)>())
+                    .saturating_add(key.capacity())
+                    .saturating_add(json_storage(item)),
+            ),
+            _ => 0,
+        }
+    }
+    tools.iter().fold(
+        std::mem::size_of_val(tools),
+        |bytes, tool| {
+            bytes
+                .saturating_add(tool.name.capacity())
+                .saturating_add(tool.tool_name.name.capacity())
+                .saturating_add(tool.tool_name.namespace.as_ref().map_or(0, String::capacity))
+                .saturating_add(tool.description.len())
+                .saturating_add(tool.namespace_description.as_ref().map_or(0, |text| text.len()))
+                .saturating_add(tool.input_schema.as_ref().map_or(0, json_storage))
+                .saturating_add(tool.output_schema.as_ref().map_or(0, json_storage))
+        },
+    )
 }
 
 /// The complete execute request shape supported by protocol V1.
@@ -185,7 +373,7 @@ pub struct WireExecuteRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_path: Option<std::path::PathBuf>,
     pub tool_call_id: String,
-    pub enabled_tools: Vec<WireToolDefinition>,
+    pub enabled_tools: WireToolDefinitions,
     pub source: String,
     pub yield_time_ms: Option<u64>,
     pub max_output_tokens: Option<i32>,
@@ -204,12 +392,7 @@ impl TryFrom<ExecuteRequest> for WireExecuteRequest {
             catalog: None,
             state_path: value.state_path,
             tool_call_id: value.tool_call_id,
-            enabled_tools: value
-                .enabled_tools
-                .iter()
-                .cloned()
-                .map(Into::into)
-                .collect(),
+            enabled_tools: WireToolDefinitions::Shared(value.enabled_tools),
             source: value.source,
             yield_time_ms: value.yield_time_ms,
             max_output_tokens,
@@ -226,7 +409,7 @@ impl TryFrom<WireExecuteRequest> for ExecuteRequest {
         Ok(Self {
             state_path: value.state_path,
             tool_call_id: value.tool_call_id,
-            enabled_tools: value.enabled_tools.into_iter().map(Into::into).collect(),
+            enabled_tools: value.enabled_tools.into_runtime(),
             source: value.source,
             yield_time_ms: value.yield_time_ms,
             max_output_tokens,
@@ -304,6 +487,10 @@ pub enum WireContentItem {
     InputText {
         text: String,
     },
+    AttributedText {
+        text: String,
+        attribution: OutputAttribution,
+    },
     InputImage {
         image_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +502,9 @@ impl From<FunctionCallOutputContentItem> for WireContentItem {
     fn from(value: FunctionCallOutputContentItem) -> Self {
         match value {
             FunctionCallOutputContentItem::InputText { text } => Self::InputText { text },
+            FunctionCallOutputContentItem::AttributedText { text, attribution } => {
+                Self::AttributedText { text, attribution }
+            }
             FunctionCallOutputContentItem::InputImage { image_url, detail } => Self::InputImage {
                 image_url,
                 detail: detail.map(Into::into),
@@ -327,6 +517,9 @@ impl From<WireContentItem> for FunctionCallOutputContentItem {
     fn from(value: WireContentItem) -> Self {
         match value {
             WireContentItem::InputText { text } => Self::InputText { text },
+            WireContentItem::AttributedText { text, attribution } => {
+                Self::AttributedText { text, attribution }
+            }
             WireContentItem::InputImage { image_url, detail } => Self::InputImage {
                 image_url,
                 detail: detail.map(Into::into),
@@ -358,6 +551,26 @@ pub enum WireRuntimeResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_loss: Option<crate::OutputLoss>,
     },
+}
+
+impl WireRuntimeResponse {
+    /// Keep the exact text when sending to a peer that does not recognize the
+    /// attributed-text item type.
+    pub fn discard_output_attribution(&mut self) {
+        let items = match self {
+            Self::Yielded { content_items, .. }
+            | Self::ExplicitYield { content_items, .. }
+            | Self::Terminated { content_items, .. }
+            | Self::Result { content_items, .. } => content_items,
+        };
+        for item in items {
+            if let WireContentItem::AttributedText { text, .. } = item {
+                *item = WireContentItem::InputText {
+                    text: std::mem::take(text),
+                };
+            }
+        }
+    }
 }
 
 impl From<RuntimeResponse> for WireRuntimeResponse {

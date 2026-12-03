@@ -207,7 +207,8 @@ fn capture_blame(
                 return Err("path is neither tracked at the baseline commit or in the index nor exactly an untracked file of this repository (check case, symlinked directories and submodules)".into());
             }
         }
-        let file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+        let file = codex_file_system::open_regular_file_no_follow(&canonical_root.join(&result.path))
+            .map_err(|error| error.to_string())?;
         let mut bytes = Vec::new();
         file.take(MAX_FILE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
@@ -319,7 +320,13 @@ fn capture_blame(
         result.groups = parse_blame(&output)?;
         result.groups.sort_by_key(|group| group.range.start);
         let mut next = result.range.start;
-        let mut boundaries = HashMap::new();
+        let boundaries = crate::historical::read_raw_commit_parents(
+            &root,
+            result.groups.iter().filter(|group| group.boundary)
+                .filter_map(|group| group.commit_oid.as_deref()),
+            MAX_BLAME_BYTES,
+            control,
+        )?;
         for group in &mut result.groups {
             if group.range.start != next || group.range.end > result.range.end {
                 return Err("Git blame returned incomplete or overlapping ranges".into());
@@ -328,26 +335,7 @@ fn capture_blame(
             if group.boundary
                 && let Some(oid) = &group.commit_oid
             {
-                let missing = if let Some(missing) = boundaries.get(oid) {
-                    *missing
-                } else {
-                    // Raw commit parents distinguish a true root from shallow/grafted history.
-                    let object = read_git_lossy(
-                        &root,
-                        &["cat-file", "commit", oid],
-                        MAX_BLAME_BYTES,
-                        control,
-                    )?;
-                    let missing = object
-                        .split("\n\n")
-                        .next()
-                        .unwrap_or("")
-                        .lines()
-                        .any(|line| line.starts_with("parent "));
-                    boundaries.insert(oid.clone(), missing);
-                    missing
-                };
-                if missing {
+                if !boundaries.get(oid).ok_or("missing raw boundary commit")?.is_empty() {
                     group.attribution = BlameAttribution::UnavailableHistory;
                 }
             }
@@ -427,10 +415,10 @@ impl WorkingNormalization {
                 continue;
             }
             // Git reads the working-tree copy only as a regular file below 100 MiB.
-            let file = root.join(name);
-            let readable = std::fs::symlink_metadata(&file)
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() < 100 * 1024 * 1024)
-                && std::fs::File::open(file).is_ok();
+            let file = root.canonicalize().map_err(|error| error.to_string())?.join(name);
+            let readable = codex_file_system::open_regular_file_no_follow(&file)
+                .and_then(|file| file.metadata())
+                .is_ok_and(|metadata| metadata.len() < 100 * 1024 * 1024);
             if !readable {
                 return Err(format!("working-tree attribution is unavailable while {name} is in the index but missing or unreadable in the working tree; use committed attribution"));
             }

@@ -16,6 +16,10 @@ use chrono::Utc;
 use codex_async_utils::CancelErr;
 use codex_network_types::RetryAfter;
 use http::StatusCode;
+use serde::de::DeserializeSeed;
+use serde::de::MapAccess;
+use serde::de::SeqAccess;
+use serde::de::Visitor;
 use serde_json;
 use std::io;
 use thiserror::Error;
@@ -512,60 +516,158 @@ pub struct UnexpectedResponseError {
 
 const UNEXPECTED_RESPONSE_BODY_MAX_BYTES: usize = 1000;
 
-impl UnexpectedResponseError {
-    fn display_body(&self) -> String {
-        if let Some(message) = self.extract_error_message() {
-            return truncate_with_ellipsis(&message, UNEXPECTED_RESPONSE_BODY_MAX_BYTES);
+/// Validate the full JSON body, keeping only the last error.message and
+/// truncating it before allocating owned display text.
+fn bounded_response_message(body: &str) -> Option<String> {
+    #[derive(Clone, Copy)]
+    enum Probe {
+        Object(&'static str),
+        Error,
+        Message,
+        Ignore,
+    }
+
+    impl<'de> DeserializeSeed<'de> for Probe {
+        type Value = Option<String>;
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> std::result::Result<Self::Value, D::Error> {
+            de.deserialize_any(self)
+        }
+    }
+
+    struct Field(Option<&'static str>);
+
+    impl<'de> DeserializeSeed<'de> for Field {
+        type Value = bool;
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> std::result::Result<bool, D::Error> {
+            de.deserialize_str(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Field {
+        type Value = bool;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a response field name")
         }
 
-        let trimmed_body = self.body.trim();
-        if trimmed_body.is_empty() {
+        fn visit_str<E: serde::de::Error>(self, field: &str) -> std::result::Result<bool, E> {
+            Ok(self.0 == Some(field))
+        }
+    }
+
+    impl<'de> Visitor<'de> for Probe {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON response")
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, msg: &str) -> std::result::Result<Self::Value, E> {
+            let msg = msg.trim();
+            Ok((matches!(self, Self::Message) && !msg.is_empty())
+                .then(|| truncate_with_ellipsis(msg, UNEXPECTED_RESPONSE_BODY_MAX_BYTES)))
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Self::Value, M::Error> {
+            let (key, selected) = match self {
+                Self::Object(key) => (Some(key), Self::Error),
+                Self::Error => (Some("message"), Self::Message),
+                _ => (None, Self::Ignore),
+            };
+            let mut message = None;
+            while let Some(matches) = map.next_key_seed(Field(key))? {
+                let value = map.next_value_seed(if matches { selected } else { Self::Ignore })?;
+                if matches {
+                    message = value;
+                }
+            }
+            Ok(message)
+        }
+
+        fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<Self::Value, S::Error> {
+            while seq.next_element_seed(Self::Ignore)?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(body);
+    let message = Probe::Object("error").deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    message
+}
+
+impl UnexpectedResponseError {
+    /// Prepare the default display text once when mapping an owned provider
+    /// error. Explicit provider/customer messages still take precedence; the
+    /// raw body remains available for diagnostics and classification.
+    pub fn prepare_display(&mut self) {
+        if self.user_message.is_none() {
+            self.user_message = Some(format!(
+                "unexpected status {}: {}",
+                self.status,
+                self.display_body()
+            ));
+        }
+    }
+
+    fn display_body(&self) -> String {
+        if let Some(message) = bounded_response_message(&self.body) {
+            return message;
+        }
+        let body = self.body.trim();
+        if body.is_empty() {
             return "Unknown error".to_string();
         }
 
-        truncate_with_ellipsis(trimmed_body, UNEXPECTED_RESPONSE_BODY_MAX_BYTES)
-    }
-
-    fn extract_error_message(&self) -> Option<String> {
-        let json = serde_json::from_str::<serde_json::Value>(&self.body).ok()?;
-        let message = json
-            .get("error")
-            .and_then(|error| error.get("message"))
-            .and_then(serde_json::Value::as_str)?;
-        let message = message.trim();
-        if message.is_empty() {
-            None
-        } else {
-            Some(message.to_string())
-        }
+        truncate_with_ellipsis(body, UNEXPECTED_RESPONSE_BODY_MAX_BYTES)
     }
 }
 
 impl std::fmt::Display for UnexpectedResponseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut message = if let Some(user_message) = &self.user_message {
-            user_message.clone()
+        if let Some(user_message) = &self.user_message {
+            f.write_str(user_message)?;
         } else {
-            let status = self.status;
-            let body = self.display_body();
-            format!("unexpected status {status}: {body}")
-        };
+            write!(f, "unexpected status {}: {}", self.status, self.display_body())?;
+        }
         if let Some(url) = &self.url {
-            message.push_str(&format!(", url: {url}"));
+            write!(f, ", url: {url}")?;
         }
         if let Some(cf_ray) = &self.cf_ray {
-            message.push_str(&format!(", cf-ray: {cf_ray}"));
+            write!(f, ", cf-ray: {cf_ray}")?;
         }
         if let Some(id) = &self.request_id {
-            message.push_str(&format!(", request id: {id}"));
+            write!(f, ", request id: {id}")?;
         }
         if let Some(auth_error) = &self.identity_authorization_error {
-            message.push_str(&format!(", auth error: {auth_error}"));
+            write!(f, ", auth error: {auth_error}")?;
         }
         if let Some(error_code) = &self.identity_error_code {
-            message.push_str(&format!(", auth error code: {error_code}"));
+            write!(f, ", auth error code: {error_code}")?;
         }
-        write!(f, "{message}")
+        Ok(())
     }
 }
 
@@ -793,16 +895,14 @@ fn bounded_exec_output(output: &ExecToolCallOutput) -> String {
     } else {
         let stderr = output.stderr.text.trim();
         let stdout = output.stdout.text.trim();
+        let separate_lost = lost(&output.stderr) || lost(&output.stdout);
         match (stderr.is_empty(), stdout.is_empty()) {
-            (false, false) => (
-                [stderr, "\n", stdout],
-                lost(&output.stderr) || lost(&output.stdout),
-            ),
-            (false, true) => ([output.stderr.text.as_str(), "", ""], lost(&output.stderr)),
-            (true, false) => ([output.stdout.text.as_str(), "", ""], lost(&output.stdout)),
+            (false, false) => ([stderr, "\n", stdout], separate_lost),
+            (false, true) => ([output.stderr.text.as_str(), "", ""], separate_lost),
+            (true, false) => ([output.stdout.text.as_str(), "", ""], separate_lost),
             (true, true) => (
                 ["", "", ""],
-                lost(&output.aggregated_output) || lost(&output.stderr) || lost(&output.stdout),
+                lost(&output.aggregated_output) || separate_lost,
             ),
         }
     };

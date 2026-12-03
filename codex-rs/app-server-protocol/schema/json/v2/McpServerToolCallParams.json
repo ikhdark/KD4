@@ -1,8 +1,22 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
-    "_meta": true,
-    "arguments": true,
+    "_meta": {
+      "additionalProperties": true,
+      "description": "Extensible request metadata. Omitted and null mean no custom metadata.",
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "arguments": {
+      "additionalProperties": true,
+      "description": "Arguments for the selected tool. Omitted and null mean no arguments.",
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "server": {
       "type": "string"
     },

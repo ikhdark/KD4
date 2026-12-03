@@ -29,6 +29,7 @@ struct ObligationPrerequisiteState {
     reads: VecDeque<MissingPrerequisiteRead>,
     report: Option<BlockedPrerequisite>,
     complete_reads: VecDeque<(String, u64, u64)>,
+    pinned_complete_reads: BTreeMap<String, (u64, u64)>,
     held_exact_read: Option<HeldExactRead>,
 }
 
@@ -120,11 +121,14 @@ pub(crate) async fn record_missing_prerequisite_read(
     }
 }
 
-/// Called by the native read owner only after complete source bytes are
-/// available in the delivered projection. Other tool results are not proof.
+/// Record presence only for a native live read, and exact proof only after
+/// complete source bytes survive the delivered projection.
 pub(crate) async fn record_complete_obligation_read(
     invocation: &crate::tools::context::ToolInvocation,
     requested_path: &str,
+    canonical_uri: &str,
+    environment_id: &str,
+    complete: bool,
 ) {
     let turn = &invocation.step_context.turn;
     if !turn.config.features.enabled(codex_features::Feature::Kd4Runtime)
@@ -133,14 +137,60 @@ pub(crate) async fn record_complete_obligation_read(
         return;
     }
     let epoch = invocation.step_context.user_intent_epoch;
+    if epoch != invocation.session.input_queue.incorporated_user_intent_epoch() {
+        return;
+    }
+    let plan = if complete {
+        invocation.session.services.plan_store.execution_snapshot().await
+    } else {
+        None
+    };
     let mutation = invocation.tracker.lock().await.current_mutation_revision();
     let owner = turn.extension_data.get_or_init(ObligationPrerequisites::default);
     let mut state = owner.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let observation = (requested_path.to_string(), epoch, mutation);
-    state.complete_reads.retain(|previous| previous != &observation);
-    state.complete_reads.push_back(observation);
-    if state.complete_reads.len() > 32 {
-        state.complete_reads.pop_front();
+    if invocation.cancellation_token.is_cancelled()
+        || epoch != invocation.session.input_queue.incorporated_user_intent_epoch()
+    {
+        return;
+    }
+    let contradicted = |read: &MissingPrerequisiteRead| {
+        read.environment_id == environment_id && read.canonical_uri == canonical_uri
+            && read.user_intent_epoch == epoch && read.mutation_revision <= mutation
+    };
+    state.reads.retain(|previous| !contradicted(previous));
+    if state.report.as_ref().is_some_and(|report| contradicted(&report.missing)) {
+        state.report = None;
+    }
+    if !complete { return; }
+
+    let required_path = |path: &str| plan.as_ref().is_some_and(|plan| {
+        plan.obligations.unresolved.iter().any(|id| {
+            plan.requirement_texts.get(id).and_then(|text| exact_user_read_path(text)) == Some(path)
+        })
+    });
+    let held_path = state.held_exact_read.as_ref().filter(|held| held.user_intent_epoch == epoch)
+        .map(|held| held.path.clone());
+    state.pinned_complete_reads.retain(|path, proof| {
+        *proof == (epoch, mutation) && (required_path(path) || held_path.as_ref() == Some(path))
+    });
+    if required_path(requested_path) || held_path.as_deref() == Some(requested_path) {
+        state.pinned_complete_reads.insert(requested_path.to_owned(), (epoch, mutation));
+    } else {
+        let observation = (requested_path.to_string(), epoch, mutation);
+        state.complete_reads.retain(|previous| previous != &observation);
+        state.complete_reads.push_back(observation);
+        if state.complete_reads.len() > 32 {
+            state.complete_reads.pop_front();
+        }
+    }
+}
+
+impl ObligationPrerequisiteState {
+    fn witnessed_read(&self, path: &str, epoch: u64, mutation: u64) -> bool {
+        self.pinned_complete_reads.get(path) == Some(&(epoch, mutation))
+            || self.complete_reads.iter().any(|(observed, observed_epoch, revision)| {
+                observed == path && *observed_epoch == epoch && *revision == mutation
+            })
     }
 }
 
@@ -219,9 +269,7 @@ pub(crate) fn check_exact_read_plan_closure(
     });
     let witnessed = |path: &str| {
         state.as_ref().is_some_and(|state| {
-            state.complete_reads.iter().any(|(observed_path, observed_epoch, revision)| {
-                observed_path == path && *observed_epoch == epoch && *revision == mutation_revision
-            })
+            state.witnessed_read(path, epoch, mutation_revision)
         })
     };
     let refusal = |path: &str| {
@@ -645,11 +693,7 @@ impl TurnExecutionControl {
                 && held.requirements.keys().any(|id| {
                     checkpoint.contains(id) && !unresolved.contains(id)
                 })
-                && state.complete_reads.iter().any(|(path, epoch, mutation)| {
-                    path == &held.path
-                        && *epoch == user_intent_epoch
-                        && *mutation == mutation_revision
-                })
+                && state.witnessed_read(&held.path, user_intent_epoch, mutation_revision)
         })
     }
 

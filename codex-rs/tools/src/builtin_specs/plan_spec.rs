@@ -13,6 +13,8 @@ pub fn create_update_plan_tool() -> ToolSpec {
         pattern: Some(nonblank_text_schema_pattern()),
         ..JsonSchema::string(Some(description.into()))
     };
+    // JSON Schema measures characters. The native plan store separately
+    // enforces the UTF-8 byte limits stated in the field descriptions.
     let bounded_text = |description: &str, max_length| JsonSchema {
         max_length: Some(max_length),
         ..nonblank_text(description)
@@ -128,7 +130,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         min_length: Some(1),
         max_length: Some(128),
         pattern: Some(r"^[^\u0000-\u0020\u007F-\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\[\]]+$".into()),
-        ..JsonSchema::string(Some("Exact case-sensitive inventory ID (1–128 bytes, no whitespace, controls or brackets).".into()))
+        ..JsonSchema::string(Some("Exact case-sensitive inventory ID (1–128 UTF-8 bytes, enforced by the plan store, no whitespace, controls or brackets).".into()))
     };
     let inventory_statuses = ["verified", "no_defect", "not_applicable", "blocked", "unverified"];
     let worker_evidence = JsonSchema::object(BTreeMap::from([

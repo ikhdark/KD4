@@ -40,6 +40,8 @@ use rmcp::service::TxJsonRpcMessage;
 use rmcp::transport::Transport;
 use serde_json::from_slice;
 use serde_json::to_vec;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -49,7 +51,7 @@ use tracing::warn;
 
 static PROCESS_COUNTER: AtomicUsize = AtomicUsize::new(1);
 /// Longest stderr diagnostic line retained for logging; longer lines are dropped.
-pub(super) const MCP_STDERR_MAX_LINE_BYTES: usize = 1024 * 1024;
+const MCP_STDERR_MAX_LINE_BYTES: usize = 1024 * 1024;
 const MCP_STDERR_LOG_QUEUE_CAPACITY: usize = 16;
 /// Longest stdout JSON-RPC message accepted before the transport closes.
 ///
@@ -150,9 +152,10 @@ enum OutputRecovery {
 enum StderrDiagnostic {
     Line(Vec<u8>),
     Oversized,
+    ReadError(io::Error),
 }
 
-struct StderrDiagnostics {
+pub(super) struct StderrDiagnostics {
     line: Vec<u8>,
     discarding: bool,
     sender: mpsc::Sender<StderrDiagnostic>,
@@ -169,6 +172,29 @@ impl StderrDiagnostics {
             discarding: false,
             sender,
             dropped,
+        }
+    }
+
+    pub(super) async fn drain(mut reader: impl AsyncRead + Unpin, program_name: Arc<str>) {
+        let mut diagnostics = Self::new(program_name);
+        let mut buffer = [0; 8192];
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) => {
+                    diagnostics.finish();
+                    return;
+                }
+                Ok(len) => diagnostics.push(&buffer[..len]),
+                Err(error) => {
+                    if matches!(
+                        diagnostics.sender.try_send(StderrDiagnostic::ReadError(error)),
+                        Err(mpsc::error::TrySendError::Full(_))
+                    ) {
+                        diagnostics.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return;
+                }
+            }
         }
     }
 
@@ -248,6 +274,9 @@ impl StderrDiagnostics {
                         StderrDiagnostic::Oversized => warn!(
                             "MCP server stderr line exceeded the {MCP_STDERR_MAX_LINE_BYTES}-byte limit ({program_name}); discarding diagnostic"
                         ),
+                        StderrDiagnostic::ReadError(error) => {
+                            warn!("Failed to read MCP server stderr ({program_name}): {error}");
+                        }
                     }
                 }
                 if dropped_count != 0 {

@@ -1,5 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
   "properties": {
     "cursor": {
       "description": "Opaque pagination cursor returned by a previous call.",
@@ -9,9 +10,10 @@
       ]
     },
     "limit": {
-      "description": "Optional page size; defaults to a reasonable server-side value.",
+      "description": "Maximum items on this page. Omit or pass null for all remaining features. Zero is treated as one; limits above the remaining count return the remainder.",
       "format": "uint32",
-      "minimum": 0.0,
+      "maximum": 4294967295,
+      "minimum": 0,
       "type": [
         "integer",
         "null"

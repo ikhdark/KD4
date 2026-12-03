@@ -78,14 +78,14 @@ impl TextElement {
         self.placeholder = placeholder;
     }
 
-    /// Returns the stored placeholder without falling back to the text buffer.
+    /// Transfers the range and stored placeholder without falling back to the text buffer.
     ///
     /// This must only be used inside `From<TextElement>` implementations on equivalent
     /// protocol types where the source text is unavailable. Prefer `placeholder(text)`
     /// everywhere else.
     #[doc(hidden)]
-    pub fn _placeholder_for_conversion_only(&self) -> Option<&str> {
-        self.placeholder.as_deref()
+    pub fn _into_parts_for_conversion_only(self) -> (ByteRange, Option<String>) {
+        (self.byte_range, self.placeholder)
     }
 
     pub fn placeholder<'a>(&'a self, text: &'a str) -> Option<&'a str> {

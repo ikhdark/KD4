@@ -42,13 +42,21 @@ use super::workspace_settings;
 use crate::app_info::app_info_to_api;
 use crate::app_info::connector_metadata_to_api;
 use codex_app_server_protocol_types::AppToolSummary;
+use codex_connectors::ConnectorSnapshot;
+use codex_core::connectors::AccessibleConnectorsGeneration;
+use codex_core::connectors::AppListPolicy;
+use codex_core::connectors::current_accessible_connectors_generation;
+use codex_core::connectors::list_accessible_connectors_with_generation;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_mcp::MCP_TOOL_CODEX_APPS_META_KEY;
 use codex_mcp::ToolInfo;
 use codex_mcp::tool_is_model_visible;
+use codex_protocol::auth::AuthMode;
+use sha2::Digest;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use sha2::Digest;
+use std::sync::Mutex as StdMutex;
 
 mod installed;
 
@@ -58,7 +66,8 @@ pub(crate) struct AppsRequestProcessor {
     outgoing: Arc<OutgoingMessageSender>,
     config_manager: ConfigManager,
     workspace_settings_cache: Arc<workspace_settings::WorkspaceSettingsCache>,
-    last_notified_apps: Arc<Mutex<Option<Vec<AppInfo>>>>,
+    last_notified_apps: Arc<Mutex<Option<Arc<Vec<AppInfo>>>>>,
+    app_list_snapshots: StdMutex<VecDeque<Arc<AppListSnapshot>>>,
     shutdown_token: CancellationToken,
     _shutdown_drop_guard: DropGuard,
 }
@@ -80,6 +89,7 @@ impl AppsRequestProcessor {
             config_manager,
             workspace_settings_cache,
             last_notified_apps: Arc::new(Mutex::new(None)),
+            app_list_snapshots: StdMutex::new(VecDeque::new()),
             shutdown_token,
             _shutdown_drop_guard: shutdown_drop_guard,
         }
@@ -279,19 +289,17 @@ impl AppsRequestProcessor {
         }
 
         let request = request_id.clone();
-        let outgoing = Arc::clone(&self.outgoing);
+        let viewer = auth.as_ref().and_then(AppListViewer::from_auth);
         let environment_manager = self.thread_manager.environment_manager();
         let mcp_manager = self.thread_manager.mcp_manager();
         let plugins_manager = self.thread_manager.plugins_manager();
-        let last_notified_apps = Arc::clone(&self.last_notified_apps);
         let shutdown_token = self.shutdown_token.child_token();
         tokio::select! {
             _ = shutdown_token.cancelled() => {}
-            _ = Self::apps_list_task(
-                outgoing,
-                last_notified_apps,
+            _ = self.apps_list_task(
                 request,
                 params,
+                viewer,
                 config,
                 environment_manager,
                 mcp_manager,
@@ -308,10 +316,10 @@ impl AppsRequestProcessor {
 
     #[allow(clippy::too_many_arguments)]
     async fn apps_list_task(
-        outgoing: Arc<OutgoingMessageSender>,
-        last_notified_apps: Arc<Mutex<Option<Vec<AppInfo>>>>,
+        &self,
         request_id: ConnectionRequestId,
         params: AppsListParams,
+        viewer: Option<AppListViewer>,
         config: Config,
         environment_manager: Arc<EnvironmentManager>,
         mcp_manager: Arc<McpManager>,
@@ -324,10 +332,9 @@ impl AppsRequestProcessor {
         let retry_environment_manager = Arc::clone(&environment_manager);
         let retry_mcp_manager = Arc::clone(&mcp_manager);
         let retry_plugins_manager = Arc::clone(&plugins_manager);
-        let result = Self::apps_list_response(
-            &outgoing,
-            &last_notified_apps,
+        let result = self.apps_list_response(
             params,
+            viewer.as_ref(),
             config,
             environment_manager,
             mcp_manager,
@@ -340,17 +347,16 @@ impl AppsRequestProcessor {
         let should_retry = result
             .as_ref()
             .is_ok_and(|(_, codex_apps_ready)| !codex_apps_ready);
-        outgoing
+        self.outgoing
             .send_result(request_id, result.map(|(response, _)| response))
             .await;
 
         if should_retry && retry_params.cursor.is_none() && !retry_params.force_refetch {
             let mut retry_params = retry_params;
             retry_params.force_refetch = true;
-            if let Err(err) = Self::apps_list_response(
-                &outgoing,
-                &last_notified_apps,
+            if let Err(err) = self.apps_list_response(
                 retry_params,
+                viewer.as_ref(),
                 retry_config,
                 retry_environment_manager,
                 retry_mcp_manager,
@@ -364,9 +370,9 @@ impl AppsRequestProcessor {
     }
 
     async fn apps_list_response(
-        outgoing: &Arc<OutgoingMessageSender>,
-        last_notified_apps: &Mutex<Option<Vec<AppInfo>>>,
+        &self,
         params: AppsListParams,
+        viewer: Option<&AppListViewer>,
         config: Config,
         environment_manager: Arc<EnvironmentManager>,
         mcp_manager: Arc<McpManager>,
@@ -386,23 +392,59 @@ impl AppsRequestProcessor {
         let loaded_plugins = plugins_manager
             .plugins_for_config(&config.plugins_config_input())
             .await;
-        let connector_snapshot =
-            codex_connectors::ConnectorSnapshot::from_plugin_capability_summaries(
-                loaded_plugins.capability_summaries(),
-            );
-        let plugin_apps = connector_snapshot.connector_ids().to_vec();
+        let connector_snapshot = ConnectorSnapshot::from_plugin_capability_summaries(
+            loaded_plugins.capability_summaries(),
+        );
+        let scope = viewer.and_then(|viewer| {
+            Some(AppListScope {
+                viewer: viewer.clone(),
+                thread_id,
+                cwd: config.cwd.to_path_buf(),
+                codex_home: config.codex_home.to_path_buf(),
+                policy: AppListPolicy::from_config(&config).ok()?,
+                plugins: connector_snapshot.clone(),
+            })
+        });
+        let apply_policy = |connectors| match scope.as_ref() {
+            Some(scope) => scope.policy.apply(connectors),
+            None => connectors::with_app_enabled_state(connectors, &config),
+        };
+        if !force_refetch
+            && let Some(cursor) = cursor.as_deref()
+            && let Some(scope) = scope.as_ref()
+            && let Some(snapshot) = self.current_app_list_snapshot(&config, &mcp_manager, scope).await
+        {
+            if allow_global_notifications {
+                send_app_list_updated_notification(
+                    &self.outgoing,
+                    &self.last_notified_apps,
+                    &mut request_last_notified_apps,
+                    Arc::clone(&snapshot.apps),
+                    /*dedupe_across_requests*/ true,
+                )
+                .await;
+            }
+            return paginate_apps(&snapshot.apps, &snapshot.identity, Some(cursor), limit)
+                .map(|response| (response, true));
+        }
+
+        let plugin_apps = connector_snapshot.connector_ids();
         let (mut accessible_connectors, mut all_connectors) = tokio::join!(
             connectors::list_cached_accessible_connectors_from_mcp_tools_with_mcp_manager(
                 &config,
                 mcp_manager.as_ref(),
             ),
-            connectors::list_cached_all_connectors(&config, &plugin_apps)
+            connectors::list_cached_all_connectors(&config, plugin_apps)
         );
-        let cached_all_connectors = all_connectors.clone();
+        let cached_all_connectors = if force_refetch {
+            all_connectors.clone()
+        } else {
+            None
+        };
 
         let accessible_config = config.clone();
         let accessible_loader = async move {
-            let result = connectors::list_accessible_connectors_from_mcp_tools_with_mcp_manager(
+            let result = list_accessible_connectors_with_generation(
                 &accessible_config,
                 force_refetch,
                 Arc::clone(&environment_manager),
@@ -414,12 +456,11 @@ impl AppsRequestProcessor {
         };
 
         let all_config = config.clone();
-        let all_plugin_apps = plugin_apps.clone();
         let directory_loader = async move {
-            let result = connectors::list_all_connectors_with_options(
+            let result = connectors::list_all_connectors_with_generation(
                 &all_config,
                 force_refetch,
-                &all_plugin_apps,
+                plugin_apps,
             )
             .await
             .map_err(|err| format!("failed to list apps: {err}"));
@@ -432,21 +473,25 @@ impl AppsRequestProcessor {
         let mut accessible_loaded = false;
         let mut all_loaded = false;
         let mut codex_apps_ready = true;
-        if accessible_connectors.is_some() || all_connectors.is_some() {
-            let merged = connectors::with_app_enabled_state(
-                merge_loaded_apps(all_connectors.as_deref(), accessible_connectors.as_deref()),
-                &config,
-            );
-            if allow_global_notifications && should_send_app_list_updated_notification(
+        let mut accessible_generation = None;
+        let mut directory_generation = None;
+        if allow_global_notifications
+            && (accessible_connectors.is_some() || all_connectors.is_some())
+        {
+            let merged = apply_policy(merge_loaded_apps(
+                all_connectors.as_deref(),
+                accessible_connectors.as_deref(),
+            ));
+            if should_send_app_list_updated_notification(
                 merged.as_slice(),
                 accessible_loaded,
                 all_loaded,
             ) {
                 send_app_list_updated_notification(
-                    outgoing,
-                    last_notified_apps,
+                    &self.outgoing,
+                    &self.last_notified_apps,
                     &mut request_last_notified_apps,
-                    merged,
+                    Arc::new(merged),
                     !force_refetch,
                 )
                 .await;
@@ -464,7 +509,8 @@ impl AppsRequestProcessor {
             .await?;
 
             match result {
-                AppListLoadResult::Accessible(Ok(status)) => {
+                AppListLoadResult::Accessible(Ok((status, generation))) => {
+                    accessible_generation = generation;
                     accessible_connectors = Some(status.connectors);
                     accessible_loaded = true;
                     codex_apps_ready = status.codex_apps_ready;
@@ -472,7 +518,8 @@ impl AppsRequestProcessor {
                 AppListLoadResult::Accessible(Err(err)) => {
                     return Err(internal_error(err));
                 }
-                AppListLoadResult::Directory(Ok(connectors)) => {
+                AppListLoadResult::Directory(Ok((connectors, generation))) => {
+                    directory_generation = generation;
                     all_connectors = Some(connectors);
                     all_loaded = true;
                 }
@@ -481,43 +528,126 @@ impl AppsRequestProcessor {
                 }
             }
 
-            let showing_interim_force_refetch = force_refetch && !(accessible_loaded && all_loaded);
-            let all_connectors_for_update =
-                if showing_interim_force_refetch && cached_all_connectors.is_some() {
+            let complete = accessible_loaded && all_loaded;
+            let merged = if complete {
+                connectors::merge_connectors_with_accessible(
+                    all_connectors.take().unwrap_or_default(),
+                    accessible_connectors.take().unwrap_or_default(),
+                    /*all_connectors_loaded*/ true,
+                )
+            } else if allow_global_notifications {
+                let all_connectors_for_update = if cached_all_connectors.is_some() {
                     cached_all_connectors.as_deref()
                 } else {
                     all_connectors.as_deref()
                 };
-            let accessible_connectors_for_update =
-                if showing_interim_force_refetch && !accessible_loaded {
+                let accessible_connectors_for_update = if force_refetch && !accessible_loaded {
                     None
                 } else {
                     accessible_connectors.as_deref()
                 };
-            let merged = connectors::with_app_enabled_state(
-                merge_loaded_apps(all_connectors_for_update, accessible_connectors_for_update),
-                &config,
-            );
-            if allow_global_notifications && should_send_app_list_updated_notification(
-                merged.as_slice(),
-                accessible_loaded,
-                all_loaded,
-            ) {
+                merge_loaded_apps(all_connectors_for_update, accessible_connectors_for_update)
+            } else {
+                continue;
+            };
+            let merged = Arc::new(apply_policy(merged));
+            if allow_global_notifications
+                && should_send_app_list_updated_notification(
+                    merged.as_slice(),
+                    accessible_loaded,
+                    all_loaded,
+                )
+            {
                 send_app_list_updated_notification(
-                    outgoing,
-                    last_notified_apps,
+                    &self.outgoing,
+                    &self.last_notified_apps,
                     &mut request_last_notified_apps,
-                    merged.clone(),
+                    Arc::clone(&merged),
                     !force_refetch,
                 )
                 .await;
             }
 
-            if accessible_loaded && all_loaded {
-                let response = paginate_apps(merged.as_slice(), cursor.as_deref(), limit)?;
+            if complete {
+                let identity = app_list_identity(&merged)?;
+                let response = paginate_apps(&merged, &identity, cursor.as_deref(), limit)?;
+                if codex_apps_ready
+                    && response.next_cursor.is_some()
+                    && let (Some(scope), Some(directory), Some(accessible)) =
+                        (scope, directory_generation, accessible_generation)
+                {
+                    self.retain_app_list_snapshot(AppListSnapshot {
+                        scope,
+                        directory,
+                        accessible,
+                        apps: merged,
+                        identity,
+                    });
+                }
                 return Ok((response, codex_apps_ready));
             }
         }
+    }
+
+    async fn current_app_list_snapshot(
+        &self,
+        config: &Config,
+        mcp_manager: &McpManager,
+        scope: &AppListScope,
+    ) -> Option<Arc<AppListSnapshot>> {
+        let candidate = self
+            .app_list_snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|snapshot| &snapshot.scope == scope)
+            .cloned()?;
+        let auth_manager =
+            AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ false).await;
+        let auth = auth_manager.auth().await?;
+        if AppListViewer::from_auth(&auth).as_ref() != Some(&scope.viewer) {
+            return None;
+        }
+        let directory = connectors::current_directory_connector_generation(config, &auth)?;
+        if !candidate.directory.matches(&directory) {
+            return None;
+        }
+        let accessible = current_accessible_connectors_generation(config, &auth, mcp_manager).await?;
+        // Bracket the MCP read: both the viewer and directory publication
+        // must still be current after the async work.
+        let auth = auth_manager.auth_cached()?;
+        if AppListViewer::from_auth(&auth).as_ref() != Some(&scope.viewer) {
+            return None;
+        }
+        let directory = connectors::current_directory_connector_generation(config, &auth)?;
+        (candidate.directory.matches(&directory) && candidate.accessible.matches(&accessible))
+            .then_some(candidate)
+    }
+
+    fn retain_app_list_snapshot(&self, snapshot: AppListSnapshot) {
+        if snapshot.apps.len() > MAX_RETAINED_APP_LIST_APPS {
+            return;
+        }
+        let mut retained = self
+            .app_list_snapshots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut retired = Vec::new();
+        if let Some(index) = retained
+            .iter()
+            .position(|previous| previous.scope == snapshot.scope)
+        {
+            retired.extend(retained.remove(index));
+        }
+        while retained.len() >= MAX_RETAINED_APP_LIST_SNAPSHOTS
+            || snapshot.apps.len() + retained.iter().map(|entry| entry.apps.len()).sum::<usize>()
+                > MAX_RETAINED_APP_LIST_APPS
+        {
+            retired.extend(retained.pop_front());
+        }
+        retained.push_back(Arc::new(snapshot));
+        drop(retained);
+        drop(retired);
     }
 
     async fn load_thread(
@@ -652,9 +782,53 @@ fn record_legacy_apps_installed_duration(started_at: Instant, reload: bool) {
     }
 }
 
+// Retain only a bounded number of derived catalogs. Their usability is
+// governed solely by the directory and MCP owners, not by another TTL.
+const MAX_RETAINED_APP_LIST_SNAPSHOTS: usize = 8;
+const MAX_RETAINED_APP_LIST_APPS: usize = 16_384;
+
+#[derive(Clone, PartialEq, Eq)]
+struct AppListViewer {
+    mode: AuthMode,
+    account_id: String,
+    user_id: String,
+    workspace: bool,
+}
+
+impl AppListViewer {
+    fn from_auth(auth: &CodexAuth) -> Option<Self> {
+        let account_id = auth.get_account_id()?;
+        let user_id = auth.get_chatgpt_user_id()?;
+        (auth.uses_codex_backend() && !account_id.is_empty() && !user_id.is_empty()).then(|| Self {
+            mode: auth.api_auth_mode(),
+            account_id,
+            user_id,
+            workspace: auth.is_workspace_account(),
+        })
+    }
+}
+
+#[derive(PartialEq)]
+struct AppListScope {
+    viewer: AppListViewer,
+    thread_id: Option<String>,
+    cwd: PathBuf,
+    codex_home: PathBuf,
+    policy: AppListPolicy,
+    plugins: ConnectorSnapshot,
+}
+
+struct AppListSnapshot {
+    scope: AppListScope,
+    directory: connectors::DirectoryConnectorsGeneration,
+    accessible: AccessibleConnectorsGeneration,
+    apps: Arc<Vec<AppInfo>>,
+    identity: String,
+}
+
 enum AppListLoadResult {
-    Accessible(Result<AccessibleConnectorsStatus, String>),
-    Directory(Result<Vec<AppInfo>, String>),
+    Accessible(Result<(AccessibleConnectorsStatus, Option<AccessibleConnectorsGeneration>), String>),
+    Directory(Result<(Vec<AppInfo>, Option<connectors::DirectoryConnectorsGeneration>), String>),
 }
 
 fn merge_loaded_apps(
@@ -675,24 +849,36 @@ fn should_send_app_list_updated_notification(
     connectors.iter().any(|connector| connector.is_accessible) || (accessible_loaded && all_loaded)
 }
 
+fn app_list_identity(connectors: &[AppInfo]) -> Result<String, JSONRPCErrorError> {
+    // Preserve the cursor's binding to ordered identity and effective policy.
+    let snapshot = connectors
+        .iter()
+        .map(|app| (&app.id, app.is_enabled, app.is_accessible, &app.plugin_display_names))
+        .collect::<Vec<_>>();
+    let serialized =
+        serde_json::to_vec(&snapshot).map_err(|error| internal_error(error.to_string()))?;
+    Ok(hex::encode(sha2::Sha256::digest(serialized)))
+}
+
 fn paginate_apps(
     connectors: &[AppInfo],
+    identity: &str,
     cursor: Option<&str>,
     limit: Option<u32>,
 ) -> Result<AppsListResponse, JSONRPCErrorError> {
     let total = connectors.len();
-    // Bind the ordered identity and effective policy, not a cloned JSON copy of
-    // every app's descriptive metadata on every page.
-    let snapshot = connectors.iter().map(|app| (
-        &app.id, app.is_enabled, app.is_accessible, &app.plugin_display_names,
-    )).collect::<Vec<_>>();
-    let identity = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&snapshot).map_err(|error| internal_error(error.to_string()))?));
     let start = match cursor {
         None => 0,
         Some(cursor) => {
-            let (snapshot, offset) = cursor.split_once(':').ok_or_else(|| invalid_request("invalid app cursor; restart pagination"))?;
-            if snapshot != identity { return Err(invalid_request("app catalog changed; restart pagination")); }
-            offset.parse::<usize>().map_err(|_| invalid_request("invalid app cursor"))?
+            let (snapshot, offset) = cursor
+                .split_once(':')
+                .ok_or_else(|| invalid_request("invalid app cursor; restart pagination"))?;
+            if snapshot != identity {
+                return Err(invalid_request("app catalog changed; restart pagination"));
+            }
+            offset
+                .parse::<usize>()
+                .map_err(|_| invalid_request("invalid app cursor"))?
         }
     };
     if start > total {
@@ -719,14 +905,17 @@ fn paginate_apps(
 
 async fn send_app_list_updated_notification(
     outgoing: &Arc<OutgoingMessageSender>,
-    last_notified_apps: &Mutex<Option<Vec<AppInfo>>>,
-    request_last_notified_apps: &mut Option<Vec<AppInfo>>,
-    data: Vec<AppInfo>,
+    last_notified_apps: &Mutex<Option<Arc<Vec<AppInfo>>>>,
+    request_last_notified_apps: &mut Option<Arc<Vec<AppInfo>>>,
+    data: Arc<Vec<AppInfo>>,
     dedupe_across_requests: bool,
 ) {
     let mut last_notified_apps = last_notified_apps.lock().await;
-    if request_last_notified_apps.as_ref() == Some(&data)
-        || (dedupe_across_requests && last_notified_apps.as_ref() == Some(&data))
+    let same_data = |previous: &Arc<Vec<AppInfo>>| {
+        Arc::ptr_eq(previous, &data) || previous == &data
+    };
+    if request_last_notified_apps.as_ref().is_some_and(same_data)
+        || (dedupe_across_requests && last_notified_apps.as_ref().is_some_and(same_data))
     {
         *request_last_notified_apps = Some(data);
         return;
@@ -738,7 +927,7 @@ async fn send_app_list_updated_notification(
             data: data.iter().cloned().map(app_info_to_api).collect(),
         },
     )) {
-        *request_last_notified_apps = Some(data.clone());
+        *request_last_notified_apps = Some(Arc::clone(&data));
         *last_notified_apps = Some(data);
     }
 }

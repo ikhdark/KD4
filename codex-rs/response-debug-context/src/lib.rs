@@ -28,13 +28,14 @@ pub fn extract_response_debug_context(transport: &TransportError) -> ResponseDeb
             .as_ref()
             .and_then(|headers| headers.get(name))
             .and_then(|value| value.to_str().ok())
-            .map(str::to_string)
     };
 
-    context.request_id =
-        extract_header(REQUEST_ID_HEADER).or_else(|| extract_header(OAI_REQUEST_ID_HEADER));
-    context.cf_ray = extract_header(CF_RAY_HEADER);
-    context.auth_error = extract_header(AUTH_ERROR_HEADER);
+    let request_id = |name| extract_header(name).filter(|value| !value.trim().is_empty());
+    context.request_id = request_id(REQUEST_ID_HEADER)
+        .or_else(|| request_id(OAI_REQUEST_ID_HEADER))
+        .map(str::to_string);
+    context.cf_ray = extract_header(CF_RAY_HEADER).map(str::to_string);
+    context.auth_error = extract_header(AUTH_ERROR_HEADER).map(str::to_string);
     context.auth_error_code = extract_header(X_ERROR_JSON_HEADER).and_then(|encoded| {
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(encoded)

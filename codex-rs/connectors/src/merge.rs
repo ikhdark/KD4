@@ -45,6 +45,9 @@ pub fn merge_connectors(
             if existing.distribution_channel.is_none() && connector.distribution_channel.is_some() {
                 existing.distribution_channel = connector.distribution_channel;
             }
+            if existing.install_url.is_none() {
+                existing.install_url = connector.install_url;
+            }
             if existing.branding.is_none() {
                 existing.branding = connector.branding;
             }

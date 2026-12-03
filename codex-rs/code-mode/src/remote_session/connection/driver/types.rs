@@ -38,6 +38,7 @@ pub(in crate::remote_session::connection) enum DriverCommand {
     Execute {
         session: RemoteSession,
         request: ExecuteRequest,
+        before_possible_execution: Box<dyn FnOnce() -> bool + Send>,
         on_possible_execution: Box<dyn FnOnce() + Send>,
         caller_cancellation: CancellationToken,
         response_tx: oneshot::Sender<Result<DeliveredExecute, String>>,
@@ -107,7 +108,11 @@ impl CancellableRequest {
         tokio::spawn(async move {
             tokio::select! {
                 _ = caller_cancellation.cancelled() => {
-                    let _ = event_tx.send(DriverEvent::RequestCancelled(id)).await;
+                    tokio::select! {
+                        biased;
+                        _ = watcher_stop.cancelled() => {}
+                        _ = event_tx.send(DriverEvent::RequestCancelled(id)) => {}
+                    }
                 }
                 _ = watcher_stop.cancelled() => {}
             }
@@ -148,6 +153,7 @@ pub(super) enum PendingRequest {
     },
     Execute {
         session: RemoteSession,
+        catalog_registration: Option<u64>,
         // Retained across dropped observers; drop only on proven pre-start Err.
         on_possible_execution: Box<dyn FnOnce() + Send>,
         response_tx: oneshot::Sender<Result<DeliveredExecute, String>>,

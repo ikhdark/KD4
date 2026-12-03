@@ -2,12 +2,15 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "properties": {
     "remoteMarketplaceName": {
+      "minLength": 1,
       "type": "string"
     },
     "remotePluginId": {
+      "minLength": 1,
       "type": "string"
     },
     "skillName": {
+      "minLength": 1,
       "type": "string"
     }
   },

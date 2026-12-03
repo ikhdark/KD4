@@ -351,24 +351,9 @@ impl CommandExecRequestProcessor {
             &config.permissions.shell_environment_policy,
             /*thread_id*/ None,
         );
-        if let Some(env_overrides) = env_overrides {
-            #[cfg(windows)]
-            super::process_exec_processor::validate_environment_override_keys(
-                &env_overrides,
-                "command/exec",
-            )?;
-            for (key, value) in env_overrides {
-                #[cfg(windows)]
-                env.retain(|inherited_key, _| !super::process_exec_processor::environment_keys_equal(inherited_key, &key));
-                match value {
-                    Some(value) => {
-                        env.insert(key, value);
-                    }
-                    None => {
-                        env.remove(&key);
-                    }
-                }
-            }
+        if let Some(overrides) = env_overrides {
+            super::process_exec_processor::EnvironmentOverrides::new(overrides, "command/exec")?
+                .apply(&mut env);
         }
         let windows_sandbox_level = WindowsSandboxLevel::from_config(&config);
         let output_bytes_cap = if disable_output_cap {

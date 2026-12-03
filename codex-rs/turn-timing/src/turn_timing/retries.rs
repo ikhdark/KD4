@@ -175,13 +175,13 @@ impl RetryDecisionLedger {
 
     /// Close only the abandoned generation's plan, preserving its original
     /// relation. An unscoped startup plan is still eligible for the next dispatch.
-    pub fn finish_undispatched_generation(&mut self, now_ns: u128, generation_index: u32) {
+    pub fn finish_undispatched_generation(&mut self, now_ns: u128, generation_index: u32, emit: bool) {
         if self
             .pending
             .as_ref()
             .is_some_and(|decision| decision.generation_index == Some(generation_index))
         {
-            self.finish(now_ns, None);
+            self.finish_inner(now_ns, None, emit);
         }
     }
 
@@ -241,6 +241,10 @@ impl RetryDecisionLedger {
     }
 
     pub fn finish(&mut self, now_ns: u128, execution: Option<RetryExecution<'_>>) {
+        self.finish_inner(now_ns, execution, /*emit*/ true);
+    }
+
+    fn finish_inner(&mut self, now_ns: u128, execution: Option<RetryExecution<'_>>, emit: bool) {
         self.end_wait(now_ns);
         let Some(mut decision) = self.pending.take() else {
             return;
@@ -258,7 +262,9 @@ impl RetryDecisionLedger {
         } else {
             "not_executed"
         };
-        decision.emit();
+        if emit {
+            decision.emit();
+        }
         if self.history.len() == 256 {
             self.history.pop_front();
             self.dropped_decisions = self.dropped_decisions.saturating_add(1);

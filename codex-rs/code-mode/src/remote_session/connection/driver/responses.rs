@@ -16,6 +16,7 @@ use super::cell_ids::public_runtime_response;
 use super::cell_ids::public_wait_outcome;
 use super::cell_ids::runtime_response_cell_id;
 use super::cell_ids::wait_outcome_cell_id;
+use super::request_tracker::AbandonedControl;
 use super::request_tracker::CancellationAction;
 use super::session_registry::CellAdmissionError;
 use super::types::DeliveredExecute;
@@ -25,20 +26,10 @@ use super::types::RemoteSession;
 use super::types::UnclaimedExecute;
 
 impl ConnectionDriver {
-    pub(super) fn flush_deferred_waits(&mut self) -> bool {
-        let mut deferred = self.requests.take_deferred_waits();
-        while let Some(wait) = deferred.pop_front() {
-            if wait.caller_cancellation.is_cancelled() {
-                let _ = wait
-                    .response_tx
-                    .send(Err("code-mode request cancelled".to_string()));
-                continue;
-            }
-            if self
-                .requests
-                .has_cancelled_wait(&wait.session, &wait.request.cell_id)
-            {
-                self.requests.push_deferred_wait(wait);
+    fn resume_deferred_waits(&mut self, session: &RemoteSession, cell_id: &WireCellId) -> bool {
+        while let Some(wait) = self.requests.pop_ready_deferred_wait(session, cell_id) {
+            if wait.caller_cancellation.is_cancelled() || wait.response_tx.is_closed() {
+                let _ = wait.response_tx.send(Err("code-mode request cancelled".to_string()));
                 continue;
             }
             if !self.start_wait(
@@ -47,11 +38,6 @@ impl ConnectionDriver {
                 wait.caller_cancellation,
                 wait.response_tx,
             ) {
-                for wait in deferred {
-                    let _ = wait
-                        .response_tx
-                        .send(Err("code-mode host connection closed".to_string()));
-                }
                 return false;
             }
         }
@@ -87,12 +73,20 @@ impl ConnectionDriver {
                     && let Ok(target) = self.sessions.delegate_target(&session_id, &cell_id)
                     && let Some((suspended_at, resumed_at)) = observation.to_local()
                 {
-                    target.delegate.nested_parent_joined(
-                        &target.cell_id,
-                        &runtime_tool_call_id,
-                        suspended_at,
-                        resumed_at,
-                    );
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        target.delegate.nested_parent_joined(
+                            &target.cell_id,
+                            &runtime_tool_call_id,
+                            suspended_at,
+                            resumed_at,
+                        );
+                    }))
+                    .is_err()
+                    {
+                        // Timing is observational. Losing one sample must not
+                        // disrupt the cell or other sessions on this connection.
+                        tracing::warn!(%session_id, cell_id = cell_id.as_str(), "code-mode nested parent join callback panicked");
+                    }
                 }
                 true
             }
@@ -143,13 +137,20 @@ impl ConnectionDriver {
             },
             PendingRequest::Execute {
                 session,
+                catalog_registration,
                 on_possible_execution,
                 response_tx,
                 initial_response_tx,
                 initial_response_rx,
-                cancellation,
+                mut cancellation,
             } => match result {
                 Ok(HostResponse::ExecutionStarted { cell_id }) => {
+                    if let Some(revision) = catalog_registration
+                        && let Some(catalog) = self.catalogs.get_mut(&session.id)
+                        && catalog.revision == revision
+                    {
+                        catalog.confirmed = true;
+                    }
                     on_possible_execution();
                     // The host owns a checked, never-reused ID sequence. Retain only live
                     // IDs so client memory scales with concurrency, not session lifetime.
@@ -182,6 +183,13 @@ impl ConnectionDriver {
                     );
                     let started = StartedCell::from_result_receiver(public_id, initial_response_rx);
                     if cancellation.is_cancelled() || response_tx.is_closed() {
+                        // The token can fire before its watcher event arrives.
+                        if cancellation.is_cancelled()
+                            && cancellation.mark_reported()
+                            && !self.send_cancel_request(id)
+                        {
+                            return false;
+                        }
                         return self.terminate_abandoned_cell(session, remote_cell_id);
                     }
                     let delivered = DeliveredExecute {
@@ -189,6 +197,12 @@ impl ConnectionDriver {
                         started,
                     };
                     if response_tx.send(Ok(delivered)).is_err() {
+                        if cancellation.is_cancelled()
+                            && cancellation.mark_reported()
+                            && !self.send_cancel_request(id)
+                        {
+                            return false;
+                        }
                         return self.terminate_abandoned_cell(session, remote_cell_id);
                     }
                     self.requests.insert_unclaimed_execute(
@@ -257,6 +271,7 @@ impl ConnectionDriver {
                     Err(err) => Err(err),
                 };
                 let _ = response_tx.send(result);
+                return self.resume_deferred_waits(&session, &cell_id);
             }
             PendingRequest::Terminate {
                 session,
@@ -287,6 +302,17 @@ impl ConnectionDriver {
                     Err(err) => {
                         let _ = response_tx.send(Err(err.clone()));
                         if automatic {
+                            // The V1 host reports this only before admission.
+                            // The host's last permit may still be unwinding
+                            // after its response reached us, so retry cleanup.
+                            if err == "code-mode host has too many in-flight requests" {
+                                self.requests.schedule_abandoned_termination(
+                                    session,
+                                    cell_id,
+                                    Duration::from_millis(100),
+                                );
+                                return true;
+                            }
                             self.fail(format!("code-mode abandoned-cell cleanup failed: {err}; external effects are unknown; do not replay work"));
                             return false;
                         }
@@ -311,7 +337,7 @@ impl ConnectionDriver {
                         // The host answered and still owns admitted storage. Keep
                         // the session fenced, but do not kill its publisher.
                         if let Some(delay) = retry_delay {
-                            self.requests.defer_abandoned_shutdown(session, delay);
+                            self.requests.schedule_abandoned_shutdown(session, delay, false);
                         } else {
                             let _ = response_tx.send(Err(err));
                         }
@@ -333,15 +359,6 @@ impl ConnectionDriver {
         true
     }
 
-    pub(super) fn cancel_dropped_callers(&mut self) -> bool {
-        for action in self.requests.collect_cancellations() {
-            if !self.apply_cancellation(action) {
-                return false;
-            }
-        }
-        true
-    }
-
     pub(super) fn cancel_request(&mut self, id: RequestId) -> bool {
         self.requests
             .mark_cancelled(id)
@@ -351,6 +368,10 @@ impl ConnectionDriver {
     fn apply_cancellation(&mut self, action: CancellationAction) -> bool {
         match action {
             CancellationAction::Send(id) => self.send_cancel_request(id),
+            CancellationAction::DropWait(wait) => {
+                let _ = wait.response_tx.send(Err("code-mode request cancelled".to_string()));
+                true
+            }
             CancellationAction::Terminate {
                 request_id,
                 execute,
@@ -388,29 +409,56 @@ impl ConnectionDriver {
             return true;
         }
         self.catalogs.remove(&session.id);
-        self.send_abandoned_shutdown(session, Duration::from_millis(100), None)
+        self.requests.schedule_abandoned_shutdown(session, Duration::from_millis(100), true);
+        true
     }
 
-    pub(super) fn retry_abandoned_shutdown(
+    pub(super) fn send_abandoned_control(
         &mut self,
-        permit: mpsc::OwnedPermit<EncodedFrame>,
+        permit: mpsc::OwnedPermit<super::DriverOutgoingFrame>,
     ) -> bool {
-        let Some((session, delay)) = self.requests.take_due_abandoned_shutdown() else {
-            return true;
-        };
-        // Never send an old cleanup against a replacement session. The
-        // generation check also keeps the live record fenced while observing it.
-        if self.sessions.begin_shutdown(&session).is_err() {
-            return true;
+        match self.requests.take_due_abandoned_control() {
+            Some(AbandonedControl::Shutdown(session, delay)) => {
+                // Never send an old cleanup against a replacement session.
+                if self.sessions.begin_shutdown(&session).is_err() {
+                    return true;
+                }
+                self.send_abandoned_shutdown(session, delay, permit)
+            }
+            Some(AbandonedControl::Terminate(session, cell_id)) => {
+                // A terminal receipt or session shutdown may already own the
+                // cleanup that was waiting for a control slot.
+                if self.sessions.require_ready(&session).is_err()
+                    || self.sessions.delegate_target(&session.id, &cell_id).is_err()
+                {
+                    return true;
+                }
+                let (response_tx, response_rx) = oneshot::channel();
+                drop(response_rx);
+                self.send_request_with_permit(
+                    HostRequest::Terminate {
+                        session_id: session.id.clone(),
+                        cell_id: cell_id.clone(),
+                        interrupt_cause: None,
+                    },
+                    PendingRequest::Terminate {
+                        session,
+                        cell_id,
+                        automatic: true,
+                        response_tx,
+                    },
+                    Some(permit),
+                )
+            }
+            None => true,
         }
-        self.send_abandoned_shutdown(session, delay, Some(permit))
     }
 
     fn send_abandoned_shutdown(
         &mut self,
         session: RemoteSession,
         delay: Duration,
-        permit: Option<mpsc::OwnedPermit<EncodedFrame>>,
+        permit: mpsc::OwnedPermit<super::DriverOutgoingFrame>,
     ) -> bool {
         let id = match self.requests.allocate_id() {
             Ok(id) => id,
@@ -444,12 +492,8 @@ impl ConnectionDriver {
             },
             &self.event_tx,
         );
-        if let Some(permit) = permit {
-            permit.send(frame);
-            true
-        } else {
-            self.queue_frame(frame)
-        }
+        permit.send(super::DriverOutgoingFrame::plain(frame));
+        true
     }
 
     fn terminate_abandoned_cell(&mut self, session: RemoteSession, cell_id: WireCellId) -> bool {
@@ -463,21 +507,8 @@ impl ConnectionDriver {
         if is_closing {
             return true;
         }
-        let (response_tx, response_rx) = oneshot::channel();
-        drop(response_rx);
-        self.send_request(
-            HostRequest::Terminate {
-                session_id: session.id.clone(),
-                cell_id: cell_id.clone(),
-                interrupt_cause: None,
-            },
-            PendingRequest::Terminate {
-                session,
-                cell_id,
-                automatic: true,
-                response_tx,
-            },
-        )
+        self.requests.schedule_abandoned_termination(session, cell_id, Duration::ZERO);
+        true
     }
 
     fn complete_initial_response(

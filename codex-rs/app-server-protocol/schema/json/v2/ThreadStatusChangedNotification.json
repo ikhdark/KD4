@@ -106,6 +106,7 @@
       ]
     }
   },
+  "description": "Current thread status, not a timing event. Harness phases can overlap; arrival time does not establish phase boundaries. Use the terminal turn's timing and its clocked activity intervals for wallclock attribution.",
   "properties": {
     "status": {
       "$ref": "#/definitions/ThreadStatus"

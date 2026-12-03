@@ -26,6 +26,8 @@ const MAX_TOTAL_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 // Admit a 10 MiB fs/writeFile payload after base64 encoding and its JSON envelope.
 const MAX_QUEUED_BYTES_PER_KEY: usize = 16 * 1024 * 1024;
 const MAX_CONCURRENT_SHARED_READS: usize = 16;
+const THREAD_PATH_PREPARATION_QUEUE: RequestSerializationQueueKey =
+    RequestSerializationQueueKey::Global("thread-request-preparation");
 /// Reserved slots per key for out-of-band control requests such as `turn/interrupt`.
 ///
 /// Control requests carry no queued payload and never mutate ordered thread state, so
@@ -190,10 +192,40 @@ fn canonical_thread_key(thread_id: String) -> String {
         .unwrap_or(thread_id)
 }
 
+/// Request-scoped key evidence, published by the bounded resolver. Dropping
+/// or resolving a ticket never grants mutation authority to another URL.
+#[derive(Clone, Default)]
+pub struct ThreadPreparationIdentity {
+    state: Arc<std::sync::OnceLock<Option<RequestSerializationQueueKey>>>,
+}
+
+impl ThreadPreparationIdentity {
+    pub fn settle(&self, thread_id: Option<String>) {
+        let _ = self.state.set(thread_id.map(|thread_id| RequestSerializationQueueKey::Thread {
+            thread_id: canonical_thread_key(thread_id),
+        }));
+    }
+
+    fn known_key(key: RequestSerializationQueueKey) -> Self {
+        let this = Self::default();
+        let _ = this.state.set(Some(key));
+        this
+    }
+
+    fn may_alias(&self, key: &RequestSerializationQueueKey) -> bool {
+        match self.state.get() {
+            None => true,
+            Some(Some(predecessor)) => predecessor == key,
+            Some(None) => false,
+        }
+    }
+}
+
 pub struct QueuedInitializedRequest {
     gate: Arc<ConnectionRpcGate>,
     estimated_bytes: usize,
     retain_settlement: bool,
+    preparation_identity: Option<ThreadPreparationIdentity>,
     future: BoxFutureUnit,
 }
 
@@ -208,12 +240,18 @@ impl QueuedInitializedRequest {
             gate,
             estimated_bytes,
             retain_settlement: false,
+            preparation_identity: None,
             future: Box::pin(future),
         }
     }
 
     pub fn retain_settlement(mut self, retain: bool) -> Self {
         self.retain_settlement = retain;
+        self
+    }
+
+    pub fn with_preparation_identity(mut self, identity: ThreadPreparationIdentity) -> Self {
+        self.preparation_identity = Some(identity);
         self
     }
 
@@ -238,6 +276,37 @@ impl QueuedSerializedRequest {
     fn estimated_bytes(&self) -> usize {
         self.request.estimated_bytes
     }
+
+    fn is_control(&self) -> bool {
+        matches!(
+            self.access,
+            RequestSerializationAccess::Control | RequestSerializationAccess::OrderedControl
+        )
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct QueuedLoad {
+    ordinary: usize,
+    bytes: usize,
+    control: usize,
+}
+
+impl QueuedLoad {
+    fn add(&mut self, request: &QueuedSerializedRequest) {
+        if request.is_control() {
+            self.control += 1;
+        } else {
+            self.ordinary += 1;
+            self.bytes += request.estimated_bytes();
+        }
+    }
+
+    fn subtract(&mut self, removed: Self) {
+        self.ordinary -= removed.ordinary;
+        self.bytes -= removed.bytes;
+        self.control -= removed.control;
+    }
 }
 
 /// Per-key queues split into an ordered mutation lane and a control lane.
@@ -248,41 +317,55 @@ impl QueuedSerializedRequest {
 struct KeyQueues {
     control: VecDeque<QueuedSerializedRequest>,
     ordered: VecDeque<QueuedSerializedRequest>,
+    load: QueuedLoad,
     changed: Arc<tokio::sync::Notify>,
+    // None = idle, Some(None) = active ticket with no identity evidence.
+    active_preparation: Option<Option<ThreadPreparationIdentity>>,
 }
 
 impl KeyQueues {
-    fn ordered_len(&self) -> usize {
-        self.ordered
-            .iter()
-            .filter(|request| request.access != RequestSerializationAccess::OrderedControl)
-            .count()
-    }
-
-    fn control_len(&self) -> usize {
-        self.control.len()
-            + self
-                .ordered
-                .iter()
-                .filter(|request| request.access == RequestSerializationAccess::OrderedControl)
-                .count()
-    }
-
-    fn ordered_bytes(&self) -> usize {
-        self.ordered
-            .iter()
-            .filter(|request| request.access != RequestSerializationAccess::OrderedControl)
-            .map(QueuedSerializedRequest::estimated_bytes)
-            .fold(0usize, usize::saturating_add)
+    fn preparation_may_alias(&self, key: &RequestSerializationQueueKey) -> bool {
+        self.active_preparation.iter().chain(self.ordered.iter().map(|queued| {
+            &queued.request.preparation_identity
+        })).any(|identity| identity.as_ref().is_none_or(|ticket| ticket.may_alias(key)))
     }
 
     fn push(&mut self, request: QueuedSerializedRequest) {
+        self.load.add(&request);
         if request.access == RequestSerializationAccess::Control {
             self.control.push_back(request);
         } else {
             self.ordered.push_back(request);
         }
         self.changed.notify_one();
+    }
+
+    fn pop(&mut self) -> Option<QueuedSerializedRequest> {
+        let request = self.control.pop_front().or_else(|| self.ordered.pop_front())?;
+        let mut removed = QueuedLoad::default();
+        removed.add(&request);
+        self.load.subtract(removed);
+        Some(request)
+    }
+
+    fn cancel_for_gate(&mut self, gate: &Arc<ConnectionRpcGate>) -> QueuedLoad {
+        let mut removed = QueuedLoad::default();
+        let mut retain = |request: &QueuedSerializedRequest| {
+            if request.request.belongs_to_gate(gate) {
+                removed.add(request);
+                false
+            } else {
+                true
+            }
+        };
+        self.control.retain(&mut retain);
+        self.ordered.retain(retain);
+        self.load.subtract(removed);
+        if removed.ordinary != 0 || removed.control != 0 {
+            // Removing a writer can admit readers while another read is running.
+            self.changed.notify_one();
+        }
+        removed
     }
 }
 
@@ -325,20 +408,64 @@ impl RequestSerializationQueues {
         access: RequestSerializationAccess,
         request: QueuedInitializedRequest,
     ) -> RequestAdmission {
-        let request = QueuedSerializedRequest { access, request };
-        let is_control = matches!(
+        self.enqueue_inner(
+            key,
             access,
-            RequestSerializationAccess::Control | RequestSerializationAccess::OrderedControl
-        );
+            request,
+            None::<fn(QueuedInitializedRequest) -> QueuedInitializedRequest>,
+        )
+        .await
+    }
+
+    pub async fn enqueue_thread_path_preparation(
+        &self,
+        request: QueuedInitializedRequest,
+    ) -> RequestAdmission {
+        self.enqueue(
+            THREAD_PATH_PREPARATION_QUEUE,
+            RequestSerializationAccess::Exclusive,
+            request,
+        )
+        .await
+    }
+
+    /// Publish directly only when every earlier preparation ticket is known
+    /// not to alias this key. The check and insertion share the admission lock
+    /// across connections; an unresolved ticket still fences all possible aliases.
+    pub async fn enqueue_known_thread(
+        &self,
+        key: RequestSerializationQueueKey,
+        request: QueuedInitializedRequest,
+        defer: impl FnOnce(QueuedInitializedRequest) -> QueuedInitializedRequest,
+    ) -> RequestAdmission {
+        self.enqueue_inner(key, RequestSerializationAccess::Exclusive, request, Some(defer))
+            .await
+    }
+
+    async fn enqueue_inner(
+        &self,
+        mut key: RequestSerializationQueueKey,
+        access: RequestSerializationAccess,
+        request: QueuedInitializedRequest,
+        defer: Option<impl FnOnce(QueuedInitializedRequest) -> QueuedInitializedRequest>,
+    ) -> RequestAdmission {
+        let mut request = QueuedSerializedRequest { access, request };
+        let is_control = request.is_control();
         // A separate drain is required: queue priority alone cannot interrupt a
         // handler that is already running and waiting for cancellation.
-        let key = if access == RequestSerializationAccess::Control {
-            RequestSerializationQueueKey::Control(Box::new(key))
-        } else {
-            key
-        };
+        if access == RequestSerializationAccess::Control {
+            key = RequestSerializationQueueKey::Control(Box::new(key));
+        }
         let should_spawn = {
             let mut state = self.inner.lock().await;
+            if let Some(defer) = defer
+                && state.queues.get(&THREAD_PATH_PREPARATION_QUEUE)
+                    .is_some_and(|queue| queue.preparation_may_alias(&key))
+            {
+                let identity = ThreadPreparationIdentity::known_key(key);
+                key = THREAD_PATH_PREPARATION_QUEUE;
+                request.request = defer(request.request).with_preparation_identity(identity);
+            }
             let existing = state.queues.get(&key);
             if is_control {
                 // Match the independent outer control envelope. Never charge
@@ -353,7 +480,7 @@ impl RequestSerializationQueues {
                 // from the queued-payload byte budget, so a thread saturated with large
                 // queued mutations still accepts an interrupt.
                 if existing.is_some_and(|queues| {
-                    queues.control_len() >= MAX_QUEUED_CONTROL_REQUESTS_PER_KEY
+                    queues.load.control >= MAX_QUEUED_CONTROL_REQUESTS_PER_KEY
                 }) {
                     return RequestAdmission::Rejected(RequestAdmissionError::ControlLane);
                 }
@@ -362,7 +489,7 @@ impl RequestSerializationQueues {
                     return RequestAdmission::Rejected(RequestAdmissionError::TotalQueue);
                 }
                 if existing
-                    .is_some_and(|queues| queues.ordered_len() >= MAX_QUEUED_REQUESTS_PER_KEY)
+                    .is_some_and(|queues| queues.load.ordinary >= MAX_QUEUED_REQUESTS_PER_KEY)
                 {
                     return RequestAdmission::Rejected(RequestAdmissionError::PerKeyQueue);
                 }
@@ -372,7 +499,7 @@ impl RequestSerializationQueues {
                 {
                     return RequestAdmission::Rejected(RequestAdmissionError::TotalBytes);
                 }
-                let key_bytes = existing.map(KeyQueues::ordered_bytes).unwrap_or(0);
+                let key_bytes = existing.map(|queues| queues.load.bytes).unwrap_or(0);
                 if key_bytes.saturating_add(request_bytes) > MAX_QUEUED_BYTES_PER_KEY {
                     return RequestAdmission::Rejected(RequestAdmissionError::PerKeyBytes);
                 }
@@ -419,28 +546,10 @@ impl RequestSerializationQueues {
         let mut cancelled_control = 0;
         let mut cancelled_bytes = 0usize;
         for queues in state.queues.values_mut() {
-            let previous_control_len = queues.control_len();
-            queues
-                .control
-                .retain(|request| !request.request.belongs_to_gate(gate));
-
-            let previous_len = queues.ordered_len();
-            let previous_bytes = queues.ordered_bytes();
-            queues
-                .ordered
-                .retain(|request| !request.request.belongs_to_gate(gate));
-            cancelled_control += previous_control_len - queues.control_len();
-            cancelled += previous_len - queues.ordered_len();
-            let retained_bytes = queues.ordered_bytes();
-            cancelled_bytes =
-                cancelled_bytes.saturating_add(previous_bytes.saturating_sub(retained_bytes));
-            if previous_control_len != queues.control_len() || previous_len != queues.ordered_len()
-            {
-                // Removing a queued writer can admit readers while an earlier
-                // read is still running. Wake the existing drain rather than
-                // waiting for that unrelated read or another enqueue to finish.
-                queues.changed.notify_one();
-            }
+            let removed = queues.cancel_for_gate(gate);
+            cancelled += removed.ordinary;
+            cancelled_control += removed.control;
+            cancelled_bytes += removed.bytes;
         }
         state.total_queued -= cancelled;
         state.total_control -= cancelled_control;
@@ -451,6 +560,7 @@ impl RequestSerializationQueues {
     async fn drain(self, key: RequestSerializationQueueKey) {
         let mut running = FuturesUnordered::new();
         let mut exclusive = false;
+        let path_preparation = key == THREAD_PATH_PREPARATION_QUEUE;
         loop {
             let changed = {
                 let mut state = self.inner.lock().await;
@@ -463,6 +573,9 @@ impl RequestSerializationQueues {
                 let Some(queue) = queues.get_mut(&key) else {
                     return;
                 };
+                if path_preparation && running.is_empty() {
+                    queue.active_preparation = None;
+                }
                 loop {
                     let next = queue.control.front().or_else(|| queue.ordered.front());
                     let Some(next) = next else { break };
@@ -474,20 +587,12 @@ impl RequestSerializationQueues {
                     {
                         break;
                     }
-                    let control = next.access == RequestSerializationAccess::Control;
-                    let Some(request) = (if control {
-                        queue.control.pop_front()
-                    } else {
-                        queue.ordered.pop_front()
-                    }) else {
-                        break;
-                    };
+                    let Some(request) = queue.pop() else { break };
+                    if path_preparation {
+                        queue.active_preparation = Some(request.request.preparation_identity.clone());
+                    }
                     exclusive = request.access != RequestSerializationAccess::SharedRead;
-                    let reserved = matches!(
-                        request.access,
-                        RequestSerializationAccess::Control
-                            | RequestSerializationAccess::OrderedControl
-                    );
+                    let reserved = request.is_control();
                     if !reserved {
                         *total_queued -= 1;
                         *total_queued_bytes =

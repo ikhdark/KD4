@@ -17,7 +17,8 @@ const RECEIPT_STORAGE: &str = "owned-sha256-v1";
 const LOCAL_RECEIPT_OWNER: &str = "local-filesystem-v1";
 
 pub(super) struct Binding {
-    current: Value,
+    patch: String,
+    environments: Vec<Value>,
     legacy_environments: Option<Vec<Value>>,
 }
 
@@ -43,7 +44,8 @@ pub(super) fn binding(patch: String, snapshot: &TurnEnvironmentSnapshot) -> Bind
         legacy
     });
     Binding {
-        current: json!({"patch": patch, "environments": scope}),
+        patch,
+        environments: scope,
         legacy_environments,
     }
 }
@@ -158,54 +160,46 @@ pub(super) fn begin(
         .map_err(|e| unknown(format!("Patch receipt directory unavailable: {e}")))?;
     let path = directory.join(&key);
     let payload_path = path.with_extension("receipt-v1");
-    let created = match OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(file) => Some(file),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-        Err(e) => return Err(unknown(format!("Cannot reserve patch operation {id}: {e}"))),
-    };
-    let is_new = created.is_some();
-    let mut file = match created {
-        Some(file) => file,
-        None => OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| unknown(format!("Cannot recover patch operation {id}: {e}")))?,
+    let patch = mutation_binding_text(&binding.patch)?;
+
+    let open = || OpenOptions::new().read(true).append(true).open(&path);
+    let mut file = match open() {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Initialize and lock the unpublished inode. Another opener can
+            // never find the name before the full reservation is present.
+            let digest = normalized_binding_hash(id, &patch, &binding.environments)?;
+            let reservation = json!({
+                "version":3, "operation_id":id, "binding_sha256":digest,
+                "terminal_integrity":"sha256-v1",
+            });
+            let mut bytes = serde_json::to_vec(&reservation).map_err(|e| unknown(e.to_string()))?;
+            bytes.push(b'\n');
+            let mut temporary = tempfile::NamedTempFile::new_in(&directory)
+                .map_err(|e| unknown(format!("Cannot reserve patch operation {id}: {e}")))?;
+            temporary.as_file().try_lock()
+                .map_err(std::io::Error::from)
+                .and_then(|()| temporary.write_all(&bytes))
+                .and_then(|()| temporary.as_file().sync_all())
+                .map_err(|e| unknown(format!("Patch operation reservation was not durably confirmed: {e}")))?;
+            match temporary.persist_noclobber(&path) {
+                Ok(file) => {
+                    return Ok(Admission::New(Operation {
+                        journal: file,
+                        reservation_bytes: bytes.len(),
+                        journal_key: key,
+                        payload_path,
+                    }));
+                }
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    open().map_err(|e| unknown(format!("Cannot recover patch operation {id}: {e}")))?
+                }
+                Err(error) => return Err(unknown(format!("Cannot publish patch operation {id}: {error}"))),
+            }
+        }
+        Err(error) => return Err(unknown(format!("Cannot recover patch operation {id}: {error}"))),
     };
     file.try_lock().map_err(|_| unknown(format!("Patch operation {id} is owned by a live mutation task. Recover this identity after its owner settles; do not submit another patch.")))?;
-    let mut expected = json!({"version":1, "operation_id":id, "binding":binding.current});
-    if is_new {
-        let mut reservation = expected.clone();
-        reservation["terminal_integrity"] = json!("sha256-v1");
-        let mut bytes = serde_json::to_vec(&reservation).map_err(|e| unknown(e.to_string()))?;
-        // Leave room for a terminal record even when the patch text nearly
-        // fills the inline journal. The hashed envelope binds the same inputs.
-        if bytes.len() >= MAX_JOURNAL_BYTES - 1024 {
-            let binding = serde_json::to_vec(&expected).map_err(|e| unknown(e.to_string()))?;
-            let mut reservation = hashed_reservation(id, &binding);
-            reservation["terminal_integrity"] = json!("sha256-v1");
-            bytes = serde_json::to_vec(&reservation).map_err(|e| unknown(e.to_string()))?;
-        }
-        bytes.push(b'\n');
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| {
-                unknown(format!(
-                    "Patch operation reservation was not durably confirmed: {e}"
-                ))
-            })?;
-        return Ok(Admission::New(Operation {
-            journal: file,
-            reservation_bytes: bytes.len(),
-            journal_key: key,
-            payload_path,
-        }));
-    }
     // Bounded receipt acquisition. A torn/malformed journal always fails closed.
     let mut bytes = Vec::new();
     (&mut file)
@@ -231,14 +225,13 @@ pub(super) fn begin(
         Some(_) => return Err(receipt_identity_error()),
         None => false,
     };
-    let mut matches = reservation_matches(id, &original, &expected)?;
-    if !matches && let Some(legacy_environments) = binding.legacy_environments {
+    let mut matches = reservation_matches(id, &original, &binding.patch, &patch, &binding.environments)?;
+    if !matches && let Some(legacy_environments) = &binding.legacy_environments {
         // No provenance conversion: a legacy ":local" suffix is also used
         // when a remote runtime is absent, and a v2 digest hides the scope
         // entirely. Match legacy records only against the full current
         // ephemeral ownership identity, for both reservation formats.
-        expected["binding"]["environments"] = json!(legacy_environments);
-        matches = reservation_matches(id, &original, &expected)?;
+        matches = reservation_matches(id, &original, &binding.patch, &patch, legacy_environments)?;
     }
     if !matches {
         return Err(FunctionCallError::structured(ToolFailure::no_effects(
@@ -279,17 +272,76 @@ pub(super) fn begin(
     Ok(Admission::Recovered(receipt))
 }
 
+fn mutation_binding_text(input: &str) -> Result<std::borrow::Cow<'_, str>, FunctionCallError> {
+    let trimmed = input.trim_start();
+    let mut lines = trimmed.lines();
+    if lines.next() == Some("*** Begin Patch") && let Some(second) = lines.next() {
+        if second.starts_with("*** Operation ID: ") || second.starts_with("*** Evidence Review:") {
+            return split(input).map(|(_, patch)| std::borrow::Cow::Owned(patch));
+        }
+        return Ok(std::borrow::Cow::Borrowed(trimmed));
+    }
+    Ok(std::borrow::Cow::Borrowed(input))
+}
+
 fn reservation_matches(
     id: &str,
     original: &Value,
-    expected: &Value,
+    supplied: &str,
+    patch: &str,
+    environments: &[Value],
 ) -> Result<bool, FunctionCallError> {
-    if original["version"] == 2 {
-        let expected = serde_json::to_vec(expected).map_err(|e| unknown(e.to_string()))?;
-        Ok(*original == hashed_reservation(id, &expected))
-    } else {
-        Ok(original == expected)
+    match original["version"].as_u64() {
+        Some(1) => {
+            if original["operation_id"] != id
+                || original["binding"]["environments"].as_array().map(Vec::as_slice) != Some(environments)
+            {
+                return Ok(false);
+            }
+            let Some(prior) = original["binding"]["patch"].as_str() else { return Ok(false) };
+            Ok(prior == supplied || mutation_binding_text(prior).is_ok_and(|prior| prior == patch))
+        }
+        Some(2) => {
+            // Only journal recovery needs the legacy serialized object.
+            for candidate in [supplied, patch] {
+                let value = json!({"version":1, "operation_id":id,
+                    "binding":{"patch":candidate, "environments":environments}});
+                let bytes = serde_json::to_vec(&value).map_err(|e| unknown(e.to_string()))?;
+                if *original == hashed_reservation(id, &bytes) {
+                    return Ok(true);
+                }
+                if supplied == patch {
+                    break;
+                }
+            }
+            Ok(false)
+        }
+        Some(3) => {
+            let digest = normalized_binding_hash(id, patch, environments)?;
+            Ok(*original == json!({"version":3, "operation_id":id, "binding_sha256":digest}))
+        }
+        _ => Ok(false),
     }
+}
+
+fn normalized_binding_hash(id: &str, patch: &str, environments: &[Value]) -> Result<String, FunctionCallError> {
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hash = HashWriter(Sha256::new());
+    // Envelope identity is separate; Evidence Review is advisory-only. Keep
+    // every executable byte and the exact environment scope in the binding.
+    serde_json::to_writer(&mut hash, &(3, id, patch, environments))
+        .map_err(|error| unknown(error.to_string()))?;
+    Ok(hex::encode(hash.0.finalize()))
 }
 
 fn hashed_reservation(id: &str, serialized: &[u8]) -> Value {

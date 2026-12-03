@@ -51,18 +51,23 @@ struct McpResourceToolOutput {
     canonical: Value,
     preview_plan: McpResourcePreviewPlan,
     direct_preview_max_bytes: usize,
+    direct_preview: serde_json::Map<String, Value>,
     recovery_pointers: Vec<ToolOutputProjectionJsonPointer>,
 }
 
 impl McpResourceToolOutput {
     fn code_mode_result_at_byte_limit(&self, max_bytes: usize) -> Value {
-        let preview = project_mcp_resource_result(&self.canonical, self.preview_plan, max_bytes);
-        let mut fields = self.canonical.as_object().cloned().unwrap_or_default();
-        let visible = if encoded_size_at_most(&preview.fields, max_bytes).is_some() {
-            preview.fields
+        let visible = if max_bytes == self.direct_preview_max_bytes {
+            self.direct_preview.clone()
         } else {
-            serde_json::Map::new()
+            let preview = project_mcp_resource_result(&self.canonical, self.preview_plan, max_bytes);
+            if encoded_size_at_most(&preview.fields, max_bytes).is_some() {
+                preview.fields
+            } else {
+                serde_json::Map::new()
+            }
         };
+        let mut fields = self.canonical.as_object().cloned().unwrap_or_default();
         // The protocol's whole-result projection uses this bounded envelope
         // rather than displaying the exact script-visible resource bodies.
         fields.insert("mcp_resource_preview".into(), Value::Object(visible));
@@ -484,6 +489,13 @@ impl McpResourcePreview {
                 self.row_pointer(key, index, None);
                 continue;
             };
+            if budget.remaining <= 1 {
+                self.row_pointer(key, index, None);
+                if !single_server && let Some(server) = fields.get("server").and_then(Value::as_str) {
+                    omitted_servers.insert(server);
+                }
+                continue;
+            }
             let candidate: BTreeMap<_, _> = fields
                 .iter()
                 .filter(|(name, _)| !single_server || name.as_str() != "server")
@@ -991,13 +1003,14 @@ fn serialize_function_output(
     // The registry skips an empty model body before it admits the artifact.
     // Allow a two-byte JSON receipt even under a nominally zero-byte policy.
     let max_bytes = (truncation_policy * 1.2).byte_budget().max(2);
-    let preview = project_mcp_resource_result(&canonical, plan, max_bytes);
+    let mut preview = project_mcp_resource_result(&canonical, plan, max_bytes);
     let mut content =
         serde_json::to_string(&preview.fields).map_err(resource_serialization_error)?;
     // Keep the completed result recoverable even under a policy too small for
     // the minimal preview. The registry publishes the artifact independently.
     if content.len() > max_bytes {
         content = "{}".to_string();
+        preview.fields.clear();
     }
     let success = canonical.get("error").is_none();
     Ok(McpResourceToolOutput {
@@ -1005,6 +1018,7 @@ fn serialize_function_output(
         canonical,
         preview_plan: plan,
         direct_preview_max_bytes: max_bytes,
+        direct_preview: preview.fields,
         recovery_pointers: preview.pointers,
     })
 }

@@ -164,17 +164,33 @@
         const projectId = params.get('project_id');
         const planType = params.get('plan_type');
         const idToken = params.get('id_token');
+        window.history.replaceState(null, '', window.location.pathname);
+
         // Show different message and optional redirect when setup is required
         if (needsSetup) {
           const setupBox = document.querySelector('.setup-box');
-          setupBox.style.display = 'flex';
-          const redirectUrlObj = new URL('/org-setup', platformUrl);
-          redirectUrlObj.searchParams.set('p', planType);
-          redirectUrlObj.searchParams.set('t', idToken);
-          redirectUrlObj.searchParams.set('with_org', orgId);
-          redirectUrlObj.searchParams.set('project_id', projectId);
-          const redirectUrl = redirectUrlObj.toString();
           const message = document.querySelector('.redirect-text');
+          let redirectUrl;
+          try {
+            const platform = new URL(platformUrl);
+            if (platform.username || platform.password || ![
+              'https://platform.openai.com',
+              'https://platform.api.openai.org',
+            ].includes(platform.origin) || platform.protocol !== 'https:' || !idToken) {
+              throw new Error('Invalid setup information');
+            }
+            const target = new URL('/org-setup', platform.origin);
+            for (const [key, value] of [['p', planType], ['t', idToken], ['with_org', orgId], ['project_id', projectId]]) {
+              if (value) target.searchParams.set(key, value);
+            }
+            redirectUrl = target.toString();
+          } catch {
+            message.textContent =
+              'Automatic setup could not start. Open the OpenAI Platform directly to finish setup.';
+            setupBox.style.display = 'flex';
+            return;
+          }
+          setupBox.style.display = 'flex';
           let countdown = 3;
           function tick() {
             message.textContent =

@@ -15,9 +15,13 @@ pub(crate) const GIT_ROUTING_ENV: &[&str] = &[
     "GIT_CONFIG_PARAMETERS",
     "GIT_DIR",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_GLOB_PATHSPECS",
     "GIT_GRAFT_FILE",
+    "GIT_ICASE_PATHSPECS",
     "GIT_IMPLICIT_WORK_TREE",
     "GIT_INDEX_FILE",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
     "GIT_NAMESPACE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_PREFIX",
@@ -190,6 +194,8 @@ pub(crate) fn read_git_command_with_input(
         .current_dir(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
+        // Disabling replace refs does not disable the legacy graft file.
+        .env("GIT_GRAFT_FILE", crate::DISABLED_HOOKS_PATH)
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["-c", "core.fsmonitor=false", "-c"])
@@ -220,6 +226,141 @@ pub(crate) fn read_git_command_with_input(
         ));
     }
     Ok(output)
+}
+
+/// Read raw parents without following grafted/shallow traversal metadata.
+pub(crate) fn read_raw_commit_parents<'a>(
+    root: &std::path::Path,
+    oids: impl IntoIterator<Item = &'a str>,
+    max_object_bytes: usize,
+    control: &GitCommandControl,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    let oids: std::collections::BTreeSet<_> = oids.into_iter().collect();
+    let mut parents = std::collections::BTreeMap::new();
+    if oids.is_empty() {
+        return Ok(parents);
+    }
+    if !oids.iter().all(|oid| valid_oid(oid)) {
+        return Err("invalid raw commit identity".into());
+    }
+    let mut input = Vec::new();
+    for oid in &oids {
+        input.extend_from_slice(oid.as_bytes());
+        input.push(b'\n');
+    }
+    // Bound the whole batch as well as individual commit objects.
+    let output = read_git_command_with_input(
+        root, &["cat-file", "--batch"], None, &[], 16 * 1024 * 1024, control, Some(&input),
+    )?;
+    if !output.status.success() {
+        return Err(format!("cannot read raw Git parents: {}", git_diagnostic(&output.stderr)));
+    }
+    let mut records = output.stdout.as_slice();
+    for oid in oids {
+        control.check().map_err(|error| error.to_string())?;
+        let mut pieces = records.splitn(2, |byte| *byte == b'\n');
+        let line = pieces.next().ok_or("missing raw commit batch header")?;
+        let body = pieces.next().ok_or("incomplete raw commit batch header")?;
+        let mut header = std::str::from_utf8(line)
+            .map_err(|_| "invalid raw commit batch header")?
+            .split(' ');
+        if header.next() != Some(oid) || header.next() != Some("commit") {
+            return Err(format!("raw Git commit {oid} unavailable or not a commit"));
+        }
+        let size = header.next().and_then(|size| size.parse::<usize>().ok())
+            .filter(|size| *size <= max_object_bytes)
+            .ok_or("raw Git commit exceeds its object limit")?;
+        if header.next().is_some() || body.get(size) != Some(&b'\n') {
+            return Err("invalid raw commit batch framing".into());
+        }
+        let object = &body[..size];
+        records = &body[size + 1..];
+        let end = object.windows(2).position(|pair| pair == b"\n\n")
+            .ok_or("invalid raw commit header")?;
+        let mut object_parents = Vec::new();
+        for parent in object[..end].split(|byte| *byte == b'\n').filter_map(|line| line.strip_prefix(b"parent ")) {
+            let parent = std::str::from_utf8(parent).map_err(|_| "invalid raw commit parent")?;
+            if !valid_oid(parent) {
+                return Err("invalid raw commit parent".into());
+            }
+            object_parents.push(parent.to_owned());
+        }
+        parents.insert(oid.to_owned(), object_parents);
+    }
+    if !records.is_empty() {
+        return Err("unexpected raw commit batch records".into());
+    }
+    Ok(parents)
+}
+
+/// Resolve Git's effective core.ignoreCase using the bounded local read
+/// owner. Unset means false; an invalid value is not an unset value.
+pub async fn repository_ignore_case(root: PathBuf) -> Result<bool, String> {
+    spawn_git_read(move |control| {
+        let output = read_git_command(
+            &root, &["config", "--bool", "--get", "core.ignoreCase"], 4096, control,
+        )?;
+        if output.status.success() {
+            return match output.stdout.as_slice() {
+                b"true\n" | b"true\r\n" => Ok(true),
+                b"false\n" | b"false\r\n" => Ok(false),
+                _ => Err("invalid Git core.ignoreCase result".into()),
+            };
+        }
+        if output.status.code() == Some(1) && output.stderr.is_empty() && output.stdout.is_empty() {
+            return Ok(false);
+        }
+        Err(format!("cannot resolve Git core.ignoreCase: {}", git_diagnostic(&output.stderr)))
+    }).await
+}
+
+pub(crate) fn path_from_git_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
+    if bytes.contains(&0) {
+        return Err("invalid Git path record".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(PathBuf::from(std::str::from_utf8(bytes).map_err(|error| error.to_string())?))
+    }
+}
+
+pub(crate) fn track_worktree_file_mode(
+    root: &std::path::Path,
+    control: &GitCommandControl,
+) -> Result<bool, String> {
+    if !cfg!(unix) {
+        return Ok(false);
+    }
+    let output = read_git_command(root, &["config", "--bool", "--get", "core.filemode"], 1024, control)?;
+    if output.status.success() {
+        return match std::str::from_utf8(&output.stdout).ok().map(str::trim) {
+            Some("true") => Ok(true),
+            Some("false") => Ok(false),
+            _ => Err("invalid Git core.filemode setting".into()),
+        };
+    }
+    if output.status.code() == Some(1) && output.stderr.is_empty() && output.stdout.is_empty() {
+        return Ok(true);
+    }
+    Err(format!("cannot resolve Git core.filemode: {}", git_diagnostic(&output.stderr)))
+}
+
+pub(crate) fn worktree_is_executable(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o100 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
 }
 
 /// Verbatim config entries that disable every configured clean/process filter

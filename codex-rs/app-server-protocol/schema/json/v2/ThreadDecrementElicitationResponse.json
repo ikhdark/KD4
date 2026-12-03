@@ -5,6 +5,8 @@
     "count": {
       "description": "Current active out-of-band elicitation lease count after the idempotent release.",
       "format": "int64",
+      "maximum": 9223372036854775807,
+      "minimum": 0.0,
       "type": "integer"
     },
     "paused": {

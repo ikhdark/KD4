@@ -7,10 +7,10 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha512;
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::io::Read;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -28,8 +28,7 @@ pub(crate) fn materialize_npm_plugin_source(
     registry: Option<&str>,
 ) -> Result<(AbsolutePathBuf, TempDir, String), String> {
     let tempdir = npm_source_tempdir(codex_home)?;
-    pack_npm_package(tempdir.path(), package, version, registry)?;
-    let archive_path = find_npm_package_archive(tempdir.path())?;
+    let archive_path = acquire_npm_package(tempdir.path(), package, version, registry)?;
     let archive_bytes = read_npm_package_archive(&archive_path)?;
 
     let extraction_root = tempdir.path().join("extracted");
@@ -124,66 +123,94 @@ fn is_immutable_npm_integrity(integrity: &str) -> bool {
         .is_some_and(|digest| digest.len() == 64)
 }
 
-fn pack_npm_package(
+fn acquire_npm_package(
     destination: &Path,
     package: &str,
     version: Option<&str>,
     registry: Option<&str>,
-) -> Result<(), String> {
-    let package_spec = npm_package_spec(package, version);
-    let mut command = Command::new(npm_command());
+) -> Result<PathBuf, String> {
+    let (node, npm_cli) = npm_runtime(destination)?;
+    let helper_path = destination.join("codex-npm-acquire.cjs");
+    let mut helper = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&helper_path)
+        .map_err(|err| format!("failed to prepare npm streaming helper: {err}"))?;
+    helper
+        .write_all(include_bytes!("npm_acquire.cjs"))
+        .map_err(|err| format!("failed to write npm streaming helper: {err}"))?;
+    drop(helper);
+
+    let archive_path = destination.join("package.tgz");
+    let mut command = Command::new(node);
     command
         .current_dir(destination)
-        .arg("pack")
-        .arg("--ignore-scripts")
-        .arg("--pack-destination")
-        .arg(destination);
+        .arg(helper_path)
+        .arg(npm_cli)
+        .arg(&archive_path)
+        .arg(NPM_PLUGIN_SOURCE_MAX_ARCHIVE_BYTES.to_string())
+        .arg(npm_package_spec(package, version));
     if let Some(registry) = registry {
-        command.arg("--registry").arg(registry);
+        command.arg(registry);
     }
-    command.arg("--").arg(package_spec);
 
+    let operation = "npm package download";
     let output = crate::startup_sync::run_git_command_with_timeout(
         &mut command,
-        "npm pack",
+        operation,
         std::time::Duration::from_secs(60),
     )
-    .map_err(|err| plugin_source_runner_error("npm pack", &err))?;
+    .map_err(|err| plugin_source_runner_error(operation, &err))?;
     if output.status.success() {
-        return Ok(());
+        Ok(archive_path)
+    } else {
+        Err(plugin_source_exit_error(operation, &output))
     }
-
-    Err(plugin_source_exit_error("npm pack", &output))
 }
 
-fn find_npm_package_archive(destination: &Path) -> Result<PathBuf, String> {
-    let entries = fs::read_dir(destination)
-        .map_err(|err| format!("failed to read npm pack destination: {err}"))?;
-    find_npm_package_archive_in(entries)
-}
+/// Resolve the node/npm pair actually selected by the npm launcher. This also
+/// works when npm.cmd selects an npm under the configured global prefix, or
+/// when a version manager owns PATH. Never retry via an unbounded acquisition.
+fn npm_runtime(destination: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let operation = "npm runtime discovery";
+    let mut command = Command::new(npm_command());
+    command.current_dir(destination).args([
+        "--loglevel=verbose",
+        "--color=false",
+        "--logs-max=0",
+        "--version",
+    ]);
+    let output = crate::startup_sync::run_git_command_with_timeout(
+        &mut command,
+        operation,
+        std::time::Duration::from_secs(10),
+    )
+    .map_err(|err| plugin_source_runner_error(operation, &err))?;
+    if !output.status.success() {
+        return Err(plugin_source_exit_error(operation, &output));
+    }
 
-fn find_npm_package_archive_in(
-    entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
-) -> Result<PathBuf, String> {
-    let mut archives = Vec::new();
-    for entry in entries {
-        let entry =
-            entry.map_err(|err| format!("failed to read npm pack destination entry: {err}"))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|err| format!("failed to inspect npm pack destination entry: {err}"))?;
-        let path = entry.path();
-        if file_type.is_file() && path.extension() == Some(OsStr::new("tgz")) {
-            archives.push(path);
-        }
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    let mut candidates = diagnostic.lines().filter_map(|line| {
+        line.strip_prefix("npm verbose cli ")
+            .or_else(|| line.strip_prefix("npm verb cli "))
+    }).flat_map(|paths| {
+        // npm prints the two paths separated by a space, without quoting.
+        // Keep only an unambiguous pair of existing absolute paths.
+        paths.match_indices(' ').filter_map(move |(separator, _)| {
+            let node = Path::new(&paths[..separator]);
+            let cli = Path::new(&paths[separator + 1..]);
+            (node.is_absolute()
+                && cli.is_absolute()
+                && cli.file_name().is_some_and(|name| name == "npm-cli.js")
+                && node.is_file()
+                && cli.is_file()).then(|| (node.to_path_buf(), cli.to_path_buf()))
+        })
+    });
+    match (candidates.next(), candidates.next()) {
+        (Some(runtime), None) => Ok(runtime),
+        _ => Err("the selected npm installation did not report a usable node/npm pair for bounded plugin downloads".to_string()),
     }
-    if archives.len() != 1 {
-        return Err(format!(
-            "npm pack completed with {} package archives; expected exactly one",
-            archives.len()
-        ));
-    }
-    Ok(archives.remove(0))
 }
 
 fn read_npm_package_archive(archive_path: &Path) -> Result<Vec<u8>, String> {
@@ -222,7 +249,7 @@ fn validate_npm_package_metadata(plugin_root: &Path, package: &str) -> Result<()
     }
 
     let package_json_path = plugin_root.join("package.json");
-    let package_json = fs::read_to_string(&package_json_path).map_err(|err| {
+    let package_json = crate::manifest::read_manifest_text(&package_json_path).map_err(|err| {
         format!(
             "failed to read npm plugin package metadata {}: {err}",
             package_json_path.display()

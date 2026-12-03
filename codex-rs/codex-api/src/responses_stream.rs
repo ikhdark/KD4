@@ -150,45 +150,82 @@ pub(crate) struct ResponsesEventInterpreter {
     token_observation: TokenObservation,
 }
 
-// Scoped receipts carry per-packet counts, not cumulative totals. Only a
-// contiguous prefix for one evidence reference proves increasing output.
+#[derive(Deserialize, serde::Serialize)]
+struct ScopedTokenReceipt {
+    version: u64,
+    response_id: String,
+    evidence_ref: String,
+    sequence: u64,
+    scope: TokenScope,
+    token_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope_counts: Option<[u64; 3]>,
+}
+
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum TokenScope {
+    Text,
+    Reasoning,
+    Tool,
+    Complete,
+}
+
+impl TokenScope {
+    fn index(self) -> Option<usize> {
+        match self {
+            Self::Text => Some(0),
+            Self::Reasoning => Some(1),
+            Self::Tool => Some(2),
+            Self::Complete => None,
+        }
+    }
+}
+
+// Only contiguous packets for one admitted response and evidence reference
+// can prove increasing progress or complete token coverage.
 #[derive(Default)]
 struct ScopedTokenProgress {
     evidence_ref: Option<String>,
     next_sequence: u64,
     total: u64,
+    counts: [u64; 3],
 }
 
 impl ScopedTokenProgress {
-    fn record(&mut self, packet: &Value) -> bool {
+    fn accepts(&self, packet: &ScopedTokenReceipt, owner: &str, completed: bool) -> bool {
         const MAX_OUTPUT_TOKENS: u64 = 262_144;
 
-        let Some(evidence_ref) = packet
-            .get("evidence_ref")
-            .and_then(Value::as_str)
-            .filter(|reference| !reference.trim().is_empty() && reference.len() <= 256)
-        else {
+        packet.response_id == owner
+            && valid_receipt_identity(&packet.response_id)
+            && valid_receipt_identity(&packet.evidence_ref)
+            && packet.version == 1
+            && packet.sequence == self.next_sequence
+            && self.evidence_ref.as_deref().is_none_or(|reference| reference == packet.evidence_ref)
+            && match packet.scope.index() {
+                Some(_) => !completed
+                    && packet.scope_counts.is_none()
+                    && (1..=MAX_OUTPUT_TOKENS - self.total).contains(&packet.token_count),
+                None => completed && packet.token_count == 0
+                    && packet.scope_counts == Some(self.counts),
+            }
+    }
+
+    fn record_progress(&mut self, packet: &ScopedTokenReceipt) -> bool {
+        let Some(index) = packet.scope.index() else {
             return false;
         };
-        let Some(count) = packet
-            .get("token_count")
-            .and_then(Value::as_u64)
-            .filter(|count| (1..=MAX_OUTPUT_TOKENS - self.total).contains(count))
-        else {
-            return false;
-        };
-        if packet.get("version").and_then(Value::as_u64) != Some(1)
-            || packet.get("sequence").and_then(Value::as_u64) != Some(self.next_sequence)
-            || !matches!(packet.get("scope").and_then(Value::as_str), Some("text" | "reasoning" | "tool"))
-            || self.evidence_ref.as_deref().is_some_and(|reference| reference != evidence_ref)
-        {
-            return false;
-        }
-        self.evidence_ref.get_or_insert_with(|| evidence_ref.to_owned());
+        self.evidence_ref.get_or_insert_with(|| packet.evidence_ref.clone());
         self.next_sequence += 1;
-        self.total += count;
+        self.total += packet.token_count;
+        self.counts[index] += packet.token_count;
         true
     }
+}
+
+fn valid_receipt_identity(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 #[derive(Clone, Copy)]
@@ -274,9 +311,12 @@ impl ResponsesEventInterpreter {
         payload: &str,
         observe: Option<impl FnOnce(crate::telemetry::ProviderObservation)>,
     ) -> Result<std::vec::Drain<'_, ResponseEvent>, ResponsesEventError> {
-        self.process_payload_with_error_mapper(payload, |_, _| None, observe.map(|observe| {
-            move |observation, _| observe(observation)
-        }))
+        self.process_payload_with_error_mapper(
+            payload,
+            |_, _| None,
+            observe.map(|observe| move |observation, _| observe(observation)),
+            |_| {},
+        )
     }
 
     pub(crate) fn admits_error_response_id(&self, id: &str) -> bool {
@@ -290,6 +330,7 @@ impl ResponsesEventInterpreter {
         payload: &str,
         map_error: impl FnOnce(&Value, &Self) -> Option<ApiError>,
         observe: Option<impl FnOnce(crate::telemetry::ProviderObservation, bool)>,
+        observe_frame_kind: impl FnOnce(Option<&str>),
     ) -> Result<std::vec::Drain<'_, ResponseEvent>, ResponsesEventError> {
         // Retain the allocation across frames, including when a previous frame
         // failed after interpreting metadata. Both transports drain in order.
@@ -311,6 +352,7 @@ impl ResponsesEventInterpreter {
                 .ok()
                 .and_then(|probe| probe.kind),
         };
+        observe_frame_kind(kind.as_deref());
         if kind.as_deref() == Some("error") {
             let value: Value = serde_json::from_str(payload)?;
             if let Some(error) = map_error(&value, self) {
@@ -412,21 +454,18 @@ impl ResponsesEventInterpreter {
         let rejected_completion_diagnostics_owned = owned_completion_id.is_some_and(|id| {
             !id.is_empty() && event.response_id.as_deref().is_none_or(|outer| outer == id)
         });
-        let scoped_progress_owner = event
-            .token_receipt
-            .and_then(|_| self.lifecycle.scoped_progress_owner(&event));
-        let scoped_token_receipt = if observe.is_some() || scoped_progress_owner.is_some() {
-            event.decode_scoped_token_receipt()
-        } else {
-            None
-        };
-        let owned_scoped_progress = scoped_progress_owner.is_some_and(|id| {
-            scoped_token_receipt
-                .as_ref()
-                .and_then(|packet| packet.get("response_id"))
-                .and_then(Value::as_str)
-                == Some(id)
+        let raw_scoped_receipt = event.token_receipt.filter(|_| {
+            matches!(event.kind.as_ref(), "response.in_progress" | "response.completed")
         });
+        let scoped_token_receipt = raw_scoped_receipt
+            .zip(self.lifecycle.scoped_receipt_owner(&event))
+            .filter(|(raw, _)| raw.get().len() <= 4096)
+            .and_then(|(raw, owner)| {
+                let packet = serde_json::from_str::<ScopedTokenReceipt>(raw.get()).ok()?;
+                self.scoped_progress.accepts(&packet, owner, terminal_completion).then_some(packet)
+            });
+        let scoped_token_receipt_invalid =
+            raw_scoped_receipt.is_some() && scoped_token_receipt.is_none();
         let mut token_observation = observe.is_some().then(|| self.token_observation);
         let provider_observation = token_observation.as_mut().and_then(|tokens| {
             let token_receipts = tokens.stage(&event);
@@ -446,9 +485,10 @@ impl ResponsesEventInterpreter {
                 (coverage.reasoning_output_tokens == 1 && coverage.invalid_receipts == 0
                     && !coverage.saturated).then(|| u64::try_from(usage.reasoning_output_tokens).ok()).flatten()
             });
-            observation.token_receipts_complete = tokens.complete;
             observation.text_token_receipts_complete =
                 tokens.text_complete && tokens.text_delta_bytes == tokens.text_final_bytes;
+            observation.token_receipts_complete =
+                tokens.complete && observation.text_token_receipts_complete;
             observation.text_delta_bytes = tokens.text_delta_bytes;
             observation.text_final_bytes = tokens.text_final_bytes;
             Some(observation)
@@ -465,8 +505,12 @@ impl ResponsesEventInterpreter {
         let compaction_progress = self.lifecycle.owns_compaction_progress(&event);
         let interpreted = self
             .lifecycle
-            .process(event, payload.len(), completion_usage, &mut ownership_admitted)
-            .map_err(|error| match (error, rejected_completion_usage) {
+            .process(event, payload.len(), completion_usage, &mut ownership_admitted);
+        let rejected_completion_usage =
+            (ownership_admitted && rejected_completion_diagnostics_owned)
+                .then_some(rejected_completion_usage)
+                .flatten();
+        let interpreted = interpreted.map_err(|error| match (error, rejected_completion_usage) {
                 (ResponsesEventError::Api(source), Some((response_id, usage))) => {
                     ResponsesEventError::Api(ApiError::TerminalResponse {
                         source: Box::new(source),
@@ -477,14 +521,16 @@ impl ResponsesEventInterpreter {
                 (error, _) => error,
             });
         let scoped_progress = interpreted.is_ok()
-            && owned_scoped_progress
-            && scoped_token_receipt.as_ref().is_some_and(|packet| self.scoped_progress.record(packet));
+            && scoped_token_receipt.as_ref()
+                .is_some_and(|packet| self.scoped_progress.record_progress(packet));
         let admitted = interpreted.is_ok() || (terminal_failure && ownership_admitted);
         let item_done_admitted =
             matches!(interpreted.as_ref(), Ok(Some(ResponseEvent::OutputItemDone(_))));
         if let (Some(observe), Some(mut observation)) = (observe, provider_observation) {
             if admitted {
-                observation.scoped_token_receipt = scoped_token_receipt;
+                observation.scoped_token_receipt =
+                    scoped_token_receipt.and_then(|packet| serde_json::to_value(packet).ok());
+                observation.scoped_token_receipt_invalid = scoped_token_receipt_invalid;
                 if observation.phase != "reasoning_finished" || item_done_admitted {
                     observe(observation, created_with_response_id);
                 } else if observation.safety_buffering {
@@ -560,6 +606,7 @@ pub(crate) struct ResponsesStreamEvent<'a> {
     call_id: Option<String>,
     delta: Option<String>,
     text: Option<String>,
+    refusal: Option<String>,
     summary_index: Option<i64>,
     content_index: Option<i64>,
     output_index: Option<u64>,
@@ -829,19 +876,22 @@ fn parse_usage(value: Option<Value>) -> Option<TokenUsage> {
 
 /// Stable error fields are independent of optional provider metadata. HTTP
 /// adapters keep their status-based fallback when both code and type are unknown.
-pub(crate) fn classify_provider_error(value: &Value) -> Option<ApiError> {
-    classify_provider_error_with_retry_after(value, None)
+pub(crate) fn classify_provider_error(value: &Value, allow_generic: bool) -> Option<ApiError> {
+    classify_provider_error_with_retry_after(value, None, allow_generic)
 }
 
 fn retry_after_from_json_headers(value: Option<&Value>) -> Option<codex_http_client::RetryAfter> {
     value.and_then(Value::as_object).and_then(|headers| {
-        codex_http_client::RetryAfter::from_headers(&json_headers_to_http_headers(headers))
+        codex_http_client::RetryAfter::from_headers(&json_headers_to_http_headers(
+            headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("retry-after")),
+        ))
     })
 }
 
 fn classify_provider_error_with_retry_after(
     value: &Value,
     envelope_advice: Option<codex_http_client::RetryAfter>,
+    allow_generic: bool,
 ) -> Option<ApiError> {
     let message = value
         .get("message")
@@ -891,6 +941,7 @@ fn classify_provider_error_with_retry_after(
                         }),
                     }
                 }
+                "invalid_request_error" if !allow_generic => return None,
                 "invalid_request_error"
                 | "invalid_prompt"
                 | "bio_policy"
@@ -916,7 +967,7 @@ fn classify_provider_error_with_retry_after(
 }
 
 fn provider_error(value: &Value, envelope_advice: Option<codex_http_client::RetryAfter>) -> ApiError {
-    classify_provider_error_with_retry_after(value, envelope_advice).unwrap_or_else(|| ApiError::ProviderFailure {
+    classify_provider_error_with_retry_after(value, envelope_advice, /*allow_generic*/ true).unwrap_or_else(|| ApiError::ProviderFailure {
         code: value.get("code").and_then(Value::as_str).map(str::to_owned),
         message: value
             .get("message")
@@ -964,18 +1015,6 @@ impl ResponsesStreamEvent<'_> {
             remaining = remaining.strip_prefix(token.token.as_ref())?;
         }
         remaining.is_empty().then_some(tokens.len() as u64)
-    }
-
-    fn decode_scoped_token_receipt(&self) -> Option<Value> {
-        self.token_receipt
-            .filter(|_| matches!(self.kind.as_ref(), "response.in_progress" | "response.completed"))
-            .map(|raw| {
-                if raw.get().len() <= 4096 {
-                    serde_json::from_str(raw.get()).unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                }
-            })
     }
 
     fn provider_observation(&self, safety_buffering: bool, token_receipts: Option<u64>) -> Option<crate::telemetry::ProviderObservation> {
@@ -1044,6 +1083,7 @@ impl ResponsesStreamEvent<'_> {
             token_receipts_complete: false,
             reported_output_tokens: None,
             scoped_token_receipt: None,
+            scoped_token_receipt_invalid: false,
             reported_reasoning_tokens: None,
             text_token_receipts_complete: false,
             text_delta_bytes: 0,
@@ -1312,6 +1352,11 @@ fn process_responses_event(
                     &error,
                 )))
             })?;
+            if response_id.is_empty() {
+                return Err(ResponsesEventError::Api(ApiError::invalid_response(
+                    "response.completed carries an empty response id",
+                )));
+            }
             return Ok(Some(ResponseEvent::Completed {
                 response_id,
                 token_usage: completion_usage.or_else(|| parse_usage(response.usage)),
@@ -1417,7 +1462,12 @@ pub(crate) fn json_headers_to_http_headers<'a>(
         let Some(header_value) = json_header_value(value) else {
             continue;
         };
-        mapped.insert(header_name, header_value);
+        if mapped.len() >= 1024 && !mapped.contains_key(&header_name) {
+            break;
+        }
+        if mapped.try_insert(header_name, header_value).is_err() {
+            break;
+        }
     }
     mapped
 }
@@ -1436,11 +1486,25 @@ fn try_parse_retry_after(error: &Error) -> Option<Duration> {
     if !matches!(error.code.as_deref(), Some("rate_limit_exceeded" | "slow_down")) {
         return None;
     }
-    let captures = rate_limit_regex().captures(error.message.as_ref()?)?;
+    let message = error.message.as_ref()?;
+    let captures = rate_limit_regex().captures(message)?;
+    let expression = captures.get(1)?;
+    let mut tail = message[expression.end()..].trim_start().as_bytes();
+    // A following number (including signed or malformed decimals) is part
+    // of the advice, not ordinary trailing prose. The pattern did not consume it.
+    if matches!(tail.first(), Some(b'+' | b'-')) {
+        tail = &tail[1..];
+    }
+    if let Some(rest) = tail.strip_prefix(b".") {
+        tail = rest;
+    }
+    if tail.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
     // Long waits arrive as compound durations such as `1m30s` or `1h2m3.5s`;
     // an unparseable or overflowing component discards the whole advice.
     let mut delay = Duration::ZERO;
-    for component in retry_delay_component_regex().captures_iter(captures.get(1)?.as_str()) {
+    for component in retry_delay_component_regex().captures_iter(expression.as_str()) {
         let value = component.get(1)?.as_str().parse::<f64>().ok()?;
         let seconds = match component.get(2)?.as_str().to_ascii_lowercase().as_str() {
             "ms" | "millisecond" | "milliseconds" => value / 1000.0,

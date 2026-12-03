@@ -26,7 +26,9 @@ pub(crate) fn repository_identity(repo_root: &Path) -> StoreResult<RepositoryIde
             repo_root.display()
         ))
     })?;
-    let canonical_path = canonical_root.to_string_lossy().into_owned();
+    let canonical_path = canonical_root.to_str().ok_or_else(|| {
+        StoreError::InvalidScope("repository root is not representable as UTF-8".into())
+    })?.to_owned();
     let workspace_identity_input = filesystem_identity_bytes(&canonical_root);
     let repository_identity_input = match git_common_directory(&canonical_root)? {
         Some(path) => {
@@ -222,6 +224,15 @@ pub(crate) fn normalize_endpoint_path(repo_root: &Path, path: &str) -> StoreResu
     })
 }
 
+pub(crate) fn require_normalized_write_path(path: &str) -> StoreResult<()> {
+    if path.contains(['\\', ':', '\0']) || normalize_lexically(path)? != path {
+        return Err(StoreError::InvalidScope(format!(
+            "source write requires a normalized repository-relative path: {path}"
+        )));
+    }
+    Ok(())
+}
+
 fn normalize_lexically(path: &str) -> StoreResult<String> {
     if path.trim().is_empty() {
         return Err(StoreError::InvalidScope(
@@ -238,7 +249,7 @@ fn normalize_lexically(path: &str) -> StoreResult<String> {
     let mut components = Vec::new();
     for component in candidate.components() {
         match component {
-            Component::Normal(value) => components.push(value.to_string_lossy().into_owned()),
+            Component::Normal(value) => components.push(utf8_path_component(value)?.to_owned()),
             Component::ParentDir => {
                 return Err(StoreError::InvalidScope(format!(
                     "scope traversal is not allowed: {path}"
@@ -318,24 +329,30 @@ fn resolve_relative_identity(
     let canonical_relative = canonical_target.strip_prefix(canonical_root).map_err(|_| {
         StoreError::InvalidScope(format!("scope resolves outside the repository: {relative}"))
     })?;
-    let components = canonical_relative
-        .components()
-        .map(|component| match component {
-            Component::Normal(value) => Ok(value.to_string_lossy().into_owned()),
-            _ => Err(StoreError::InvalidScope(format!(
-                "scope has an invalid canonical identity: {relative}"
-            ))),
-        })
-        .collect::<StoreResult<Vec<_>>>()?;
-    if components.is_empty() && relative == "." {
-        return Ok(".".to_string());
-    }
-    if components.is_empty() {
+    let path = native_relative_path(canonical_relative)?;
+    if path == "." && relative != "." {
         return Err(StoreError::InvalidScope(
             "scope path cannot resolve to the repository root".to_string(),
         ));
     }
-    Ok(components.join("/"))
+    Ok(path)
+}
+
+/// Encode only paths the repository-relative wire format can round-trip.
+pub(crate) fn native_relative_path(path: &Path) -> StoreResult<String> {
+    let components = path.components().map(|component| match component {
+        Component::Normal(value) => utf8_path_component(value),
+        _ => Err(StoreError::InvalidScope(format!(
+            "invalid canonical repository-relative path: {}", path.display()
+        ))),
+    }).collect::<StoreResult<Vec<_>>>()?;
+    Ok(if components.is_empty() { ".".into() } else { components.join("/") })
+}
+
+fn utf8_path_component(value: &std::ffi::OsStr) -> StoreResult<&str> {
+    value.to_str().filter(|part| !part.contains(['\\', ':', '\0'])).ok_or_else(|| {
+        StoreError::InvalidScope("source path component cannot be represented in the repository path format".into())
+    })
 }
 
 fn is_descendant(parent: &str, child: &str) -> bool {
@@ -432,6 +449,18 @@ pub(crate) fn scopes_overlap_observed(
 /// compare each component using its own parent directory's lookup policy.
 /// Keys compare paths; persist the normalized paths themselves.
 pub fn repo_path_identity_keys(repo_root: &Path, paths: &[String]) -> StoreResult<Vec<String>> {
+    path_identity_keys(repo_root, paths, true)
+}
+
+/// Ownership requires positive evidence of an alias; an unknown case policy
+/// does not turn a different spelling into another actor's write.
+pub(crate) fn ownership_path_identity_keys(repo_root: &Path, paths: &[String]) -> StoreResult<Vec<String>> {
+    path_identity_keys(repo_root, paths, false)
+}
+
+fn path_identity_keys(repo_root: &Path, paths: &[String], unknown_aliases: bool)
+    -> StoreResult<Vec<String>>
+{
     let mut spellings = HashMap::<String, HashSet<&str>>::new();
     for path in paths {
         spellings
@@ -451,7 +480,8 @@ pub fn repo_path_identity_keys(repo_root: &Path, paths: &[String]) -> StoreResul
                 .get(&folded)
                 .is_some_and(|spellings| spellings.len() > 1);
             if ambiguous {
-                component_comparison_key(path, &observer.semantics(path))
+                let semantics = observer.semantics_with_inheritance(path, unknown_aliases);
+                component_comparison_key(path, &semantics)
             } else {
                 path.clone()
             }
@@ -464,17 +494,46 @@ pub fn repo_path_identity_keys(repo_root: &Path, paths: &[String]) -> StoreResul
 const CASE_PROBE_ENTRY_LIMIT: usize = 64;
 
 /// Observes each directory's case semantics once per operation.
-struct CaseObserver {
+pub(crate) struct CaseObserver {
     canonical_root: PathBuf,
     observed: HashMap<PathBuf, ScopeCaseSemantics>,
 }
 
 impl CaseObserver {
-    fn new(repo_root: &Path) -> StoreResult<Self> {
+    pub(crate) fn new(repo_root: &Path) -> StoreResult<Self> {
         Ok(Self {
             canonical_root: std::fs::canonicalize(repo_root)?,
             observed: HashMap::new(),
         })
+    }
+
+    /// For ownership/positive authority, an unknown policy cannot prove an
+    /// alias. For prohibitions/advisories, it cannot rule a possible alias out.
+    pub(crate) fn covers(&mut self, scope: &RepoScope, path: &str, unknown_aliases: bool) -> bool {
+        if scope.covers_path(path) {
+            return true;
+        }
+        let folded_scope = case_folded(&scope.path);
+        let folded_path = case_folded(path);
+        if folded_scope != folded_path && !(scope.recursive && is_descendant(&folded_scope, &folded_path)) {
+            return false;
+        }
+        let semantics = self.comparison_semantics(path, unknown_aliases);
+        let scope_key = component_comparison_key(&scope.path, &semantics);
+        let path_key = component_comparison_key(path, &semantics);
+        scope_key == path_key || scope.recursive && is_descendant(&scope_key, &path_key)
+    }
+
+    fn comparison_semantics(&mut self, path: &str, unknown_aliases: bool) -> Vec<ScopeCaseSemantics> {
+        let mut semantics = self.semantics(path);
+        if !unknown_aliases {
+            for policy in &mut semantics {
+                if *policy == ScopeCaseSemantics::Unknown {
+                    *policy = ScopeCaseSemantics::Exact;
+                }
+            }
+        }
+        semantics
     }
 
     fn scopes(&mut self, scopes: &[RepoScope]) -> Vec<Vec<ScopeCaseSemantics>> {
@@ -487,6 +546,10 @@ impl CaseObserver {
     /// Each component is looked up under its parent, not under the deepest
     /// child. Prospective directories inherit the last existing parent's mode.
     fn semantics(&mut self, normalized_path: &str) -> Vec<ScopeCaseSemantics> {
+        self.semantics_with_inheritance(normalized_path, true)
+    }
+
+    fn semantics_with_inheritance(&mut self, normalized_path: &str, inherit_missing: bool) -> Vec<ScopeCaseSemantics> {
         let mut directory = self.canonical_root.clone();
         let mut inherited = ScopeCaseSemantics::Unknown;
         let mut semantics = Vec::new();
@@ -495,7 +558,18 @@ impl CaseObserver {
                 inherited = *self.observed.entry(directory.clone())
                     .or_insert_with_key(|directory| observe_case_semantics(directory));
             }
-            semantics.push(inherited);
+            if inherit_missing {
+                semantics.push(inherited);
+            } else {
+                // Deleted directories have no observed policy for former
+                // descendants. Do not infer ownership from an ancestor.
+                let policy = self.observed.get(&directory).copied().unwrap_or_default();
+                semantics.push(if policy == ScopeCaseSemantics::IgnoresCase {
+                    ScopeCaseSemantics::IgnoresCase
+                } else {
+                    ScopeCaseSemantics::Exact
+                });
+            }
             directory.push(component);
         }
         semantics

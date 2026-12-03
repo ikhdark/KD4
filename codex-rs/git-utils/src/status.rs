@@ -90,9 +90,18 @@ pub(crate) async fn inspect_status_with_identity(
 /// untracked-file mode and use only the existence of a porcelain record.
 pub(crate) async fn has_changes(cwd: PathBuf) -> Result<bool, String> {
     spawn_git_read(move |control| {
-        let (_, output, _) = read_status(&cwd, &[], true, control)?;
+        let (_, output, suppressed_filters) = read_status(&cwd, &[], true, control)?;
         let mut changed = false;
-        visit_status(&output.stdout, |_, _, _| changed = true)?;
+        let mut certain_change = false;
+        visit_status(&output.stdout, |status, _, _| {
+            changed = true;
+            // Staged changes and explicit untracked records do not depend
+            // on worktree clean/process filters.
+            certain_change |= status[0] != b' ';
+        })?;
+        if suppressed_filters && !certain_change {
+            return Err("Git cleanliness is unknown with worktree filters suppressed".into());
+        }
         Ok(changed)
     })
     .await
@@ -174,7 +183,7 @@ fn read_status(
         "-c",
         "core.safecrlf=false",
         "-c",
-        "diff.renameLimit=1000",
+        "status.renameLimit=1000",
         "status",
         "--porcelain=v1",
         "-z",

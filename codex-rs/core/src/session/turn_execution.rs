@@ -513,6 +513,7 @@ struct SamplingRequestSignalState {
     /// Wake-event identities of child progress the agent wait owner delivered.
     agent_deliveries: Vec<String>,
     call_ordinals: BTreeMap<String, u64>,
+    calls_by_ordinal: BTreeMap<u64, BTreeSet<String>>,
 }
 
 impl SamplingRequestSignalState {
@@ -574,21 +575,37 @@ impl SamplingRequestSignalState {
             self.validation_ordinals.insert(ordinal);
         }
     }
+    fn register_call_ordinal(&mut self, call_id: &str, ordinal: u64) {
+        if let Some(previous) = self.call_ordinals.insert(call_id.to_owned(), ordinal)
+            && previous != ordinal
+            && let Some(calls) = self.calls_by_ordinal.get_mut(&previous)
+        {
+            calls.remove(call_id);
+            if calls.is_empty() {
+                self.calls_by_ordinal.remove(&previous);
+            }
+        }
+        self.calls_by_ordinal.entry(ordinal).or_default().insert(call_id.to_owned());
+    }
+
+    fn call_for_ordinal(&self, ordinal: u64) -> Option<&String> {
+        self.calls_by_ordinal.get(&ordinal).and_then(BTreeSet::first)
+    }
+
     fn wrapper_ordinals(&self) -> BTreeSet<u64> {
+        let eligible = self.outcomes.iter()
+            .filter(|outcome| {
+                matches!(outcome.kind, SamplingToolOutcomeKind::Success | SamplingToolOutcomeKind::Yielded)
+                    || outcome.wraps_nested_terminal
+            })
+            .map(|outcome| outcome.ordinal)
+            .collect::<BTreeSet<_>>();
         self.outcomes
             .iter()
             .filter_map(|outcome| outcome.code_mode_cell_id.as_ref())
             .filter_map(|cell| self.code_mode_cell_owners.get(cell))
             .copied()
-            .filter(|ordinal| {
-                self.outcomes.iter().any(|outcome| {
-                    outcome.ordinal == *ordinal
-                        && (matches!(
-                            outcome.kind,
-                            SamplingToolOutcomeKind::Success | SamplingToolOutcomeKind::Yielded
-                        ) || outcome.wraps_nested_terminal)
-                })
-            })
+            .filter(|ordinal| eligible.contains(ordinal))
             .collect()
     }
 
@@ -819,9 +836,7 @@ impl SamplingRequestSignalCollector {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.registered_count = state.registered_count.saturating_add(1);
-        state
-            .call_ordinals
-            .insert(current_call_id.to_string(), ordinal);
+        state.register_call_ordinal(current_call_id, ordinal);
 
         if wait {
             state.wait_call_count = state.wait_call_count.saturating_add(1);
@@ -1095,7 +1110,7 @@ impl SamplingRequestSignalCollector {
         state.code_mode_nested_tool_count = state.code_mode_nested_tool_count.saturating_add(1);
         state.agent_deliveries.extend(agent_deliveries);
         if let Some(call_id) = call_id {
-            state.call_ordinals.insert(call_id.to_string(), ordinal);
+            state.register_call_ordinal(call_id, ordinal);
         }
         if is_wait_tool(tool_name)
             || (tool_name_matches(tool_name, "write_stdin")
@@ -1380,11 +1395,7 @@ impl SamplingRequestSignalCollector {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let call_id = state
-            .call_ordinals
-            .iter()
-            .find(|(_, registered)| **registered == ordinal)
-            .map(|(call_id, _)| call_id.clone());
+        let call_id = state.call_for_ordinal(ordinal).cloned();
         (call_id, state.structured_actions.get(&ordinal).cloned())
     }
 
@@ -1646,8 +1657,7 @@ impl SamplingRequestSignalCollector {
         {
             return None;
         }
-        let source_call_id = state.call_ordinals.iter()
-            .find_map(|(call_id, index)| (index == ordinal).then(|| call_id.clone()))?;
+        let source_call_id = state.call_for_ordinal(*ordinal).cloned()?;
         Some(AuthoritativeWaitOwnerResult {
             source_call_id: Some(source_call_id),
             adapter: "artifact_handoff".to_string(),
@@ -1723,7 +1733,7 @@ impl SamplingRequestSignalCollector {
             return None;
         }
         Some(AuthoritativeWaitOwnerResult {
-            source_call_id: state.call_ordinals.iter().find_map(|(id, index)| (index == ordinal).then(|| id.clone())),
+            source_call_id: state.call_for_ordinal(*ordinal).cloned(),
             adapter: "code_mode_delivery".to_string(),
             value: serde_json::json!({"message": message}),
             surfaceable_message: Some(message.clone()),
@@ -2838,7 +2848,8 @@ pub(crate) struct TurnExecutionControl {
     delivered_coverage: BTreeMap<String, DeliveredSourceCoverage>,
     /// Latest native snapshot per locator; avoid scanning every file on each read.
     evidence_fingerprint: OnceLock<String>,
-    artifact_source_coverage: BTreeMap<String, BTreeSet<String>>,
+    // Artifact identity -> source identity -> last imported coverage generation.
+    artifact_source_coverage: BTreeMap<String, BTreeMap<String, u64>>,
     /// Last terminal result for each check, retained only within this turn.
     failed_validation_checks: BTreeSet<String>,
     validation_check_descriptions: BTreeMap<String, String>,
@@ -3170,9 +3181,7 @@ impl TurnExecutionControl {
                         && self.validation_check_orders.get(&check).is_none_or(|previous| *previous <= order)
                         && let Some(description) = state.validation_check_descriptions.get(&outcome.ordinal)
                     {
-                        let call = state.call_ordinals.iter().find_map(|(call, ordinal)| {
-                            (*ordinal == outcome.ordinal).then_some(call.as_str())
-                        }).unwrap_or("unavailable");
+                        let call = state.call_for_ordinal(outcome.ordinal).map(String::as_str).unwrap_or("unavailable");
                         self.validation_check_descriptions.insert(check.clone(), format!("call {call}; {description}"));
                     }
                     let compilation_scope = pending.as_ref()

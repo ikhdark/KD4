@@ -4,13 +4,17 @@
     "ByteRange": {
       "properties": {
         "end": {
+          "description": "Exclusive UTF-8 byte offset into the parent text. Queue admission checks ordering, bounds and UTF-8 character boundaries; Draft-07 checks the shape only.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "start": {
+          "description": "Inclusive UTF-8 byte offset into the parent text.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -221,18 +225,22 @@
   },
   "properties": {
     "clientUserMessageId": {
+      "description": "Stable identity within this thread. Retrying the same input returns the existing submission while its entry or bounded receipt is retained; different input conflicts. Supply an ID for retry recovery. Omission requests an unkeyed add, not a safe retry.",
       "type": [
         "string",
         "null"
       ]
     },
     "input": {
+      "description": "Must contain usable input. Text and inline local-path content share a 1,048,576-character limit. The durable queue is limited to 100 entries and 16 MiB of serialized state, including any sealed local image data.",
       "items": {
         "$ref": "#/definitions/UserInput"
       },
+      "minItems": 1,
       "type": "array"
     },
     "threadId": {
+      "minLength": 1,
       "type": "string"
     }
   },

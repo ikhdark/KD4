@@ -1,6 +1,6 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::env;
 use std::sync::OnceLock;
@@ -8,8 +8,10 @@ use std::sync::RwLock;
 
 use codex_protocol::protocol::W3cTraceContext;
 use opentelemetry::Context;
+use opentelemetry::propagation::Extractor;
 use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::TraceContextExt;
+use opentelemetry::trace::TraceFlags;
 use opentelemetry::trace::TraceState;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use tracing::Span;
@@ -32,22 +34,27 @@ pub fn current_span_w3c_trace_context() -> Option<W3cTraceContext> {
 
 pub fn span_w3c_trace_context(span: &Span) -> Option<W3cTraceContext> {
     let context = span.context();
-    if !context.span().span_context().is_valid() {
+    let span = context.span();
+    let span_context = span.span_context();
+    if !span_context.is_valid() {
         return None;
     }
 
-    let mut headers = HashMap::new();
-    TraceContextPropagator::new().inject_context(&context, &mut headers);
+    // Match the SDK's version-00 encoding and sampled-bit mask. Its combined
+    // injector would also serialize the inherited state before we merge it.
+    let traceparent = format!(
+        "00-{}-{}-{:02x}",
+        span_context.trace_id(),
+        span_context.span_id(),
+        span_context.trace_flags() & TraceFlags::SAMPLED,
+    );
     let configured_tracestate_guard = tracestate_entries()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     Some(W3cTraceContext {
-        traceparent: headers.remove("traceparent"),
-        tracestate: merge_tracestate_entries(
-            context.span().span_context().trace_state(),
-            &configured_tracestate_guard,
-        ),
+        traceparent: Some(traceparent),
+        tracestate: merge_tracestate_entries(span_context.trace_state(), &configured_tracestate_guard),
     })
 }
 
@@ -137,17 +144,43 @@ pub(crate) fn context_from_trace_headers(
     if !is_w3c_traceparent(traceparent) {
         return None;
     }
-    let mut headers = HashMap::new();
-    headers.insert("traceparent".to_string(), traceparent.to_string());
-    if let Some(tracestate) = tracestate.filter(|value| is_w3c_tracestate(value)) {
-        headers.insert("tracestate".to_string(), tracestate.to_string());
-    }
+    let headers = TraceHeaders {
+        traceparent: &traceparent[..55],
+        tracestate: tracestate
+            .map(|value| {
+                value.match_indices(',').nth(31).map_or(value, |(end, _)| &value[..end])
+            })
+            .filter(|value| is_w3c_tracestate(value)),
+    };
 
     let context = TraceContextPropagator::new().extract_with_context(&Context::new(), &headers);
     if !context.span().span_context().is_valid() {
         return None;
     }
     Some(context)
+}
+
+struct TraceHeaders<'a> {
+    traceparent: &'a str,
+    tracestate: Option<&'a str>,
+}
+
+impl Extractor for TraceHeaders<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        match key {
+            "traceparent" => Some(self.traceparent),
+            "tracestate" => self.tracestate,
+            _ => None,
+        }
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        if self.tracestate.is_some() {
+            vec!["traceparent", "tracestate"]
+        } else {
+            vec!["traceparent"]
+        }
+    }
 }
 
 fn is_w3c_traceparent(header: &str) -> bool {
@@ -170,7 +203,7 @@ fn is_w3c_traceparent(header: &str) -> bool {
     // Version 00 ends after the flags. Later versions may carry extension data.
     match fields.next() {
         None => true,
-        Some(extension) => version != "00" && !extension.is_empty(),
+        Some(_) => version != "00",
     }
 }
 
@@ -216,17 +249,18 @@ fn merge_tracestate_entries(
     // Merge into a plain list: `TraceState::insert` drops the rightmost member of
     // a full list, so a valid member could lose its slot to an invalid one that
     // the final filter discards.
-    let mut members: VecDeque<(String, String)> = tracestate
-        .into_iter()
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect();
+    let inherited = tracestate.into_iter().map(|(key, value)| (key, Cow::Borrowed(value)));
+    if configured_entries.is_empty() {
+        return encode_tracestate(inherited);
+    }
+    let mut members: VecDeque<(&str, Cow<'_, str>)> = inherited.collect();
 
     // Configured members go in front. Reverse iteration keeps deterministic map
     // order while upserting fields inside configured members.
     for (key, fields) in configured_entries.iter().rev() {
-        let existing = members.iter().position(|(member_key, _)| member_key == key);
+        let existing = members.iter().position(|(member_key, _)| *member_key == key);
         let value =
-            merge_tracestate_member_fields(existing.map(|index| members[index].1.as_str()), fields);
+            merge_tracestate_member_fields(existing.map(|index| members[index].1.as_ref()), fields);
         if !is_tracestate_member_key(key) || !is_header_safe_tracestate_member_value(&value) {
             warn!("ignoring invalid configured tracestate member update");
             continue;
@@ -234,24 +268,36 @@ fn merge_tracestate_entries(
         if let Some(index) = existing {
             members.remove(index);
         }
-        members.push_front((key.clone(), value));
+        members.push_front((key, Cow::Owned(value)));
     }
 
+    encode_tracestate(members)
+}
+
+fn encode_tracestate<'a>(
+    members: impl IntoIterator<Item = (&'a str, Cow<'a, str>)>,
+) -> Option<String> {
     // The pinned SDK does not enforce all W3C constraints. Preserve valid
     // members in priority order, dropping rightmost entries beyond the limit.
     let mut seen = BTreeSet::new();
-    let tracestate = members
-        .iter()
+    let mut header = String::new();
+    for (key, value) in members
+        .into_iter()
         .filter(|(key, value)| {
             is_tracestate_member_key(key)
                 && is_header_safe_tracestate_member_value(value)
-                && seen.insert(key.as_str())
+                && seen.insert(*key)
         })
         .take(32)
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    (!tracestate.is_empty()).then_some(tracestate)
+    {
+        if !header.is_empty() {
+            header.push(',');
+        }
+        header.push_str(key);
+        header.push('=');
+        header.push_str(&value);
+    }
+    (!header.is_empty()).then_some(header)
 }
 
 /// Validates configured tracestate members before they are propagated in W3C trace context.
@@ -414,6 +460,11 @@ fn merge_tracestate_member_fields(
             .filter(|(field_key, _)| !seen.contains(field_key.as_str()))
             .map(|(field_key, value)| format!("{field_key}:{value}")),
     );
+    // A configured field can contain a terminal space internally, but
+    // the complete member cannot end in one. Preserve the field data.
+    if let Some(last_safe) = fields.iter().rposition(|field| !field.ends_with(' ')) {
+        fields[last_safe..].rotate_left(1);
+    }
     fields.join(";")
 }
 

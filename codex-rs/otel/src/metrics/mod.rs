@@ -9,6 +9,7 @@ pub(crate) mod timer;
 pub(crate) mod validation;
 
 use crate::config::StatsigMetricsSettings;
+pub(crate) use crate::metrics::client::MetricTags;
 pub use crate::metrics::client::MetricsClient;
 pub use crate::metrics::config::MetricsConfig;
 pub use crate::metrics::config::MetricsExporter;
@@ -27,19 +28,17 @@ struct GlobalMetrics {
 }
 static GLOBAL_METRICS: RwLock<Option<GlobalMetrics>> = RwLock::new(None);
 
-pub(crate) fn install_global(
-    metrics: MetricsClient,
-    statsig_settings: Option<StatsigMetricsSettings>,
-) {
-    let displaced = GLOBAL_METRICS
+pub(crate) fn replace_global(
+    publication: Option<(MetricsClient, Option<StatsigMetricsSettings>)>,
+) -> Option<MetricsClient> {
+    let next = publication.map(|(metrics, statsig_settings)| GlobalMetrics {
+        metrics,
+        statsig_settings,
+    });
+    let mut current = GLOBAL_METRICS
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .replace(GlobalMetrics {
-            metrics,
-            statsig_settings,
-        });
-    // Provider destruction must never run under the publication lock.
-    drop(displaced);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::replace(&mut *current, next).map(|state| state.metrics)
 }
 
 pub fn global() -> Option<MetricsClient> {

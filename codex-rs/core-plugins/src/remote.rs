@@ -1,6 +1,5 @@
 use crate::app_mcp_routing::apply_app_mcp_routing_policy;
 use crate::loader::plugin_app_declarations_from_value;
-use crate::store::PLUGINS_CACHE_DIR;
 use crate::store::PluginStore;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::PLUGIN_STARTER_PROMPT_MAX_COUNT;
@@ -34,7 +33,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fs;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -44,6 +42,7 @@ use std::time::Duration;
 use tracing::instrument;
 use url::Url;
 
+mod cache_io;
 mod catalog_cache;
 mod installed_seed;
 mod remote_installed_plugin_sync;
@@ -101,7 +100,7 @@ const OAI_PRODUCT_SKU_HEADER: &str = "OAI-Product-Sku";
 const CODEX_PRODUCT_SKU: &str = "codex";
 const REMOTE_PLUGIN_CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOTE_PLUGIN_LIST_TIMEOUT: Duration = Duration::from_secs(60);
-const REMOTE_INSTALLED_PLUGIN_INVENTORY_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const REMOTE_INSTALLED_PLUGIN_INVENTORY_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REMOTE_INSTALLED_PLUGIN_INVENTORY_PAGES: usize = 100;
 const RECOMMENDED_PLUGINS_TIMEOUT: Duration = Duration::from_secs(5);
 const REMOTE_PLUGIN_LIST_PAGE_LIMIT: u32 = 200;
@@ -1796,7 +1795,7 @@ fn remove_remote_plugin_cache(
     plugin_name: String,
     legacy_plugin_id: String,
 ) -> Result<(), String> {
-    let store = PluginStore::try_new(codex_home.clone())
+    let store = PluginStore::try_new(codex_home)
         .map_err(|err| format!("failed to resolve remote plugin cache root: {err}"))?;
     let plugin_id =
         PluginId::new(plugin_name.clone(), marketplace_name.clone()).map_err(|err| {
@@ -1812,36 +1811,9 @@ fn remove_remote_plugin_cache(
         )
     })?;
 
-    // Remote IDs are opaque; only IDs supported by the old single-segment
-    // cache layout can identify a legacy cache directory.
-    if legacy_plugin_id.is_empty()
-        || !legacy_plugin_id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '~'))
-    {
-        return Ok(());
-    }
-
-    let legacy_remote_plugin_cache_root = codex_home
-        .join(PLUGINS_CACHE_DIR)
-        .join(marketplace_name)
-        .join(legacy_plugin_id);
-    if legacy_remote_plugin_cache_root != plugin_cache_root.as_path()
-        && legacy_remote_plugin_cache_root.exists()
-    {
-        let result = if legacy_remote_plugin_cache_root.is_dir() {
-            fs::remove_dir_all(&legacy_remote_plugin_cache_root)
-        } else {
-            fs::remove_file(&legacy_remote_plugin_cache_root)
-        };
-        result.map_err(|err| {
-            format!(
-                "failed to remove remote plugin cache entry {}: {err}",
-                legacy_remote_plugin_cache_root.display()
-            )
-        })?;
-    }
-    Ok(())
+    store.uninstall_legacy_remote_cache(&plugin_id, &legacy_plugin_id).map_err(|err| {
+        format!("failed to remove legacy remote plugin cache entry for `{legacy_plugin_id}`: {err}")
+    })
 }
 
 fn build_remote_plugin_summary(
@@ -2050,8 +2022,9 @@ fn sort_remote_plugin_summaries_by_display_name(plugins: &mut [RemotePluginSumma
         let left_display_name = remote_plugin_display_name(left);
         let right_display_name = remote_plugin_display_name(right);
         left_display_name
-            .to_ascii_lowercase()
-            .cmp(&right_display_name.to_ascii_lowercase())
+            .bytes()
+            .map(|byte| byte.to_ascii_lowercase())
+            .cmp(right_display_name.bytes().map(|byte| byte.to_ascii_lowercase()))
             .then_with(|| left_display_name.cmp(right_display_name))
             .then_with(|| left.id.cmp(&right.id))
     });
@@ -2247,11 +2220,16 @@ async fn scan_installed_plugin_pages<T>(
     include_download_urls: bool,
     mut visit_page: impl FnMut(Vec<RemotePluginInstalledItem>) -> ControlFlow<T>,
 ) -> Result<Option<T>, RemotePluginCatalogError> {
-    tokio::time::timeout(REMOTE_INSTALLED_PLUGIN_INVENTORY_TIMEOUT, async {
+    let deadline = tokio::time::Instant::now() + REMOTE_INSTALLED_PLUGIN_INVENTORY_TIMEOUT;
+    let result = tokio::time::timeout_at(deadline, async {
         let mut page_token: Option<String> = None;
         let mut seen_page_tokens = HashSet::new();
+        let mut seen_plugin_ids = HashSet::new();
         let mut remaining_bytes = MAX_REMOTE_PLUGIN_LIST_BYTES;
         for _ in 0..MAX_REMOTE_INSTALLED_PLUGIN_INVENTORY_PAGES {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RemotePluginCatalogError::InventoryTimeout);
+            }
             if remaining_bytes == 0 {
                 return Err(remote_plugin_list_budget_exceeded());
             }
@@ -2265,8 +2243,18 @@ async fn scan_installed_plugin_pages<T>(
                 remaining_bytes,
             )
             .await?;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RemotePluginCatalogError::InventoryTimeout);
+            }
             remaining_bytes -= page_bytes;
-            if let ControlFlow::Break(found) = visit_page(response.plugins) {
+            // Match the directory pager's first-record policy across all consumers.
+            let page = response.plugins.into_iter()
+                .filter(|plugin| seen_plugin_ids.insert(plugin.plugin.id.clone()))
+                .collect();
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RemotePluginCatalogError::InventoryTimeout);
+            }
+            if let ControlFlow::Break(found) = visit_page(page) {
                 return Ok(Some(found));
             }
             let Some(next_page_token) = response.pagination.next_page_token else {
@@ -2283,8 +2271,11 @@ async fn scan_installed_plugin_pages<T>(
             "remote installed plugin inventory exceeded {MAX_REMOTE_INSTALLED_PLUGIN_INVENTORY_PAGES} pages"
         )))
     })
-    .await
-    .map_err(|_| RemotePluginCatalogError::InventoryTimeout)?
+    .await;
+    match result {
+        Ok(result) if tokio::time::Instant::now() < deadline => result,
+        _ => Err(RemotePluginCatalogError::InventoryTimeout),
+    }
 }
 
 async fn get_remote_plugin_list_page(
@@ -2413,7 +2404,7 @@ fn authenticated_request(
         .header(OAI_PRODUCT_SKU_HEADER, CODEX_PRODUCT_SKU)
 }
 
-async fn send_and_decode<T: for<'de> Deserialize<'de>>(
+async fn send_and_decode<T: serde::de::DeserializeOwned + Send + 'static>(
     request: RouteAwareRequestBuilder,
     url: &str,
 ) -> Result<T, RemotePluginCatalogError> {
@@ -2422,7 +2413,7 @@ async fn send_and_decode<T: for<'de> Deserialize<'de>>(
         .map(|(value, _)| value)
 }
 
-async fn send_and_decode_with_limit<T: for<'de> Deserialize<'de>>(
+async fn send_and_decode_with_limit<T: serde::de::DeserializeOwned + Send + 'static>(
     request: RouteAwareRequestBuilder,
     url: &str,
     max_bytes: usize,
@@ -2460,11 +2451,33 @@ async fn send_and_decode_with_limit<T: for<'de> Deserialize<'de>>(
             }
         })?;
 
-    let value = serde_json::from_slice(&body).map_err(|source| RemotePluginCatalogError::Decode {
+    let bytes = body.len();
+    let value = decode_plugin_json(body).await.map_err(|source| RemotePluginCatalogError::Decode {
         url: url.to_string(),
         source,
     })?;
-    Ok((value, body.len()))
+    Ok((value, bytes))
+}
+
+pub(crate) async fn decode_plugin_json<T: serde::de::DeserializeOwned + Send + 'static>(
+    body: Vec<u8>,
+) -> Result<T, serde_json::Error> {
+    const INLINE_JSON_BYTES: usize = 128 * 1024;
+    static DECODE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    if body.len() <= INLINE_JSON_BYTES {
+        return serde_json::from_slice(&body);
+    }
+
+    let slot = DECODE_SLOTS.acquire().await.map_err(|err| {
+        serde_json::Error::io(std::io::Error::other(err))
+    })?;
+    tokio::task::spawn_blocking(move || {
+        // Keep the slot until parsing actually ends even if the caller times out.
+        let _slot = slot;
+        serde_json::from_slice(&body)
+    })
+    .await
+    .map_err(|err| serde_json::Error::io(std::io::Error::other(err)))?
 }
 
 fn remote_plugin_list_budget_exceeded() -> RemotePluginCatalogError {

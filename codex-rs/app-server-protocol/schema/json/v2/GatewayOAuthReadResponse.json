@@ -11,6 +11,26 @@
       "type": "string"
     }
   },
+  "else": {
+    "properties": {
+      "status": {
+        "const": null
+      }
+    },
+    "required": [
+      "status"
+    ]
+  },
+  "if": {
+    "properties": {
+      "required": {
+        "const": true
+      }
+    },
+    "required": [
+      "required"
+    ]
+  },
   "properties": {
     "error": {
       "type": [
@@ -37,14 +57,25 @@
           "type": "null"
         }
       ],
-      "description": "Null when the effective provider does not use gateway OAuth."
+      "description": "Null exactly when the effective provider does not use gateway OAuth."
     }
   },
   "required": [
     "providerId",
     "providerName",
-    "required"
+    "required",
+    "status"
   ],
+  "then": {
+    "properties": {
+      "status": {
+        "$ref": "#/definitions/GatewayOAuthStatus"
+      }
+    },
+    "required": [
+      "status"
+    ]
+  },
   "title": "GatewayOAuthReadResponse",
   "type": "object"
 }

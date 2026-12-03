@@ -19,7 +19,7 @@ use super::Prompt;
 use super::Session;
 use super::TurnContext;
 use super::prepared_prompt::project_provider_read_outputs;
-use super::prepared_prompt::unique_read_output;
+use super::prepared_prompt::provider_read_indexes;
 use crate::tools::handlers::read_tool_output_spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
 
 #[derive(Default)]
@@ -144,18 +144,13 @@ pub(super) async fn project(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let inputs = [
-        &prompt.input,
-        &prompt.stable_context_fallback_input,
-        &prompt.tool_history_fallback_input,
-        &prompt.stable_context_tool_history_fallback_input,
-    ];
+    let indexes = provider_read_indexes(prompt);
     let mut remaining = READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES as u64;
     let mut hydrated = Vec::new();
     let thread_id = sess.thread_id().to_string();
     for entry in &entries {
-        if !inputs.iter().any(|input| {
-            unique_read_output(input, &entry.call_id)
+        if !indexes.iter().any(|index| {
+            index.get(entry.call_id.as_str()).copied().flatten()
                 .is_some_and(|(_, text)| text == entry.original)
         }) {
             continue;
@@ -266,8 +261,11 @@ pub(super) async fn project(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     for (call_id, digest) in &exact {
-        for input in inputs {
-            let Some((_, original)) = unique_read_output(input, call_id) else {
+        for (i, index) in indexes.iter().enumerate() {
+            if indexes[..i].iter().any(|prior| Arc::ptr_eq(prior, index)) {
+                continue;
+            }
+            let Some((_, original)) = index.get(call_id.as_str()).copied().flatten() else {
                 continue;
             };
             // A full read is already usable. Only inspect the compaction
@@ -301,7 +299,7 @@ pub(super) async fn project(
         .iter()
         .map(|&(id, body, ref full)| (id, body, full.as_str()))
         .collect::<Vec<_>>();
-    Ok((!replacements.is_empty()).then(|| project_provider_read_outputs(prompt, &replacements)))
+    Ok((!replacements.is_empty()).then(|| project_provider_read_outputs(prompt, &indexes, &replacements)))
 }
 
 async fn recover_compacted_read(

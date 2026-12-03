@@ -12,6 +12,7 @@ use codex_protocol::permissions::FileSystemAccessMode as CoreFileSystemAccessMod
 use codex_protocol::permissions::FileSystemPath as CoreFileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxEntry as CoreFileSystemSandboxEntry;
 use codex_protocol::permissions::FileSystemSpecialPath as CoreFileSystemSpecialPath;
+use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::NetworkAccess as CoreNetworkAccess;
 use codex_protocol::request_permissions::PermissionGrantScope as CorePermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionProfile as CoreRequestPermissionProfile;
@@ -72,7 +73,7 @@ pub struct AdditionalFileSystemPermissions {
     /// A non-null array replaces legacy `read` and `write`, even when empty.
     /// Omission and explicit null both fall back to the legacy fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    #[ts(optional = nullable)]
     pub entries: Option<Vec<FileSystemSandboxEntry>>,
 }
 
@@ -573,6 +574,58 @@ impl TryFrom<FileSystemSandboxEntry> for CoreFileSystemSandboxEntry<AbsolutePath
     }
 }
 
+// Only the input schema exposes the legacy spelling. The wire field still
+// uses the core decoder, which reads "none" as Deny and emits "deny".
+pub(super) fn optional_input_permission_profile_schema(generator: &mut SchemaGenerator) -> Schema {
+    Option::<InputPermissionProfile>::json_schema(generator)
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum InputPermissionProfile {
+    /// Codex owns sandbox construction for this profile.
+    Managed {
+        file_system: InputManagedFileSystemPermissions,
+        network: NetworkSandboxPolicy,
+    },
+    /// Do not apply an outer sandbox.
+    Disabled,
+    /// Filesystem isolation is enforced by an external caller.
+    External { network: NetworkSandboxPolicy },
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum InputManagedFileSystemPermissions {
+    /// Apply a managed filesystem sandbox from the listed entries.
+    Restricted {
+        entries: Vec<InputFileSystemSandboxEntry>,
+        glob_scan_max_depth: Option<NonZeroUsize>,
+    },
+    /// Apply a managed sandbox that allows all filesystem access.
+    Unrestricted,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct InputFileSystemSandboxEntry {
+    path: CoreFileSystemPath<AbsolutePathBuf>,
+    access: InputFileSystemAccessMode,
+}
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum InputFileSystemAccessMode {
+    Read,
+    Write,
+    Deny,
+    /// Legacy input alias, decoded as deny.
+    None,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -918,11 +971,23 @@ impl From<codex_protocol::protocol::SandboxPolicy> for SandboxPolicy {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, TS)]
 #[serde(transparent)]
 #[ts(type = "Array<string>", export_to = "v2/")]
 pub struct ExecPolicyAmendment {
     pub command: Vec<String>,
+}
+
+impl JsonSchema for ExecPolicyAmendment {
+    fn schema_name() -> String {
+        "ExecPolicyAmendment".to_owned()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = Vec::<String>::json_schema(generator).into_object();
+        schema.array().min_items = Some(1);
+        schema.into()
+    }
 }
 
 impl ExecPolicyAmendment {

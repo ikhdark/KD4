@@ -40,12 +40,15 @@ impl WalkIgnoreRules {
     }
 }
 
+struct DirectoryRules {
+    repository: PathUri,
+    rules: Option<Arc<WalkIgnoreRules>>,
+}
+
 pub(super) struct WalkGitignore {
     /// Directories inside a repository; outside one nothing is recorded.
-    directories: HashMap<PathUri, Option<Arc<WalkIgnoreRules>>>,
-    /// Whether the walk root is inside a repository. As in Git and ripgrep,
-    /// outside one rule files apply only from a nested repository down.
-    in_repository: bool,
+    directories: HashMap<PathUri, DirectoryRules>,
+    repository_case: HashMap<PathUri, Option<bool>>,
     remaining_bytes: usize,
     /// Rule-file defects Git tolerates, reported once instead of failing the walk.
     problems: Vec<(PathUri, String)>,
@@ -108,19 +111,19 @@ impl WalkGitignore {
         }
         let mut state = Self {
             directories: HashMap::new(),
-            in_repository,
+            repository_case: HashMap::new(),
             remaining_bytes: MAX_IGNORE_BYTES,
             problems: Vec::new(),
         };
         // The outermost ancestor is the nearest repository; nothing above it is
         // read, and outside a repository no ancestor is.
         if in_repository {
-            for directory in ancestors.into_iter().rev() {
+            for (depth, directory) in ancestors.into_iter().rev().enumerate() {
                 state
                     .enter_directory(
                         file_system,
                         &directory,
-                        /*repository_root*/ false,
+                        depth == 0,
                         /*ignore_file_possible*/ true,
                         sandbox,
                     )
@@ -148,17 +151,17 @@ impl WalkGitignore {
         sandbox: Option<&FileSystemSandboxContext>,
     ) -> io::Result<Option<Arc<WalkIgnoreRules>>> {
         if let Some(rules) = self.directories.get(directory) {
-            return Ok(rules.clone());
+            return Ok(rules.rules.clone());
         }
-        let parent = if repository_root {
-            None
+        let (repository, parent) = if repository_root {
+            (directory.clone(), None)
         } else {
-            match directory.parent().and_then(|path| self.directories.get(&path)) {
-                Some(rules) => rules.clone(),
+            let Some(parent) = directory.parent().and_then(|path| self.directories.get(&path))
+            else {
                 // Outside every repository no rule file is read or applied.
-                None if !self.in_repository => return Ok(None),
-                None => None,
-            }
+                return Ok(None);
+            };
+            (parent.repository.clone(), parent.rules.clone())
         };
         let path = directory
             .join(".gitignore")
@@ -184,20 +187,44 @@ impl WalkGitignore {
         };
         let rules = if let Some(bytes) = bytes {
             self.remaining_bytes -= bytes.len();
-            let case_sensitive = file_system.directory_case_sensitive(directory, sandbox).await
-                .map_err(|error| probe_error(directory, error))?;
-            if case_sensitive.is_none() {
-                self.problems.push((path.clone(),
-                    "directory case policy is unknown; ignore matching is conservatively case-sensitive".into()));
-            }
-            match self.parse_rules(directory, &path, &bytes, case_sensitive != Some(false)) {
+            let git_case = match self.repository_case.get(&repository) {
+                Some(case) => *case,
+                None => {
+                    let result = file_system.gitignore_case_sensitive(&repository, sandbox).await;
+                    let case = match result {
+                        Ok(Some(case)) => Some(case),
+                        uncertain => {
+                            let detail = uncertain.err().map_or_else(
+                                || "selected executor cannot query Git policy".to_owned(),
+                                |error| error.to_string(),
+                            );
+                            self.problems.push((repository.clone(), format!(
+                                "core.ignoreCase unavailable ({detail}); falling back to directory case policy"
+                            )));
+                            None
+                        }
+                    };
+                    self.repository_case.insert(repository.clone(), case);
+                    case
+                }
+            };
+            let case_sensitive = match git_case {
+                Some(case) => case,
+                None => file_system.directory_case_sensitive(directory, sandbox).await
+                    .map_err(|error| probe_error(directory, error))?
+                    .unwrap_or(true),
+            };
+            match self.parse_rules(directory, &path, &bytes, case_sensitive) {
                 Some(matcher) => Some(Arc::new(WalkIgnoreRules { matcher, parent })),
                 None => parent,
             }
         } else {
             parent
         };
-        self.directories.insert(directory.clone(), rules.clone());
+        self.directories.insert(directory.clone(), DirectoryRules {
+            repository,
+            rules: rules.clone(),
+        });
         Ok(rules)
     }
 

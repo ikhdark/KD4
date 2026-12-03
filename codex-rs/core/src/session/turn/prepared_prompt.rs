@@ -34,17 +34,12 @@ pub(crate) async fn prompt_token_estimates(
     prompt: &Prompt,
 ) -> PromptTokenEstimates {
     let lite = turn.model_info.use_responses_lite;
-    let inputs = prompt.get_formatted_admission_inputs(lite);
-    let mut bases = Vec::new();
-    for (index, input) in inputs.iter().enumerate() {
-        if inputs[..index]
-            .iter()
-            .any(|previous| Arc::ptr_eq(previous, input))
-        {
-            continue;
-        }
-        bases.push(prompt.calibration_basis_for_provider(Arc::clone(input), 0, turn.provider.info().is_openai()));
-    }
+    let inputs = prompt.get_formatted_admission_views(lite);
+    let is_openai = turn.provider.info().is_openai();
+    let bases = inputs
+        .into_iter()
+        .map(|input| prompt.calibration_basis_for_provider_view(input, 0, is_openai))
+        .collect::<Vec<_>>();
     let local_tokens = bases
         .iter()
         .map(|basis| basis.local_tokens)
@@ -257,7 +252,7 @@ fn formatted_read_inline_ranges(full: &str, formatted: &str) -> Vec<(u64, u64)> 
     merged
 }
 
-pub(super) fn unique_read_output<'a>(input: &'a [ResponseItem], id: &str) -> Option<(usize, &'a str)> {
+fn unique_read_output<'a>(input: &'a [ResponseItem], id: &str) -> Option<(usize, &'a str)> {
     use codex_protocol::models::FunctionCallOutputBody;
     let mut found = None;
     for (index, item) in input.iter().enumerate() {
@@ -276,42 +271,92 @@ pub(super) fn unique_read_output<'a>(input: &'a [ResponseItem], id: &str) -> Opt
     found
 }
 
-pub(super) fn project_provider_read_outputs(prompt: &Prompt, replacements: &[(&str, &str, &str)]) -> Prompt {
-    use codex_protocol::models::FunctionCallOutputBody;
-    let inputs = [
+pub(super) type ReadOutputIndex<'a> =
+    std::collections::HashMap<&'a str, Option<(usize, &'a str)>>;
+
+fn provider_inputs(prompt: &Prompt) -> [&Arc<[ResponseItem]>; 4] {
+    [
         &prompt.input, &prompt.stable_context_fallback_input,
         &prompt.tool_history_fallback_input, &prompt.stable_context_tool_history_fallback_input,
-    ];
-    let mut projected: [Arc<[ResponseItem]>; 4] = inputs.map(Arc::clone);
+    ]
+}
+
+pub(super) fn provider_read_indexes(prompt: &Prompt) -> [Arc<ReadOutputIndex<'_>>; 4] {
+    use codex_protocol::models::FunctionCallOutputBody;
+    let inputs = provider_inputs(prompt);
+    let mut indexes: [Arc<ReadOutputIndex<'_>>; 4] = std::array::from_fn(|_| Arc::default());
     for (i, input) in inputs.iter().enumerate() {
         if let Some(j) = inputs[..i].iter().position(|prior| Arc::ptr_eq(prior, input)) {
-            projected[i] = Arc::clone(&projected[j]);
+            indexes[i] = Arc::clone(&indexes[j]);
             continue;
         }
+        let mut index_map = ReadOutputIndex::new();
+        for (index, item) in input.iter().enumerate() {
+            if let ResponseItem::FunctionCallOutput { call_id, output, .. } = item {
+                let position = match &output.body {
+                    FunctionCallOutputBody::Text(text) => Some((index, text.as_str())),
+                    _ => None,
+                };
+                index_map.entry(call_id.as_str()).and_modify(|entry| *entry = None).or_insert(position);
+            }
+        }
+        indexes[i] = Arc::new(index_map);
+    }
+    indexes
+}
+
+pub(super) fn project_provider_read_outputs(
+    prompt: &Prompt,
+    indexes: &[Arc<ReadOutputIndex<'_>>; 4],
+    replacements: &[(&str, &str, &str)],
+) -> Prompt {
+    let mut result = prompt.clone();
+    apply_provider_read_outputs(&mut result, indexes, replacements);
+    result
+}
+
+fn apply_provider_read_outputs(
+    prompt: &mut Prompt,
+    indexes: &[Arc<ReadOutputIndex<'_>>; 4],
+    replacements: &[(&str, &str, &str)],
+) {
+    use codex_protocol::models::FunctionCallOutputBody;
+    let mut slots = [
+        Some(std::mem::take(&mut prompt.input)),
+        Some(std::mem::take(&mut prompt.stable_context_fallback_input)),
+        Some(std::mem::take(&mut prompt.tool_history_fallback_input)),
+        Some(std::mem::take(&mut prompt.stable_context_tool_history_fallback_input)),
+    ];
+    let mut completed = std::array::from_fn::<_, 4, _>(|_| Arc::<[ResponseItem]>::default());
+    for i in 0..slots.len() {
+        let Some(mut input) = slots[i].take() else { continue; };
+        let mut alias = [false; 4];
+        for j in i + 1..slots.len() {
+            if slots[j].as_ref().is_some_and(|other| Arc::ptr_eq(other, &input)) {
+                let _ = slots[j].take();
+                alias[j] = true;
+            }
+        }
         for &(call_id, original, replacement) in replacements {
-            if let Some((index, text)) = unique_read_output(input, call_id)
+            if let Some((index, text)) = indexes[i].get(call_id).copied().flatten()
                 && text == original
-                && let ResponseItem::FunctionCallOutput { output, .. } =
-                    &mut Arc::make_mut(&mut projected[i])[index]
+                && let ResponseItem::FunctionCallOutput { output, .. } = &mut Arc::make_mut(&mut input)[index]
             {
                 output.body = FunctionCallOutputBody::Text(replacement.to_owned());
             }
         }
+        for j in i + 1..alias.len() {
+            if alias[j] { completed[j] = Arc::clone(&input); }
+        }
+        completed[i] = input;
     }
-    let mut result = prompt.clone();
-    [
-        result.input, result.stable_context_fallback_input, result.tool_history_fallback_input,
-        result.stable_context_tool_history_fallback_input,
-    ] = projected;
-    result.digests.history = None;
-    result
+    [prompt.input, prompt.stable_context_fallback_input, prompt.tool_history_fallback_input,
+        prompt.stable_context_tool_history_fallback_input] = completed;
+    prompt.digests.history = None;
 }
 
-fn project_provider_read_offers(prompt: &Prompt, offers: &[&ProviderReadOffer]) -> Prompt {
-    let replacements = offers.iter().map(|entry| {
-        (entry.call_id.as_str(), entry.full.as_str(), entry.offer.as_str())
-    }).collect::<Vec<_>>();
-    project_provider_read_outputs(prompt, &replacements)
+fn read_offer_replacement(entry: &ProviderReadOffer) -> (&str, &str, &str) {
+    (entry.call_id.as_str(), entry.full.as_str(), entry.offer.as_str())
 }
 
 pub(super) async fn choose_provider_read_prompt(
@@ -328,9 +373,10 @@ pub(super) async fn choose_provider_read_prompt(
         return (None, None);
     };
     let offers = offers.snapshot();
+    let indexes = provider_read_indexes(prompt);
     let (mut selected, mut candidates) = (Vec::new(), Vec::new());
     for (entry, pinned) in &offers {
-        if !unique_read_output(&prompt.input, &entry.call_id)
+        if !indexes[0].get(entry.call_id.as_str()).copied().flatten()
             .is_some_and(|(_, text)| text == entry.full)
         {
             continue;
@@ -344,7 +390,10 @@ pub(super) async fn choose_provider_read_prompt(
     if selected.is_empty() && candidates.is_empty() {
         return (None, None);
     }
-    let baseline = (!selected.is_empty()).then(|| project_provider_read_offers(prompt, &selected));
+    let baseline = (!selected.is_empty()).then(|| {
+        let replacements = selected.into_iter().map(read_offer_replacement).collect::<Vec<_>>();
+        project_provider_read_outputs(prompt, &indexes, &replacements)
+    });
     if candidates.is_empty() {
         return (baseline, None);
     }
@@ -357,18 +406,24 @@ pub(super) async fn choose_provider_read_prompt(
     // only an actually fitting prepared representation.
     candidates.sort_by_key(|entry| std::cmp::Reverse(entry.full.len() - entry.offer.len()));
     let eligible_count = candidates.len();
-    for (index, entry) in candidates.into_iter().take(MAX_PROMPT_OFFER_TRIALS).enumerate() {
-        selected.push(entry);
-        let trial = project_provider_read_offers(prompt, &selected);
+    let mut trial = baseline.as_ref().unwrap_or(prompt).clone();
+    let mut next = 0;
+    while next < eligible_count {
+        // Keep the bounded prefix trials; the last trial covers all remaining
+        // verified offers instead of rejecting a potentially fitting prompt.
+        let end = if next + 1 == MAX_PROMPT_OFFER_TRIALS { eligible_count } else { next + 1 };
+        let replacements = candidates[next..end].iter().map(|entry| read_offer_replacement(entry)).collect::<Vec<_>>();
+        apply_provider_read_outputs(&mut trial, &indexes, &replacements);
+        next = end;
         let admission = prepared_prompt_admission(sess, turn, &trial).await;
         if admission.fits {
             return (Some(trial), Some(admission));
         }
-        if index + 1 == eligible_count && tracing::enabled!(tracing::Level::TRACE) {
+        if next == eligible_count && tracing::enabled!(tracing::Level::TRACE) {
             // This trial includes every verified offer. Fixed sibling results,
             // failure details and notices remain part of the measured input.
             let mandatory_effective_bytes = trial
-                .get_formatted_admission_inputs(turn.model_info.use_responses_lite)
+                .get_formatted_admission_views(turn.model_info.use_responses_lite)
                 .iter()
                 .filter_map(|input| serde_json::to_vec(input).ok())
                 .map(|bytes| bytes.len())

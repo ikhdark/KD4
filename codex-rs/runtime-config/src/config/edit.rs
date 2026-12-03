@@ -2,8 +2,6 @@ use anyhow::Context;
 use codex_config::CONFIG_TOML_FILE;
 use codex_config::config_toml::ConfigToml;
 use codex_config::is_multi_agent_v2_feature_path;
-use codex_config::serialize_mcp_server;
-use codex_config::serialize_mcp_server_for_edit;
 use codex_config::types::McpServerConfig;
 use codex_config::types::SessionPickerViewMode;
 use codex_config::types::ToolSuggestDisabledTool;
@@ -21,6 +19,7 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use tokio::task;
@@ -94,7 +93,7 @@ pub enum ConfigEdit {
     ClearPath { segments: Vec<String> },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum SkillConfigSelector {
     Name(String),
     Path(PathBuf),
@@ -221,6 +220,8 @@ pub fn model_availability_nux_count_edits(shown_count: &HashMap<String, u32>) ->
 struct ConfigDocument<'a> {
     doc: DocumentMut,
     skill_paths: SkillConfigPaths<'a>,
+    skill_index: Option<HashMap<SkillConfigSelector, Vec<usize>>>,
+    disabled_tool_index: Option<HashSet<ToolSuggestDisabledTool>>,
 }
 
 #[derive(Copy, Clone)]
@@ -233,6 +234,8 @@ impl<'a> ConfigDocument<'a> {
     fn new(doc: DocumentMut, config_path: &'a Path) -> Self {
         Self {
             doc,
+            skill_index: None,
+            disabled_tool_index: None,
             skill_paths: SkillConfigPaths {
                 config_path,
                 base_dir: None,
@@ -242,6 +245,15 @@ impl<'a> ConfigDocument<'a> {
     }
 
     fn apply(&mut self, edit: &ConfigEdit) -> anyhow::Result<bool> {
+        if !matches!(
+            edit,
+            ConfigEdit::AddToolSuggestDisabledTool(_)
+                | ConfigEdit::SetSkillConfig { .. }
+                | ConfigEdit::SetSkillConfigByName { .. }
+        ) {
+            self.skill_index = None;
+            self.disabled_tool_index = None;
+        }
         match edit {
             ConfigEdit::SetModel { model, effort } => Ok({
                 let mut mutated = false;
@@ -283,8 +295,7 @@ impl<'a> ConfigDocument<'a> {
                 value(to.clone()),
             )),
             ConfigEdit::ReplaceMcpServers(servers) => {
-                codex_config::validate_mcp_replacement(&self.doc)?;
-                Ok(self.replace_mcp_servers(servers))
+                Ok(codex_config::replace_mcp_servers(&mut self.doc, servers)?)
             }
             ConfigEdit::AddToolSuggestDisabledTool(disabled_tool) => {
                 Ok(self.add_tool_suggest_disabled_tool(disabled_tool))
@@ -312,23 +323,23 @@ impl<'a> ConfigDocument<'a> {
                 let mut value = value.clone();
                 if let Some((field, parents)) = segments.split_last()
                     && field == "enabled"
-                    && is_multi_agent_v2_feature_path(parents)
+                    && is_configurable_feature_path(parents)
                     && value.as_bool().is_some()
                     && self
                         .doc
                         .get("features")
                         .and_then(TomlItem::as_table_like)
-                        .and_then(|features| features.get("multi_agent_v2"))
+                        .and_then(|features| features.get(&parents[1]))
                         .is_some_and(|feature| feature.as_bool().is_some())
                 {
                     return Ok(self.insert(parents, value));
                 }
-                if is_multi_agent_v2_feature_path(segments) {
+                if is_configurable_feature_path(segments) {
                     let existing = self
                         .doc
                         .get("features")
                         .and_then(TomlItem::as_table_like)
-                        .and_then(|features| features.get("multi_agent_v2"));
+                        .and_then(|features| features.get(&segments[1]));
                     if value.as_bool().is_some()
                         && existing.is_some_and(|feature| feature.as_table_like().is_some())
                     {
@@ -385,27 +396,25 @@ impl<'a> ConfigDocument<'a> {
         self.remove(&resolved)
     }
 
-    // Compare normalized typed IDs without cleaning up or reformatting any stored entry.
-    fn has_tool_suggest_disabled_tool(&self, disabled_tool: &ToolSuggestDisabledTool) -> bool {
-        let item = self
-            .doc
-            .get("tool_suggest")
-            .and_then(TomlItem::as_table_like)
-            .and_then(|table| table.get("disabled_tools"));
-        let is_duplicate = |existing: ToolSuggestDisabledTool| {
-            existing.normalized().as_ref() == Some(disabled_tool)
-        };
-        match item {
-            Some(TomlItem::Value(toml_edit::Value::Array(array))) => array
-                .iter()
-                .filter_map(document_helpers::parse_tool_suggest_disabled_tool)
-                .any(is_duplicate),
-            Some(TomlItem::ArrayOfTables(tables)) => tables
-                .iter()
-                .filter_map(document_helpers::parse_tool_suggest_disabled_tool_table)
-                .any(is_duplicate),
-            _ => false,
+    // Index the current batch's normalized IDs without rewriting stored entries.
+    fn has_tool_suggest_disabled_tool(&mut self, disabled_tool: &ToolSuggestDisabledTool) -> bool {
+        if self.disabled_tool_index.is_none() {
+            let item = self.doc.get("tool_suggest").and_then(TomlItem::as_table_like)
+                .and_then(|table| table.get("disabled_tools"));
+            let entries = match item {
+                Some(TomlItem::Value(toml_edit::Value::Array(array))) => array.iter()
+                    .filter_map(document_helpers::parse_tool_suggest_disabled_tool)
+                    .filter_map(|entry| entry.normalized())
+                    .collect(),
+                Some(TomlItem::ArrayOfTables(tables)) => tables.iter()
+                    .filter_map(document_helpers::parse_tool_suggest_disabled_tool_table)
+                    .filter_map(|entry| entry.normalized())
+                    .collect(),
+                _ => HashSet::new(),
+            };
+            self.disabled_tool_index = Some(entries);
         }
+        self.disabled_tool_index.as_ref().is_some_and(|index| index.contains(disabled_tool))
     }
 
     fn add_tool_suggest_disabled_tool(&mut self, disabled_tool: &ToolSuggestDisabledTool) -> bool {
@@ -425,7 +434,11 @@ impl<'a> ConfigDocument<'a> {
             .and_then(TomlItem::as_table_like_mut)
         else {
             // Retain the usual creation and malformed-parent handling.
-            return self.write_value(&["tool_suggest", "disabled_tools"], new_items);
+            let changed = self.write_value(&["tool_suggest", "disabled_tools"], new_items);
+            if changed && let Some(index) = self.disabled_tool_index.as_mut() {
+                index.insert(disabled_tool);
+            }
+            return changed;
         };
 
         match parent.get_mut("disabled_tools") {
@@ -454,59 +467,9 @@ impl<'a> ConfigDocument<'a> {
                 parent.insert("disabled_tools", new_items);
             }
         }
-        true
-    }
-
-    fn replace_mcp_servers(&mut self, servers: &BTreeMap<String, McpServerConfig>) -> bool {
-        if servers.is_empty() {
-            return self.clear(&["mcp_servers"]);
+        if let Some(index) = self.disabled_tool_index.as_mut() {
+            index.insert(disabled_tool);
         }
-
-        let root = self.doc.as_table_mut();
-        if !root.contains_key("mcp_servers") {
-            root.insert(
-                "mcp_servers",
-                TomlItem::Table(document_helpers::new_implicit_table()),
-            );
-        }
-
-        let Some(item) = root.get_mut("mcp_servers") else {
-            return false;
-        };
-
-        if document_helpers::ensure_table_for_write(item).is_none() {
-            *item = TomlItem::Table(document_helpers::new_implicit_table());
-        }
-
-        let Some(table) = item.as_table_mut() else {
-            return false;
-        };
-
-        let keys_to_remove: Vec<String> = table
-            .iter()
-            .map(|(key, _)| key.to_string())
-            .filter(|key| !servers.contains_key(key.as_str()))
-            .collect();
-
-        for key in keys_to_remove {
-            table.remove(&key);
-        }
-
-        for (name, config) in servers {
-            if let Some(existing) = table.get_mut(name.as_str()) {
-                let replacement = serialize_mcp_server_for_edit(config, Some(existing));
-                if let Some(inline) = existing.as_inline_table_mut()
-                    && let Some(replacement) = replacement.as_inline_table()
-                {
-                    document_helpers::merge_inline_table(inline, replacement.clone());
-                } else {
-                    *existing = replacement;
-                }
-            } else {
-                table.insert(name, serialize_mcp_server(config));
-            }
-        }
-
         true
     }
 
@@ -524,7 +487,6 @@ impl<'a> ConfigDocument<'a> {
         if matches!(&selector, SkillConfigSelector::Name(name) if name.is_empty()) {
             return Ok(false);
         }
-        let mut remove_skills_table = false;
         let mut mutated = false;
 
         {
@@ -532,9 +494,6 @@ impl<'a> ConfigDocument<'a> {
             let skills_item = match root.get_mut("skills") {
                 Some(item) => item,
                 None => {
-                    if enabled {
-                        return Ok(false);
-                    }
                     root.insert(
                         "skills",
                         TomlItem::Table(document_helpers::new_implicit_table()),
@@ -547,9 +506,6 @@ impl<'a> ConfigDocument<'a> {
             };
 
             if document_helpers::ensure_table_for_write(skills_item).is_none() {
-                if enabled {
-                    return Ok(false);
-                }
                 *skills_item = TomlItem::Table(document_helpers::new_implicit_table());
             }
             let Some(skills_table) = skills_item.as_table_mut() else {
@@ -559,9 +515,6 @@ impl<'a> ConfigDocument<'a> {
             let config_item = match skills_table.get_mut("config") {
                 Some(item) => item,
                 None => {
-                    if enabled {
-                        return Ok(false);
-                    }
                     skills_table.insert("config", TomlItem::ArrayOfTables(ArrayOfTables::new()));
                     let Some(item) = skills_table.get_mut("config") else {
                         return Ok(false);
@@ -590,56 +543,36 @@ impl<'a> ConfigDocument<'a> {
                 return Ok(false);
             };
 
-            let mut existing_indices = Vec::new();
-            for (index, table) in overrides.iter().enumerate() {
-                if skill_config_selector_matches(table, &selector, &mut self.skill_paths)? {
-                    existing_indices.push(index);
+            if self.skill_index.is_none() {
+                let mut index: HashMap<SkillConfigSelector, Vec<usize>> = HashMap::new();
+                for (position, table) in overrides.iter().enumerate() {
+                    if let Some(selector) = read_skill_config_selector(table, &mut self.skill_paths)? {
+                        index.entry(selector).or_default().push(position);
+                    }
                 }
+                self.skill_index = Some(index);
             }
+            let index = self.skill_index.as_mut().expect("skill selector index initialized");
+            let existing_indices = index.entry(selector.clone()).or_default();
 
-            if enabled {
-                if !existing_indices.is_empty() {
-                    for index in existing_indices.into_iter().rev() {
-                        // The entry also owns the user's catalog text. Enabling
-                        // must not delete it along with the disabled flag.
-                        match overrides.get_mut(index) {
-                            Some(table) if table.contains_key("description_override") => {
-                                table["enabled"] = value(true);
-                            }
-                            _ => {
-                                overrides.remove(index);
-                            }
-                        }
-                    }
-                    mutated = true;
-                    if overrides.is_empty() {
-                        skills_table.remove("config");
-                        if skills_table.is_empty() {
-                            remove_skills_table = true;
-                        }
-                    }
-                }
-            } else if !existing_indices.is_empty() {
-                for index in existing_indices {
-                    if let Some(table) = overrides.get_mut(index) {
-                        write_skill_config_selector(table, &selector);
-                        table["enabled"] = value(false);
+            if existing_indices.is_empty() {
+                let mut entry = TomlTable::new();
+                entry.set_implicit(false);
+                write_skill_config_selector(&mut entry, &selector)?;
+                entry["enabled"] = value(enabled);
+                existing_indices.push(overrides.len());
+                overrides.push(entry);
+                mutated = true;
+            } else {
+                for &mut position in existing_indices {
+                    if let Some(table) = overrides.get_mut(position)
+                        && table.get("enabled").and_then(TomlItem::as_bool) != Some(enabled)
+                    {
+                        table["enabled"] = value(enabled);
                         mutated = true;
                     }
                 }
-            } else {
-                let mut entry = TomlTable::new();
-                entry.set_implicit(false);
-                write_skill_config_selector(&mut entry, &selector);
-                entry["enabled"] = value(false);
-                overrides.push(entry);
-                mutated = true;
             }
-        }
-
-        if remove_skills_table {
-            let root = self.doc.as_table_mut();
-            root.remove("skills");
         }
 
         Ok(mutated)
@@ -668,12 +601,12 @@ impl<'a> ConfigDocument<'a> {
         };
 
         if last == "enabled"
-            && is_multi_agent_v2_feature_path(parents)
+            && is_configurable_feature_path(parents)
             && self
                 .doc
                 .get("features")
                 .and_then(TomlItem::as_table_like)
-                .and_then(|features| features.get("multi_agent_v2"))
+                .and_then(|features| features.get(&parents[1]))
                 .is_some_and(|feature| feature.as_bool().is_some())
         {
             return self.remove(parents);
@@ -700,7 +633,7 @@ impl<'a> ConfigDocument<'a> {
                     }
 
                     let item = current.get_mut(segment.as_str())?;
-                    if is_multi_agent_v2_feature_path(&segments[..=index])
+                    if is_configurable_feature_path(&segments[..=index])
                         && item.as_bool().is_some()
                     {
                         let mut feature = document_helpers::new_implicit_table();
@@ -783,11 +716,10 @@ impl SkillConfigPaths<'_> {
     }
 }
 
-fn skill_config_selector_matches(
+fn read_skill_config_selector(
     table: &TomlTable,
-    selector: &SkillConfigSelector,
     paths: &mut SkillConfigPaths<'_>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<SkillConfigSelector>> {
     let path = table.get("path").and_then(TomlItem::as_str);
     let name = table
         .get("name")
@@ -795,16 +727,21 @@ fn skill_config_selector_matches(
         .map(str::trim)
         .filter(|name| !name.is_empty());
 
-    match (path, name, selector) {
-        (Some(path), None, SkillConfigSelector::Path(selected)) => {
-            Ok(paths.normalize(Path::new(path))? == selected.as_path())
-        }
-        (None, Some(name), SkillConfigSelector::Name(selected)) => Ok(name == selected.as_str()),
-        _ => Ok(false),
+    match (path, name) {
+        (Some(path), None) => Ok(Some(SkillConfigSelector::Path(
+            paths.normalize(Path::new(path))?.to_owned(),
+        ))),
+        (None, Some(name)) => Ok(Some(SkillConfigSelector::Name(name.to_owned()))),
+        _ => Ok(None),
     }
 }
 
-fn write_skill_config_selector(table: &mut TomlTable, selector: &SkillConfigSelector) {
+fn is_configurable_feature_path(segments: &[String]) -> bool {
+    is_multi_agent_v2_feature_path(segments)
+        || matches!(segments, [features, code_mode] if features == "features" && code_mode == "code_mode")
+}
+
+fn write_skill_config_selector(table: &mut TomlTable, selector: &SkillConfigSelector) -> anyhow::Result<()> {
     match selector {
         SkillConfigSelector::Name(name) => {
             table.remove("path");
@@ -818,10 +755,12 @@ fn write_skill_config_selector(table: &mut TomlTable, selector: &SkillConfigSele
                 .and_then(TomlItem::as_str)
                 .is_some_and(|stored| Path::new(stored).is_relative())
             {
-                table["path"] = value(path.to_string_lossy().into_owned());
+                let path = path.to_str().context("skill path cannot be represented in TOML")?;
+                table["path"] = value(path);
             }
         }
     }
+    Ok(())
 }
 
 /// Persist edits using a blocking strategy.
@@ -998,8 +937,7 @@ impl ConfigEditsBuilder {
 
     pub fn for_config(config: &crate::config::Config) -> Self {
         let config_path = config
-            .config_layer_stack
-            .get_user_config_file()
+            .writable_user_config_file()
             .map(codex_utils_absolute_path::AbsolutePathBuf::to_path_buf)
             .unwrap_or_else(|| config.codex_home.join(CONFIG_TOML_FILE).to_path_buf());
         Self::for_config_path(&config_path)

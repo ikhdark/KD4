@@ -3,7 +3,21 @@
   "description": "Base64-encoded file contents returned by `fs/readFile`.",
   "properties": {
     "dataBase64": {
-      "description": "File contents encoded as base64.",
+      "anyOf": [
+        {
+          "maxLength": 13981012
+        },
+        {
+          "pattern": "==$"
+        }
+      ],
+      "description": "File contents encoded as standard padded base64, up to 10 MiB decoded.",
+      "maxLength": 13981016,
+      "not": {
+        "pattern": "[^A-Za-z0-9+/=]",
+        "type": "string"
+      },
+      "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
       "type": "string"
     }
   },

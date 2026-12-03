@@ -93,6 +93,15 @@ export type TurnFailedEvent = {
   timing?: TurnTiming | null;
 };
 
+/** Incremental command diagnostics; a completed command snapshot supersedes these. */
+export type CommandOutputProgress = {
+  kind: "command_output";
+  delta: string;
+  stream: "stdout" | "stderr" | null;
+  decoding_lossy: boolean | null;
+  truncated: boolean;
+};
+
 /** Bounded incremental evidence; item.completed remains authoritative. */
 export type ItemProgressEvent = {
   type: "item.progress";
@@ -105,12 +114,10 @@ export type ItemProgressEvent = {
       delta: string;
       truncated: boolean;
     }
+  | CommandOutputProgress
   | {
-      kind: "command_output";
-      delta: string;
-      stream: "stdout" | "stderr" | null;
-      decoding_lossy: boolean | null;
-      truncated: boolean;
+      kind: "unknown";
+      raw: Record<string, unknown> & { kind: string };
     }
   | {
       kind: "mcp";
@@ -154,6 +161,12 @@ export type ThreadErrorEvent = {
   phase?: string;
 };
 
+/** Additive event from a producer newer than the SDK. Its wire payload is preserved. */
+export type UnknownThreadEvent = {
+  type: "unknown";
+  raw: Record<string, unknown> & { type: string };
+};
+
 /** Top-level JSONL events emitted by codex exec. */
 export type ThreadEvent =
   | ThreadStartedEvent
@@ -164,4 +177,5 @@ export type ThreadEvent =
   | ItemUpdatedEvent
   | ItemProgressEvent
   | ItemCompletedEvent
-  | ThreadErrorEvent;
+  | ThreadErrorEvent
+  | UnknownThreadEvent;

@@ -85,14 +85,7 @@ fn run_main(
         }
     };
 
-    let FileSearchResults {
-        total_match_count,
-        matches,
-        walk_complete,
-        incompleteness_reasons,
-        incompleteness_details,
-        ..
-    } = run(
+    let results = run(
         &pattern_text,
         vec![search_directory],
         FileSearchOptions {
@@ -104,19 +97,14 @@ fn run_main(
         },
         /*cancel_flag*/ None,
     )?;
-    let match_count = matches.len();
-
-    for file_match in matches {
-        reporter.report_match(&file_match);
+    let mut output = io::stdout().lock();
+    match reporter
+        .write_search_results(&mut output, &results)
+        .and_then(|()| output.flush())
+    {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(Into::into),
     }
-    if total_match_count > match_count {
-        reporter.warn_matches_truncated(total_match_count, match_count);
-    }
-    if !walk_complete {
-        reporter.warn_walk_incomplete(&incompleteness_reasons, &incompleteness_details);
-    }
-
-    Ok(())
 }
 
 fn list_directory(
@@ -147,15 +135,38 @@ struct StdioReporter {
 }
 
 impl StdioReporter {
-    fn report_match(&self, file_match: &FileMatch) {
-        println!("{}", self.render_match(file_match));
+    fn write_search_results(
+        &self,
+        output: &mut impl Write,
+        results: &FileSearchResults,
+    ) -> io::Result<()> {
+        for file_match in &results.matches {
+            self.report_match(output, file_match)?;
+        }
+        if results.total_match_count > results.matches.len() {
+            self.warn_matches_truncated(output, results.total_match_count, results.matches.len())?;
+        }
+        if !results.walk_complete {
+            self.warn_walk_incomplete(
+                output,
+                &results.incompleteness_reasons,
+                &results.incompleteness_details,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn report_match(&self, output: &mut impl Write, file_match: &FileMatch) -> io::Result<()> {
+        if self.write_output_as_json {
+            serde_json::to_writer(&mut *output, file_match)?;
+            writeln!(output)?;
+        } else {
+            writeln!(output, "{}", self.render_match(file_match))?;
+        }
+        Ok(())
     }
 
     fn render_match(&self, file_match: &FileMatch) -> String {
-        if self.write_output_as_json {
-            #[allow(clippy::unwrap_used)]
-            return serde_json::to_string(file_match).unwrap();
-        }
         if self.show_indices {
             #[allow(clippy::expect_used)]
             let indices = file_match
@@ -186,17 +197,20 @@ impl StdioReporter {
         }
     }
 
-    fn warn_matches_truncated(&self, total_match_count: usize, shown_match_count: usize) {
+    fn warn_matches_truncated(
+        &self,
+        output: &mut impl Write,
+        total_match_count: usize,
+        shown_match_count: usize,
+    ) -> io::Result<()> {
         if self.write_output_as_json {
-            let value = json!({"matches_truncated": true});
-            #[allow(clippy::unwrap_used)]
-            let json = serde_json::to_string(&value).unwrap();
-            println!("{json}");
+            writeln!(output, "{}", json!({"matches_truncated": true}))?;
         } else {
             eprintln!(
                 "Warning: showing {shown_match_count} out of {total_match_count} results. Provide a more specific pattern or increase the --limit.",
             );
         }
+        Ok(())
     }
 
     fn warn_no_search_pattern(&self, search_directory: &Path) {
@@ -214,18 +228,20 @@ impl StdioReporter {
 
     fn warn_walk_incomplete(
         &self,
+        output: &mut impl Write,
         reasons: &[FileSearchIncompletenessReason],
         details: &[FileSearchIncompletenessDetail],
-    ) {
+    ) -> io::Result<()> {
         if self.write_output_as_json {
-            println!(
+            writeln!(
+                output,
                 "{}",
                 json!({
                     "walk_incomplete": true,
                     "incompleteness_reasons": reasons,
                     "incompleteness_details": details,
                 })
-            );
+            )?;
         } else {
             eprintln!(
                 "Warning: the directory walk was incomplete; matching files may be missing. Narrow the search directory or check for inaccessible paths."
@@ -245,6 +261,7 @@ impl StdioReporter {
                 }
             }
         }
+        Ok(())
     }
 }
 

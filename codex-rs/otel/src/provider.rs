@@ -15,6 +15,7 @@ use opentelemetry::global;
 use opentelemetry::logs::Severity;
 use opentelemetry::trace::Span as _;
 use opentelemetry::trace::TracerProvider as _;
+use opentelemetry::trace::noop::NoopTracerProvider;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::LogExporter;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_LOGS_TIMEOUT;
@@ -48,6 +49,7 @@ use std::error::Error;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::thread;
@@ -62,6 +64,30 @@ use tracing_subscriber::registry::LookupSpan;
 const ENV_ATTRIBUTE: &str = "env";
 const HOST_NAME_ATTRIBUTE: &str = "host.name";
 const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+
+// Serialize Codex publications and disable only the provider Codex owns.
+static GLOBAL_PUBLICATION: Mutex<()> = Mutex::new(());
+static CODEX_GLOBAL_TRACER: std::sync::RwLock<Option<SdkTracerProvider>> =
+    std::sync::RwLock::new(None);
+
+struct CodexGlobalTracer;
+
+impl opentelemetry::trace::TracerProvider for CodexGlobalTracer {
+    type Tracer = global::BoxedTracer;
+
+    fn tracer_with_scope(&self, scope: opentelemetry::InstrumentationScope) -> Self::Tracer {
+        let provider = CODEX_GLOBAL_TRACER
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match provider {
+            Some(provider) => global::BoxedTracer::new(Box::new(provider.tracer_with_scope(scope))),
+            None => global::BoxedTracer::new(Box::new(
+                NoopTracerProvider::new().tracer_with_scope(scope),
+            )),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ResourceKind {
@@ -225,9 +251,7 @@ impl OtelProvider {
         let metrics_enabled = !matches!(metric_exporter, OtelExporter::None);
 
         if !log_enabled && !trace_enabled && !metrics_enabled {
-            // Tracestate propagation is process-global; clear it when these
-            // settings do not install an active provider.
-            crate::trace_context::set_tracestate_entries(BTreeMap::new())?;
+            publish_globals(BTreeMap::new(), /*tracer*/ None, /*metrics*/ None)?;
             debug!("No OTEL exporter enabled in settings.");
             return Ok(None);
         }
@@ -279,19 +303,16 @@ impl OtelProvider {
             .as_ref()
             .map(|provider| provider.tracer(settings.service_name.clone()));
 
-        crate::trace_context::set_tracestate_entries(settings.tracestate.clone())?;
-        if let Some(provider) = tracer_provider.clone() {
-            global::set_tracer_provider(provider);
-            global::set_text_map_propagator(TraceContextPropagator::new());
-        }
-        if let Some(metrics) = metrics.as_ref() {
-            let statsig = matches!(settings.metrics_exporter, OtelExporter::Statsig).then(|| {
-                StatsigMetricsSettings {
-                    environment: settings.environment.clone(),
-                }
-            });
-            crate::metrics::install_global(metrics.clone(), statsig);
-        }
+        let statsig = matches!(settings.metrics_exporter, OtelExporter::Statsig).then(|| {
+            StatsigMetricsSettings {
+                environment: settings.environment.clone(),
+            }
+        });
+        publish_globals(
+            settings.tracestate.clone(),
+            tracer_provider.clone(),
+            metrics.clone().map(|metrics| (metrics, statsig)),
+        )?;
         Ok(Some(Self {
             logger,
             tracer_provider,
@@ -342,6 +363,35 @@ impl OtelProvider {
     pub fn metrics(&self) -> Option<&MetricsClient> {
         self.metrics.as_ref()
     }
+}
+
+fn publish_globals(
+    tracestate: BTreeMap<String, BTreeMap<String, String>>,
+    tracer: Option<SdkTracerProvider>,
+    metrics: Option<(MetricsClient, Option<StatsigMetricsSettings>)>,
+) -> Result<(), Box<dyn Error>> {
+    let publication = GLOBAL_PUBLICATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::trace_context::set_tracestate_entries(tracestate)?;
+    let enabled = tracer.is_some();
+    let displaced_tracer = std::mem::replace(
+        &mut *CODEX_GLOBAL_TRACER
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        tracer,
+    );
+    if enabled {
+        global::set_tracer_provider(CodexGlobalTracer);
+        global::set_text_map_propagator(TraceContextPropagator::new());
+    }
+    let displaced = crate::metrics::replace_global(metrics);
+    drop(publication);
+    drop(displaced_tracer);
+    // Destruction can drain the displaced metric provider. Do not hold either
+    // the publication mutex or the metrics lock while it runs.
+    drop(displaced);
+    Ok(())
 }
 
 impl Drop for OtelProvider {
@@ -543,7 +593,10 @@ fn tracer_provider_builder<P: SpanProcessor + 'static>(
         builder.with_span_processor(processor)
     } else {
         builder.with_span_processor(SpanAttributesProcessor {
-            attributes: span_attributes,
+            attributes: span_attributes
+                .into_iter()
+                .map(|(key, value)| KeyValue::new(Arc::<str>::from(key), Arc::<str>::from(value)))
+                .collect(),
             inner: processor,
         })
     }
@@ -558,13 +611,13 @@ fn tracer_provider_builder<P: SpanProcessor + 'static>(
 #[derive(Debug)]
 struct SpanAttributesProcessor<P> {
     inner: P,
-    attributes: BTreeMap<String, String>,
+    attributes: Vec<KeyValue>,
 }
 
 impl<P: SpanProcessor> SpanProcessor for SpanAttributesProcessor<P> {
     fn on_start(&self, span: &mut Span, cx: &Context) {
-        for (key, value) in self.attributes.iter() {
-            span.set_attribute(KeyValue::new(key.clone(), value.clone()));
+        for attribute in &self.attributes {
+            span.set_attribute(attribute.clone());
         }
         self.inner.on_start(span, cx);
     }

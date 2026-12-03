@@ -1122,7 +1122,7 @@ WHERE
     job_id = ?
     AND item_id = ?
     AND ((status = 'pending' AND attempt_count = ? AND assigned_thread_id IS NULL)
-         OR (status = 'running' AND attempt_count = ? + 1 AND assigned_thread_id = ?))
+         OR (status = 'running' AND attempt_count = ? + 1 AND assigned_thread_id IS ?))
     AND EXISTS (
         SELECT 1
         FROM agent_jobs
@@ -1191,7 +1191,24 @@ WHERE job_id = ? AND item_id = ? AND status = 'running'
         let now = Utc::now().timestamp();
         let serialized = serde_json::to_string(result_json)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let replay: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_job_report_receipts r JOIN agent_job_items i USING (job_id, item_id) WHERE r.job_id = ? AND r.item_id = ? AND r.thread_id = ? AND r.result_json = ? AND r.cancel_job = ? AND r.cancellation_reason = ? AND i.attempt_count = r.attempt_count AND i.status = 'completed' AND i.result_json = r.result_json AND i.reported_at = r.reported_at)")
+        let replay: i64 = sqlx::query_scalar(
+            r#"
+SELECT EXISTS(
+    SELECT 1 FROM agent_job_report_provenance p
+    JOIN agent_job_items i USING (job_id, item_id)
+    WHERE p.job_id = ?1 AND p.item_id = ?2 AND p.thread_id = ?3 AND i.result_json = ?4
+      AND p.cancel_job = ?5 AND p.cancellation_reason = ?6
+      AND i.status = 'completed' AND i.attempt_count = p.attempt_count AND i.reported_at = p.reported_at
+    UNION ALL
+    SELECT 1 FROM legacy_agent_job_report_receipts r
+    JOIN agent_job_items i USING (job_id, item_id)
+    WHERE r.job_id = ?1 AND r.item_id = ?2 AND r.thread_id = ?3 AND r.result_json = ?4
+      AND r.cancel_job = ?5 AND r.cancellation_reason = ?6
+      AND i.status = 'completed' AND i.attempt_count = r.attempt_count AND i.reported_at = r.reported_at
+      AND i.result_json = r.result_json
+)
+            "#,
+        )
             .bind(job_id).bind(item_id).bind(reporting_thread_id).bind(&serialized)
             .bind(i64::from(cancel_job)).bind(cancellation_reason).fetch_one(&mut *tx).await?;
         if replay != 0 {
@@ -1238,8 +1255,8 @@ WHERE
             return Ok(None);
         }
 
-        sqlx::query("INSERT INTO agent_job_report_receipts (job_id, item_id, attempt_count, thread_id, result_json, cancel_job, cancellation_reason, reported_at) SELECT job_id, item_id, attempt_count, ?, ?, ?, ?, ? FROM agent_job_items WHERE job_id = ? AND item_id = ?")
-            .bind(reporting_thread_id).bind(&serialized).bind(i64::from(cancel_job))
+        sqlx::query("INSERT INTO agent_job_report_provenance (job_id, item_id, attempt_count, thread_id, cancel_job, cancellation_reason, reported_at) SELECT job_id, item_id, attempt_count, ?, ?, ?, ? FROM agent_job_items WHERE job_id = ? AND item_id = ?")
+            .bind(reporting_thread_id).bind(i64::from(cancel_job))
             .bind(cancellation_reason).bind(now).bind(job_id).bind(item_id).execute(&mut *tx).await?;
 
         if cancel_job {
@@ -1364,11 +1381,10 @@ WHERE
     }
 
     pub async fn get_agent_job_progress(&self, job_id: &str) -> anyhow::Result<AgentJobProgress> {
-        // Count and validate completion provenance in one snapshot. A current
-        // receipt already proves that an object was serialized for this attempt;
-        // check its exact bytes and timestamps without decoding either payload.
-        // Legacy completions without a receipt still get JSON shape validation.
-        // Full item reads and CSV export still decode the actual payloads.
+        // A normalized receipt points at the validated immutable item result.
+        // Check the attempt and timestamps without loading the result body;
+        // only legacy completions need payload validation here. Full item
+        // reads and CSV export still decode the actual result.
         let row = sqlx::query(
             r#"
 SELECT
@@ -1384,16 +1400,22 @@ SELECT
         OR typeof(i.created_at) <> 'integer' OR i.created_at NOT BETWEEN ?2 AND ?3
         OR typeof(i.updated_at) <> 'integer' OR i.updated_at NOT BETWEEN ?2 AND ?3
         OR typeof(i.row_json) <> 'text'
-        OR CASE WHEN r.job_id IS NOT NULL THEN
+        OR CASE WHEN p.job_id IS NOT NULL THEN
+            r.job_id IS NOT NULL OR i.attempt_count <> p.attempt_count OR i.reported_at <> p.reported_at
+            OR typeof(i.result_json) <> 'text'
+        WHEN r.job_id IS NOT NULL THEN
             i.attempt_count <> r.attempt_count OR i.reported_at <> r.reported_at
             OR i.result_json IS NOT r.result_json
+            OR CASE WHEN json_valid(i.result_json) THEN json_type(i.result_json) <> 'object' ELSE 1 END
         ELSE
             NOT json_valid(i.row_json) OR CASE WHEN json_valid(i.result_json)
                 THEN json_type(i.result_json) <> 'object' ELSE 1 END
         END
     ) THEN i.item_id END) AS invalid_completed_item
 FROM agent_job_items AS i
-LEFT JOIN agent_job_report_receipts AS r
+LEFT JOIN agent_job_report_provenance AS p
+    ON i.status = 'completed' AND p.job_id = i.job_id AND p.item_id = i.item_id
+LEFT JOIN legacy_agent_job_report_receipts AS r
     ON i.status = 'completed' AND r.job_id = i.job_id AND r.item_id = i.item_id
 WHERE i.job_id = ?1
             "#,

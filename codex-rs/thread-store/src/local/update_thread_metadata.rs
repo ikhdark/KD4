@@ -723,41 +723,23 @@ async fn metadata_for_missing_sqlite_row(
     rollout_path_archived: bool,
     patch: &ThreadMetadataPatch,
 ) -> ThreadStoreResult<codex_state::ThreadMetadata> {
-    if let Ok(session_meta) = read_session_meta_line(rollout_path).await {
-        if session_meta.meta.id != thread_id {
+    if codex_rollout::try_existing_rollout_path(rollout_path)
+        .await.map_err(crate::error::thread_store_io_error)?.is_some() {
+        let mut metadata = codex_rollout::state_integration::extract_rollout_metadata(
+            rollout_path, &store.config.default_model_provider_id,
+        )
+        .await
+        .map_err(|error| ThreadStoreError::Internal {
+            message: format!("failed to rebuild thread metadata for {thread_id}: {error}"),
+        })?;
+        if metadata.id != thread_id {
             return Err(ThreadStoreError::InvalidRequest {
-                message: format!(
-                    "rollout session metadata id mismatch: expected {thread_id}, found {}",
-                    session_meta.meta.id
-                ),
+                message: format!("rollout identity mismatch: expected {thread_id}, found {}", metadata.id),
             });
         }
-        let history_mode = session_meta.meta.history_mode;
-        let item = RolloutItem::SessionMeta(session_meta);
-        let mut builder =
-            codex_rollout::builder_from_items(std::slice::from_ref(&item), rollout_path)
-                .unwrap_or_else(|| {
-                    ThreadMetadataBuilder::new(
-                        thread_id,
-                        rollout_path.to_path_buf(),
-                        patch
-                            .created_at
-                            .or(patch.updated_at)
-                            .unwrap_or_else(Utc::now),
-                        SessionSource::Unknown,
-                    )
-                });
-        builder.id = thread_id;
-        builder.history_mode = history_mode;
-        let mut metadata = builder.build(&store.config.default_model_provider_id);
-        codex_state::apply_rollout_item(
-            &mut metadata,
-            &item,
-            &store.config.default_model_provider_id,
-        );
         metadata.cwd = normalize_cwd(metadata.cwd);
         if rollout_path_archived {
-            metadata.archived_at = Some(metadata.updated_at);
+            metadata.archived_at = Some(metadata.archived_at.unwrap_or(metadata.updated_at));
         }
         return Ok(metadata);
     }

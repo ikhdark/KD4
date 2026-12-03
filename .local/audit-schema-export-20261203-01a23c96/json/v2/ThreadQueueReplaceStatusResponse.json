@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ThreadQueueReplaceReceipt": {
+      "properties": {
+        "obsoleteModelRequestsPrevented": {
+          "description": "Deprecated compatibility field; current servers always return zero. Legacy servers could return one.",
+          "enum": [
+            0,
+            1
+          ],
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pendingSubmissionsSuperseded": {
+          "description": "Original pending-submission supersession count; absent on legacy servers.",
+          "enum": [
+            0,
+            1,
+            null
+          ],
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "queuedSubmissionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "obsoleteModelRequestsPrevented",
+        "queuedSubmissionId"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "receipt": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ThreadQueueReplaceReceipt"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "A committed operation's disposition, or null if no receipt is retained. At most 100 receipts per thread are kept, further bounded by the queue's storage budget. A null receipt is not proof of rejection: refresh `thread/queue/list` to reconcile current state; do not blindly resubmit."
+    }
+  },
+  "required": [
+    "receipt"
+  ],
+  "title": "ThreadQueueReplaceStatusResponse",
+  "type": "object"
+}

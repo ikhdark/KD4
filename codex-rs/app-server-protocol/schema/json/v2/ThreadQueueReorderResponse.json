@@ -1,5 +1,17 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "revision": {
+      "description": "Revision committed by this call. Absent on older peers and no-ops.",
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
   "title": "ThreadQueueReorderResponse",
   "type": "object"
 }

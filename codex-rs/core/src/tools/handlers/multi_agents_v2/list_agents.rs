@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::control::ListedAgent;
+use crate::agent::control::{AgentReportIdentity, AgentReportSnapshot, ListedAgent};
 use crate::tools::handlers::multi_agents_spec::create_list_agents_tool;
 use codex_tools::ToolSpec;
 use serde_json::json;
@@ -133,7 +133,15 @@ impl Handler {
                     None => coordinator.get_agent_task(binding.assignment_id, Some(0)).await,
                 };
                 let task = match loaded {
-                    Ok(task) => task,
+                    Ok(task) if task.current_attempt.attempt_id == binding.attempt_id => task,
+                    Ok(_) => {
+                        typed_tasks.push(json!({
+                            "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id,
+                            "agent_path": binding.agent_path, "task_name": binding.task_name,
+                            "health": "binding_changed", "obligation_resolved": false,
+                        }));
+                        continue;
+                    }
                     Err(error) if assignment_local_failure(&error) => {
                         typed_tasks.push(json!({
                             "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id,
@@ -178,36 +186,21 @@ impl Handler {
             report_retrieval,
         };
         let over_report_budget = result.reports_exceed_inline_budget(args.status_only);
-        if (args.status_only || over_report_budget)
-            && let Some(reports) = result.report_snapshot(over_report_budget)
-        {
-            // Retain the exact omitted bodies, not a later current-state reread.
-            // The existing snapshot owner protects and registers the recovery
-            // before any completed payload is removed from this response.
-            let canonical = Arc::new(codex_tools::CanonicalToolResult::json(reports));
-            let artifact = session
-                .create_source_snapshot_artifact(call_id, Arc::clone(&canonical), None)
-                .await;
-            if let Some(artifact_id) = artifact.artifact_id().filter(|_| {
-                artifact.complete
-                    && artifact.retained_bytes == canonical.exact_bytes
-                    && artifact.unavailable_ranges.is_empty()
-            }) {
-                result.omit_reports(over_report_budget);
-                result.completed_report_recovery = Some(json!({
-                    "tool": "read_tool_output",
-                    "arguments": {
-                        "artifact_id": artifact_id,
-                        "selectors": [{"kind": "json_pointer", "pointer": "/agents"}],
-                    },
-                    "canonical_sha256": canonical.sha256,
-                    "canonical_bytes": canonical.exact_bytes,
-                }));
-            } else {
-                // Fail open with complete reports rather than hide content
-                // behind an incomplete or unprotected recovery artifact.
-                result.task_text_recovery.get_or_insert_with(String::new)
-                    .push_str(&format!(" Report retention failed; full reports remain inline: {}", artifact.error.as_deref().unwrap_or("incomplete snapshot")));
+        if args.status_only || over_report_budget {
+            let reports = result.report_sources(over_report_budget);
+            if !reports.is_empty() {
+                match retain_agent_reports(&session, call_id, &reports).await {
+                    Ok(recovery) => {
+                        result.omit_reports(over_report_budget);
+                        result.completed_report_recovery = Some(recovery);
+                    }
+                    Err(error) => {
+                        // An unprotected or incomplete recovery must not hide
+                        // the producer's only complete report.
+                        result.task_text_recovery.get_or_insert_with(String::new)
+                            .push_str(&format!(" Report retention failed; full reports remain inline: {error}"));
+                    }
+                }
             }
         }
         result.apply_view(&args, &session.thread_id.to_string())?;
@@ -236,6 +229,8 @@ struct ListAgentsArgs {
 struct ListedAgentView {
     agent_name: String,
     agent_status: ListedAgentStatus,
+    #[serde(skip)]
+    cold_report_revision: Option<crate::agent::status::ColdAgentReportRevision>,
     last_task_message: Option<String>,
     runtime_loaded: bool,
 }
@@ -245,6 +240,7 @@ impl From<ListedAgent> for ListedAgentView {
         Self {
             agent_name: agent.agent_name,
             agent_status: ListedAgentStatus::Full(agent.agent_status),
+            cold_report_revision: agent.cold_report_revision,
             last_task_message: agent.last_task_message,
             runtime_loaded: agent.runtime_loaded,
         }
@@ -254,17 +250,24 @@ impl From<ListedAgent> for ListedAgentView {
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 enum ListedAgentStatus {
-    Full(AgentStatus),
+    Full(Arc<AgentStatus>),
     StatusOnly(CompletedAgentStatus),
 }
 
 impl ListedAgentStatus {
+    fn full(&self) -> Option<&Arc<AgentStatus>> {
+        match self {
+            Self::Full(status) => Some(status),
+            Self::StatusOnly(_) => None,
+        }
+    }
+
     fn has_completed_report(&self) -> bool {
-        matches!(self, Self::Full(AgentStatus::Completed(_) | AgentStatus::CompletedWithSurface { .. }))
+        matches!(self.full().map(Arc::as_ref), Some(AgentStatus::Completed(_) | AgentStatus::CompletedWithSurface { .. }))
     }
 
     fn has_failure_report(&self) -> bool {
-        matches!(self, Self::Full(AgentStatus::Errored(_) | AgentStatus::Stopped { .. }))
+        matches!(self.full().map(Arc::as_ref), Some(AgentStatus::Errored(_) | AgentStatus::Stopped { .. }))
     }
 }
 
@@ -327,47 +330,104 @@ impl ListAgentsResult {
         })
     }
 
-    fn report_snapshot(&self, include_failures: bool) -> Option<JsonValue> {
-        let completed_reports = self.agents.iter().filter(|agent| {
-            agent.agent_status.has_completed_report()
-                || (include_failures && agent.agent_status.has_failure_report())
-        }).map(|agent| json!({
-            "agent_name": agent.agent_name,
-            "agent_status": agent.agent_status,
-        })).collect::<Vec<_>>();
-        (!completed_reports.is_empty()).then(|| json!({
-            "agents": completed_reports,
-        }))
+    fn report_sources(&self, include_failures: bool) -> Vec<ReportSource<'_>> {
+        self.agents.iter().filter_map(|agent| {
+            let status = &agent.agent_status;
+            if status.has_completed_report() || (include_failures && status.has_failure_report()) {
+                return Some(ReportSource {
+                    name: agent.agent_name.as_str(),
+                    status: status.full()?,
+                    cold_revision: agent.cold_report_revision.as_ref(),
+                });
+            }
+            None
+        }).collect()
     }
 
     fn omit_reports(&mut self, include_failures: bool) {
         for agent in &mut self.agents {
             // Keep the exact failure/stop classification; only the report text
             // moves to immutable recovery. Never invent a surfaced value.
-            let status = match &mut agent.agent_status {
-                ListedAgentStatus::Full(AgentStatus::Completed(_)) => {
-                    Some(CompletedAgentStatus::Completed)
+            agent.agent_status = match agent.agent_status.full().map(Arc::as_ref) {
+                Some(AgentStatus::Completed(_)) => ListedAgentStatus::StatusOnly(CompletedAgentStatus::Completed),
+                Some(AgentStatus::CompletedWithSurface { .. }) => ListedAgentStatus::StatusOnly(CompletedAgentStatus::CompletedWithSurface),
+                Some(AgentStatus::Errored(_)) if include_failures => {
+                    ListedAgentStatus::Full(Arc::new(AgentStatus::Errored("Full error in completed_report_recovery".into())))
                 }
-                ListedAgentStatus::Full(AgentStatus::CompletedWithSurface { .. }) => {
-                    Some(CompletedAgentStatus::CompletedWithSurface)
+                Some(AgentStatus::Stopped { stop_cause, .. }) if include_failures => {
+                    ListedAgentStatus::Full(Arc::new(AgentStatus::Stopped {
+                        last_agent_message: None,
+                        stop_cause: stop_cause.clone(),
+                    }))
                 }
-                ListedAgentStatus::Full(AgentStatus::Errored(message)) if include_failures => {
-                    *message = "Full error in completed_report_recovery".into();
-                    None
-                }
-                ListedAgentStatus::Full(AgentStatus::Stopped { last_agent_message, .. })
-                    if include_failures =>
-                {
-                    *last_agent_message = None;
-                    None
-                }
-                _ => None,
+                _ => continue,
             };
-            if let Some(status) = status {
-                agent.agent_status = ListedAgentStatus::StatusOnly(status);
-            }
         }
     }
+}
+
+struct ReportSource<'a> {
+    name: &'a str,
+    status: &'a Arc<AgentStatus>,
+    cold_revision: Option<&'a crate::agent::status::ColdAgentReportRevision>,
+}
+
+async fn retain_agent_reports(
+    session: &Arc<crate::session::Session>,
+    call_id: String,
+    reports: &[ReportSource<'_>],
+) -> Result<JsonValue, String> {
+    let cached = session.agent_report_snapshot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let Some(cached) = cached
+        && cached.reports.len() == reports.len()
+        && cached.reports.iter().zip(reports).all(|((path, previous), report)| {
+            path == report.name && previous.matches(report.status, report.cold_revision)
+        })
+        && let Some(artifact_id) = session.reusable_protected_tool_artifact(
+            &cached.call_id, cached.bytes, &cached.sha256,
+        ).await
+    {
+        return Ok(agent_report_recovery(&artifact_id, cached.bytes, &cached.sha256));
+    }
+
+    // The visible polling revision does not include hidden report contents.
+    // Retention is keyed to the owner status or durable receipt identity.
+    let snapshot = json!({"agents": reports.iter().map(|report| json!({
+        "agent_name": report.name,
+        "agent_status": report.status.as_ref(),
+    })).collect::<Vec<_>>()});
+    let canonical = Arc::new(codex_tools::CanonicalToolResult::json(snapshot));
+    let artifact = session.create_source_snapshot_artifact(call_id.clone(), Arc::clone(&canonical), None).await;
+    let artifact_id = artifact.artifact_id().filter(|_| {
+        artifact.complete && artifact.retained_bytes == canonical.exact_bytes && artifact.unavailable_ranges.is_empty()
+    }).ok_or_else(|| artifact.error.unwrap_or_else(|| "incomplete snapshot".into()))?;
+    *session.agent_report_snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(Arc::new(AgentReportSnapshot {
+            reports: reports.iter().map(|report| {
+                let identity = match report.cold_revision {
+                    Some(revision) => AgentReportIdentity::Cold(revision.clone()),
+                    None => AgentReportIdentity::Loaded(Arc::downgrade(report.status)),
+                };
+                (report.name.to_string(), identity)
+            }).collect(),
+            call_id,
+            bytes: canonical.exact_bytes,
+            sha256: canonical.sha256.clone(),
+        }));
+    Ok(agent_report_recovery(&artifact_id, canonical.exact_bytes, &canonical.sha256))
+}
+
+fn agent_report_recovery(artifact_id: &str, bytes: u64, sha256: &str) -> JsonValue {
+    json!({
+        "tool": "read_tool_output",
+        "arguments": {
+            "artifact_id": artifact_id,
+            "selectors": [{"kind": "json_pointer", "pointer": "/agents"}],
+        },
+        "canonical_sha256": sha256,
+        "canonical_bytes": bytes,
+    })
 }
 
 fn agent_path_matches_prefix(agent_path: &str, prefix: &AgentPath) -> bool {

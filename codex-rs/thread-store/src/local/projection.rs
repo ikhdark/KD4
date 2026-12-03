@@ -1,6 +1,15 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fs::File;
+use std::io;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::BufWriter;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -79,8 +88,7 @@ struct ProjectedTurn {
 pub(super) struct LocalThreadProjection {
     builder: ThreadHistoryBuilder,
     initialized: bool,
-    deferred_seed: Option<Arc<Vec<RolloutItem>>>,
-    deferred_committed: Vec<RolloutItem>,
+    deferred: Option<DeferredHistory>,
     source_partial: bool,
     turn_order: Vec<String>,
     turn_positions: HashMap<String, usize>,
@@ -96,8 +104,7 @@ impl Default for LocalThreadProjection {
         Self {
             builder: ThreadHistoryBuilder::new(),
             initialized: false,
-            deferred_seed: None,
-            deferred_committed: Vec::new(),
+            deferred: None,
             source_partial: false,
             turn_order: Vec::new(),
             turn_positions: HashMap::new(),
@@ -107,6 +114,102 @@ impl Default for LocalThreadProjection {
             next_item_ordinal: 0,
             pending_items: Vec::new(),
         }
+    }
+}
+
+/// A private, delete-on-close replay log for a writer that has not yet been
+/// paged. It records exactly the projection's seed and acknowledged batches,
+/// not the recorder's physical length (which may include uncommitted items).
+struct DeferredHistory {
+    home: PathBuf,
+    unspilled_seed: Option<Arc<Vec<RolloutItem>>>,
+    spill: Option<ProjectionSpill>,
+}
+
+struct ProjectionSpill {
+    file: File,
+    seed_end: u64,
+    committed_end: u64,
+}
+
+impl DeferredHistory {
+    fn spill_seed(&mut self) -> io::Result<()> {
+        if self.spill.is_none() {
+            let mut file = tempfile::tempfile_in(&self.home)?;
+            let seed_end = write_projection_spill(
+                &mut file,
+                0,
+                self.unspilled_seed.as_deref().map_or(&[], Vec::as_slice),
+            )?;
+            self.spill = Some(ProjectionSpill { file, seed_end, committed_end: seed_end });
+            self.unspilled_seed = None;
+        }
+        Ok(())
+    }
+
+    fn append_committed(&mut self, items: &[RolloutItem]) -> io::Result<()> {
+        self.spill_seed()?;
+        let spill = self.spill.as_mut().expect("spill_seed publishes the replay log");
+        // A write or flush can fail after writing a partial record. Publish the
+        // new bound only after the complete batch; retries overwrite that tail.
+        spill.committed_end = write_projection_spill(&mut spill.file, spill.committed_end, items)?;
+        Ok(())
+    }
+
+    fn materialize(&mut self) -> ThreadStoreResult<LocalThreadProjection> {
+        let mut replacement = LocalThreadProjection::default();
+        if let Some(spill) = &mut self.spill {
+            let seed = read_projection_spill(&mut spill.file, 0, spill.seed_end)
+                .map_err(projection_spill_error)?;
+            replacement.initialize(Cow::Owned(seed))?;
+            let committed = read_projection_spill(&mut spill.file, spill.seed_end, spill.committed_end)
+                .map_err(projection_spill_error)?;
+            replacement.apply_persisted_items(&committed)?;
+        } else {
+            let seed: &[RolloutItem] = self.unspilled_seed.as_deref().map_or(&[], Vec::as_slice);
+            replacement.initialize(Cow::Borrowed(seed))?;
+        }
+        Ok(replacement)
+    }
+}
+
+fn write_projection_spill(file: &mut File, start: u64, items: &[RolloutItem]) -> io::Result<u64> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut writer = BufWriter::new(file);
+    for item in items {
+        let record = serde_json::to_vec(item)?;
+        // The live item may be representable in memory but not readable with
+        // the canonical decoder (for example, nested JSON over its limit).
+        // Keep such items on the in-memory projection path.
+        let _: RolloutItem = serde_json::from_slice(&record)?;
+        writer.write_all(&record)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    writer.get_mut().stream_position()
+}
+
+fn read_projection_spill(file: &mut File, start: u64, end: u64) -> io::Result<Vec<RolloutItem>> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut reader = BufReader::new(file.take(end - start));
+    let mut items = Vec::new();
+    let mut record = Vec::new();
+    let mut remaining = end - start;
+    while remaining != 0 {
+        record.clear();
+        let read = reader.read_until(b'\n', &mut record)?;
+        if record.last() != Some(&b'\n') {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated projection replay"));
+        }
+        remaining -= read as u64;
+        items.push(serde_json::from_slice(&record)?);
+    }
+    Ok(items)
+}
+
+fn projection_spill_error(error: io::Error) -> ThreadStoreError {
+    ThreadStoreError::Internal {
+        message: format!("failed to read deferred projection replay: {error}"),
     }
 }
 
@@ -283,12 +386,25 @@ impl LocalThreadProjection {
     }
 
     fn commit_pending(&mut self) -> ThreadStoreResult<()> {
-        let pending_items = std::mem::take(&mut self.pending_items);
-        if self.deferred_seed.is_some() {
-            self.deferred_committed.extend(pending_items);
-            return Ok(());
+        if let Some(deferred) = &mut self.deferred {
+            match deferred.append_committed(&self.pending_items) {
+                Ok(()) => {
+                    self.pending_items = Vec::new();
+                    return Ok(());
+                }
+                Err(error) => {
+                    // An auxiliary file must not make an otherwise successful
+                    // writer barrier fail. Fall back to the existing eager view.
+                    tracing::debug!(%error, "materializing deferred projection after spill failure");
+                    let mut replacement = deferred.materialize()?;
+                    replacement.apply_persisted_items(&self.pending_items)?;
+                    *self = replacement;
+                    return Ok(());
+                }
+            }
         }
-        self.apply_persisted_items(pending_items.as_slice())
+        let pending_items = std::mem::take(&mut self.pending_items);
+        self.apply_persisted_items(&pending_items)
     }
 
     fn list_turns(
@@ -346,30 +462,11 @@ impl LocalThreadProjection {
         params: &ListItemsParams,
         anchor: Option<&ItemCursor>,
     ) -> ThreadStoreResult<ItemPage> {
-        if self.source_partial {
-            return Err(ThreadStoreError::Conflict {
-                message: "rollout history has known reconstruction gaps; item view is incomplete"
-                    .into(),
-            });
-        }
-        if let Some(turn_id) = params.turn_id.as_ref()
-            && !self.turns.contains_key(turn_id)
-        {
-            return Err(ThreadStoreError::InvalidRequest {
-                message: format!(
-                    "turn {turn_id} is not present in thread {}",
-                    params.thread_id
-                ),
-            });
-        }
-
+        self.require_complete_item_view()?;
         let mut page_items = Vec::new();
         let has_more;
         if let Some(turn_id) = params.turn_id.as_deref() {
-            let turn = self
-                .turns
-                .get(turn_id)
-                .ok_or_else(|| projection_invariant_error("validated projected turn is missing"))?;
+            let turn = self.item_turn(params.thread_id, turn_id)?;
             let anchor_index = anchor.and_then(|anchor| {
                 (anchor.turn_id == turn_id)
                     .then(|| turn.item_indexes.get(&anchor.item_id).copied())
@@ -452,6 +549,47 @@ impl LocalThreadProjection {
             items: page_items,
             next_cursor,
             backwards_cursor,
+        })
+    }
+
+    fn require_complete_item_view(&self) -> ThreadStoreResult<()> {
+        if self.source_partial {
+            return Err(ThreadStoreError::Conflict {
+                message: "rollout history has known reconstruction gaps; item view is incomplete"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn item_turn(&self, thread_id: ThreadId, turn_id: &str) -> ThreadStoreResult<&ProjectedTurn> {
+        self.turns
+            .get(turn_id)
+            .ok_or_else(|| ThreadStoreError::InvalidRequest {
+                message: format!("turn {turn_id} is not present in thread {thread_id}"),
+            })
+    }
+
+    fn command_output_artifact_id(
+        &self,
+        thread_id: ThreadId,
+        turn_id: &str,
+        item_id: &str,
+    ) -> ThreadStoreResult<Option<String>> {
+        self.require_complete_item_view()?;
+        let turn = self.item_turn(thread_id, turn_id)?;
+        let Some(index) = turn.item_indexes.get(item_id) else {
+            return Ok(None);
+        };
+        let item = turn.items.get(*index).ok_or_else(|| {
+            projection_invariant_error("projected item index is out of bounds")
+        })?;
+        Ok(match &item.item {
+            ThreadItem::CommandExecution {
+                output_metadata: Some(metadata),
+                ..
+            } => metadata.raw_output_artifact_id.clone(),
+            _ => None,
         })
     }
 
@@ -593,10 +731,6 @@ impl LocalThreadProjectionEntry {
         if state.pending_items.is_empty() {
             return Ok(());
         }
-        if state.deferred_seed.is_some() && state.deferred_committed.is_empty() {
-            state.deferred_committed = std::mem::take(&mut state.pending_items);
-            return Ok(());
-        }
         tokio::task::spawn_blocking(move || state.commit_pending())
             .await
             .map_err(|error| ThreadStoreError::Internal {
@@ -639,53 +773,37 @@ impl LocalThreadProjectionEntry {
     }
 }
 
-#[expect(
-    clippy::await_holding_invalid_type,
-    reason = "Bind and publish under live-recorders -> projections; all entry locks are acquired before the publication map locks"
-)]
 pub(super) async fn initialize_deferred(
-    store: &LocalThreadStore,
-    thread_id: ThreadId,
-    recorder: &RolloutRecorder,
+    projection: &SharedLocalThreadProjection,
+    home: PathBuf,
     history: Option<Arc<Vec<RolloutItem>>>,
 ) -> ThreadStoreResult<()> {
-    let projection = {
-        let entries = store.live_recorders.lock().await;
-        if !entries
-            .get(&thread_id)
-            .is_some_and(|entry| entry.recorder.same_writer(recorder))
-        {
-            return Err(ThreadStoreError::ThreadNotFound { thread_id });
+    let deferred = tokio::task::spawn_blocking(move || {
+        let unspilled_seed = history.filter(|history| !history.is_empty()).map(|history| {
+            let mut history = history;
+            let keep = |item: &RolloutItem| !matches!(item, RolloutItem::ContextReplay { .. });
+            if history.iter().all(keep) {
+                history
+            } else if let Some(items) = Arc::get_mut(&mut history) {
+                items.retain(keep);
+                history
+            } else {
+                Arc::new(history.iter().filter(|item| keep(item)).cloned().collect())
+            }
+        });
+        let mut deferred = DeferredHistory { home, unspilled_seed, spill: None };
+        if deferred.unspilled_seed.is_some() && let Err(error) = deferred.spill_seed() {
+            // Startup remains available if the auxiliary log cannot be opened.
+            tracing::debug!(%error, "retaining deferred seed after spill failure");
         }
-        // Bind the entry before retirement can clear the maps or a replacement can register.
-        projection_entry(store, thread_id).await
-    };
-    let _operation = projection.acquire_operation().await?;
-    let history = match history {
-        Some(history) if !history.is_empty() => {
-            // Resume seeds can be large even when there is no capture to discard.
-            tokio::task::spawn_blocking(move || {
-                let mut history = history;
-                let keep = |item: &RolloutItem| !matches!(item, RolloutItem::ContextReplay { .. });
-                if history.iter().all(keep) {
-                    history
-                } else if let Some(items) = Arc::get_mut(&mut history) {
-                    items.retain(keep);
-                    history
-                } else {
-                    Arc::new(history.iter().filter(|item| keep(item)).cloned().collect())
-                }
-            })
-            .await
-            .map_err(|error| ThreadStoreError::Internal {
-                message: format!("deferred thread projection seed filtering failed: {error}"),
-            })?
-        }
-        Some(history) => history,
-        None => Arc::new(Vec::new()),
-    };
+        deferred
+    })
+    .await
+    .map_err(|error| ThreadStoreError::Internal {
+        message: format!("deferred thread projection initialization failed: {error}"),
+    })?;
     let replacement = LocalThreadProjection {
-        deferred_seed: Some(history),
+        deferred: Some(deferred),
         ..Default::default()
     };
     let previous = {
@@ -693,28 +811,11 @@ pub(super) async fn initialize_deferred(
         let mut gap_source_version = projection.gap_source_version.lock().await;
         let mut state = projection.state.lock().await;
 
-        // Retirement can run while we wait for the entry. Validate both identities
-        // through publication without holding either map across entry work or I/O.
-        let entries = store.live_recorders.lock().await;
-        if !entries
-            .get(&thread_id)
-            .is_some_and(|entry| entry.recorder.same_writer(recorder))
-        {
-            return Err(ThreadStoreError::ThreadNotFound { thread_id });
-        }
-        let projections = store.projections.lock().await;
-        if !projections
-            .get(&thread_id)
-            .is_some_and(|current| Arc::ptr_eq(current, &projection))
-        {
-            return Err(ThreadStoreError::ThreadNotFound { thread_id });
-        }
         // A new writer seed is not the snapshot authenticated by an earlier read.
         *source_version = None;
         *gap_source_version = None;
         std::mem::replace(&mut *state, replacement)
     };
-    // A cached unloaded projection can be large; drop it outside the map locks.
     drop(previous);
     Ok(())
 }
@@ -725,13 +826,20 @@ async fn initialize_from_store(
     include_archived: bool,
     rollout_path: Option<PathBuf>,
 ) -> ThreadStoreResult<(SharedLocalThreadProjection, OwnedSemaphorePermit, bool)> {
+    // Declare cleanup before the state and operation locals, so cancellation
+    // releases those pins before attempting an eviction pass.
+    let mut cancelled_read = TrimUnloadedOnDrop(None);
     let projection = projection_entry(store, thread_id).await;
+    cancelled_read.0 = TrimUnloadedOnDrop::new(store, &projection, true).0.take();
     let operation = projection.acquire_operation().await?;
     let has_live_recorder = store.live_recorders.lock().await.contains_key(&thread_id);
+    if !has_live_recorder {
+        // Bound idle cache growth before doing work that might fail or detach
+        // on cancellation. Admission has pinned this operation's projection.
+        evict_least_recent_unloaded_projections(store).await;
+    }
     let rollout_path = if has_live_recorder {
-        initialize_entry_from_store(
-            store, thread_id, include_archived, &projection, /*unloaded*/ false,
-        ).await?;
+        initialize_entry_from_store(store, thread_id, include_archived, &projection).await?;
         let can_revalidate = {
             let state = projection.state.lock().await;
             // A healthy writer projection is maintained incrementally. A degraded
@@ -742,6 +850,7 @@ async fn initialize_from_store(
             state.source_partial && state.pending_items.is_empty()
         };
         if !can_revalidate {
+            cancelled_read.0 = None;
             return Ok((projection, operation, false));
         }
         Some(super::live_writer::rollout_path(store, thread_id).await?)
@@ -842,22 +951,57 @@ async fn initialize_from_store(
     }
     if !has_live_recorder {
         projection.mark_unloaded_read();
-        initialize_entry_from_store(
-            store, thread_id, include_archived, &projection, /*unloaded*/ true,
-        ).await?;
+        initialize_entry_from_store(store, thread_id, include_archived, &projection).await?;
     }
+    cancelled_read.0 = None;
     Ok((projection, operation, !has_live_recorder))
 }
 
+struct TrimUnloadedOnDrop(Option<TrimUnloadedRead>);
+
+struct TrimUnloadedRead {
+    store: LocalThreadStore,
+    pins: Option<(Arc<Semaphore>, Arc<Mutex<LocalThreadProjection>>)>,
+}
+
+impl TrimUnloadedOnDrop {
+    fn new(store: &LocalThreadStore, projection: &SharedLocalThreadProjection, unloaded: bool) -> Self {
+        Self(unloaded.then(|| TrimUnloadedRead {
+            store: store.clone(),
+            pins: Some((Arc::clone(&projection.operation_gate), Arc::clone(&projection.state))),
+        }))
+    }
+}
+
+impl Drop for TrimUnloadedOnDrop {
+    fn drop(&mut self) {
+        if let Some(TrimUnloadedRead { store, pins }) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                if let Some((operation_gate, state)) = pins {
+                    // A cancelled blocking worker can still own either pin.
+                    let Ok(operation) = operation_gate.acquire().await else { return };
+                    drop(state.lock().await);
+                    drop(state);
+                    drop(operation);
+                }
+                evict_least_recent_unloaded_projections(&store).await;
+            });
+        }
+    }
+}
+
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "Match recorder/projection admission and retirement order; only registry locks are nested"
+)]
 async fn evict_least_recent_unloaded_projections(store: &LocalThreadStore) {
     let evicted = {
+        // Do not abandon the only post-cancellation sweep on transient writer
+        // map contention. Take both maps in the common live -> projection order.
+        let live_recorders = store.live_recorders.lock().await;
         let mut projections = store.projections.lock().await;
-        // Liveness must not change while entries are removed: a writer appending to a
-        // removed entry would leave its replacement without those items. Never wait
-        // for the writer map while holding the projection map.
-        let Ok(live_recorders) = store.live_recorders.try_lock() else {
-            return;
-        };
         let mut unloaded = projections
             .iter()
             .filter(|(thread_id, _)| !live_recorders.contains_key(thread_id))
@@ -891,31 +1035,19 @@ async fn initialize_entry_from_store(
     thread_id: ThreadId,
     include_archived: bool,
     projection: &SharedLocalThreadProjection,
-    unloaded: bool,
 ) -> ThreadStoreResult<()> {
     if projection.is_initialized().await {
         return Ok(());
     }
-    if unloaded {
-        // Trim idle entries even if this cold load fails or is cancelled.
-        // The current entry is pinned by the operation, so it cannot be replaced.
-        evict_least_recent_unloaded_projections(store).await;
-    }
     {
         let mut state = Arc::clone(&projection.state).lock_owned().await;
-        if state.deferred_seed.is_some() {
-            // Share the resume snapshot until pagination actually needs the
-            // reducer/index. Keep pending versus committed visibility identical
-            // to the eager path, without forcing a recorder persistence barrier.
+        if state.deferred.is_some() {
             return tokio::task::spawn_blocking(move || {
-                let seed = state.deferred_seed.as_ref().ok_or_else(|| {
-                    projection_invariant_error("deferred projection seed disappeared")
+                let deferred = state.deferred.as_mut().ok_or_else(|| {
+                    projection_invariant_error("deferred projection replay disappeared")
                 })?;
-                // Retain the original seed and queues until reconstruction
-                // succeeds, then publish the complete replacement atomically.
-                let mut replacement = LocalThreadProjection::default();
-                replacement.initialize(Cow::Borrowed(seed.as_slice()))?;
-                replacement.apply_persisted_items(&state.deferred_committed)?;
+                // Failure leaves the replay log and the unsettled queue intact.
+                let mut replacement = deferred.materialize()?;
                 replacement.pending_items = std::mem::take(&mut state.pending_items);
                 *state = replacement;
                 Ok(())
@@ -935,18 +1067,29 @@ async fn initialize_entry_from_store(
     projection.initialize(history.items).await
 }
 
-pub(super) async fn initialized_entry_for_append(
+// Pair lookup uses the same registry order as retirement. The recorder is
+// checked again under publication order before an admitted operation can write.
+#[expect(
+    clippy::await_holding_invalid_type,
+    reason = "Bind the projection to its recorder in live-recorders -> projections order"
+)]
+pub(super) async fn live_entry(
     store: &LocalThreadStore,
     thread_id: ThreadId,
-) -> ThreadStoreResult<(SharedLocalThreadProjection, OwnedSemaphorePermit)> {
-    // Appends require a live writer. Reject a closed thread before creating an entry that would
-    // load its whole history only for the writer lookup to fail.
-    if !store.live_recorders.lock().await.contains_key(&thread_id) {
-        return Err(ThreadStoreError::ThreadNotFound { thread_id });
-    }
-    let projection = projection_entry(store, thread_id).await;
+) -> ThreadStoreResult<(RolloutRecorder, SharedLocalThreadProjection, OwnedSemaphorePermit)> {
+    let (recorder, projection) = {
+        let recorders = store.live_recorders.lock().await;
+        let recorder = recorders
+            .get(&thread_id)
+            .ok_or(ThreadStoreError::ThreadNotFound { thread_id })?
+            .recorder
+            .clone();
+        let projection = existing_entry(store, thread_id).await.ok_or_else(||
+            projection_invariant_error("live writer has no projection"))?;
+        (recorder, projection)
+    };
     let operation = projection.acquire_operation().await?;
-    Ok((projection, operation))
+    Ok((recorder, projection, operation))
 }
 
 pub(super) async fn existing_entry(
@@ -954,24 +1097,6 @@ pub(super) async fn existing_entry(
     thread_id: ThreadId,
 ) -> Option<SharedLocalThreadProjection> {
     store.projections.lock().await.get(&thread_id).cloned()
-}
-
-pub(super) async fn remove(store: &LocalThreadStore, thread_id: ThreadId) {
-    store.projections.lock().await.remove(&thread_id);
-}
-
-pub(super) async fn remove_if_current(
-    store: &LocalThreadStore,
-    thread_id: ThreadId,
-    projection: &SharedLocalThreadProjection,
-) {
-    let mut projections = store.projections.lock().await;
-    if projections
-        .get(&thread_id)
-        .is_some_and(|current| Arc::ptr_eq(current, projection))
-    {
-        projections.remove(&thread_id);
-    }
 }
 
 pub(super) async fn list_turns(
@@ -993,8 +1118,9 @@ pub(super) async fn list_turns(
         rollout_path,
     )
     .await?;
+    let cancelled_read = TrimUnloadedOnDrop::new(store, &projection, unloaded);
     let page = projection.list_turns(params, anchor, operation).await;
-    release_page_projection(store, projection, unloaded).await;
+    release_read_projection(store, projection, cancelled_read).await;
     page
 }
 
@@ -1017,21 +1143,46 @@ pub(super) async fn list_items(
         rollout_path,
     )
     .await?;
+    let cancelled_read = TrimUnloadedOnDrop::new(store, &projection, unloaded);
     let page = projection.list_items(params, anchor, operation).await;
-    release_page_projection(store, projection, unloaded).await;
+    release_read_projection(store, projection, cancelled_read).await;
     page
 }
 
-async fn release_page_projection(
+pub(super) async fn command_output_artifact_id(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    turn_id: &str,
+    item_id: &str,
+) -> ThreadStoreResult<Option<String>> {
+    let rollout_path =
+        validate_thread_visibility(store, thread_id, /*include_archived*/ true).await?;
+    let (projection, operation, unloaded) =
+        initialize_from_store(store, thread_id, /*include_archived*/ true, rollout_path).await?;
+    // Check custody under the same operation and state pins as item pagination,
+    // but clone only the requested artifact ID, not a page of command items.
+    let cancelled_read = TrimUnloadedOnDrop::new(store, &projection, unloaded);
+    let artifact_id = projection
+        .state
+        .lock()
+        .await
+        .command_output_artifact_id(thread_id, turn_id, item_id);
+    drop(operation);
+    release_read_projection(store, projection, cancelled_read).await;
+    artifact_id
+}
+
+async fn release_read_projection(
     store: &LocalThreadStore,
     projection: SharedLocalThreadProjection,
-    unloaded: bool,
+    mut cancelled_read: TrimUnloadedOnDrop,
 ) {
-    // Sweep after the read releases its pin so normal page completions settle
-    // the cache bound even when many different projections were active at once.
+    // Release projection pins but leave retry armed until the sweep settles.
     drop(projection);
-    if unloaded {
+    if let Some(trim) = cancelled_read.0.as_mut() {
+        trim.pins = None;
         evict_least_recent_unloaded_projections(store).await;
+        cancelled_read.0 = None;
     }
 }
 
@@ -1040,11 +1191,11 @@ async fn validate_thread_visibility(
     thread_id: ThreadId,
     include_archived: bool,
 ) -> ThreadStoreResult<Option<PathBuf>> {
-    // Every page runs this check, so it resolves only the rollout path rather than a summary.
+    // Every projection read runs this check, so it resolves only the rollout path rather than a summary.
     super::read_thread::read_thread_rollout_path(store, thread_id, include_archived).await
 }
 
-async fn projection_entry(
+pub(super) async fn projection_entry(
     store: &LocalThreadStore,
     thread_id: ThreadId,
 ) -> SharedLocalThreadProjection {

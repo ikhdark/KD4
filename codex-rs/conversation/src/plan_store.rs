@@ -75,6 +75,10 @@ pub struct PlanLineage {
     /// revisions. Reconciliation drops them; no retired behavior is executed.
     #[serde(flatten)]
     legacy_metadata: BTreeMap<String, serde_json::Value>,
+    /// A missing part of the original ledger is not a completed obligation.
+    /// Its only durable encoding is the v2 record's explicit completeness bit.
+    #[serde(skip)]
+    lineage_gap: bool,
 }
 
 
@@ -97,6 +101,10 @@ struct PlanRequirement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inventory: Option<InventoryItem>,
 }
+
+const PLAN_LINEAGE_GAP_ID: &str = "plan-lineage-unverified";
+const PLAN_LINEAGE_GAP_TEXT: &str =
+    "Original plan lineage is incomplete; recover the missing durable history before relying on checklist completion.";
 
 const INVENTORY_ID_PREFIX: &str = "inventory:";
 const DELEGATION_ID_PREFIX: &str = "host-delegation-";
@@ -253,9 +261,14 @@ impl PlanLineage {
 
     pub fn obligation_summary(&self, plan: &UpdatePlanArgs) -> PlanObligationSummary {
         if self.requirements.is_empty() && !plan.plan.is_empty() {
-            return Self::from_plan(Some(plan)).obligation_summary(plan);
+            let mut lineage = Self::from_plan(Some(plan));
+            lineage.lineage_gap = self.lineage_gap;
+            return lineage.obligation_summary(plan);
         }
         let mut summary = PlanObligationSummary::default();
+        if self.lineage_gap {
+            summary.unresolved.push(PLAN_LINEAGE_GAP_ID.to_owned());
+        }
         for (id, requirement) in &self.requirements {
             if requirement.superseded_reason.is_some()
                 && self.accepted_supersessions.contains_key(id)
@@ -292,11 +305,8 @@ impl PlanLineage {
 
     /// Nontrivial scope not already carried by display rows or pinned requirements.
     pub fn remaining_requirements(&self, plan: &UpdatePlanArgs) -> BTreeMap<String, String> {
-        if self.requirements.is_empty() {
-            return BTreeMap::new();
-        }
         let represented = std::cell::OnceCell::new();
-        self.requirements.iter().filter_map(|(id, requirement)| {
+        let mut remaining: BTreeMap<_, _> = self.requirements.iter().filter_map(|(id, requirement)| {
             let superseded = requirement.superseded_reason.is_some();
             let closed = if superseded {
                 self.accepted_supersessions.contains_key(id)
@@ -307,7 +317,11 @@ impl PlanLineage {
             (!closed && requirement.source.is_none() && requirement.inventory.is_none()
                 && !represented.get_or_init(|| self.represented_requirement_ids(plan)).contains(id.as_str()))
                 .then(|| (id.clone(), requirement.text.clone()))
-        }).collect()
+        }).collect();
+        if self.lineage_gap {
+            remaining.insert(PLAN_LINEAGE_GAP_ID.to_owned(), PLAN_LINEAGE_GAP_TEXT.to_owned());
+        }
+        remaining
     }
 
     fn represented_requirement_ids(&self, plan: &UpdatePlanArgs) -> HashSet<&str> {
@@ -389,6 +403,18 @@ impl PlanLineage {
         }).collect()
     }
 
+    fn existing_inventory_key(requirements: &BTreeMap<String, PlanRequirement>, id: &str) -> Result<String, String> {
+        let full = id.strip_prefix(INVENTORY_ID_PREFIX)
+            .filter(|_| requirements.get(id).is_some_and(|row| row.inventory.is_some()));
+        let external = full.unwrap_or(id);
+        if external.is_empty() || external.len() > 128
+            || external.chars().any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '[' | ']'))
+        {
+            return Err("inventory IDs must be 1–128 bytes without whitespace, controls or brackets; no changes were made".into());
+        }
+        Ok(if full.is_some() { id.to_owned() } else { format!("{INVENTORY_ID_PREFIX}{id}") })
+    }
+
     fn reconcile_inventory(
         &mut self, update: InventoryUpdate,
         validated_receipts: &BTreeMap<String, Result<Vec<String>, String>>,
@@ -415,6 +441,9 @@ impl PlanLineage {
                 return Err("host delegation inventory IDs are registered by the harness; no changes were made".into());
             }
             let key = obligation_id(&id)?;
+            if id.starts_with(INVENTORY_ID_PREFIX) && !self.requirements.contains_key(&key) {
+                return Err("external inventory IDs must not use the reserved inventory: prefix; no changes were made".into());
+            }
             if !valid_text(&requirement) || !seen.insert(key.clone()) {
                 return Err(format!("duplicate inventory ID or invalid requirement for {id:?}; no changes were made"));
             }
@@ -447,16 +476,7 @@ impl PlanLineage {
         }
         seen.clear();
         for InventoryDispositionUpdate { id, status, evidence, validation_receipt_id, worker_proof } in update.dispositions {
-            let mut key = obligation_id(&id)?;
-            // Unresolved lists, plan state and completion notices print the
-            // obligation key (`inventory:<id>`). Accept that exact key for an
-            // existing inventory row instead of refusing it as unknown.
-            if !self.requirements.contains_key(&key)
-                && id.starts_with(INVENTORY_ID_PREFIX)
-                && self.requirements.get(&id).is_some_and(|requirement| requirement.inventory.is_some())
-            {
-                key = id.clone();
-            }
+            let key = Self::existing_inventory_key(&self.requirements, &id)?;
             if !valid_text(&evidence) || !seen.insert(key.clone()) {
                 return Err(format!("duplicate inventory ID or invalid evidence for {id:?}; no changes were made"));
             }
@@ -508,14 +528,22 @@ impl PlanLineage {
         Ok(())
     }
 
+    fn input_id(text: &str, source: &PlanInputReference) -> Result<String, serde_json::Error> {
+        let bytes = serde_json::to_vec(&(text, source))?;
+        Ok(format!("pin-{}", hex::encode(Sha256::digest(bytes))))
+    }
+
     fn retain_input(&mut self, text: String, source: PlanInputReference) -> Result<(), serde_json::Error> {
-        let bytes = serde_json::to_vec(&(&text, &source))?;
-        let id = format!("pin-{}", hex::encode(Sha256::digest(bytes)));
+        let id = Self::input_id(&text, &source)?;
+        self.retain_identified_input(id, text, source);
+        Ok(())
+    }
+
+    fn retain_identified_input(&mut self, id: String, text: String, source: PlanInputReference) {
         // Reusing the same input must not reopen finished work.
         self.requirements.entry(id).or_insert(PlanRequirement {
             text, status: StepStatus::Pending, source: Some(source), superseded_reason: None, inventory: None,
         });
-        Ok(())
     }
 
     fn is_empty(&self) -> bool {
@@ -529,36 +557,6 @@ impl PlanLineage {
             && self.legacy_metadata.is_empty()
 
     }
-
-    fn reconstructible_requirement_ids(&self, plan: &UpdatePlanArgs) -> HashSet<String> {
-        let mut omit = HashSet::new();
-        let mut references = HashMap::<&str, usize>::new();
-        for ids in self.step_requirements.values() {
-            for id in ids {
-                *references.entry(id).or_default() += 1;
-            }
-        }
-        // Only omit entries that replay can reconstruct exactly. Never erase
-        // inherited/orphaned scope or the input authorizing its retirement.
-        for step in &plan.plan {
-            let id = self.step_id(&step.step);
-            if id == plan_step_id(&step.step)
-                && self.step_requirements.get(&id)
-                    .is_some_and(|ids| ids == std::slice::from_ref(&id))
-                && references.get(id.as_str()) == Some(&1)
-                && !self.accepted_supersessions.contains_key(&id)
-                && self.requirements.get(&id).is_some_and(|requirement| {
-                    requirement.text == step.step && requirement.status == step.status
-                        && requirement.superseded_reason.is_none()
-                        && requirement.source.is_none()
-                })
-            {
-                omit.insert(id);
-            }
-        }
-        omit
-    }
-
 
     /// Model-facing checklist identity; durable snapshots retain scope history.
     pub fn checklist_metadata(&self) -> Self {
@@ -796,6 +794,9 @@ struct PlanState {
     plan: Option<UpdatePlanArgs>,
     lineage: Arc<PlanLineage>,
     durably_published: bool,
+    history_head: Option<String>,
+    lineage_digest: LineageDigest,
+    legacy_revision: Option<(String, String)>,
     derived: std::sync::Arc<PlanDerived>,
     /// The sampling step that made every change since its fence was captured,
     /// each with a status-only effect on the checklist, ignoring hidden delegation coverage.
@@ -860,7 +861,7 @@ impl PlanState {
     fn revision(&self) -> &str {
         self.derived
             .revision
-            .get_or_init(|| plan_revision_with_lineage(self.plan.as_ref(), &self.lineage))
+            .get_or_init(|| self.lineage_digest.revision(self.plan.as_ref(), !self.lineage.lineage_gap))
     }
 }
 
@@ -1362,7 +1363,26 @@ pub struct PlanToolResponse {
 
 /// Canonical lineage already prepared for the matching restored checklist.
 #[derive(Debug)]
-pub struct RestoredPlanLineage(Arc<PlanLineage>);
+pub struct RestoredPlanLineage {
+    lineage: Arc<PlanLineage>,
+    history_head: Option<String>,
+    legacy_revision: Option<String>,
+}
+
+impl RestoredPlanLineage {
+    pub fn is_complete(&self) -> bool {
+        !self.lineage.lineage_gap
+    }
+
+    pub fn with_gap(plan: Option<&UpdatePlanArgs>, prior: Option<Self>) -> Self {
+        let mut lineage = prior.map_or_else(
+            || Arc::new(PlanLineage::default().reconcile_restored(plan)),
+            |prior| prior.lineage,
+        );
+        Arc::make_mut(&mut lineage).lineage_gap = true;
+        Self { lineage, history_head: None, legacy_revision: None }
+    }
+}
 
 pub struct PlanSnapshotRestoration<'a> {
     response: &'a PlanToolResponse,
@@ -1398,8 +1418,8 @@ impl PlanSnapshotRestoration<'_> {
         });
         if let Some(revision) = revision {
             let matches = self.matches_revision.get_or_init(|| {
-                if plan_revision_with_lineage(Some(plan), canonical) == revision
-                    || plan_revision_with_lineage(Some(plan), &response.lineage) == revision
+                if legacy_plan_revision_with_lineage(Some(plan), canonical) == revision
+                    || legacy_plan_revision_with_lineage(Some(plan), &response.lineage) == revision
                 {
                     return true;
                 }
@@ -1409,7 +1429,7 @@ impl PlanSnapshotRestoration<'_> {
                 let mut historical = canonical.as_ref().clone();
                 historical.workflow.clone_from(&response.lineage.workflow);
                 historical.legacy_metadata.clone_from(&response.lineage.legacy_metadata);
-                plan_revision_with_lineage(Some(plan), &historical) == revision
+                legacy_plan_revision_with_lineage(Some(plan), &historical) == revision
                     || legacy::revision(plan, &response.lineage).as_deref() == Some(revision)
                     || legacy::revision(plan, &historical).as_deref() == Some(revision)
             });
@@ -1417,7 +1437,13 @@ impl PlanSnapshotRestoration<'_> {
                 return None;
             }
         }
-        Some(RestoredPlanLineage(Arc::clone(canonical)))
+        Some(RestoredPlanLineage {
+            lineage: Arc::clone(canonical),
+            history_head: None,
+            // Pre-upgrade receipts can still name the restored revision until
+            // the restored state changes.
+            legacy_revision: Some(legacy_plan_revision_with_lineage(Some(plan), canonical)),
+        })
     }
 }
 
@@ -1432,15 +1458,28 @@ pub fn checklist_completion_authority() -> String {
 }
 
 fn plan_revision(plan: Option<&UpdatePlanArgs>) -> String {
-    #[expect(
+    digest_plan_wire(&plan)
+}
+
+#[expect(
         clippy::expect_used,
-        reason = "plan serialization contains only strings, vectors, options and unit enums"
-    )]
-    let bytes = serde_json::to_vec(&plan).expect("plan serializes");
-    hex::encode(Sha256::digest(bytes))
+        reason = "plan and lineage use derived JSON-compatible fields and string-keyed maps"
+)]
+fn digest_plan_wire(value: &impl Serialize) -> String {
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(crate::digest_writer::DigestWriter(&mut hasher), value)
+        .expect("plan serializes");
+    hex::encode(hasher.finalize())
 }
 
 pub fn plan_revision_with_lineage(
+    plan: Option<&UpdatePlanArgs>,
+    lineage: &PlanLineage,
+) -> String {
+    LineageDigest::from_lineage(lineage).revision(plan, !lineage.lineage_gap)
+}
+
+fn legacy_plan_revision_with_lineage(
     plan: Option<&UpdatePlanArgs>,
     lineage: &PlanLineage,
 ) -> String {
@@ -1457,12 +1496,7 @@ pub fn plan_revision_with_lineage(
     if lineage.is_empty() || (could_be_default && *lineage == PlanLineage::from_plan(plan)) {
         return plan_revision(plan);
     }
-    #[expect(
-        clippy::expect_used,
-        reason = "plan and lineage use derived JSON-compatible fields and string-keyed maps"
-    )]
-    let bytes = serde_json::to_vec(&(plan, lineage)).expect("plan serializes");
-    hex::encode(Sha256::digest(bytes))
+    digest_plan_wire(&(plan, lineage))
 }
 
 fn plan_step_id(step: &str) -> String {
@@ -1479,124 +1513,27 @@ pub fn plan_response_from_tool_output(
         return None;
     };
     let response = serde_json::from_str::<PlanToolResponse>(text).ok()?;
-    let plan = response.current_plan;
-    let revision = (!response.revision.is_empty()).then_some(response.revision);
-    // Compact model projections may select the latest checklist, but only
-    // authenticated full lineage can be installed or replace a durable donor.
-    let lineage = response.lineage_complete.then(|| {
-        response.lineage.reconcile_restored(Some(&plan))
-    }).filter(|lineage| {
-        revision.as_ref().is_none_or(|revision| plan_revision_with_lineage(Some(&plan), lineage) == *revision)
-    }).map(|lineage| RestoredPlanLineage(Arc::new(lineage)));
-    Some((plan, revision, lineage))
+    let revision = (!response.revision.is_empty()).then_some(response.revision.as_str());
+    let lineage = response.restoration().full_lineage_for(&response.current_plan, revision);
+    let revision = revision.map(str::to_owned);
+    Some((response.current_plan, revision, lineage))
 }
 
 const PLAN_SNAPSHOT_PREFIX: &str = "<codex_plan_state_v1>\n";
 const PLAN_SNAPSHOT_SUFFIX: &str = "\n</codex_plan_state_v1>";
+const PLAN_HISTORY_PREFIX: &str = "<codex_plan_state_v2>\n";
+const PLAN_HISTORY_SUFFIX: &str = "\n</codex_plan_state_v2>";
 
-/// Rollout-only metadata. Unlike ordinary tool output, this also survives
-/// nested calls and cancellation after a state commit.
-pub fn plan_snapshot_item(response: &impl Serialize) -> ResponseItem {
-    #[expect(clippy::expect_used, reason = "the durable plan view contains only JSON-compatible fields")]
-    let json = serde_json::to_string(response).expect("plan snapshot serializes");
+fn plan_history_item(json: &str) -> ResponseItem {
     ResponseItem::Message {
         id: None,
         role: "developer".into(),
         content: vec![codex_protocol::models::ContentItem::InputText {
-            text: format!("{PLAN_SNAPSHOT_PREFIX}{json}{PLAN_SNAPSHOT_SUFFIX}"),
+            text: format!("{PLAN_HISTORY_PREFIX}{json}{PLAN_HISTORY_SUFFIX}"),
         }],
         phase: None,
         internal_chat_message_metadata_passthrough: None,
     }
-}
-
-/// Serialize only durable fields, borrowing the staged lineage rather than
-/// copying its retained history under the publication lock.
-struct CompactPlanLineage<'a> {
-    lineage: &'a PlanLineage,
-    omit: HashSet<String>,
-}
-
-impl CompactPlanLineage<'_> {
-    fn is_empty(&self) -> bool {
-        let lineage = self.lineage;
-        lineage.requirements.len() == self.omit.len()
-            && lineage.step_requirements.len() == self.omit.len()
-            && lineage.resolved_requirements.iter().all(|id| self.omit.contains(id))
-            && lineage.step_identities.is_empty()
-            && lineage.step_revisions.is_empty()
-            && lineage.accepted_supersessions.is_empty()
-            && lineage.legacy_metadata.is_empty()
-    }
-}
-
-struct SnapshotMap<'a, V> {
-    values: &'a BTreeMap<String, V>,
-    omit: &'a HashSet<String>,
-}
-
-impl<V: Serialize> Serialize for SnapshotMap<'_, V> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(self.values.iter().filter(|(id, _)| !self.omit.contains(*id)))
-    }
-}
-
-struct SnapshotSet<'a> {
-    values: &'a BTreeSet<String>,
-    omit: &'a HashSet<String>,
-}
-
-impl Serialize for SnapshotSet<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.values.iter().filter(|id| !self.omit.contains(*id)))
-    }
-}
-
-impl Serialize for CompactPlanLineage<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-
-        let lineage = self.lineage;
-        let omit = &self.omit;
-        let mut map = serializer.serialize_map(None)?;
-        if lineage.requirements.len() != omit.len() {
-            map.serialize_entry("requirements", &SnapshotMap { values: &lineage.requirements, omit })?;
-        }
-        if lineage.step_requirements.len() != omit.len() {
-            map.serialize_entry("step_requirements", &SnapshotMap { values: &lineage.step_requirements, omit })?;
-        }
-        if !lineage.step_identities.is_empty() {
-            map.serialize_entry("step_identities", &lineage.step_identities)?;
-        }
-        if lineage.resolved_requirements.iter().any(|id| !omit.contains(id)) {
-            map.serialize_entry("resolved_requirements", &SnapshotSet { values: &lineage.resolved_requirements, omit })?;
-        }
-        if !lineage.step_revisions.is_empty() {
-            map.serialize_entry("step_revisions", &lineage.step_revisions)?;
-        }
-        if !lineage.accepted_supersessions.is_empty() {
-            map.serialize_entry("accepted_supersessions", &lineage.accepted_supersessions)?;
-        }
-        for (key, value) in &lineage.legacy_metadata {
-            map.serialize_entry(key, value)?;
-        }
-        map.end()
-    }
-}
-
-#[derive(Serialize)]
-struct DurablePlanResponse<'a> {
-    current_plan: &'a UpdatePlanArgs,
-    obligations: PlanObligationSummary,
-    completion_authority: &'a str,
-    #[serde(skip_serializing_if = "CompactPlanLineage::is_empty")]
-    lineage: CompactPlanLineage<'a>,
-    lineage_complete: bool,
-    revision: &'a str,
-    step_ids: Vec<String>,
-    message: &'a str,
-    effect: &'a str,
-    no_progress: bool,
 }
 
 fn plan_snapshot_text(item: &ResponseItem) -> Option<&str> {
@@ -1606,15 +1543,326 @@ fn plan_snapshot_text(item: &ResponseItem) -> Option<&str> {
     let [codex_protocol::models::ContentItem::InputText { text }] = content.as_slice() else {
         return None;
     };
-    if role != "developer" {
-        return None;
-    }
-    text.strip_prefix(PLAN_SNAPSHOT_PREFIX)
+    (role == "developer").then_some(text)
 }
 
-pub fn plan_snapshot_from_item(item: &ResponseItem) -> Option<PlanToolResponse> {
-    let json = plan_snapshot_text(item)?.strip_suffix(PLAN_SNAPSHOT_SUFFIX)?;
+pub fn legacy_plan_snapshot_from_item(item: &ResponseItem) -> Option<PlanToolResponse> {
+    let json = plan_snapshot_text(item)?
+        .strip_prefix(PLAN_SNAPSHOT_PREFIX)?
+        .strip_suffix(PLAN_SNAPSHOT_SUFFIX)?;
     serde_json::from_str(json).ok()
+}
+
+/// Metadata for locators and fork filtering, not a replay authority. Even an
+/// unreadable reserved envelope must not be inherited as a developer message.
+#[derive(Default, Deserialize)]
+pub struct PlanSnapshotProjection {
+    #[serde(default)]
+    pub revision: String,
+}
+
+pub fn plan_snapshot_from_item(item: &ResponseItem) -> Option<PlanSnapshotProjection> {
+    let text = plan_snapshot_text(item)?;
+    let (json, suffix) = if let Some(json) = text.strip_prefix(PLAN_HISTORY_PREFIX) {
+        (json, PLAN_HISTORY_SUFFIX)
+    } else {
+        (text.strip_prefix(PLAN_SNAPSHOT_PREFIX)?, PLAN_SNAPSHOT_SUFFIX)
+    };
+    Some(json.strip_suffix(suffix)
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default())
+}
+
+/// A content-based CAS identity shared by the live owner and its projections.
+/// Each membership hashes the field, key and value together; XOR lets a
+/// transition remove the old leaf and add the new leaf without serializing
+/// unchanged rows. Durable ordering is separately bound to the exact bytes
+/// of each predecessor record, not to this order-independent fingerprint.
+#[derive(Debug, Clone, Copy, Default)]
+struct LineageDigest([u8; 32]);
+
+impl LineageDigest {
+    #[expect(clippy::expect_used, reason = "lineage leaves contain only JSON-compatible fields")]
+    fn toggle(&mut self, field: &str, id: &str, value: &impl Serialize) {
+        let mut hasher = Sha256::new();
+        serde_json::to_writer(crate::digest_writer::DigestWriter(&mut hasher), &(field, id, value))
+            .expect("lineage leaf serializes");
+        for (dst, byte) in self.0.iter_mut().zip(hasher.finalize()) {
+            *dst ^= byte;
+        }
+    }
+
+    fn revision(self, plan: Option<&UpdatePlanArgs>, complete: bool) -> String {
+        digest_plan_wire(&("codex_plan_revision_v2", plan, self.0, complete))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PlanMapChange<T> {
+    Set(T),
+    Remove,
+}
+
+fn map_changes<T: Clone + Eq + Serialize>(
+    field: &str,
+    old: &BTreeMap<String, T>,
+    new: &BTreeMap<String, T>,
+    digest: &mut LineageDigest,
+) -> BTreeMap<String, PlanMapChange<T>> {
+    let mut changes = BTreeMap::new();
+    for (id, old) in old {
+        match new.get(id) {
+            Some(new) if new == old => {}
+            Some(new) => {
+                digest.toggle(field, id, old);
+                digest.toggle(field, id, new);
+                changes.insert(id.clone(), PlanMapChange::Set(new.clone()));
+            }
+            None => {
+                digest.toggle(field, id, old);
+                changes.insert(id.clone(), PlanMapChange::Remove);
+            }
+        }
+    }
+    for (id, value) in new {
+        if !old.contains_key(id) {
+            digest.toggle(field, id, value);
+            changes.insert(id.clone(), PlanMapChange::Set(value.clone()));
+        }
+    }
+    changes
+}
+
+fn apply_map_changes<T: Serialize>(
+    field: &str,
+    map: &mut BTreeMap<String, T>,
+    changes: BTreeMap<String, PlanMapChange<T>>,
+    digest: &mut LineageDigest,
+) -> bool {
+    for (id, change) in changes {
+        match change {
+            PlanMapChange::Set(value) => {
+                digest.toggle(field, &id, &value);
+                if let Some(old) = map.insert(id.clone(), value) {
+                    digest.toggle(field, &id, &old);
+                }
+            }
+            PlanMapChange::Remove => {
+                let Some(old) = map.remove(&id) else {
+                    return false;
+                };
+                digest.toggle(field, &id, &old);
+            }
+        }
+    }
+    true
+}
+
+// Keep the exact checkpoint and delta domains in sync. The completeness bit
+// is separate from lineage rows and cannot be flipped by a delta.
+macro_rules! plan_lineage_maps {
+    ($($field:ident: $value:ty),+ $(,)?) => {
+        #[derive(Default, Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct PlanLineageDelta {
+            $(
+                #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+                $field: BTreeMap<String, PlanMapChange<$value>>,
+            )+
+            #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+            resolved_requirements: BTreeMap<String, bool>,
+        }
+
+        impl LineageDigest {
+            fn from_lineage(lineage: &PlanLineage) -> Self {
+                let mut digest = Self::default();
+                $(
+                    for (id, value) in &lineage.$field {
+                        digest.toggle(stringify!($field), id, value);
+                    }
+                )+
+                for id in &lineage.resolved_requirements {
+                    digest.toggle("resolved_requirements", id, &());
+                }
+                digest
+            }
+        }
+
+        impl PlanLineageDelta {
+            fn between(old: &PlanLineage, new: &PlanLineage, digest: &mut LineageDigest) -> Self {
+                let mut resolved_requirements = BTreeMap::new();
+                for id in old.resolved_requirements.difference(&new.resolved_requirements) {
+                    digest.toggle("resolved_requirements", id, &());
+                    resolved_requirements.insert(id.clone(), false);
+                }
+                for id in new.resolved_requirements.difference(&old.resolved_requirements) {
+                    digest.toggle("resolved_requirements", id, &());
+                    resolved_requirements.insert(id.clone(), true);
+                }
+                Self {
+                    $($field: map_changes(stringify!($field), &old.$field, &new.$field, digest),)+
+                    resolved_requirements,
+                }
+            }
+
+            fn apply(self, lineage: &mut PlanLineage, digest: &mut LineageDigest) -> bool {
+                $(
+                    if !apply_map_changes(stringify!($field), &mut lineage.$field, self.$field, digest) {
+                        return false;
+                    }
+                )+
+                for (id, present) in self.resolved_requirements {
+                    digest.toggle("resolved_requirements", &id, &());
+                    let changed = if present {
+                        lineage.resolved_requirements.insert(id)
+                    } else {
+                        lineage.resolved_requirements.remove(&id)
+                    };
+                    if !changed {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    };
+}
+
+plan_lineage_maps! {
+    requirements: PlanRequirement,
+    step_requirements: Vec<String>,
+    step_identities: String,
+    workflow: serde_json::Value,
+    step_revisions: u64,
+    accepted_supersessions: serde_json::Value,
+    legacy_metadata: serde_json::Value,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum PlanHistoryBody<C, D> {
+    Checkpoint { identity: uuid::Uuid, lineage: C },
+    Delta { predecessor: String, changes: D },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PlanHistoryRecord<P, R, C, D> {
+    current_plan: P,
+    revision: R,
+    lineage_complete: bool,
+    body: PlanHistoryBody<C, D>,
+}
+
+#[derive(Default)]
+pub struct PlanHistoryReplay {
+    saw_record: bool,
+    plan: Option<UpdatePlanArgs>,
+    validated: Option<ValidatedPlanHistory>,
+}
+
+struct ValidatedPlanHistory {
+    head: String,
+    revision: String,
+    lineage: PlanLineage,
+    digest: LineageDigest,
+}
+
+impl PlanHistoryReplay {
+    pub fn is_record(item: &ResponseItem) -> bool {
+        plan_snapshot_text(item).is_some_and(|text| text.starts_with(PLAN_HISTORY_PREFIX))
+    }
+
+    /// Consume only this owner's surviving records in rollout order. A broken
+    /// link invalidates the lineage, not the visible checklist. No older
+    /// checkpoint, projection or review record can bridge the missing bytes.
+    pub fn observe(&mut self, item: &ResponseItem) {
+        let Some(text) = plan_snapshot_text(item)
+            .and_then(|text| text.strip_prefix(PLAN_HISTORY_PREFIX))
+        else {
+            return;
+        };
+        let had_record = std::mem::replace(&mut self.saw_record, true);
+        let previous = self.validated.take();
+        type Record = PlanHistoryRecord<UpdatePlanArgs, String, PlanLineage, PlanLineageDelta>;
+        let Some((json, record)) = text.strip_suffix(PLAN_HISTORY_SUFFIX)
+            .and_then(|json| Some((json, serde_json::from_str::<Record>(json).ok()?)))
+        else {
+            return;
+        };
+        let head = hex::encode(Sha256::digest(json.as_bytes()));
+        // An identical append can be retried after an uncertain writer acknowledgement.
+        if previous.as_ref().is_some_and(|prior| prior.head == head) {
+            self.validated = previous;
+            return;
+        }
+        self.plan = Some(record.current_plan);
+        let (mut lineage, digest) = match record.body {
+            PlanHistoryBody::Checkpoint { identity, lineage }
+                if !identity.is_nil() && (!had_record || !record.lineage_complete
+                    || previous.as_ref().is_some_and(|prior| prior.revision == record.revision)) =>
+            {
+                let digest = LineageDigest::from_lineage(&lineage);
+                (lineage, digest)
+            }
+            PlanHistoryBody::Delta { predecessor, changes } => {
+                let Some(prior) = previous.filter(|prior| {
+                    prior.head == predecessor && (!prior.lineage.lineage_gap) == record.lineage_complete
+                }) else {
+                    return;
+                };
+                let ValidatedPlanHistory { mut lineage, mut digest, .. } = prior;
+                // Historical requirements can change status, not disappear.
+                if changes.requirements.values().any(|change| matches!(change, PlanMapChange::Remove))
+                    || !changes.apply(&mut lineage, &mut digest)
+                {
+                    return;
+                }
+                (lineage, digest)
+            }
+            PlanHistoryBody::Checkpoint { .. } => return,
+        };
+        let Some(plan) = self.plan.as_ref() else {
+            return;
+        };
+        let has_missing_scope = lineage.step_requirements.values().flatten()
+            .any(|id| !lineage.requirements.contains_key(id))
+            || plan.plan.iter().any(|step| {
+                !lineage.step_requirements.get(&lineage.step_id(&step.step)).is_some_and(|ids| {
+                    ids.iter().any(|id| lineage.requirements.get(id)
+                        .is_some_and(|requirement| requirement.text == step.step))
+                })
+            });
+        if has_missing_scope
+            || digest.revision(Some(plan), record.lineage_complete) != record.revision
+        {
+            return;
+        }
+        lineage.lineage_gap = !record.lineage_complete;
+        self.validated = Some(ValidatedPlanHistory { head, revision: record.revision, lineage, digest });
+    }
+
+    /// The ordered event corroborates the checklist but has no lineage of its own.
+    pub fn matches_plan_event(&self, plan: &UpdatePlanArgs) -> bool {
+        self.plan.as_ref() == Some(plan) && self.validated.is_some()
+    }
+
+    pub fn finish(self) -> Option<(Option<UpdatePlanArgs>, RestoredPlanLineage)> {
+        if !self.saw_record {
+            return None;
+        }
+        let plan = self.plan;
+        let lineage = self.validated.map_or_else(
+            || RestoredPlanLineage::with_gap(plan.as_ref(), None),
+            |state| RestoredPlanLineage {
+                lineage: Arc::new(state.lineage),
+                history_head: Some(state.head),
+                legacy_revision: None,
+            },
+        );
+        Some((plan, lineage))
+    }
 }
 
 /// Authoritative session-local checklist state.
@@ -1629,11 +1877,32 @@ pub struct PlanStore {
 /// the durable snapshot refer to the same update. Dropping it changes nothing.
 pub struct StagedPlanUpdate<'a> {
     current: tokio::sync::MutexGuard<'a, PlanState>,
+
     next: Option<PlanState>,
+    changes: PlanLineageDelta,
+    checkpoint_identity: Option<uuid::Uuid>,
+    record_id: std::sync::OnceLock<String>,
     pub update: PlanStoreUpdate,
 }
 
-impl StagedPlanUpdate<'_> {
+impl<'a> StagedPlanUpdate<'a> {
+    fn new(
+        current: tokio::sync::MutexGuard<'a, PlanState>,
+        mut next: Option<PlanState>,
+        update: PlanStoreUpdate,
+    ) -> Self {
+        let mut changes = PlanLineageDelta::default();
+        if let Some(next) = next.as_mut()
+            && !Arc::ptr_eq(&current.lineage, &next.lineage)
+        {
+            changes = PlanLineageDelta::between(
+                &current.lineage, &next.lineage, &mut next.lineage_digest,
+            );
+        }
+        let checkpoint_identity = current.history_head.is_none().then(uuid::Uuid::now_v7);
+        Self { current, next, changes, checkpoint_identity, record_id: Default::default(), update }
+    }
+
     /// Match only new completions of exact, accepted input. Other pins may
     /// summarize the source, and authorized supersession is not completion.
     pub fn newly_completed_exact_input_pins(&self) -> impl Iterator<Item = &str> {
@@ -1652,9 +1921,17 @@ impl StagedPlanUpdate<'_> {
     }
 
     pub fn changed_step_states(&self) -> Vec<(String, StepStatus)> {
-        self.current.plan.iter().flat_map(|old| old.plan.iter().zip(&self.update.current.plan))
-            .filter(|(old, new)| old.status != new.status)
-            .map(|(_, new)| (self.update.lineage.step_id(&new.step), new.status.clone())).collect()
+        let old_statuses: HashMap<_, _> = self.current.plan.iter()
+            .flat_map(|plan| &plan.plan)
+            .map(|step| (self.current.lineage.step_id(&step.step), &step.status))
+            .collect();
+        // New steps publish their initial status. Removed steps have no
+        // current status; structural updates report their removal separately.
+        self.update.current.plan.iter().filter_map(|step| {
+            let id = self.update.lineage.step_id(&step.step);
+            (old_statuses.get(&id).copied() != Some(&step.status))
+                .then(|| (id, step.status.clone()))
+        }).collect()
     }
 
     pub fn needs_publication(&self) -> bool {
@@ -1669,37 +1946,33 @@ impl StagedPlanUpdate<'_> {
         self.next.as_ref().unwrap_or(&*self.current).revision()
     }
 
+    #[expect(clippy::expect_used, reason = "staging supplies either a predecessor or a checkpoint identity")]
     pub fn snapshot_item(&self) -> ResponseItem {
-        plan_snapshot_item(&self.durable_response(
-            "Plan updated", self.update.effect == PlanUpdateEffect::ExplanationOnly,
-        ))
-    }
-
-    pub fn durable_response<'b>(&'b self, message: &'b str, no_progress: bool) -> impl Serialize + 'b {
-        let PlanStoreUpdate { current, lineage, effect } = &self.update;
-        DurablePlanResponse {
-            current_plan: current,
-            obligations: lineage.obligation_summary(current),
-            completion_authority: CHECKLIST_COMPLETION_AUTHORITY,
-            lineage: CompactPlanLineage {
-                lineage,
-                omit: lineage.reconstructible_requirement_ids(current),
-            },
-            lineage_complete: true,
-            revision: self.revision(),
-            step_ids: current.plan.iter().map(|step| lineage.step_id(&step.step)).collect(),
-            message,
-            effect: effect.as_str(),
-            no_progress,
-        }
-    }
-
-    pub fn commit_published(mut self) -> PlanStoreUpdate {
-        if let Some(next) = self.next.as_mut() {
-            next.durably_published = true;
+        let body = if let Some(predecessor) = &self.current.history_head {
+            PlanHistoryBody::Delta { predecessor: predecessor.clone(), changes: &self.changes }
         } else {
-            self.current.durably_published = true;
-        }
+            PlanHistoryBody::Checkpoint {
+                identity: self.checkpoint_identity.expect("staged checkpoint identity"),
+                lineage: self.update.lineage.as_ref(),
+            }
+        };
+        let record = PlanHistoryRecord {
+            current_plan: &self.update.current,
+            revision: self.revision(),
+            lineage_complete: !self.update.lineage.lineage_gap,
+            body,
+        };
+        let json = serde_json::to_string(&record).expect("durable plan record serializes");
+        self.record_id.get_or_init(|| hex::encode(Sha256::digest(json.as_bytes())));
+        plan_history_item(&json)
+    }
+
+    #[expect(clippy::expect_used, reason = "publication can commit only after emitting its staged record")]
+    pub fn commit_published(mut self) -> PlanStoreUpdate {
+        let head = self.record_id.take().expect("published plan history record");
+        let state = self.next.as_mut().unwrap_or(&mut *self.current);
+        state.history_head = Some(head);
+        state.durably_published = true;
         self.commit()
     }
 
@@ -1754,21 +2027,27 @@ impl PlanStore {
                 let plan = current.plan.as_ref()?;
                 let fallback;
                 let lineage = if current.lineage.requirements.is_empty() {
-                    fallback = PlanLineage::from_plan(Some(plan));
+                    let mut from_plan = PlanLineage::from_plan(Some(plan));
+                    from_plan.lineage_gap = current.lineage.lineage_gap;
+                    fallback = from_plan;
                     &fallback
                 } else {
                     current.lineage.as_ref()
                 };
                 let obligations = lineage.obligation_summary(plan);
                 let requirement_texts = obligations.unresolved.iter().filter_map(|id| {
-                    lineage.requirements.get(id).map(|requirement| (id.clone(), requirement.text.clone()))
+                    if id == PLAN_LINEAGE_GAP_ID {
+                        Some((id.clone(), PLAN_LINEAGE_GAP_TEXT.to_owned()))
+                    } else {
+                        lineage.requirements.get(id).map(|requirement| (id.clone(), requirement.text.clone()))
+                    }
                 }).collect();
-                #[expect(clippy::expect_used, reason = "checklist and lineage serialize to JSON")]
-                let progress_bytes = serde_json::to_vec(&(&plan.plan, lineage))
-                    .expect("plan progress serializes");
+                let progress_revision = digest_plan_wire(&(
+                    "codex_plan_progress_v2", &plan.plan, current.lineage_digest.0, !lineage.lineage_gap,
+                ));
                 Some(PlanExecutionSnapshot {
                     revision: current.revision().to_string(),
-                    progress_revision: hex::encode(Sha256::digest(progress_bytes)),
+                    progress_revision,
                     obligations: Arc::new(obligations),
                     requirement_texts: Arc::new(requirement_texts),
                     has_steps: !plan.plan.is_empty(),
@@ -1804,27 +2083,27 @@ impl PlanStore {
     /// rollout-only markers are stripped from that history.
     pub fn reconstruct_from_history(
         items: &[ResponseItem],
+        allow_checkpoint: bool,
+        is_owned: impl Fn(&ResponseItem) -> bool,
     ) -> Option<(UpdatePlanArgs, RestoredPlanLineage)> {
-        let update_call_ids = items
-            .iter()
-            .filter_map(|item| match item {
-                ResponseItem::FunctionCall {
-                    name,
-                    namespace: None,
-                    call_id,
-                    ..
-                } if name == "update_plan" => Some(call_id.as_str()),
-                _ => None,
-            })
-            .collect::<HashSet<_>>();
-        let mut items = items.iter().rev();
-        let (plan, revision, lineage) = items.find_map(|item| {
-            if let ResponseItem::FunctionCallOutput { call_id, output, .. } = item
-                && update_call_ids.contains(call_id.as_str())
+        let pairs = crate::tool_occurrence::pairs(items);
+        let mut reverse = items.iter().enumerate().rev();
+        let (plan, revision, lineage) = reverse.find_map(|(index, item)| {
+            if let ResponseItem::FunctionCallOutput { output, .. } = item
+                && let Some(source) = pairs[index]
+                && matches!(&items[source], ResponseItem::FunctionCall {
+                    name, namespace: None, ..
+                } if name == "update_plan")
             {
-                return plan_response_from_tool_output(output);
+                if is_owned(&items[source]) && is_owned(item) {
+                    return plan_response_from_tool_output(output);
+                }
+                return None;
             }
-            let snapshot = plan_snapshot_from_item(item)?;
+            if !allow_checkpoint {
+                return None;
+            }
+            let snapshot = legacy_plan_snapshot_from_item(item)?;
             let revision = (!snapshot.revision.is_empty()).then_some(snapshot.revision.as_str());
             let lineage = snapshot.restoration().full_lineage_for(&snapshot.current_plan, revision);
             let revision = revision.map(str::to_owned);
@@ -1833,8 +2112,11 @@ impl PlanStore {
         let lineage = lineage.or_else(|| {
             // An older state may donate lineage for the exact latest revision;
             // it may not replace the selected plan.
+            if !allow_checkpoint {
+                return None;
+            }
             let revision = revision.as_deref()?;
-            items.filter_map(plan_snapshot_from_item)
+            reverse.filter_map(|(_, item)| legacy_plan_snapshot_from_item(item))
                 .find_map(|snapshot| snapshot.restoration().full_lineage_for(&plan, Some(revision)))
         })?;
         Some((plan, lineage))
@@ -1842,7 +2124,9 @@ impl PlanStore {
 
     /// Identifies the rollout-only envelope independently of JSON validity.
     pub fn is_rollout_snapshot(item: &ResponseItem) -> bool {
-        plan_snapshot_text(item).is_some()
+        plan_snapshot_text(item).is_some_and(|text| {
+            text.starts_with(PLAN_SNAPSHOT_PREFIX) || text.starts_with(PLAN_HISTORY_PREFIX)
+        })
     }
 
     /// Replace checklist, lineage and input authority under the same owner lock.
@@ -1854,26 +2138,28 @@ impl PlanStore {
     ) -> bool {
         let found = plan.is_some();
         let mut current = self.current.lock().await;
-        *current = plan
-            .map(|plan| {
-                // Plan-only historical events have no authenticated lineage.
-                let lineage = lineage.map_or_else(
-                    || Arc::new(PlanLineage::default().reconcile_restored(Some(&plan))),
-                    |RestoredPlanLineage(lineage)| lineage,
-                );
-                PlanState {
-                    plan: Some(plan),
-                    lineage,
-                    durably_published: false,
-                    derived: Default::default(),
-                    sampling_owner: None,
-                    checklist_observation: std::sync::Arc::new(()),
-                    last_closure: None,
-                    delegation_predecessors: Vec::new(),
-                    host_opened: false,
-                }
-            })
-            .unwrap_or_default();
+        let RestoredPlanLineage { lineage, history_head, legacy_revision } = lineage.unwrap_or_else(|| {
+            // A historical plan-only event never claimed to be an original
+            // ledger. Preserve its checklist migration path.
+            let lineage = Arc::new(PlanLineage::default().reconcile_restored(plan.as_ref()));
+            let legacy_revision = plan.as_ref().map(|plan| {
+                legacy_plan_revision_with_lineage(Some(plan), &lineage)
+            });
+            RestoredPlanLineage { lineage, history_head: None, legacy_revision }
+        });
+        let lineage_digest = LineageDigest::from_lineage(&lineage);
+        let legacy_revision = legacy_revision.map(|previous| {
+            (previous, lineage_digest.revision(plan.as_ref(), !lineage.lineage_gap))
+        });
+        *current = PlanState {
+            plan,
+            lineage,
+            durably_published: history_head.is_some(),
+            history_head,
+            lineage_digest,
+            legacy_revision,
+            ..Default::default()
+        };
 
         found
     }
@@ -1897,14 +2183,10 @@ impl PlanStore {
         let current = self.current.lock().await;
         let requirements = &current.lineage.requirements;
         update.dispositions.iter().filter(|row| row.status.closes()).filter_map(|row| {
-            let full = format!("{INVENTORY_ID_PREFIX}{}", row.id);
-            let key = if requirements.contains_key(&full) {
-                full.as_str()
-            } else if requirements.get(&row.id).is_some_and(|value| value.inventory.is_some()) {
-                row.id.as_str()
-            } else {
+            let key = PlanLineage::existing_inventory_key(requirements, &row.id).ok()?;
+            if !requirements.get(&key).is_some_and(|row| row.inventory.is_some()) {
                 return None;
-            };
+            }
             key.strip_prefix(INVENTORY_ID_PREFIX)
                 .filter(|id| id.starts_with(DELEGATION_ID_PREFIX)).map(str::to_owned)
         }).collect()
@@ -1961,13 +2243,31 @@ impl PlanStore {
         if existing_only && !current.lineage.requirements.contains_key(&key) {
             return Ok((id, None));
         }
+        // Resolve authentic request-pin identities without detaching lineage.
+        // An already retained pin never reopens or replaces the prior row.
+        let missing_pins = inputs.initial_pins.into_iter()
+            .filter_map(|pin| Some((pin.text, pin.source?)))
+            .filter_map(|(text, source)| match PlanLineage::input_id(&text, &source) {
+                Ok(pin_id) if current.lineage.requirements.contains_key(&pin_id) => None,
+                Ok(pin_id) => Some(Ok((pin_id, text, source))),
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if current.durably_published
+            && missing_pins.is_empty()
+            && current.lineage.requirements.get(&key).is_some_and(|requirement| {
+                (!native_followup || requirement.inventory.as_ref().is_some_and(|row| row.native_followup))
+                    && (settled.is_none() || requirement.status == StepStatus::Completed
+                        || requirement.superseded_reason.is_some() || requirement.inventory.is_none())
+            })
+        {
+            return Ok((id, None));
+        }
         let mut next = current.clone();
         // Creating a plan here must not suppress the first-plan anchor for the
         // user's original scope, including parts not assigned to any worker.
-        for pin in inputs.initial_pins {
-            if let Some(source) = pin.source {
-                Arc::make_mut(&mut next.lineage).retain_input(pin.text, source)?;
-            }
+        for (pin_id, text, source) in missing_pins {
+            Arc::make_mut(&mut next.lineage).retain_identified_input(pin_id, text, source);
         }
         let requirement = Arc::make_mut(&mut next.lineage).requirements.entry(key).or_insert_with(|| PlanRequirement {
             text: format!(
@@ -2032,7 +2332,7 @@ impl PlanStore {
             lineage: next.lineage.clone(),
             effect: PlanUpdateEffect::StructuralRevision,
         };
-        Ok((id, Some(StagedPlanUpdate { current, next: Some(next), update })))
+        Ok((id, Some(StagedPlanUpdate::new(current, Some(next), update))))
     }
 
     /// Close the input pins of a plan the host opened and the model gave no
@@ -2080,7 +2380,7 @@ impl PlanStore {
             lineage: next.lineage.clone(),
             effect: PlanUpdateEffect::StructuralRevision,
         };
-        Some(StagedPlanUpdate { current, next: Some(next), update })
+        Some(StagedPlanUpdate::new(current, Some(next), update))
     }
 
     /// Stage authentic steering with the existing obligation owner. The caller
@@ -2132,7 +2432,7 @@ impl PlanStore {
             lineage: next.lineage.clone(),
             effect: PlanUpdateEffect::StructuralRevision,
         };
-        Ok(Some(StagedPlanUpdate { current, next: Some(next), update }))
+        Ok(Some(StagedPlanUpdate::new(current, Some(next), update)))
     }
 
     /// Prepare an update without publishing the plan or its revision.
@@ -2152,6 +2452,12 @@ impl PlanStore {
                     std::iter::once(current_revision)
                         .chain(guard.delegation_predecessors.iter().map(String::as_str))
                         .find(|known| known.starts_with(prefix))
+                        .or_else(|| {
+                            let (legacy, migrated) = guard.legacy_revision.as_ref()?;
+                            (legacy.starts_with(prefix) && (migrated == current_revision
+                                || guard.delegation_predecessors.contains(migrated)))
+                                .then_some(migrated.as_str())
+                        })
                 });
             if let Some(known) = known
                 && known != expected.as_str()
@@ -2245,7 +2551,7 @@ impl PlanStore {
                     effect: PlanUpdateEffect::AlreadySatisfied,
                     lineage: guard.lineage.clone(),
                 };
-                return Ok(StagedPlanUpdate { current: guard, next: None, update });
+                return Ok(StagedPlanUpdate::new(guard, None, update));
             }
             let reconciliation = Self::conflict_view(
                 &guard, &revision, plan.as_deref(), statuses.as_deref(),
@@ -2296,11 +2602,7 @@ impl PlanStore {
                 effect: PlanUpdateEffect::NoOp,
                 lineage: guard.lineage.clone(),
             };
-            return Ok(StagedPlanUpdate {
-                current: guard,
-                next: None,
-                update,
-            });
+            return Ok(StagedPlanUpdate::new(guard, None, update));
         }
         let mut current = guard.clone();
         // A checklist or a pin of its own makes this the model's plan, and it
@@ -2518,11 +2820,7 @@ impl PlanStore {
                 })
                 .map(|sampled| sampled.step);
         }
-        Ok(StagedPlanUpdate {
-            current: guard,
-            next: Some(current),
-            update,
-        })
+        Ok(StagedPlanUpdate::new(guard, Some(current), update))
     }
 
     fn conflict_view(

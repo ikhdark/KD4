@@ -149,6 +149,13 @@ impl McpServerRegistration {
         )
     }
 
+    /// Apply plugin-owner policy without losing source or precedence metadata.
+    pub fn edit_plugin_config(&mut self, edit: impl FnOnce(&str, &str, &mut McpServerConfig)) {
+        if let McpServerSource::Plugin(plugin) | McpServerSource::SelectedPlugin(plugin) = &self.source {
+            edit(plugin.plugin_id(), &self.name, &mut self.config);
+        }
+    }
+
     fn new(
         name: String,
         source: McpServerSource,
@@ -411,18 +418,17 @@ impl ResolvedMcpCatalog {
 
     /// Returns package attribution for each winning plugin-owned server.
     pub fn plugin_attributions_by_server_name(&self) -> HashMap<String, McpPluginAttribution> {
-        self.servers
-            .iter()
-            .filter_map(|(name, server)| match server.source() {
-                McpServerSource::Plugin(attribution)
-                | McpServerSource::SelectedPlugin(attribution) => {
-                    Some((name.clone(), attribution.clone()))
-                }
-                McpServerSource::Config
-                | McpServerSource::Compatibility { .. }
-                | McpServerSource::Extension { .. } => None,
-            })
+        self.plugin_attributions()
+            .map(|(name, attribution)| (name.to_owned(), attribution.clone()))
             .collect()
+    }
+
+    pub(crate) fn plugin_attributions(&self) -> impl Iterator<Item = (&str, &McpPluginAttribution)> {
+        self.servers.iter().filter_map(|(name, server)| match server.source() {
+            McpServerSource::Plugin(attribution) | McpServerSource::SelectedPlugin(attribution) =>
+                Some((name.as_str(), attribution)),
+            _ => None,
+        })
     }
 
     /// Returns the names of winning servers supplied by thread-selected plugins.

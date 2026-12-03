@@ -17,6 +17,7 @@ pub(super) fn detect(
     home: &Path,
     params: ExternalAgentConfigDetectParams,
     detect_sessions: bool,
+    cancellation: &CancellationToken,
 ) -> io::Result<Vec<ExternalAgentConfigMigrationItem>> {
     let mut scopes = Vec::new();
     if params.include_home {
@@ -105,7 +106,7 @@ pub(super) fn detect(
             }
         }
         if detect_sessions && cwd.is_none() {
-            let sessions = super::sessions::detect_recent_sessions(&paths.external_home, home)?;
+            let sessions = super::sessions::detect_recent_sessions(&paths.external_home, home, cancellation)?;
             if !sessions.is_empty() {
                 items.push(item(ExternalAgentConfigMigrationItemType::Sessions, None,
                     Some(MigrationDetails { sessions, ..Default::default() }), "Import recent external-agent sessions".to_string()));
@@ -327,7 +328,9 @@ fn import_item(home: &Path, cwd: Option<&Path>, item: &ExternalAgentConfigMigrat
                     cwd: item.cwd.clone(), source: Some(source.display().to_string()),
                 });
             }
-            if !names.is_empty() {
+            if let Some(assets) = assets
+                && !names.is_empty()
+            {
                 let (target, _lock) = lock_target(&target_dir.join("hooks.json"), cancellation)?;
                 if empty_text(&target)? {
                     let was_missing = !target.try_exists()?;
@@ -987,7 +990,7 @@ const EXTERNAL_AGENT_KNOWN_MARKETPLACES_PATH: &str = "plugins/known_marketplaces
 const EXTERNAL_OFFICIAL_MARKETPLACE_NAME: &str = "claude-plugins-official";
 const EXTERNAL_OFFICIAL_MARKETPLACE_SOURCE: &str = "anthropics/claude-plugins-official";
 
-pub(super) fn plugin_sources(home: &Path, item: &ExternalAgentConfigMigrationItem) -> io::Result<BTreeMap<String, MarketplaceImportSource>> {
+pub(super) fn plugin_sources(home: &Path, item: &ExternalAgentConfigMigrationItem) -> io::Result<MarketplaceImportSources> {
     let cwd = item.cwd.as_deref().filter(|cwd| !cwd.as_os_str().is_empty()).map(repo_root).transpose()?.flatten();
     if item.cwd.as_ref().is_some_and(|cwd| !cwd.as_os_str().is_empty()) && cwd.is_none() {
         return Err(invalid_data_error("plugin import working directory does not exist"));
@@ -1003,173 +1006,167 @@ fn has_enabled_plugin_for_marketplace(settings: &JsonValue, marketplace: &str) -
 }
 
 fn marketplace_import_sources(
-        settings: &JsonValue,
-        source_root: &Path,
-        external_agent_home: &Path,
-    ) -> BTreeMap<String, MarketplaceImportSource> {
-        let known_marketplaces_path = external_agent_home
-            .join(EXTERNAL_AGENT_KNOWN_MARKETPLACES_PATH);
-        let known_marketplaces = match read_json(&known_marketplaces_path) {
-            Ok(known_marketplaces) => known_marketplaces,
-            Err(err) => {
-                tracing::warn!(
-                    path = %known_marketplaces_path.display(),
-                    error = %err,
-                    "ignoring invalid external agent marketplace registry"
-                );
-                None
-            }
-        };
-        let mut import_sources = known_marketplaces
-            .as_ref()
-            .map(|known_marketplaces| {
-                collect_marketplace_import_sources(
-                    known_marketplaces,
-                    external_agent_home,
-                )
-            })
-            .unwrap_or_default();
+    settings: &JsonValue,
+    source_root: &Path,
+    external_agent_home: &Path,
+) -> MarketplaceImportSources {
+    let known_marketplaces_path = external_agent_home.join(EXTERNAL_AGENT_KNOWN_MARKETPLACES_PATH);
+    let (known_marketplaces, registry_error) = match read_json(&known_marketplaces_path) {
+        Ok(Some(value)) if !value.is_object() => (
+            None,
+            Some(format!("external agent marketplace registry must be an object: {}", known_marketplaces_path.display())),
+        ),
+        Ok(value) => (value, None),
+        Err(err) => (
+            None,
+            Some(format!("cannot read external agent marketplace registry {}: {err}", known_marketplaces_path.display())),
+        ),
+    };
+    if let Some(error) = &registry_error {
+        tracing::warn!(path = %known_marketplaces_path.display(), %error, "invalid external agent marketplace registry");
+    }
+    let known_marketplaces = known_marketplaces.as_ref().and_then(JsonValue::as_object);
+    let mut import_sources = known_marketplaces
+        .map(|marketplaces| collect_marketplace_import_sources(marketplaces, external_agent_home))
+        .unwrap_or_default();
 
-        if let Some(extra_known_marketplaces) = settings
-            .as_object()
-            .and_then(|settings| settings.get("extraKnownMarketplaces"))
-        {
-            let mut scoped_marketplaces = extra_known_marketplaces.clone();
-            if let Some(scoped_marketplaces) = scoped_marketplaces.as_object_mut() {
-                for (name, scoped_marketplace) in scoped_marketplaces {
-                    import_sources.remove(name);
-                    let Some(known_marketplace) = known_marketplaces
-                        .as_ref()
-                        .and_then(JsonValue::as_object)
-                        .and_then(|known_marketplaces| known_marketplaces.get(name))
-                    else {
-                        continue;
-                    };
-                    if scoped_marketplace.get("source") != known_marketplace.get("source") {
-                        continue;
-                    }
-                    let Some(install_location) = known_marketplace
-                        .get("installLocation")
-                        .and_then(JsonValue::as_str)
-                    else {
-                        continue;
-                    };
-                    let install_location = Path::new(install_location);
-                    let install_location = if install_location.is_absolute() {
-                        install_location.to_path_buf()
-                    } else {
-                        external_agent_home.join(install_location)
-                    };
-                    let Some(scoped_marketplace) = scoped_marketplace.as_object_mut() else {
-                        continue;
-                    };
+    let mut scoped_error = None;
+    if let Some(extra_known_marketplaces) = settings.get("extraKnownMarketplaces") {
+        if let Some(mut scoped_marketplaces) = extra_known_marketplaces.as_object().cloned() {
+            for (name, scoped_marketplace) in &mut scoped_marketplaces {
+                let Some(known_marketplace) = known_marketplaces.and_then(|marketplaces| marketplaces.get(name)) else {
+                    continue;
+                };
+                if scoped_marketplace.get("source") != known_marketplace.get("source") {
+                    continue;
+                }
+                let Some(install_location) = known_marketplace.get("installLocation").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                let install_location = Path::new(install_location);
+                let install_location = if install_location.is_absolute() {
+                    install_location.to_path_buf()
+                } else {
+                    external_agent_home.join(install_location)
+                };
+                if let Some(scoped_marketplace) = scoped_marketplace.as_object_mut() {
                     scoped_marketplace.insert(
                         "installLocation".to_string(),
                         JsonValue::String(install_location.display().to_string()),
                     );
                 }
             }
-            import_sources.extend(collect_marketplace_import_sources(
-                &scoped_marketplaces,
-                source_root,
-            ));
+            // Even an unsupported scoped declaration overrides the registry.
+            import_sources.extend(collect_marketplace_import_sources(&scoped_marketplaces, source_root));
+        } else if !extra_known_marketplaces.is_null() {
+            scoped_error = Some("external agent extraKnownMarketplaces must be an object".to_string());
         }
-
-        if has_enabled_plugin_for_marketplace(settings, EXTERNAL_OFFICIAL_MARKETPLACE_NAME)
-            && !import_sources.contains_key(EXTERNAL_OFFICIAL_MARKETPLACE_NAME)
-        {
-            import_sources.insert(
-                EXTERNAL_OFFICIAL_MARKETPLACE_NAME.to_string(),
-                MarketplaceImportSource {
-                    source: EXTERNAL_OFFICIAL_MARKETPLACE_SOURCE.to_string(),
-                    ref_name: None,
-                },
-            );
-        }
-
-        import_sources
     }
 
-fn collect_marketplace_import_sources(
-    marketplaces: &JsonValue,
-    source_root: &Path,
-) -> BTreeMap<String, MarketplaceImportSource> {
-    marketplaces
-        .as_object()
-        .map(|extra_known_marketplaces| {
-            extra_known_marketplaces
-                .iter()
-                .filter_map(|(name, value)| {
-                    let source_fields = if let Some(source) = value.get("source")
-                        && source.is_object()
-                    {
-                        source.as_object()?
-                    } else {
-                        value.as_object()?
-                    };
-                    let source_kind = source_fields
-                        .get("source")
-                        .and_then(JsonValue::as_str)
-                        .map(str::trim);
-                    let declared_source = match source_kind {
-                        Some("github") => source_fields.get("repo"),
-                        Some("git") => source_fields.get("url"),
-                        Some("directory" | "local") => source_fields.get("path"),
-                        Some("file" | "url" | "npm" | "settings") => None,
-                        Some(_) => source_fields.get("source"),
-                        None => source_fields
-                            .get("repo")
-                            .or_else(|| source_fields.get("url"))
-                            .or_else(|| source_fields.get("path"))
-                            .or_else(|| value.get("source")),
-                    }
-                    .and_then(JsonValue::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                    let materialized_source = value
-                        .get("installLocation")
-                        .and_then(JsonValue::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .and_then(|value| {
-                            let path = Path::new(value);
-                            let path = if path.is_absolute() {
-                                path.to_path_buf()
-                            } else {
-                                source_root.join(path)
-                            };
-                            path.is_dir().then(|| path.display().to_string())
-                        });
-                    let (source, ref_name) = if let Some(source) = declared_source {
-                        let source = if matches!(source_kind, Some("directory" | "local")) {
-                            let path = Path::new(source);
-                            if path.is_absolute() {
-                                path.to_path_buf()
-                            } else {
-                                source_root.join(path)
-                            }
-                            .display()
-                            .to_string()
-                        } else {
-                            resolve_external_marketplace_source(source, source_root)
-                        };
-                        let ref_name = source_fields
-                            .get("ref")
-                            .or_else(|| value.get("ref"))
-                            .and_then(JsonValue::as_str)
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                            .map(ToOwned::to_owned);
-                        (source, ref_name)
-                    } else {
-                        (materialized_source?, None)
-                    };
+    if has_enabled_plugin_for_marketplace(settings, EXTERNAL_OFFICIAL_MARKETPLACE_NAME) {
+        import_sources
+            .entry(EXTERNAL_OFFICIAL_MARKETPLACE_NAME.to_string())
+            .or_insert_with(|| {
+                // The built-in source is only a default when both inputs
+                // establish that no explicit declaration was supplied.
+                match scoped_error.or(registry_error) {
+                    Some(error) => Err(error),
+                    None => Ok(MarketplaceImportSource {
+                        source: EXTERNAL_OFFICIAL_MARKETPLACE_SOURCE.to_string(),
+                        ref_name: None,
+                    }),
+                }
+            });
+    }
 
-                    Some((name.clone(), MarketplaceImportSource { source, ref_name }))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    import_sources
+}
+
+pub(super) type MarketplaceImportSources = BTreeMap<String, std::result::Result<MarketplaceImportSource, String>>;
+
+fn collect_marketplace_import_sources(
+    marketplaces: &serde_json::Map<String, JsonValue>,
+    source_root: &Path,
+) -> MarketplaceImportSources {
+    marketplaces
+        .iter()
+        .map(|(name, value)| (name.clone(), marketplace_import_source(name, value, source_root)))
+        .collect()
+}
+
+fn marketplace_import_source(
+    name: &str,
+    value: &JsonValue,
+    source_root: &Path,
+) -> std::result::Result<MarketplaceImportSource, String> {
+    let source_fields = value.get("source").and_then(JsonValue::as_object)
+        .or_else(|| value.as_object())
+        .ok_or_else(|| format!("external agent marketplace {name:?} declaration must be an object"))?;
+    let source_kind = source_fields
+        .get("source")
+        .and_then(JsonValue::as_str)
+        .map(str::trim);
+    let declared_source = match source_kind {
+        Some("github") => source_fields.get("repo"),
+        Some("git") => source_fields.get("url"),
+        Some("directory" | "local") => source_fields.get("path"),
+        Some("file" | "url" | "npm" | "settings") => None,
+        Some(_) => source_fields.get("source"),
+        None => source_fields
+            .get("repo")
+            .or_else(|| source_fields.get("url"))
+            .or_else(|| source_fields.get("path"))
+            .or_else(|| value.get("source")),
+    }
+    .and_then(JsonValue::as_str)
+    .map(str::trim)
+    .filter(|value| !value.is_empty());
+    let materialized_source = value
+        .get("installLocation")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| {
+            let path = Path::new(value);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                source_root.join(path)
+            };
+            path.is_dir().then(|| path.display().to_string())
+        });
+    let (source, ref_name) = if let Some(source) = declared_source {
+        let source = if matches!(source_kind, Some("directory" | "local")) {
+            let path = Path::new(source);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                source_root.join(path)
+            }
+            .display()
+            .to_string()
+        } else {
+            resolve_external_marketplace_source(source, source_root)
+        };
+        let ref_name = source_fields
+            .get("ref")
+            .or_else(|| value.get("ref"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        (source, ref_name)
+    } else {
+        let Some(materialized_source) = materialized_source else {
+            let reason = match source_kind {
+                Some(kind @ ("file" | "url" | "npm" | "settings")) => format!("unsupported source kind {kind:?}"),
+                _ => "missing or invalid declared source".to_string(),
+            };
+            return Err(format!("external agent marketplace {name:?}: {reason} and no usable installLocation"));
+        };
+        (materialized_source, None)
+    };
+    Ok(MarketplaceImportSource { source, ref_name })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

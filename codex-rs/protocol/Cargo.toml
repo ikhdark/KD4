@@ -29,6 +29,7 @@ icu_decimal = { workspace = true }
 icu_locale_core = { workspace = true }
 icu_provider = { workspace = true, features = ["sync"] }
 indexmap = { workspace = true }
+jsonschema = { workspace = true }
 quick-xml = { workspace = true, features = ["serialize"] }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -48,6 +49,9 @@ ts-rs = { workspace = true, features = [
 uuid = { workspace = true, features = ["serde", "v7", "v4"] }
 wildmatch = { workspace = true }
 
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Globalization"] }
 
 [package.metadata.cargo-shear]
 # Required because:

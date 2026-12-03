@@ -68,7 +68,22 @@ impl UserInputIdentity {
 // Ephemeral threads deliberately have neither a rollout nor a state DB and
 // cannot be resumed. Keep their existing privacy contract while retaining the
 // same at-most-once semantics for the lifetime of the live thread.
-pub(super) type VolatileInputReceipts = Arc<Mutex<Vec<(InputReceipt, bool)>>>;
+pub(super) type VolatileInputReceipts = Arc<Mutex<VolatileReceiptIndex>>;
+
+#[derive(Default)]
+pub(super) struct VolatileReceiptIndex {
+    // Never erase identities: settled receipts still deduplicate retries.
+    rows: indexmap::IndexMap<[String; 3], InputReceipt>,
+    active: std::collections::BTreeSet<usize>,
+}
+
+fn input_receipt_key(kind: &str, scope: &str, client: &str) -> [String; 3] {
+    [kind.to_owned(), scope.to_owned(), client.to_owned()]
+}
+
+fn stored_receipt_key(receipt: &InputReceipt) -> [String; 3] {
+    input_receipt_key(&receipt.kind, &receipt.scope, &receipt.client_id)
+}
 
 pub(super) enum InputReceiptStore {
     Durable(state_integration::StateDbHandle),
@@ -79,18 +94,28 @@ impl InputReceiptStore {
     pub(super) async fn input_receipt(&self, thread: ThreadId, kind: &str, scope: &str, client: &str) -> anyhow::Result<Option<InputReceipt>> {
         match self {
             Self::Durable(db) => db.input_receipt(thread, kind, scope, client).await,
-            Self::Volatile(receipts) => Ok(receipts.lock().await.iter().find(|(receipt, _)|
-                receipt.kind == kind && receipt.scope == scope && receipt.client_id == client).map(|(receipt, _)| receipt.clone())),
+            Self::Volatile(receipts) => Ok(receipts.lock().await.rows.get(&input_receipt_key(kind, scope, client)).cloned()),
         }
     }
 
     pub(super) async fn reserve_input_receipt(&self, thread: ThreadId, receipt: &InputReceipt) -> anyhow::Result<bool> {
+        self.insert_input_receipt(thread, receipt, /*replay_only*/ false).await
+    }
+
+    async fn insert_input_receipt(&self, thread: ThreadId, receipt: &InputReceipt, replay_only: bool) -> anyhow::Result<bool> {
         match self {
+            Self::Durable(db) if replay_only => db.insert_input_replay_alias(thread, receipt).await,
             Self::Durable(db) => db.reserve_input_receipt(thread, receipt).await,
             Self::Volatile(receipts) => {
                 let mut receipts = receipts.lock().await;
-                if receipts.iter().any(|(existing, _)| existing.kind == receipt.kind && existing.scope == receipt.scope && existing.client_id == receipt.client_id) { return Ok(false); }
-                receipts.push((receipt.clone(), false));
+                let key = stored_receipt_key(receipt);
+                if receipts.rows.contains_key(&key) {
+                    return Ok(false);
+                }
+                let (index, _) = receipts.rows.insert_full(key, receipt.clone());
+                if !replay_only {
+                    receipts.active.insert(index);
+                }
                 Ok(true)
             }
         }
@@ -101,7 +126,13 @@ impl InputReceiptStore {
             Self::Durable(db) => db.accept_input_receipt(thread, kind, scope, client, turn_id, payload).await,
             Self::Volatile(receipts) => {
                 let mut receipts = receipts.lock().await;
-                let Some((receipt, _)) = receipts.iter_mut().find(|(receipt, consumed)| !*consumed && receipt.kind == kind && receipt.scope == scope && receipt.client_id == client && receipt.turn_id == turn_id && receipt.payload.is_none()) else { anyhow::bail!("input receipt is not a fresh admission"); };
+                let VolatileReceiptIndex { rows, active } = &mut *receipts;
+                let Some((index, _, receipt)) = rows.get_full_mut(&input_receipt_key(kind, scope, client)) else {
+                    anyhow::bail!("input receipt is not a fresh admission");
+                };
+                if !active.contains(&index) || receipt.turn_id != turn_id || receipt.payload.is_some() {
+                    anyhow::bail!("input receipt is not a fresh admission");
+                }
                 receipt.payload = Some(payload.to_owned());
                 Ok(())
             }
@@ -111,7 +142,13 @@ impl InputReceiptStore {
     pub(super) async fn pending_input_receipts(&self, thread: ThreadId) -> anyhow::Result<Vec<InputReceipt>> {
         match self {
             Self::Durable(db) => db.pending_input_receipts(thread).await,
-            Self::Volatile(receipts) => Ok(receipts.lock().await.iter().filter(|(receipt, consumed)| !*consumed && (receipt.payload.is_some() || receipt.kind == "start")).map(|(receipt, _)| receipt.clone()).collect()),
+            Self::Volatile(receipts) => {
+                let receipts = receipts.lock().await;
+                Ok(receipts.active.iter().filter_map(|index| {
+                    let (_, receipt) = receipts.rows.get_index(*index)?;
+                    (receipt.payload.is_some() || receipt.kind == "start").then(|| receipt.clone())
+                }).collect())
+            },
         }
     }
 
@@ -119,7 +156,14 @@ impl InputReceiptStore {
         match self {
             Self::Durable(db) => db.consume_input_receipt(thread, receipt).await,
             Self::Volatile(receipts) => {
-                if let Some((stored, consumed)) = receipts.lock().await.iter_mut().find(|(stored, _)| stored.kind == receipt.kind && stored.scope == receipt.scope && stored.client_id == receipt.client_id) { *consumed = true; stored.payload = None; }
+                let mut receipts = receipts.lock().await;
+                if let Some((index, _, stored)) = receipts.rows.get_full_mut(&stored_receipt_key(receipt))
+                    && stored.turn_id == receipt.turn_id
+                    && stored.fingerprint == receipt.fingerprint
+                {
+                    stored.payload = None;
+                    receipts.active.remove(&index);
+                }
                 Ok(())
             }
         }
@@ -131,7 +175,17 @@ impl InputReceiptStore {
             Self::Volatile(receipts) => {
                 // Mirror durable revocation: accepted starts retain their
                 // source until the existing recovery/recording barrier.
-                for (receipt, consumed) in receipts.lock().await.iter_mut().filter(|(receipt, _)| receipt.turn_id == turn_id && (receipt.kind != "start" || receipt.payload.is_none())) { *consumed = true; receipt.payload = None; }
+                let mut receipts = receipts.lock().await;
+                let VolatileReceiptIndex { rows, active } = &mut *receipts;
+                active.retain(|index| {
+                    let Some((_, receipt)) = rows.get_index_mut(*index) else { return false };
+                    let revoke = receipt.turn_id == turn_id
+                        && (receipt.kind != "start" || receipt.payload.is_none());
+                    if revoke {
+                        receipt.payload = None;
+                    }
+                    !revoke
+                });
                 Ok(())
             }
         }
@@ -162,11 +216,29 @@ impl Session {
             InputReceiptStore::Durable(db) => db.reject_unaccepted_start_receipt(self.thread_id, turn_id)
                 .await.map_err(std::io::Error::other)?,
             InputReceiptStore::Volatile(receipts) => {
-                for (receipt, consumed) in receipts.lock().await.iter_mut().filter(|(receipt, _)|
-                    receipt.kind == "start" && receipt.turn_id == turn_id && receipt.payload.is_none()) {
+                let mut receipts = receipts.lock().await;
+                let candidates = receipts.rows.iter().filter(|(_, receipt)| {
+                    receipt.kind == "start" && receipt.turn_id == turn_id && receipt.payload.is_none()
+                }).map(|(key, receipt)| {
+                    (key.clone(), input_receipt_key("rejected_start", turn_id, &receipt.client_id))
+                }).collect::<Vec<_>>();
+                if candidates.iter().any(|(_, rejected)| receipts.rows.contains_key(rejected)) {
+                    return Err(std::io::Error::other("rejected input receipt identity already exists").into());
+                }
+                for (key, rejected) in candidates {
+                    let Some((removed, _, mut receipt)) = receipts.rows.shift_remove_full(&key) else {
+                        continue;
+                    };
+                    receipts.active = receipts.active.iter().filter_map(|index| {
+                        match (*index).cmp(&removed) {
+                            std::cmp::Ordering::Less => Some(*index),
+                            std::cmp::Ordering::Equal => None,
+                            std::cmp::Ordering::Greater => Some(*index - 1),
+                        }
+                    }).collect();
                     receipt.kind = "rejected_start".into();
                     receipt.scope = receipt.turn_id.clone();
-                    *consumed = true;
+                    receipts.rows.insert(rejected, receipt);
                 }
             }
         }
@@ -199,16 +271,20 @@ impl Session {
         Ok(None)
     }
 
+    pub(crate) async fn reserve_start_receipt(&self, client_id: &str, fingerprint: &str, turn_id: &str) -> CodexResult<String> {
+        self.reserve_start_receipt_with_mode(client_id, fingerprint, turn_id, /*replay_only*/ false).await
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "Serialize receipt lookup and reservation for one client submission identity"
     )]
-    pub(crate) async fn reserve_start_receipt(&self, client_id: &str, fingerprint: &str, turn_id: &str) -> CodexResult<String> {
+    pub(crate) async fn reserve_start_receipt_with_mode(&self, client_id: &str, fingerprint: &str, turn_id: &str, replay_only: bool) -> CodexResult<String> {
         let _gate = self.input_receipt_gate.lock().await;
         if let Some(original) = self.find_start_receipt(client_id, fingerprint).await? { return Ok(original); }
         let receipt = InputReceipt { kind: "start".into(), scope: String::new(), client_id: client_id.into(),
             fingerprint: fingerprint.into(), turn_id: turn_id.into(), payload: None };
-        if self.receipt_db()?.reserve_input_receipt(self.thread_id, &receipt).await.map_err(std::io::Error::other)? {
+        if self.receipt_db()?.insert_input_receipt(self.thread_id, &receipt, replay_only).await.map_err(std::io::Error::other)? {
             tracing::debug!(target: "codex_input_custody", phase = "reserved", thread_id = %self.thread_id, turn_id, receipt_kind = "start", "input custody boundary");
             Ok(turn_id.into())
         } else {

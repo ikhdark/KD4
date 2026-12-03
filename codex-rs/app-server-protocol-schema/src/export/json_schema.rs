@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Map;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -108,17 +109,34 @@ pub(super) fn for_each_schema_child_mut(value: &mut Value, include_definitions: 
 }
 
 /// Decode the owning definition token, retaining any pointer tail for full validation.
-pub(super) fn local_definition_name(reference: &str, definitions_key: &str) -> Option<String> {
-    let suffix = reference.strip_prefix(&format!("#/{definitions_key}/"))?;
-    let mut token = suffix.split('/').next()?.chars();
-    let mut decoded = String::new();
-    while let Some(ch) = token.next() {
-        if ch == '~' {
-            decoded.push(match token.next()? { '0' => '~', '1' => '/', _ => return None });
-        } else { decoded.push(ch); }
+pub(super) fn local_definition_name<'a>(
+    reference: &'a str,
+    definitions_key: &str,
+) -> Option<Cow<'a, str>> {
+    let suffix = reference
+        .strip_prefix("#/")?
+        .strip_prefix(definitions_key)?
+        .strip_prefix('/')?;
+    let token = suffix.split('/').next()?;
+    if !token.contains('~') {
+        return Some(Cow::Borrowed(token));
     }
-    Some(decoded)
+    let mut chars = token.chars();
+    let mut decoded = String::with_capacity(token.len());
+    while let Some(ch) = chars.next() {
+        if ch == '~' {
+            decoded.push(match chars.next()? {
+                '0' => '~',
+                '1' => '/',
+                _ => return None,
+            });
+        } else {
+            decoded.push(ch);
+        }
+    }
+    Some(Cow::Owned(decoded))
 }
+
 const V1_CLIENT_REQUEST_METHODS: &[&str] =
     &["getConversationSummary", "gitDiffToRemote", "getAuthStatus"];
 
@@ -131,8 +149,10 @@ pub(super) fn filter_experimental_schema_with_metadata(
     filter_experimental_fields_in_root(bundle, registered_fields);
     filter_experimental_fields_in_definitions(bundle, registered_fields);
     prune_experimental_methods_inner(bundle, methods);
-    if let Some(definitions) = bundle.get_mut("definitions").and_then(Value::as_object_mut) {
-        remove_experimental_method_type_definitions_map(definitions, method_types);
+    for key in ["definitions", "$defs"] {
+        if let Some(definitions) = bundle.get_mut(key).and_then(Value::as_object_mut) {
+            remove_experimental_method_type_definitions_map(definitions, method_types);
+        }
     }
 }
 
@@ -151,17 +171,28 @@ fn filter_experimental_fields_in_root(
         }
         remove_property_from_schema(schema, field.field_name);
     }
+    describe_stable_sandbox(&title, schema);
+}
+
+fn describe_stable_sandbox(name: &str, schema: &mut Value) {
+    if ["ThreadStartResponse", "ThreadResumeResponse", "ThreadForkResponse"]
+        .iter()
+        .any(|type_name| definition_matches_type(name, type_name))
+        && let Some(description) = schema.pointer_mut("/properties/sandbox/description")
+    {
+        *description = "Legacy sandbox policy retained for compatibility. Exact permission information is exposed by the experimental protocol export.".into();
+    }
 }
 
 fn filter_experimental_fields_in_definitions(
     bundle: &mut Value,
     experimental_fields: &[&'static types::ExperimentalField],
 ) {
-    let Some(definitions) = bundle.get_mut("definitions").and_then(Value::as_object_mut) else {
-        return;
-    };
-
-    filter_experimental_fields_in_definitions_map(definitions, experimental_fields);
+    for key in ["definitions", "$defs"] {
+        if let Some(definitions) = bundle.get_mut(key).and_then(Value::as_object_mut) {
+            filter_experimental_fields_in_definitions_map(definitions, experimental_fields);
+        }
+    }
 }
 
 fn filter_experimental_fields_in_definitions_map(
@@ -182,6 +213,7 @@ fn filter_experimental_fields_in_definitions_map(
             }
             remove_property_from_schema(def_schema, field.field_name);
         }
+        describe_stable_sandbox(def_name, def_schema);
     }
 }
 
@@ -214,12 +246,26 @@ fn remove_property_from_schema(schema: &mut Value, field_name: &str) {
 }
 
 fn prune_experimental_methods_inner(value: &mut Value, experimental_methods: &HashSet<&str>) {
-    for keyword in ["oneOf", "anyOf", "allOf"] {
+    // Filtering alternatives must not remove constraints from a conjunction.
+    for keyword in ["oneOf", "anyOf"] {
         if let Some(items) = value.get_mut(keyword).and_then(Value::as_array_mut) {
-            items.retain(|item| !is_experimental_method_variant(item, experimental_methods));
+            retain_method_union_arms(items, |item| {
+                !is_experimental_method_variant(item, experimental_methods)
+            });
         }
     }
-    for_each_schema_child_mut(value, true, &mut |child| prune_experimental_methods_inner(child, experimental_methods));
+    for_each_schema_child_mut(value, true, &mut |child| {
+        prune_experimental_methods_inner(child, experimental_methods);
+    });
+}
+
+fn retain_method_union_arms(items: &mut Vec<Value>, keep: impl FnMut(&Value) -> bool) {
+    items.retain(keep);
+    if items.is_empty() {
+        // Draft 7 requires a nonempty array. A single false schema matches
+        // nothing in either union form and leaves all sibling keywords intact.
+        items.push(Value::Bool(false));
+    }
 }
 
 fn is_experimental_method_variant(value: &Value, experimental_methods: &HashSet<&str>) -> bool {
@@ -292,11 +338,278 @@ fn add_rpc_envelope_exclusion(name: &str, schema: &mut Value) {
     }
 }
 
+fn constrain_timing_contract(name: &str, schema: &mut Value) {
+    use codex_protocol::protocol::TurnTimingExclusive;
+    use codex_protocol::protocol::TurnTimingGenerationPurpose;
+    use serde_json::json;
+    use std::sync::LazyLock;
+
+    // Derive the vocabulary from the exclusive bucket fields. The wire name
+    // used in intervals omits the bucket's duration-unit suffix.
+    static PHASE_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+        schemars::schema_for!(TurnTimingExclusive)
+            .schema
+            .object
+            .expect("exclusive timing buckets are an object")
+            .properties
+            .keys()
+            .map(|name| name.strip_suffix("Ns").expect("exclusive bucket ends in Ns").to_owned())
+            .collect()
+    });
+    static PURPOSE_COUNT: LazyLock<usize> = LazyLock::new(|| {
+        schemars::schema_for!(TurnTimingGenerationPurpose)
+            .schema
+            .enum_values
+            .expect("timing generation purposes have a finite wire enum")
+            .len()
+    });
+
+    match name {
+        "TurnTimingActivityInterval" => {
+            schema["properties"]["phase"]["enum"] = json!(&*PHASE_NAMES);
+        }
+        "TurnTimingActivitySummary" => {
+            schema["properties"]["exclusiveNs"]["propertyNames"] = json!({"enum": &*PHASE_NAMES});
+            schema["properties"]["unionsNs"]["propertyNames"] = json!({"enum": [
+                "modelActive", "toolActive", "processInFlight", "interactiveWait",
+                "compaction", "planning", "modelProcessOverlap", "modelToolOverlap"
+            ]});
+        }
+        "TurnTimingCounters" => {
+            schema["properties"]["purposeAggregates"]["maxItems"] = json!(*PURPOSE_COUNT);
+        }
+        "TurnTimingToolClosure" => {
+            // Draft-07 can rule out absent/zero counts, but cannot compare
+            // counts to acceptedCount. The measured ledger reconciles each call.
+            schema["allOf"] = json!([
+                {
+                    "if": {
+                        "required": ["measurementAvailable"],
+                        "properties": {"measurementAvailable": {"const": false}}
+                    },
+                    "then": {"properties": {"complete": {"const": false}}}
+                },
+                {
+                    "if": {
+                        "required": ["acceptedCount", "complete"],
+                        "properties": {
+                            "acceptedCount": {"minimum": 1},
+                            "complete": {"const": true}
+                        }
+                    },
+                    "then": {
+                        "required": ["timingPairedCount", "terminalCount", "persistedCount"],
+                        "properties": {
+                            "timingPairedCount": {"minimum": 1},
+                            "terminalCount": {"minimum": 1},
+                            "persistedCount": {"minimum": 1},
+                            "duplicateCallIdCount": {"const": 0},
+                            "duplicateAcceptanceCount": {"const": 0},
+                            "duplicateTimingCount": {"const": 0},
+                            "duplicatePersistenceCount": {"const": 0},
+                            "orphanTimingCount": {"const": 0},
+                            "orphanPersistenceCount": {"const": 0},
+                            "overflowCount": {"const": 0},
+                            "unresolvedCalls": {"maxItems": 0},
+                            "orphanCalls": {"maxItems": 0}
+                        }
+                    }
+                }
+            ]);
+        }
+        _ => {}
+    }
+}
+
+fn wrap_property(object: &mut Map<String, Value>, field: &str, assertion: Value) {
+    if let Some(property) = object.get_mut("properties").and_then(|props| props.get_mut(field)) {
+        *property = serde_json::json!({ "allOf": [property.take(), assertion] });
+    }
+}
+
+fn constrain_thread_contract(name: &str, object: &mut Map<String, Value>) {
+    use serde_json::json;
+
+    let history_free_thread = json!({ "properties": { "turns": { "maxItems": 0 } } });
+    match name {
+        "ThreadCommandOutputReadResponse" => {
+            object.insert("if".into(), json!({
+                "required": ["status"],
+                "properties": {"status": {"not": {"const": "available"}}}
+            }));
+            object.insert("then".into(), json!({
+                "properties": {"dataBase64": {"type": "null"}}
+            }));
+        }
+        "Turn" => {
+            object.insert("allOf".into(), json!([
+                {
+                    "if": { "required": ["status"], "properties": {
+                        "status": { "not": { "const": "failed" } }
+                    } },
+                    "then": { "properties": { "error": { "type": "null" } } }
+                },
+                {
+                    "if": { "required": ["itemsView"], "properties": {
+                        "itemsView": { "const": "notLoaded" }
+                    } },
+                    "then": { "properties": { "items": { "maxItems": 0 } } }
+                }
+            ]));
+        }
+        "ThreadMetadataUpdateResponse" | "ThreadStartedNotification"
+        | "ThreadUnarchiveResponse" | "ThreadStartResponse" | "ThreadSearchResult" => {
+            wrap_property(object, "thread", history_free_thread);
+            return;
+        }
+        _ => {}
+    }
+
+    match name {
+        "ThreadListResponse" | "ThreadSearchResponse" | "ThreadTurnsListResponse"
+        | "ThreadItemsListResponse" | "TurnsPage" => {
+            object.insert("if".into(), json!({
+                "required": ["data"], "properties": { "data": { "maxItems": 0 } }
+            }));
+            object.insert("then".into(), json!({
+                "properties": { "backwardsCursor": { "type": "null" } }
+            }));
+            match name {
+                "ThreadListResponse" => {
+                    wrap_property(object, "data", json!({ "items": history_free_thread }));
+                }
+                "ThreadSearchResponse" => {
+                    wrap_property(object, "data", json!({
+                        "items": { "properties": { "thread": history_free_thread } }
+                    }));
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn constrain_path_contract(name: &str, object: &mut Map<String, Value>) {
+    use serde_json::json;
+
+    // Shape only: the selected runtime still owns its platform rules and
+    // normalizes native paths. POSIX, drive-rooted, UNC and device paths are
+    // permitted here; a drive-relative path is never absolute on either OS.
+    const ABSOLUTE: &str = r"^(?:/|[A-Za-z]:[\\/]|\\\\(?:[^\\/]+)[\\/](?:[^\\/]+))";
+    let fields: &[&str] = match name {
+        "ThreadStartParams" | "ThreadResumeParams" | "ThreadForkParams" | "TurnStartParams" => {
+            wrap_property(object, "runtimeWorkspaceRoots", json!({
+                "items": { "pattern": ABSOLUTE }
+            }));
+            return;
+        }
+        "CapabilityRootLocation" => {
+            // The decoder also accepts explicit, lossless PathUri values.
+            let shape = json!({ "anyOf": [
+                { "pattern": ABSOLUTE }, { "pattern": r"^file://(?:/|[^/]+/)" }
+            ] });
+            if let Some(variants) = object.get_mut("oneOf").and_then(Value::as_array_mut) {
+                for variant in variants.iter_mut().filter_map(Value::as_object_mut) {
+                    wrap_property(variant, "path", shape.clone());
+                }
+            } else {
+                wrap_property(object, "path", shape);
+            }
+            return;
+        }
+        "InitializeResponse" => &["codexHome"],
+        "ServerPackageLayout" => &["packageDir", "binDir", "resourcesDir", "pathDir"],
+        "ServerRuntimeInfo" => &["executablePath", "expectedLocalBinaryPath"],
+        "ProjectRoot" => &["path"],
+        "ThreadBackgroundTerminal" => &["cwd"],
+        "ConfigWriteResponse" => &["filePath"],
+        _ => return,
+    };
+    let shape = json!({
+        "pattern": ABSOLUTE,
+        "not": {
+            "type": "string",
+            "anyOf": [
+                { "pattern": r"^/(?:[\s\S]*/)?\.{1,2}(?:/|$)" },
+                {
+                    "pattern": r"^(?:[A-Za-z]:[\\/]|\\\\)(?:[\s\S]*[\\/])?\.{1,2}(?:[\\/]|$)",
+                    "not": { "pattern": r"^\\\\\?\\" }
+                }
+            ]
+        }
+    });
+    for field in fields {
+        wrap_property(object, field, shape.clone());
+    }
+}
+
+fn reject_mismatched_output_tags(object: &mut Map<String, Value>) {
+    // Keep the original oneOf and each variant's fields visible to generators.
+    // A validator evaluating the conditional first rejects a mismatched tag
+    // without visiting the potentially large output array.
+    let Some(variants) = object.get_mut("oneOf").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for variant in variants.iter_mut().filter_map(Value::as_object_mut) {
+        let tag = variant.get("properties").and_then(|p| p.get("type"));
+        let Some(tag) = tag.and_then(|tag| {
+            tag.get("const").and_then(Value::as_str).or_else(|| {
+                let values = tag.get("enum")?.as_array()?;
+                (values.len() == 1).then(|| values[0].as_str()).flatten()
+            })
+        }) else {
+            continue;
+        };
+        if matches!(tag, "function_call_output" | "custom_tool_call_output") {
+            let check = serde_json::json!({
+                "required": ["type"], "properties": { "type": { "const": tag } }
+            });
+            variant.insert("if".into(), check);
+            variant.insert("else".into(), Value::Bool(false));
+        }
+    }
+}
+
+fn constrain_embedded_schema(name: &str, object: &mut Map<String, Value>) {
+    use serde_json::json;
+
+    // This portable check applies to the shared type vocabulary across the
+    // supported drafts. The runtime compiles the embedded schema in its own
+    // dialect, including subschemas and references; the envelope does not.
+    fn shape() -> Value {
+        let kind = json!({"enum": ["array", "boolean", "integer", "null", "number", "object", "string"]});
+        json!({"properties": {"type": {"anyOf": [
+            &kind,
+            {"type": "array", "minItems": 1, "uniqueItems": true, "items": &kind}
+        ]}}})
+    }
+    match name {
+        "TurnStartParams" => wrap_property(object, "outputSchema", shape()),
+        "DynamicToolFunctionSpec" => wrap_property(object, "inputSchema", shape()),
+        "DynamicToolSpec" | "DynamicToolNamespaceTool" => {
+            if let Some(variants) = object.get_mut("oneOf").and_then(Value::as_array_mut) {
+                for variant in variants.iter_mut().filter_map(Value::as_object_mut) {
+                    wrap_property(variant, "inputSchema", shape());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Add relationships between fields that Schemars cannot infer from Rust field types.
 fn constrain_app_server_object(name: &str, schema: &mut Value) {
+    constrain_timing_contract(name, schema);
     let Some(object) = schema.as_object_mut() else {
         return;
     };
+    constrain_thread_contract(name, object);
+    constrain_path_contract(name, object);
+    constrain_embedded_schema(name, object);
+    if name == "ResponseItem" {
+        reject_mismatched_output_tags(object);
+    }
     let conflicts: &[(&str, &str)] = match name {
         "ThreadStartParams" | "ThreadResumeParams" | "ThreadForkParams" => &[
             ("permissions", "sandbox"),
@@ -307,10 +620,95 @@ fn constrain_app_server_object(name: &str, schema: &mut Value) {
             ("permissions", "permissionProfile"),
         ],
         "ThreadListParams" => &[("parentThreadId", "ancestorThreadId")],
+        "FuzzyFileSearchResponse" => {
+            use serde_json::json;
+
+            let reasons = ["incompletenessReasons", "incompletenessDetails"].map(|field| json!({
+                "required": ["walkComplete", field],
+                "properties": {"walkComplete": {"const": true}, (field): {"minItems": 1, "type": "array"}}
+            }));
+            let counts = ["scannedFileCount", "totalMatchCount"].map(|field| json!({
+                "required": ["files", field],
+                "properties": {"files": {"minItems": 1}, (field): {"const": 0}}
+            }));
+            let any_of: Vec<_> = reasons.into_iter().chain(counts).collect();
+            object.insert("not".into(), json!({"anyOf": any_of}));
+            return;
+        }
+        "InstalledApp" => {
+            object.insert("if".into(), serde_json::json!({
+                "required": ["callable"],
+                "properties": {"callable": {"const": true}}
+            }));
+            object.insert("then".into(), serde_json::json!({
+                "required": ["enabled"],
+                "properties": {"enabled": {"const": true}}
+            }));
+            return;
+        }
+        "ExperimentalFeature" => {
+            object.insert("if".into(), serde_json::json!({
+                "required": ["stage"],
+                "properties": { "stage": { "not": { "const": "beta" } } }
+            }));
+            object.insert("then".into(), serde_json::json!({
+                "properties": {
+                    "announcement": { "type": "null" },
+                    "description": { "type": "null" },
+                    "displayName": { "type": "null" }
+                }
+            }));
+            return;
+        }
+        "ByteRange" => {
+            if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
+                for (field, description) in [
+                    ("start", "Inclusive UTF-8 byte offset into the parent text."),
+                    ("end", "Exclusive UTF-8 byte offset into the parent text. Queue admission checks ordering, bounds and UTF-8 character boundaries; Draft-07 checks the shape only."),
+                ] {
+                    if let Some(Value::Object(property)) = properties.get_mut(field) {
+                        property.insert("description".into(), description.into());
+                    }
+                }
+            }
+            return;
+        }
+        "HookRunSummary" | "HookCompletedRunSummary" | "HookMetadata" | "SkillMetadata" | "SkillInterface" => {
+            let fields: &[&str] = match name {
+                "HookRunSummary" | "HookCompletedRunSummary" | "HookMetadata" => &["sourcePath"],
+                "SkillMetadata" => &["path"],
+                _ => &["iconLarge", "iconSmall"],
+            };
+            // Conjoin at the record level so Draft-07 never ignores a
+            // keyword next to a $ref, and field references keep their types.
+            let shape = serde_json::json!({
+                "pattern": r"^(?:/|[A-Za-z]:[\\/]|\\\\[^\\/]+(?:[\\/][^\\/]+|$))",
+                "not": {
+                    "type": "string",
+                    "anyOf": [
+                        { "pattern": r"^/(?:[\s\S]*/)?\.{1,2}(?:/|$)" },
+                        {
+                            "pattern": r"^(?:[A-Za-z]:[\\/]|\\\\)(?:[\s\S]*[\\/])?\.{1,2}(?:[\\/]|$)",
+                            "not": { "pattern": r"^\\\\\?\\" }
+                        }
+                    ]
+                },
+                "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax."
+            });
+            let properties = fields.iter().map(|field| (field.to_string(), shape.clone()))
+                .collect::<Map<String, Value>>();
+            if let Some(assertions) = object.entry("allOf").or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+            {
+                assertions.push(serde_json::json!({ "properties": properties }));
+            }
+            return;
+        }
         "WindowsSandboxSetupStartParams" => &[("permissionProfileId", "permissionProfile")],
         "FileSystemSandboxEntry_for_AbsolutePathBuf"
         | "FileSystemSandboxEntry_for_PathUri"
-        | "WindowsSandboxSetupFileSystemEntry" => {
+        | "V2FileSystemSandboxEntry"
+        | "InputFileSystemSandboxEntry" => {
             object.insert("if".into(), serde_json::json!({
                 "required": ["path"],
                 "properties": { "path": {
@@ -319,7 +717,7 @@ fn constrain_app_server_object(name: &str, schema: &mut Value) {
                     "properties": { "type": { "const": "glob_pattern" } }
                 } }
             }));
-            let deny = if name == "WindowsSandboxSetupFileSystemEntry" {
+            let deny = if name == "InputFileSystemSandboxEntry" {
                 serde_json::json!({ "enum": ["deny", "none"] })
             } else {
                 serde_json::json!({ "const": "deny" })
@@ -353,6 +751,16 @@ pub(super) fn normalize_json_schema(name: &str, mut schema_value: Value) -> Resu
     // assembly deduplicates their definitions. Non-reserved extensions stay open.
     if raw_namespace.is_none() {
         add_rpc_envelope_exclusion(logical_name, &mut schema_value);
+        if matches!(logical_name, "ClientRequest" | "ServerRequest") {
+            // Keep typed requests in sync with the optional transport field,
+            // including the exact generic request schema for the trace object.
+            let rpc = types::schema_support::generate_raw_json_schema::<types::JSONRPCRequest>(
+                "JSONRPCRequest",
+            )?.schema;
+            schema_value["properties"]["trace"] = rpc["properties"]["trace"].clone();
+            schema_value["definitions"]["W3cTraceContext"] =
+                rpc["definitions"]["W3cTraceContext"].clone();
+        }
         if logical_name == "JSONRPCMessage"
             && let Some(definitions) = schema_value.get_mut("definitions").and_then(Value::as_object_mut)
         {
@@ -369,33 +777,15 @@ pub(super) fn normalize_json_schema(name: &str, mut schema_value: Value) -> Resu
         } else if file_stem == "ServerNotification" {
             strip_v1_server_notification_variants_from_json_schema(&mut schema_value);
         }
-        if let Some(Value::Object(error_schema)) =
-            schema_value.pointer_mut("/definitions/CodexErrorInfo")
-            // Internal RolloutLine schemas use core's strict snake_case enum
-            // with the same schema name. Only the app-server wire enum is open.
-            && error_schema.get("oneOf").and_then(Value::as_array).is_some_and(|variants| {
-                variants.iter().any(|variant| {
-                    variant.get("enum").and_then(Value::as_array).is_some_and(|tags| {
-                        tags.iter().any(|tag| tag.as_str() == Some("contextWindowExceeded"))
-                    })
-                })
-            })
-            && let Some(Value::Array(mut variants)) = error_schema.remove("oneOf")
-        {
-            let known_tags: Vec<Value> = variants.iter().flat_map(|variant| {
-                variant.get("enum").and_then(Value::as_array).cloned()
-                    .unwrap_or_else(|| variant.get("properties").and_then(Value::as_object)
-                        .map(|properties| properties.keys().cloned().map(Value::String).collect())
-                        .unwrap_or_default())
-            }).collect();
-            variants.push(serde_json::json!({
-                "type": "string", "not": { "enum": known_tags }
-            }));
-            variants.push(serde_json::json!({
-                "type": "object", "minProperties": 1, "maxProperties": 1,
-                "propertyNames": { "not": { "enum": known_tags } }
-            }));
-            error_schema.insert("anyOf".to_string(), Value::Array(variants));
+        if logical_name == "CodexErrorInfo" {
+            open_wire_error_info(&mut schema_value);
+        }
+        for key in ["definitions", "$defs"] {
+            if let Some(Value::Object(definitions)) = schema_value.get_mut(key)
+                && let Some(error_schema) = definitions.get_mut("CodexErrorInfo")
+            {
+                open_wire_error_info(error_schema);
+            }
         }
         // Apply the same assertions to standalone roots and envelope definitions.
         if logical_name != "RolloutLine" {
@@ -409,7 +799,9 @@ pub(super) fn normalize_json_schema(name: &str, mut schema_value: Value) -> Resu
                 }
             }
         }
-        enforce_numbered_definition_collision_overrides(file_stem, &mut schema_value);
+        // Definition keys returned by Schemars are already disambiguated.
+        // Their suffixes do not identify collisions; bundle insertion checks
+        // distinct schemas competing for the same published definition slot.
         annotate_schema(&mut schema_value, Some(file_stem));
     }
     let namespace = match raw_namespace {
@@ -422,6 +814,36 @@ pub(super) fn normalize_json_schema(name: &str, mut schema_value: Value) -> Resu
         logical_name: logical_name.to_string(),
         value: schema_value,
     })
+}
+
+fn open_wire_error_info(schema: &mut Value) {
+    // Internal RolloutLine schemas use core's strict snake_case enum.
+    // Only the app-server wire enum is open.
+    if let Value::Object(error_schema) = schema
+        && error_schema.get("oneOf").and_then(Value::as_array).is_some_and(|variants| {
+            variants.iter().any(|variant| {
+                variant.get("enum").and_then(Value::as_array).is_some_and(|tags| {
+                    tags.iter().any(|tag| tag.as_str() == Some("contextWindowExceeded"))
+                })
+            })
+        })
+        && let Some(Value::Array(mut variants)) = error_schema.remove("oneOf")
+    {
+        let known_tags: Vec<Value> = variants.iter().flat_map(|variant| {
+            variant.get("enum").and_then(Value::as_array).cloned()
+                .unwrap_or_else(|| variant.get("properties").and_then(Value::as_object)
+                    .map(|properties| properties.keys().cloned().map(Value::String).collect())
+                    .unwrap_or_default())
+        }).collect();
+        variants.push(serde_json::json!({
+            "type": "string", "not": { "enum": known_tags }
+        }));
+        variants.push(serde_json::json!({
+            "type": "object", "minProperties": 1, "maxProperties": 1,
+            "propertyNames": { "not": { "enum": known_tags } }
+        }));
+        error_schema.insert("anyOf".to_string(), Value::Array(variants));
+    }
 }
 
 pub(super) fn json_schema_relative_path(schema: &GeneratedSchema) -> Option<PathBuf> {
@@ -506,15 +928,6 @@ fn enforce_integer_bound(
     }
 }
 
-fn enforce_numbered_definition_collision_overrides(schema_name: &str, schema: &mut Value) {
-    for defs_key in ["definitions", "$defs"] {
-        let Some(defs) = schema.get(defs_key).and_then(Value::as_object) else {
-            continue;
-        };
-        detect_numbered_definition_collisions(schema_name, defs_key, defs);
-    }
-}
-
 fn strip_v1_client_request_variants_from_json_schema(schema: &mut Value) {
     let v1_methods: HashSet<&str> = V1_CLIENT_REQUEST_METHODS.iter().copied().collect();
     strip_method_variants_from_json_schema(schema, &v1_methods);
@@ -537,19 +950,20 @@ fn strip_method_variants_from_json_schema(schema: &mut Value, methods_to_remove:
         let Some(Value::Array(variants)) = root.get_mut("oneOf") else {
             return;
         };
-        variants.retain(|variant| !is_method_variant_in_set(variant, methods_to_remove));
+        retain_method_union_arms(variants, |variant| {
+            !is_method_variant_in_set(variant, methods_to_remove)
+        });
     }
 
     prune_unreachable_local_definitions(schema);
 }
 
 pub(super) fn prune_unreachable_local_definitions(schema: &mut Value) {
-    let reachable = reachable_local_definitions(schema, "definitions");
-    let Some(root) = schema.as_object_mut() else {
-        return;
-    };
-    if let Some(definitions) = root.get_mut("definitions").and_then(Value::as_object_mut) {
-        definitions.retain(|name, _| reachable.contains(name));
+    let reachable = reachable_local_definitions(schema);
+    for (key, names) in reachable {
+        if let Some(definitions) = schema.get_mut(key).and_then(Value::as_object_mut) {
+            definitions.retain(|name, _| names.contains(name));
+        }
     }
 }
 
@@ -569,53 +983,44 @@ fn is_method_variant_in_set(value: &Value, methods: &HashSet<&str>) -> bool {
     methods.contains(method)
 }
 
-fn reachable_local_definitions(schema: &Value, defs_key: &str) -> HashSet<String> {
-    let Some(definitions) = schema.get(defs_key).and_then(Value::as_object) else {
-        return HashSet::new();
+fn reachable_local_definitions(schema: &Value) -> [(&'static str, HashSet<String>); 2] {
+    const KEYS: [&str; 2] = ["definitions", "$defs"];
+    let mut reachable = KEYS.map(|key| (key, HashSet::new()));
+    let mut queue = Vec::new();
+
+    let collect = |value: &Value,
+                   reachable: &mut [(&'static str, HashSet<String>); 2],
+                   queue: &mut Vec<(&'static str, String)>| {
+        let Some(reference) = value.get("$ref").and_then(Value::as_str) else {
+            return;
+        };
+        for (key, names) in reachable {
+            if let Some(name) = local_definition_name(reference, key)
+                && !names.contains(name.as_ref())
+            {
+                let name = name.into_owned();
+                names.insert(name.clone());
+                queue.push((*key, name));
+            }
+        }
     };
-    let mut queue: Vec<String> = Vec::new();
-    let mut reachable: HashSet<String> = HashSet::new();
 
-    collect_local_definition_refs_excluding_maps(schema, defs_key, &mut queue, &mut reachable);
-
-    while let Some(name) = queue.pop() {
-        if let Some(def_schema) = definitions.get(&name) {
-            collect_local_definition_refs(def_schema, defs_key, &mut queue, &mut reachable);
+    walk_schema(schema, false, &mut |child| collect(child, &mut reachable, &mut queue));
+    while let Some((key, name)) = queue.pop() {
+        if let Some(definition) = schema.get(key).and_then(|defs| defs.get(&name)) {
+            walk_schema(definition, true, &mut |child| {
+                collect(child, &mut reachable, &mut queue);
+            });
         }
     }
     reachable
 }
 
-fn collect_local_definition_refs_excluding_maps(value: &Value, defs_key: &str, queue: &mut Vec<String>, reachable: &mut HashSet<String>) {
-    collect_local_definition_ref_here(value, defs_key, queue, reachable);
-    for_each_schema_child(value, false, &mut |child| collect_local_definition_refs_excluding_maps(child, defs_key, queue, reachable));
-}
-
-fn collect_local_definition_refs(value: &Value, defs_key: &str, queue: &mut Vec<String>, reachable: &mut HashSet<String>) {
-    collect_local_definition_ref_here(value, defs_key, queue, reachable);
-    for_each_schema_child(value, true, &mut |child| collect_local_definition_refs(child, defs_key, queue, reachable));
-}
-
-fn collect_local_definition_ref_here(value: &Value, defs_key: &str, queue: &mut Vec<String>, reachable: &mut HashSet<String>) {
-    let Some(name) = value.get("$ref").and_then(Value::as_str).and_then(|reference| local_definition_name(reference, defs_key)) else { return; };
-    if reachable.insert(name.clone()) { queue.push(name); }
-}
-
-fn detect_numbered_definition_collisions(
-    schema_name: &str,
-    defs_key: &str,
-    defs: &Map<String, Value>,
-) {
-    for generated_name in defs.keys() {
-        let base_name = generated_name.trim_end_matches(|c: char| c.is_ascii_digit());
-        if base_name == generated_name || !defs.contains_key(base_name) {
-            continue;
-        }
-
-        panic!(
-            "Numbered definition naming collision detected: schema={schema_name}|container={defs_key}|generated={generated_name}|base={base_name}"
-        );
-    }
+fn walk_schema(value: &Value, include_definitions: bool, visit: &mut impl FnMut(&Value)) {
+    visit(value);
+    for_each_schema_child(value, include_definitions, &mut |child| {
+        walk_schema(child, include_definitions, visit);
+    });
 }
 
 fn write_pretty_json(path: PathBuf, value: &impl Serialize) -> Result<()> {

@@ -107,13 +107,22 @@ fn supported_body(instructions: &str) -> Option<(&str, &str)> {
         .strip_suffix("</app-context>")
         .unwrap_or(block);
     // The supported projection is flat H3 sections under the Desktop title.
-    // A shallower heading ends an H3 subtree; splitting only on H3 would hide
-    // its unrelated instructions. Fail open instead of guessing its scope.
+    // Fail open at any potential H1–H3 boundary this splitter cannot preserve.
+    // Setext underlines can also be thematic breaks; treating those as opaque
+    // is safe and leaves the original guidance intact.
     if body
         .lines()
         .skip_while(|line| line.trim() != "# Codex desktop context")
         .skip(1)
-        .any(|line| matches!(line.split_whitespace().next(), Some("#" | "##")))
+        .any(|line| {
+            let trimmed = line.trim();
+            matches!(trimmed.split_ascii_whitespace().next(), Some("#" | "##"))
+                || (trimmed.split_ascii_whitespace().next() == Some("###")
+                    && !line.starts_with("### "))
+                || (!trimmed.is_empty()
+                    && (trimmed.bytes().all(|byte| byte == b'-')
+                        || trimmed.bytes().all(|byte| byte == b'=')))
+        })
     {
         return None;
     }

@@ -51,11 +51,11 @@ class InternalRpcError(CodexRpcError):
 
 
 class ServerBusyError(CodexRpcError):
-    """Server is overloaded / unavailable and caller should retry."""
+    """Server reported overload; retry permission is determined separately."""
 
 
 class RetryLimitExceededError(ServerBusyError):
-    """Server exhausted internal retry budget for a retryable operation."""
+    """Server exhausted an internal retry budget."""
 
 
 def _contains_retry_limit_text(message: str) -> bool:
@@ -84,29 +84,25 @@ def _is_legacy_preadmission_overload(code: int, message: str, data: Any) -> bool
     )
 
 
-def _is_server_overloaded(data: Any) -> bool:
-    if data is None:
+def _can_replay_overload(code: int, message: str, data: Any) -> bool:
+    # Only the RPC overload contract or an exact legacy preadmission error
+    # authorizes replay. A server's internal retry budget or nested error
+    # details do not describe whether it accepted the top-level request.
+    retryable = _structured_overload_retryable(code, data)
+    if retryable is not None:
+        return retryable
+    return _is_legacy_preadmission_overload(code, message, data)
+
+
+def _has_overload_diagnostic(data: Any) -> bool:
+    if not isinstance(data, dict):
         return False
-
-    if isinstance(data, str):
-        return data.lower() == "server_overloaded"
-
-    if isinstance(data, dict):
-        direct = data.get("codex_error_info") or data.get("codexErrorInfo") or data.get("errorInfo")
-        if isinstance(direct, str) and direct.lower() == "server_overloaded":
-            return True
-        if isinstance(direct, dict):
-            for value in direct.values():
-                if isinstance(value, str) and value.lower() == "server_overloaded":
-                    return True
-        for value in data.values():
-            if _is_server_overloaded(value):
-                return True
-
-    if isinstance(data, list):
-        return any(_is_server_overloaded(value) for value in data)
-
-    return False
+    # Preserve typed diagnostics for named error-info fields, without treating
+    # arbitrary descendants (or this diagnostic) as replay authorization.
+    return any(
+        isinstance(info, str) and info.lower() == "server_overloaded"
+        for info in (data.get("codex_error_info"), data.get("codexErrorInfo"), data.get("errorInfo"))
+    )
 
 
 def map_jsonrpc_error(code: int, message: str, data: Any = None) -> JsonRpcError:
@@ -127,35 +123,18 @@ def map_jsonrpc_error(code: int, message: str, data: Any = None) -> JsonRpcError
         retryable = _structured_overload_retryable(code, data)
         if retryable is False:
             return CodexRpcError(code, message, data)
-        if (
-            retryable is True
-            or _is_legacy_preadmission_overload(code, message, data)
-            or _is_server_overloaded(data)
-        ):
-            if _contains_retry_limit_text(message):
-                return RetryLimitExceededError(code, message, data)
-            return ServerBusyError(code, message, data)
         if _contains_retry_limit_text(message):
             return RetryLimitExceededError(code, message, data)
+        if _can_replay_overload(code, message, data) or _has_overload_diagnostic(data):
+            return ServerBusyError(code, message, data)
         return CodexRpcError(code, message, data)
 
     return JsonRpcError(code, message, data)
 
 
 def is_retryable_error(exc: BaseException) -> bool:
-    """True if the exception is a transient overload-style error."""
+    """True if the RPC error explicitly permits overload replay."""
 
-    if isinstance(exc, JsonRpcError):
-        retryable = _structured_overload_retryable(exc.code, exc.data)
-        if retryable is not None:
-            return retryable
-
-    if isinstance(exc, ServerBusyError):
-        return True
-
-    if isinstance(exc, JsonRpcError):
-        return _is_legacy_preadmission_overload(
-            exc.code, exc.message, exc.data
-        ) or _is_server_overloaded(exc.data)
-
-    return False
+    return isinstance(exc, JsonRpcError) and _can_replay_overload(
+        exc.code, exc.message, exc.data
+    )

@@ -374,7 +374,7 @@ impl ConfigRequestProcessor {
                     (metadata, enabled)
                 }
             })
-            .buffered(5);
+            .buffer_unordered(5);
         futures::pin_mut!(metadata);
         while let Some((metadata, enabled)) = metadata.next().await {
             if enabled {

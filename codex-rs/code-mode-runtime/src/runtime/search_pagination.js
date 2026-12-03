@@ -73,7 +73,9 @@ const __codex_search_semantics = (pattern, {
       ? "ascii" : "ripgrep_unicode" };
 };
 const __codex_paginate_search = (search) => {
-  const prefix = "__search_files_v1_";
+  const legacyPrefix = "__search_files_v1_";
+  const prefix = "__search_files_v2_";
+  const continuation = (key, index) => `search-v2:${key}:${index}`;
   const ttl = 15 * 60 * 1000;
   const token = () => Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
   const inventory = async (options) => {
@@ -127,22 +129,25 @@ const __codex_paginate_search = (search) => {
     return { paths, receipt };
   };
   const identities = async (scope) => {
-    const sources = [];
-    let environment_id;
-    // Each read is cancellable through its existing native tool owner. Keep
-    // serial admission; no task can outlive a failed/cancelled page request.
-    for (const path of scope.paths) {
-      // The checksum owner resolves cwd-relative names and binds their absolute
-      // paths/environment as well as their opened-object identities. Empty
-      // inventories cannot yield a continuation and need no synthetic identity.
+    const acquire = async (path, environment_id) => {
       const source = await tools.checksum_file({ path, ...(environment_id ? { environment_id } : {}) });
       if (typeof source.environment_id !== "string" ||
           (environment_id !== undefined && source.environment_id !== environment_id) || typeof source.path !== "string" ||
           !/^[0-9a-f]{64}$/.test(source.sha256) || typeof source.source_identity !== "string")
         throw new Error("source identity unavailable");
-      environment_id = source.environment_id;
-      sources.push({ path: source.path, environment_id, sha256: source.sha256,
-        source_identity: source.source_identity, bytes_hashed: source.bytes_hashed });
+      return { path: source.path, environment_id: source.environment_id, sha256: source.sha256,
+        source_identity: source.source_identity, bytes_hashed: source.bytes_hashed };
+    };
+    if (!scope.paths.length) return [];
+    const first = await acquire(scope.paths[0]);
+    const sources = [first];
+    for (let offset = 1; offset < scope.paths.length; offset += 8) {
+      const requests = scope.paths.slice(offset, offset + 8);
+      const settled = await Promise.allSettled(requests.map(path => acquire(path, first.environment_id)));
+      for (const result of settled) {
+        if (result.status === "rejected") throw result.reason;
+        sources.push(result.value);
+      }
     }
     return sources;
   };
@@ -259,20 +264,25 @@ const __codex_paginate_search = (search) => {
         opts.glob.some(glob => typeof glob !== "string" || !glob))
       throw new TypeError("invalid paged search paths or globs");
     currentScope = __codex_search_scope({ ...opts, page_size: request.page_size });
-    let state, id, index = 0;
+    let state, key, index = 0, storageError;
     if (options.cursor !== undefined) {
-      const parts = /^search-v1:([a-z0-9]+):(\d+):([a-z0-9]+)$/.exec(options.cursor);
+      const current = /^search-v2:([0-9]{13}_[a-z0-9]+):(\d+)$/.exec(options.cursor);
+      const legacy = current ? null : /^search-v1:([a-z0-9]+):(\d+):([a-z0-9]+)$/.exec(options.cursor);
+      const parts = current ?? legacy;
       if (!parts) return incomplete(pattern, "invalid_cursor");
-      id = parts[1];
-      state = load(prefix + id);
+      key = parts[1];
+      const storeKey = (current ? prefix : legacyPrefix) + key;
+      state = load(storeKey);
       index = Number(parts[2]);
-      if (!state || state.version !== 1 || Date.now() >= state.expires_at) {
-        // Reclaim only this helper's expired state, never unrelated session work.
-        if (state?.version === 1 && Date.now() >= state.expires_at) deleteStored(prefix + id);
+      if (!state || state.version !== (current ? 2 : 1) || Date.now() >= state.expires_at) {
+        if (state?.version === (current ? 2 : 1) && Date.now() >= state.expires_at) deleteStored(storeKey);
         return incomplete(pattern, "traversal_state_expired");
       }
-      if (!Number.isSafeInteger(index) || index < 1 || state.cursors[index] !== options.cursor ||
-          !validPageSize(state.request?.page_size) || typeof state.request?.options?.hydrate !== "boolean")
+      if (!Number.isSafeInteger(index) || index < 1 ||
+          !validPageSize(state.request?.page_size) || typeof state.request?.options?.hydrate !== "boolean" ||
+          index >= Math.ceil(state.result?.match_count / state.request.page_size) ||
+          (legacy && state.cursors?.[index] !== options.cursor) ||
+          (current && continuation(key, index) !== options.cursor))
         return incomplete(pattern, "invalid_cursor");
       // The bound traversal already chose its size and hydration. Omitted
       // values reuse those choices; supplied values must still match below.
@@ -302,13 +312,21 @@ const __codex_paginate_search = (search) => {
         // Native parsing already deduplicates path/line identities. Sort once,
         // then retain exact page positions, independent of rg's worker order.
         for (const entry of result.files) entry.lines.sort((a, b) => a.line - b.line);
-        do { id = token(); } while (load(prefix + id) !== undefined);
+        const now = Date.now(), expires_at = now + ttl;
         const pages = Math.ceil(result.match_count / request.page_size);
-        state = { version: 1, expires_at: Date.now() + ttl, request, scope, sources, result,
-          cursors: Array.from({ length: pages }, (_, page) => `search-v1:${id}:${page}:${token()}`) };
-        // Storage admission is transactional and bounded by the existing 8 MiB
-        // session quota. Failure returns no usable cursor and no clean coverage.
-        if (pages > 1) store(prefix + id, state);
+        state = { version: 2, expires_at, request, scope, sources, result };
+        if (pages > 1) {
+          try {
+            for (const expired of expiredSearchKeys(now)) deleteStored(expired);
+            do { key = `${String(expires_at).padStart(13, "0")}_${token()}`; }
+            while (load(prefix + key) !== undefined);
+            store(prefix + key, state);
+          } catch (cause) {
+            // Acquisition and freshness already succeeded. Return the bounded
+            // first page with totals, but never promise an uncommitted cursor.
+            storageError = cause?.message ?? String(cause);
+          }
+        }
       }
       if (Date.now() >= state.expires_at) return incomplete(pattern, "traversal_state_expired");
       const start = index * request.page_size, end = Math.min(start + request.page_size, state.result.match_count);
@@ -338,8 +356,14 @@ const __codex_paginate_search = (search) => {
         complete: !more && state.result.complete, search_complete: !more,
         coverage: { ...state.result.coverage, scope: currentScope, complete: !more, lower_bound: more, consistent: true,
           result_limit_hit: more, reasons: more ? ["page_limit"] : [] },
-        continuation: more ? state.cursors[index + 1] : null,
+        continuation: more && storageError === undefined
+          ? (state.version === 1 ? state.cursors[index + 1] : continuation(key, index + 1))
+          : null,
         pagination: { consistent: true, start, end, total_matching_lines: state.result.match_count,
+          ...(storageError === undefined ? {} : {
+            reason: "traversal_storage_unavailable", storage_error: storageError,
+            acquired_search_complete: true,
+          }),
           // Only the admitted, uncapped search supplies totals; never sum
           // page file counts or promote partial results to full counts.
           count_scope: "page",

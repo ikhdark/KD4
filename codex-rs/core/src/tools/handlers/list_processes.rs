@@ -53,7 +53,7 @@ fn deserialize_present_bool<'de, D: serde::Deserializer<'de>>(
 }
 
 struct Filter {
-    names: Vec<String>,
+    names: Vec<ProcessNamePattern>,
     pids: Vec<u32>,
     parent_pid: Option<u32>,
     command_line: Option<regex::Regex>,
@@ -78,7 +78,7 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
         );
         ToolSpec::Function(ResponsesApiTool {
             name: "list_processes".into(),
-            description: "List processes on this local Windows host without starting a shell: a Toolhelp snapshot plus limited-information process handles. Filters combine with AND; entries within names or pids combine with OR. Command lines are read only for command_line_regex or include_command_line. Protected or exited processes can lack path, times, memory or command line; they are counted, and with command_line_regex they cannot match, so absence among them is unknown. Point-in-time and read-only: processes can exit and ids be reused afterwards, parent_pid may name an exited or reused process, and nothing is signaled or stopped. after_pid takes a fresh live snapshot with no guarantee against changes or PID reuse across pages. For an oversized direct result, use read_tool_output with the returned recovery arguments to recover that exact captured page instead.".into(),
+            description: "List processes on this local Windows host without starting a shell: a Toolhelp snapshot plus limited-information process handles. Filters combine with AND; entries within names or pids combine with OR. Command lines are read only for command_line_regex or include_command_line. Protected, exited or identity-unverified processes can lack path, times, memory or command line; they are counted, and with command_line_regex they cannot match, so absence among them is unknown. Point-in-time and read-only: processes can exit and ids be reused afterwards, parent_pid may name an exited or reused process, and nothing is signaled or stopped. after_pid takes a fresh live snapshot with no guarantee against changes or PID reuse across pages. For an oversized direct result, use read_tool_output with the returned recovery arguments to recover that exact captured page instead.".into(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(BTreeMap::from([
@@ -171,7 +171,7 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
                 .transpose()?;
             let include_command_line = args.include_command_line.unwrap_or(command_line.is_some());
             let filter = Filter {
-                names: args.names.iter().map(|name| name.to_lowercase()).collect(),
+                names: args.names.iter().map(|name| ProcessNamePattern::new(name)).collect(),
                 pids: args.pids,
                 parent_pid: args.parent_pid,
                 command_line,
@@ -212,30 +212,31 @@ impl CoreToolRuntime for ListProcessesHandler {
     }
 }
 
-fn name_matches(pattern: &str, name: &str) -> bool {
-    let name = name.to_lowercase();
-    let stem = name.strip_suffix(".exe").unwrap_or(&name);
-    glob(pattern, &name) || glob(pattern, stem)
+struct ProcessNamePattern {
+    parts: Vec<String>,
 }
 
-/// `*` matches any run of characters; everything else is literal.
-fn glob(pattern: &str, text: &str) -> bool {
-    let mut parts = pattern.split('*');
-    let first = parts.next().unwrap_or_default();
-    let Some(mut rest) = text.strip_prefix(first) else {
-        return false;
-    };
-    let parts = parts.collect::<Vec<_>>();
-    let Some((last, middle)) = parts.split_last() else {
-        return rest.is_empty();
-    };
-    for part in middle {
-        match rest.find(part) {
-            Some(index) => rest = &rest[index + part.len()..],
-            None => return false,
-        }
+impl ProcessNamePattern {
+    fn new(pattern: &str) -> Self {
+        Self { parts: pattern.to_lowercase().split('*').map(str::to_owned).collect() }
     }
-    rest.len() >= last.len() && rest.ends_with(last)
+
+    fn matches(&self, name: &str) -> bool {
+        self.matches_full(name)
+            || name.strip_suffix(".exe").is_some_and(|stem| self.matches_full(stem))
+    }
+
+    fn matches_full(&self, text: &str) -> bool {
+        let [first, middle @ .., last] = self.parts.as_slice() else {
+            return self.parts.first().is_some_and(|part| part == text);
+        };
+        let Some(mut rest) = text.strip_prefix(first) else { return false; };
+        for part in middle {
+            let Some(index) = rest.find(part) else { return false; };
+            rest = &rest[index + part.len()..];
+        }
+        rest.ends_with(last)
+    }
 }
 
 struct Entry {
@@ -293,21 +294,44 @@ fn command_line_preview(
     process["command_line"] = json!(line);
 }
 
-fn list(filter: &Filter, cancellation: &CancellationToken) -> Result<serde_json::Value, String> {
-    let observed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+fn matching_entries(filter: &Filter, cancellation: &CancellationToken) -> Result<Vec<Entry>, String> {
     let mut entries = Vec::new();
     for entry in platform::snapshot(cancellation)? {
         check_cancelled(cancellation)?;
-        if filter.after_pid.is_none_or(|after| entry.pid > after)
-            && (filter.pids.is_empty() || filter.pids.contains(&entry.pid))
-            && filter.parent_pid.is_none_or(|parent| entry.parent_pid == parent)
-            && (filter.names.is_empty()
-                || filter.names.iter().any(|pattern| name_matches(pattern, &entry.name)))
+        if filter.after_pid.is_some_and(|after| entry.pid <= after)
+            || (!filter.pids.is_empty() && !filter.pids.contains(&entry.pid))
+            || filter.parent_pid.is_some_and(|parent| entry.parent_pid != parent)
         {
-            entries.push(entry);
+            continue;
         }
+        if !filter.names.is_empty() {
+            let name = entry.name.to_lowercase();
+            if !filter.names.iter().any(|pattern| pattern.matches(&name)) {
+                continue;
+            }
+        }
+        entries.push(entry);
     }
     entries.sort_by_key(|entry| entry.pid);
+    Ok(entries)
+}
+
+fn list(filter: &Filter, cancellation: &CancellationToken) -> Result<serde_json::Value, String> {
+    let candidates = matching_entries(filter, cancellation)?;
+    let take = if filter.command_line.is_some() { candidates.len() } else { filter.limit };
+    let mut handles = BTreeMap::new();
+    // Open candidate handles before the authoritative snapshot. A process
+    // still alive after that snapshot has held its unique PID across capture,
+    // making the join independent of clock changes and executable name reuse.
+    for entry in candidates.into_iter().take(take) {
+        check_cancelled(cancellation)?;
+        if let Some(process) = platform::Process::open(entry.pid) {
+            handles.insert(entry.pid, process);
+        }
+    }
+    let observed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let entries = matching_entries(filter, cancellation)?;
+    let mut path_buffer = Vec::new();
     let read_command_line = filter.include_command_line || filter.command_line.is_some();
     let mut matched = 0usize;
     let mut details_unavailable = 0usize;
@@ -320,9 +344,7 @@ fn list(filter: &Filter, cancellation: &CancellationToken) -> Result<serde_json:
             matched += 1;
             continue;
         }
-        // Keep the same limited-query handle for filtering and details: reopening
-        // by PID could combine observations of two different processes after reuse.
-        let handle = platform::Process::open(entry.pid);
+        let handle = handles.remove(&entry.pid).filter(platform::Process::is_running);
         check_cancelled(cancellation)?;
         let command_line = if read_command_line {
             let line = handle.as_ref().and_then(|process| process.command_line(cancellation));
@@ -344,7 +366,7 @@ fn list(filter: &Filter, cancellation: &CancellationToken) -> Result<serde_json:
             continue;
         }
         let details = match handle {
-            Some(process) => process.details(cancellation)?,
+            Some(process) => process.details(cancellation, &mut path_buffer)?,
             None => Details::default(),
         };
         if details.path.is_none()
@@ -387,6 +409,7 @@ mod platform {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Foundation::UNICODE_STRING;
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::CreateToolhelp32Snapshot;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::Process32FirstW;
@@ -399,6 +422,8 @@ mod platform {
     use windows_sys::Win32::System::Threading::PROCESS_NAME_WIN32;
     use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
     use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+    use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     use super::Details;
     use super::Entry;
@@ -474,7 +499,7 @@ mod platform {
     impl Process {
         pub(super) fn open(pid: u32) -> Option<Self> {
             // SAFETY: plain Win32 call; a null handle means no access.
-            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
             if handle.is_null() {
                 None
             } else {
@@ -482,15 +507,24 @@ mod platform {
             }
         }
 
+        pub(super) fn is_running(&self) -> bool {
+            // SAFETY: the handle is valid and includes SYNCHRONIZE; zero does not block.
+            (unsafe { WaitForSingleObject(self.handle.0, 0) }) == WAIT_TIMEOUT
+        }
+
         pub(super) fn command_line(&self, cancellation: &CancellationToken) -> Option<String> {
             query_command_line(self.handle.0, cancellation)
         }
 
-        pub(super) fn details(&self, cancellation: &CancellationToken) -> Result<Details, String> {
+        pub(super) fn details(
+            &self,
+            cancellation: &CancellationToken,
+            path: &mut Vec<u16>,
+        ) -> Result<Details, String> {
             check_cancelled(cancellation)?;
             let handle = &self.handle;
             let mut details = Details::default();
-            let mut path = vec![0u16; 32_768];
+            path.resize(32_768, 0);
             let mut size = path.len() as u32;
             // SAFETY: the buffer holds `size` UTF-16 units.
             if unsafe { QueryFullProcessImageNameW(handle.0, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut size) } != 0 {
@@ -584,11 +618,19 @@ mod platform {
             None
         }
 
+        pub(super) fn is_running(&self) -> bool {
+            false
+        }
+
         pub(super) fn command_line(&self, _cancellation: &CancellationToken) -> Option<String> {
             None
         }
 
-        pub(super) fn details(&self, _cancellation: &CancellationToken) -> Result<Details, String> {
+        pub(super) fn details(
+            &self,
+            _cancellation: &CancellationToken,
+            _path: &mut Vec<u16>,
+        ) -> Result<Details, String> {
             Ok(Details::default())
         }
     }

@@ -8,7 +8,7 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
  */
 export type FsRemoveParams = {
 /**
- * Absolute path to remove.
+ * Absolute path to remove. Accepts a native path or a `file:` URI.
  */
 path: AbsolutePathBuf,
 /**

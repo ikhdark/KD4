@@ -1,10 +1,12 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 //! Cross-platform file system notification library
 //!
 //! # Installation
 //!
 //! ```toml
 //! [dependencies]
-//! notify = "9.0.0-rc.5"
+//! notify = "9.0.0"
 //! ```
 //!
 //! If you want debounced events (or don't need them in-order), see [notify-debouncer-mini](https://docs.rs/notify-debouncer-mini/latest/notify_debouncer_mini/)
@@ -29,7 +31,7 @@
 //! Events are serializable via [serde](https://serde.rs) if the `serde` feature is enabled:
 //!
 //! ```toml
-//! notify = { version = "9.0.0-rc.5", features = ["serde"] }
+//! notify = { version = "9.0.0", features = ["serde"] }
 //! ```
 //!
 //! # Known Problems
@@ -37,9 +39,15 @@
 //! ### Network filesystems
 //!
 //! Network mounted filesystems like NFS may not emit any events for notify to listen to.
-//! This applies especially to WSL programs watching windows paths ([issue #254](https://github.com/notify-rs/notify/issues/254)).
 //!
-//! A workaround is the [`PollWatcher`] backend.
+//! A workaround is to use [`PollWatcher`] explicitly for paths affected by these limitations.
+//! Set the scan interval with [`Config::with_poll_interval`] (the default is 30 seconds).
+//! Shorter intervals reduce detection latency but increase filesystem I/O.
+//! Polling compares the state observed at each scan; changes that occur and are reverted between
+//! scans may be missed.
+//!
+//! Enable [`Config::with_compare_contents`] to detect changes that preserve modification times
+//! and file sizes. This reads and hashes every regular file on each scan.
 //!
 //! ### Docker with Linux on macOS M1
 //!
@@ -53,6 +61,26 @@
 //! belong to you. In this case, reverting to the pollwatcher can fix the issue,
 //! with a slight performance cost.
 //!
+//! ### macOS, FSEvents: limit on watched paths
+//!
+//! To avoid an FSEvents bug that closes unrelated file descriptors, notify limits the
+//! combined stream roots of its FSEvents watchers to `floor(soft RLIMIT_NOFILE / 12)`
+//! per process (21 for a soft limit of 256). This is a precaution based on observed
+//! behavior, not a limit documented by Apple.
+//!
+//! Nested watches on the same volume share a recursive ancestor's stream root.
+//! Files beneath that root do not count separately.
+//!
+//! An operation that exceeds the current limit fails with [`ErrorKind::MaxFilesWatch`],
+//! leaving existing watches running. Removing a recursive watch or changing it to
+//! [`RecursiveMode::NonRecursive`] can expose nested watches as separate roots;
+//! unwatch those first if necessary. Lowering the soft limit can also prevent removals
+//! until the replacement stream fits.
+//! [`Watcher::update_paths`] checks each operation and preserves successful earlier operations.
+//!
+//! To watch more paths, raise `RLIMIT_NOFILE`, watch a common ancestor recursively, or
+//! use another backend. kqueue also has descriptor limits; [`PollWatcher`] avoids this limit.
+//!
 //! ### macOS/APFS: `std::fs::copy` can trigger events on the source path
 //!
 //! On APFS, `std::fs::copy` may use copy-on-write cloning (`fclonefileat`/`clonefile`).
@@ -64,40 +92,103 @@
 //! filter out metadata-only events if they're not relevant (e.g. don't include
 //! `EventKindMask::MODIFY_META` in [`Config::with_event_kinds`]).
 //!
-//! ### Editor Behaviour
+//! ### Editor Behavior
 //!
 //! If you rely on precise events (Write/Delete/Create..), you will notice that the actual events
 //! can differ a lot between file editors. Some truncate the file on save, some create a new one and replace the old one.
-//! See also [this](https://github.com/notify-rs/notify/issues/247) and [this](https://github.com/notify-rs/notify/issues/113#issuecomment-281836995) issues for example.
+//! With inotify, a watch follows the file's inode, so replacing the file can stop notifications
+//! for subsequent saves.
 //!
-//! ### Parent folder deletion
+//! To observe subsequent saves after a file is replaced, watch its parent directory with
+//! [`RecursiveMode::NonRecursive`] and filter events whose [`Event::paths`] contain the target
+//! file's path. Check all paths in an event, since a rename event can include both the old and
+//! new paths.
+//! See also [issue #247](https://github.com/notify-rs/notify/issues/247) and
+//! [issue #113](https://github.com/notify-rs/notify/issues/113#issuecomment-281836995).
 //!
-//! If you want to receive an event for a deletion of folder `b` for the path `/a/b/..`, you will have to watch its parent `/a`.
-//! See [here](https://github.com/notify-rs/notify/issues/403) for more details.
+//! ### Changes to watched paths
+//!
+//! Renaming, moving, or deleting a directly watched file or directory affects backends differently:
+//!
+//! | Backend | Rename / move | Delete | New item at original path |
+//! | --- | --- | --- | --- |
+//! | inotify | Old object, old paths | Watch ends | Rewatch required |
+//! | Windows (directory) | Old object, old paths | Watch ends | Rewatch required |
+//! | Windows (file) | Original path | Watch kept | Events possible |
+//! | FSEvents (macOS) | Original path | Watch kept | Events possible |
+//! | kqueue | Watch ends | Watch ends | Rewatch required |
+//! | [`PollWatcher`] | Original path | Watch kept | Detected on scan |
+//!
+//! Exact events depend on the filesystem and operation; see
+//! [issue #554](https://github.com/notify-rs/notify/issues/554).
+//! Windows may emit no event for a directory rename or move.
+//!
+//! To detect changes to `/a/b`, also watch `/a` with [`RecursiveMode::NonRecursive`] and
+//! recheck the target when the parent reports a change. Remove any surviving watch with
+//! [`Watcher::unwatch`] before watching the desired path again, once it exists.
+//! This assumes the parent stays in place; see [issue #403](https://github.com/notify-rs/notify/issues/403).
+//!
+//! For a fixed path that may disappear and return, use [`PollWatcher`]. The path must exist
+//! when registered; changes that occur and are reverted between scans can be missed.
+//!
+//! ### kqueue: event details
+//!
+//! kqueue does not identify the type of a deleted entry, and this backend does not cache it,
+//! so removal events use [`event::RemoveKind::Any`].
+//! A non-recursive directory watch reports changes to directory entries as events on the
+//! directory itself, without identifying the affected child. Watch individual files to receive
+//! their data changes, or use [`RecursiveMode::Recursive`] to track children.
+//! See [issue #644](https://github.com/notify-rs/notify/issues/644).
+//!
+//! Recursive watches discover new entries by scanning directories after a notification.
+//! Files created and removed between scans and intermediate paths in rapid renames can be missed.
+//! Descendants found while registering a newly created directory are watched, but do not receive
+//! individual creation events. Do not rely on receiving a separate event for every operation.
+//!
+//! ### kqueue: recursive watches and file descriptor limits
+//!
+//! The kqueue backend keeps an open file descriptor for each watched file and directory.
+//! Large recursive watches, including `/`, can exceed the process or system limit and fail
+//! with [`ErrorKind::MaxFilesWatch`]. On macOS, use FSEvents for large trees: keep the default
+//! features (or enable `macos_fsevent`) and do not enable `macos_kqueue`. Enabling `macos_kqueue`
+//! also changes [`RecommendedWatcher`] to kqueue, even when `macos_fsevent` is enabled.
+//!
+//! During a recursive kqueue watch, missing children are skipped. Other child errors, such as
+//! permission failures or symbolic link cycles, are sent to the event handler while the walk
+//! continues through the rest of the tree. A successful `watch()` can therefore leave some
+//! descendants unwatched; handle error events to detect incomplete coverage.
+//! Failure to watch or read the requested root, reaching the watch limit, or failure to register
+//! the watches returns an error from `watch()`. Already installed watches are not rolled back.
+//!
+//! Recursive kqueue watches skip FIFOs, sockets, and device files without reporting errors.
+//! Symbolic links to these special files are also skipped. Watching a special file directly
+//! returns an [`ErrorKind::Io`] error with [`std::io::ErrorKind::Unsupported`].
+//!
+//! When filesystem events trigger further watch additions, failures are sent to the event
+//! handler; reaching the watch limit stops the remaining additions in that batch.
+//! Repeated recoverable errors for the same known path are reported once per request or event
+//! batch. Later changes to the parent directory can retry failed entries and report errors again.
+//!
+//! See [issue #703](https://github.com/notify-rs/notify/issues/703),
+//! [issue #455](https://github.com/notify-rs/notify/issues/455), and
+//! [issue #596](https://github.com/notify-rs/notify/issues/596).
 //!
 //! ### Pseudo Filesystems like /proc, /sys
 //!
 //! Some filesystems like `/proc` and `/sys` on *nix do not emit change events or use correct file change dates.
 //! To circumvent that problem you can use the [`PollWatcher`] with the `compare_contents` option.
 //!
-//! ### Linux: Bad File Descriptor / No space left on device
-//!
-//! This may be the case of running into the max-files watched limits of your user or system.
-//! (Files also includes folders.) Note that for recursive watched folders each file and folder inside counts towards the limit.
-//!
-//! You may increase this limit in linux via
-//! ```sh
-//! sudo sysctl fs.inotify.max_user_instances=8192 # example number
-//! sudo sysctl fs.inotify.max_user_watches=524288 # example number
-//! sudo sysctl -p
-//! ```
-//!
-//! Note that the [`PollWatcher`] is not restricted by this limitation, so it may be an alternative if your users can't increase the limit.
-//!
 //! ### Watching large directories
 //!
 //! When watching a very large amount of files, notify may fail to receive all events.
 //! For example the linux backend is documented to not be a 100% reliable source. See also issue [#412](https://github.com/notify-rs/notify/issues/412).
+//!
+//! ### Watching many paths on macOS
+//!
+//! Use [`Watcher::update_paths`] to register many paths in one batch. The FSEvents backend
+//! rebuilds its stream when adding a path that is not already covered by a recursive watch on
+//! the same volume. Adding N independent paths with separate [`Watcher::watch`] calls therefore
+//! registers O(N²) paths in total; a single batch rebuilds the stream only once.
 //!
 //! # Examples
 //!
@@ -144,7 +235,7 @@
 //! ## With different configurations
 //!
 //! It is possible to create several watchers with different configurations or implementations that
-//! all call the same event function. This can accommodate advanced behaviour or work around limits.
+//! all call the same event function. This can accommodate advanced behavior or work around limits.
 //!
 //! ```text
 //! # use notify::{RecursiveMode, Result, Watcher};
@@ -178,16 +269,17 @@
 
 #![deny(missing_docs)]
 
-pub use config::{Config, PathOp, RecursiveMode, WatchPathConfig, WindowsPathSeparatorStyle};
+pub use config::{
+    Config, PathOp, RecursiveMode, WatchPathConfig, WatchedPath, WindowsPathSeparatorStyle,
+};
 pub use error::{Error, ErrorKind, Result, UpdatePathsError};
 pub use notify_types::event::{self, Event, EventKind, EventKindMask};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub(crate) type StdResult<T, E> = std::result::Result<T, E>;
 pub(crate) type Receiver<T> = std::sync::mpsc::Receiver<T>;
 pub(crate) type Sender<T> = std::sync::mpsc::Sender<T>;
 #[cfg(any(
-    target_os = "linux",
     target_os = "android",
     all(target_os = "freebsd", notify_freebsd_inotify),
     target_os = "windows",
@@ -200,7 +292,6 @@ pub(crate) fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
 }
 
 #[cfg(any(
-    target_os = "linux",
     target_os = "android",
     all(target_os = "freebsd", notify_freebsd_inotify),
     target_os = "windows",
@@ -213,7 +304,6 @@ pub(crate) fn bounded<T>(cap: usize) -> (BoundSender<T>, Receiver<T>) {
 #[cfg(all(target_os = "macos", not(feature = "macos_kqueue")))]
 pub use crate::fsevent::FsEventWatcher;
 #[cfg(any(
-    target_os = "linux",
     target_os = "android",
     all(target_os = "freebsd", notify_freebsd_inotify),
 ))]
@@ -235,7 +325,6 @@ pub use windows::ReadDirectoryChangesWatcher;
 #[cfg(all(target_os = "macos", not(feature = "macos_kqueue")))]
 pub mod fsevent;
 #[cfg(any(
-    target_os = "linux",
     target_os = "android",
     all(target_os = "freebsd", notify_freebsd_inotify),
 ))]
@@ -258,7 +347,16 @@ pub mod poll;
 mod config;
 mod error;
 mod paths;
-
+#[cfg(any(
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "ios",
+    all(target_os = "macos", feature = "macos_kqueue")
+))]
+mod walk;
 
 /// The set of requirements for watcher event handling functions.
 ///
@@ -391,12 +489,11 @@ pub trait Watcher {
     /// independent watch is not added, and a single call to [`Watcher::unwatch`] removes the
     /// watched path.
     ///
-    /// On some platforms, if the `path` is renamed or removed while being watched, behaviour may
-    /// be unexpected. See discussions in [#165] and [#166]. If less surprising behaviour is wanted
-    /// one may non-recursively watch the _parent_ directory as well and manage related events.
+    /// To add many paths at once, use [`Watcher::update_paths`]. On macOS, this avoids rebuilding
+    /// the FSEvents stream for each path.
     ///
-    /// [#165]: https://github.com/notify-rs/notify/issues/165
-    /// [#166]: https://github.com/notify-rs/notify/issues/166
+    /// For rename, move, and deletion behavior, see
+    /// [Changes to watched paths](crate#changes-to-watched-paths).
     fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()>;
 
     /// Begin watching a path with per-path settings.
@@ -404,26 +501,35 @@ pub trait Watcher {
     /// Behaves like [`Watcher::watch`], with the options in `config` applied to this watch alone.
     /// Backends that do not implement a given option ignore it, so the default implementation
     /// applies only [`WatchPathConfig::recursive_mode`].
+    /// All built-in event-producing backends support [`WatchPathConfig::with_user_data`].
     ///
     /// # Errors
     ///
     /// Returns an error in the case that `path` does not exist or if adding the watch fails.
+    /// The error carries [`WatchPathConfig::user_data`] through [`Error::user_data`].
     fn watch_with(&mut self, path: &Path, config: WatchPathConfig) -> Result<()> {
         self.watch(path, config.recursive_mode())
+            .map_err(|err| err.set_user_data_opt(config.user_data()))
     }
 
     /// Stop watching a path.
     ///
+    /// Only a path that was passed to [`Watcher::watch`] can be unwatched. A recursive watch
+    /// above `path` keeps reporting it, so unwatching cannot exclude a subtree from a recursive
+    /// watch.
+    ///
     /// # Errors
     ///
     /// Returns an error in the case that `path` has not been watched or if removing the watch
-    /// fails.
+    /// fails. A path that only a recursive watch above it covers has not been watched, and
+    /// unwatching it returns [`ErrorKind::WatchNotFound`].
     fn unwatch(&mut self, path: &Path) -> Result<()>;
 
     /// Add/remove paths to watch in batch.
     ///
     /// For some [`Watcher`] implementations this method provides better performance than multiple
     /// calls to [`Watcher::watch`] and [`Watcher::unwatch`] if you want to add/remove many paths at once.
+    /// In particular, the FSEvents backend on macOS rebuilds its stream only once for the whole batch.
     ///
     /// # Errors
     ///
@@ -456,6 +562,10 @@ pub trait Watcher {
     /// # Ok(())
     /// # }
     /// ```
+    #[expect(
+        clippy::result_large_err,
+        reason = "Keep the public error, including the failed PathOp and its configuration, unboxed"
+    )]
     fn update_paths(&mut self, ops: Vec<PathOp>) -> StdResult<(), UpdatePathsError> {
         update_paths(ops, |op| match op {
             PathOp::Watch(path, config) => self
@@ -467,7 +577,7 @@ pub trait Watcher {
 
     /// Configure the watcher at runtime.
     ///
-    /// See the [`Config`](config/struct.Config.html) struct for all configuration options.
+    /// See the [`Config`] struct for all configuration options.
     ///
     /// # Returns
     ///
@@ -486,7 +596,7 @@ pub trait Watcher {
     /// # Errors
     ///
     /// Returns an error if the watcher implementation cannot provide this information.
-    fn watched_paths(&self) -> Result<Vec<(PathBuf, RecursiveMode)>> {
+    fn watched_paths(&self) -> Result<Vec<WatchedPath>> {
         Err(Error::generic(
             "listing watched paths is not supported by this watcher",
         ))
@@ -500,7 +610,6 @@ pub trait Watcher {
 
 /// The recommended [`Watcher`] implementation for the current platform
 #[cfg(any(
-    target_os = "linux",
     target_os = "android",
     all(target_os = "freebsd", notify_freebsd_inotify),
 ))]
@@ -523,7 +632,6 @@ pub type RecommendedWatcher = ReadDirectoryChangesWatcher;
 pub type RecommendedWatcher = KqueueWatcher;
 /// The recommended [`Watcher`] implementation for the current platform
 #[cfg(not(any(
-    target_os = "linux",
     target_os = "android",
     target_os = "macos",
     target_os = "windows",
@@ -558,6 +666,10 @@ where
     RecommendedWatcher::new(event_handler, Config::default())
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "Match Watcher::update_paths without changing the public batch error type"
+)]
 pub(crate) fn update_paths<F>(ops: Vec<PathOp>, mut apply: F) -> StdResult<(), UpdatePathsError>
 where
     F: FnMut(PathOp) -> StdResult<(), (PathOp, Error)>,
@@ -569,7 +681,8 @@ where
                 source,
                 origin: Some(error_op),
                 remaining: iter.collect(),
-            });
+            }
+            .with_origin_user_data());
         }
     }
     Ok(())

@@ -123,7 +123,7 @@ impl ElicitationClientService {
             validate_mcp_elicitation_form_schema(&schema)
                 .map_err(|err| rmcp::ErrorData::invalid_params(err, None))?;
         }
-        let RequestContext { id, meta, .. } = context;
+        let RequestContext { ct, id, meta, .. } = context;
         // Operation timing is distinct from the global UI pause owned by the
         // caller. Concurrent uncorrelated dialogs use the registry's bounded
         // policy rather than silently spending the eliciting operation's budget.
@@ -134,9 +134,13 @@ impl ElicitationClientService {
             Elicitation::Mcp(rmcp::model::ElicitRequestParams::UrlElicitationParams { .. })
         );
         let request = restore_context_meta(request, meta);
-        let mut response = (self.send_elicitation)(id, request)
-            .await
-            .map_err(|err| rmcp::ErrorData::internal_error(err.to_string(), None))?;
+        let mut response = tokio::select! {
+            biased;
+            () = ct.cancelled() => {
+                return Err(rmcp::ErrorData::internal_error("MCP elicitation was cancelled", None));
+            }
+            result = (self.send_elicitation)(id, request) => result,
+        }.map_err(|err| rmcp::ErrorData::internal_error(err.to_string(), None))?;
         if is_mcp && let Err(reason) = normalize_mcp_response(&mut response, is_url) {
             tracing::warn!(reason, "invalid MCP elicitation response");
             return Ok(ElicitationResponse {
@@ -221,6 +225,14 @@ fn custom_mcp_elicitation(request: CustomRequest) -> Result<Elicitation, rmcp::E
     let raw_params = request
         .params
         .ok_or_else(|| rmcp::ErrorData::invalid_params("missing params", None))?;
+    if raw_params.get("mode").and_then(serde_json::Value::as_str) != Some("url")
+        && let Some(schema) = raw_params.get("requestedSchema")
+    {
+        // This fallback still has the exact JSON numbers. Validate before
+        // RMCP materializes floating-point fields or refuses an integer shape.
+        validate_mcp_elicitation_form_schema(schema)
+            .map_err(|err| rmcp::ErrorData::invalid_params(err, None))?;
+    }
     let params: rmcp::model::ElicitRequestParams = serde_json::from_value(raw_params)
         .map_err(|err| rmcp::ErrorData::invalid_params(err.to_string(), None))?;
     Ok(Elicitation::Mcp(params))

@@ -29,10 +29,11 @@ pub fn thread_mailbox_path(home: &Path, id: codex_protocol::ThreadId) -> PathBuf
     home.join("agent-mailbox").join(format!("{id}.json"))
 }
 
-fn auxiliary_paths(id: codex_protocol::ThreadId) -> [PathBuf; 5] {
+fn auxiliary_paths(id: codex_protocol::ThreadId) -> [PathBuf; 6] {
     [
         PathBuf::from("tool-history").join(format!("{id}.json")),
         PathBuf::from("tool-history").join(format!("{id}.journal.jsonl")),
+        PathBuf::from("tool-history").join(format!("{id}.attempts")),
         PathBuf::from("command-execution-cache").join(format!("{id}.json")),
         PathBuf::from("code-mode-state").join(format!("{id}.json")),
         thread_mailbox_path(Path::new(""), id),
@@ -76,30 +77,13 @@ fn storage_retired_marker_path(home: &Path, id: codex_protocol::ThreadId) -> Pat
 
 fn validate_storage_retired_marker(path: &Path) -> std::io::Result<()> {
     use std::io::Read;
-    use std::os::windows::fs::MetadataExt;
-    use std::os::windows::fs::OpenOptionsExt;
-
-    const FILE_SHARE_READ: u32 = 0x0000_0001;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let invalid_marker = || std::io::Error::other("invalid retired storage marker; files retained");
-
-    // Validate the opened file, without following a final-component reparse
-    // point or sharing the handle with a writer or deleter during inspection.
-    let file = std::fs::File::options()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || metadata.len() != STORAGE_RETIRED_MARKER.len() as u64
+    let file = codex_rollout::open_regular_rollout_identity_file(path)?;
+    if file.metadata()?.len() != STORAGE_RETIRED_MARKER.len() as u64
         || std::fs::canonicalize(path)? != path
     {
         return Err(invalid_marker());
     }
-
     let mut contents = Vec::new();
     file.take(STORAGE_RETIRED_MARKER.len() as u64 + 1)
         .read_to_end(&mut contents)?;
@@ -299,6 +283,21 @@ pub(super) enum DeleteRecovery {
 pub(super) async fn recover_staged_deletes(
     store: &LocalThreadStore,
 ) -> ThreadStoreResult<DeleteRecovery> {
+    recover_staged_deletes_inner(store, None).await
+}
+
+pub(super) async fn recover_deletes_for_threads(
+    store: &LocalThreadStore,
+    ids: &[codex_protocol::ThreadId],
+) -> ThreadStoreResult<DeleteRecovery> {
+    let ids = ids.iter().copied().collect();
+    recover_staged_deletes_inner(store, Some(&ids)).await
+}
+
+async fn recover_staged_deletes_inner(
+    store: &LocalThreadStore,
+    scope: Option<&HashSet<codex_protocol::ThreadId>>,
+) -> ThreadStoreResult<DeleteRecovery> {
     // A live staging guard or other maintenance may own this lock. Never
     // wait on a caller which could itself be trying to obtain the DB handle.
     let Some(moves) = codex_rollout::try_lock_rollout_moves(&store.config.codex_home)
@@ -309,6 +308,7 @@ pub(super) async fn recover_staged_deletes(
     };
     let moves = Arc::new(moves);
     let home = store.config.codex_home.clone();
+    let discovery_scope = scope.cloned();
     let (batches, mut more) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         let entries = match std::fs::read_dir(&home) {
             Ok(entries) => entries,
@@ -340,6 +340,14 @@ pub(super) async fn recover_staged_deletes(
             };
             match owner.try_lock() {
                 Ok(()) => {
+                    // Scoped callers must find their batch even behind a large
+                    // unrelated backlog. This cap bounds owned recovery work,
+                    // not the discovery needed to prove disjointness.
+                    if let Some(ids) = &discovery_scope
+                        && !staged_batch_may_overlap(&directory, ids)?
+                    {
+                        continue;
+                    }
                     if batches.len() == MAX_RECOVERY_BATCHES {
                         return Ok((batches, true));
                     }
@@ -354,7 +362,9 @@ pub(super) async fn recover_staged_deletes(
     .await
     .map_err(delete_recovery_error)?
     .map_err(delete_recovery_error)?;
+    let mut remaining = MAX_RECOVERY_ENTRIES;
     for (directory, owner) in batches {
+        let owner = Arc::new(owner);
         // Validate the batch and capture the selected DB decisions before any
         // filesystem mutation. Cancellation leaves the stage recoverable.
         let mut entries = match tokio::fs::read_dir(&directory).await {
@@ -378,8 +388,7 @@ pub(super) async fn recover_staged_deletes(
             }
         }
         drop(entries);
-        let mut decisions = Vec::new();
-        let mut more_in_batch = false;
+        let mut all_recovered = true;
         'kinds: for kind in STAGING_KINDS {
             let root = directory.join(kind);
             let mut entries = match tokio::fs::read_dir(&root).await {
@@ -388,69 +397,123 @@ pub(super) async fn recover_staged_deletes(
                 Err(err) => return Err(delete_recovery_error(err)),
             };
             while let Some(entry) = entries.next_entry().await.map_err(delete_recovery_error)? {
-                if decisions.len() == MAX_RECOVERY_ENTRIES {
-                    more_in_batch = true;
-                    break 'kinds;
-                }
-                if !entry.file_type().await.map_err(delete_recovery_error)?.is_dir() {
-                    return Err(delete_recovery_error("invalid staged thread directory"));
-                }
                 let id = codex_protocol::ThreadId::from_string(&entry.file_name().to_string_lossy())
                     .map_err(delete_recovery_error)?;
+                if scope.is_some_and(|ids| !ids.contains(&id)) {
+                    // Knowing the name is enough to establish disjoint
+                    // ownership; don't open or classify an unrelated stage.
+                    all_recovered = false;
+                    continue;
+                }
+                if !entry.file_type().await.map_err(delete_recovery_error)?.is_dir() {
+                    if scope.is_some() {
+                        return Err(delete_recovery_error("invalid staged thread directory"));
+                    }
+                    tracing::warn!(thread_id = %id, "invalid staged thread directory; preserving stage");
+                    all_recovered = false;
+                    more = true;
+                    continue;
+                }
+                if remaining == 0 {
+                    all_recovered = false;
+                    more = true;
+                    break 'kinds;
+                }
                 let root = entry.path();
-                let restore = should_restore_staged_delete(store, kind, &root, id).await?;
-                decisions.push((root, id, restore));
-            }
-        }
-        let home = store.config.codex_home.clone();
-        let mut ids: Vec<_> = decisions.iter().map(|(_, id, _)| *id).collect();
-        ids.sort_by_key(ToString::to_string);
-        ids.dedup();
-        let mut leases = Vec::new();
-        for id in ids {
-            leases.push(store.acquire_writer_lease(id, false).await?);
-        }
-        let moves = Arc::clone(&moves);
-        let completed_batch = tokio::task::spawn_blocking(move || -> ThreadStoreResult<bool> {
-            let _leases = leases;
-            let _moves = moves;
-            let home = std::fs::canonicalize(home).map_err(delete_recovery_error)?;
-            let mut remaining = MAX_RECOVERY_ENTRIES;
-            let mut rollout_locks = std::collections::BTreeMap::new();
-            for (root, id, restore) in decisions {
-                if !recover_staged_thread(
-                    &home,
-                    root,
-                    id,
-                    restore,
-                    &mut remaining,
-                    &mut rollout_locks,
-                )? {
-                    return Ok(false);
+                let budget = remaining;
+                let result = async {
+                    let restore = should_restore_staged_delete(store, kind, &root, id).await?;
+                    let lease = store.acquire_writer_lease(id, false).await?;
+                    let moves = Arc::clone(&moves);
+                    let owner = Arc::clone(&owner);
+                    let home = store.config.codex_home.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let (_lease, _moves, _owner) = (lease, moves, owner);
+                        let mut left = budget;
+                        let result = (|| {
+                            let home = std::fs::canonicalize(home).map_err(delete_recovery_error)?;
+                            recover_staged_thread(
+                                &home, root, id, restore, &mut left, &mut std::collections::BTreeMap::new(),
+                            )
+                        })();
+                        (result, left)
+                    })
+                    .await.map_err(delete_recovery_error)
+                }.await;
+                let result = match result {
+                    Ok((result, left)) => {
+                        remaining = left.min(budget - 1);
+                        result
+                    }
+                    Err(error) => {
+                        remaining -= 1;
+                        Err(error)
+                    }
+                };
+                match result {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        all_recovered = false;
+                        more = true;
+                    }
+                    Err(error) if scope.is_some() => return Err(error),
+                    Err(error) => {
+                        // The identity is known. Preserve its stage, and let
+                        // independent entries continue through the same pass.
+                        tracing::warn!(thread_id = %id, %error, "staged thread deletion recovery deferred");
+                        all_recovered = false;
+                        more = true;
+                    }
                 }
             }
-            if more_in_batch {
-                return Ok(false);
-            }
-            // Remove only directories proven empty. Never recursively erase
-            // unknown evidence or files added while recovery was in progress.
-            for kind in STAGING_KINDS {
-                remove_finished_stage_path(std::fs::remove_dir(directory.join(kind)))?;
-            }
-            drop(owner);
-            remove_finished_stage_path(std::fs::remove_file(directory.join(".owner")))?;
-            remove_finished_stage_path(std::fs::remove_dir(directory))?;
-            Ok(true)
-        })
-        .await
-        .map_err(delete_recovery_error)??;
-        more |= !completed_batch;
+        }
+        if all_recovered {
+            let moves = Arc::clone(&moves);
+            tokio::task::spawn_blocking(move || {
+                let _moves = moves;
+                // Remove only directories proven empty.
+                for kind in STAGING_KINDS {
+                    remove_finished_stage_path(std::fs::remove_dir(directory.join(kind)))?;
+                }
+                drop(owner);
+                remove_finished_stage_path(std::fs::remove_file(directory.join(".owner")))?;
+                remove_finished_stage_path(std::fs::remove_dir(directory))
+            }).await.map_err(delete_recovery_error)??;
+        }
     }
     Ok(if more {
         DeleteRecovery::More
     } else {
         DeleteRecovery::Complete
     })
+}
+
+// Called while owning both rollout moves and the batch. Check only the
+// layout and ID names; disjoint stages need no decision reads or writer leases.
+fn staged_batch_may_overlap(
+    directory: &Path,
+    ids: &HashSet<codex_protocol::ThreadId>,
+) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let kind = entry.file_type()?;
+        if name == ".owner" && kind.is_file() {
+            continue;
+        }
+        if !kind.is_dir() || !STAGING_KINDS.iter().any(|known| name == *known) {
+            // Unknown identity/layout still needs the normal recovery gate.
+            return Ok(true);
+        }
+        for staged in std::fs::read_dir(entry.path())? {
+            let staged = staged?;
+            match codex_protocol::ThreadId::from_string(&staged.file_name().to_string_lossy()) {
+                Ok(id) if !ids.contains(&id) => {}
+                _ => return Ok(true),
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn remove_finished_stage_path(result: std::io::Result<()>) -> ThreadStoreResult<()> {
@@ -729,12 +792,11 @@ impl StagedThreadDelete<'_> {
             }
         }
 
-        {
+        let removed_projections = {
             let mut projections = self.store.projections.lock().await;
-            for thread_id in &self.thread_ids {
-                projections.remove(thread_id);
-            }
-        }
+            self.thread_ids.iter().filter_map(|id| projections.remove(id)).collect::<Vec<_>>()
+        };
+        drop(removed_projections);
         if let Some(staging) = &mut committed
             && let Some(worker) = staging.release()
             && let Err(error) = worker.await
@@ -784,25 +846,7 @@ impl StagedRolloutFiles {
 }
 
 fn restore_staged_rollout(stage: &Path, original: &Path) -> std::io::Result<()> {
-    // Validate even the absent-destination branch. Hard-linking a substituted
-    // symlink must not install it as a restored ordinary rollout.
-    if !codex_rollout::rollout_files_same_identity(stage, stage)? {
-        return Err(std::io::Error::other(
-            "staged rollout identity changed; evidence retained",
-        ));
-    }
-    match std::fs::hard_link(stage, original) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    if !codex_rollout::rollout_files_same_identity(stage, original)? {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "rollout restore conflict; both files retained",
-        ));
-    }
-    std::fs::remove_file(stage)
+    codex_rollout::restore_staged_rollout_no_replace(stage, original)
 }
 
 impl Drop for StagedRolloutFiles {
@@ -969,8 +1013,11 @@ pub(super) async fn stage_thread_deletes<'a>(
     stage_thread_deletes_inner(store, thread_ids, None).await
 }
 
-async fn require_staged_delete_recovery(store: &LocalThreadStore) -> ThreadStoreResult<()> {
-    let message = match recover_staged_deletes(store).await? {
+async fn require_staged_delete_recovery(
+    store: &LocalThreadStore,
+    ids: &[codex_protocol::ThreadId],
+) -> ThreadStoreResult<()> {
+    let message = match recover_deletes_for_threads(store, ids).await? {
         DeleteRecovery::Complete => return Ok(()),
         DeleteRecovery::More => "more staged deletion recovery remains; retry deletion",
         DeleteRecovery::Busy => "rollout maintenance is busy; deletion recovery deferred",
@@ -1006,7 +1053,7 @@ async fn acquire_delete_writers(
     requested_ids: &[codex_protocol::ThreadId],
 ) -> ThreadStoreResult<DeleteWriters> {
     let mut ordered_ids = requested_ids.to_vec();
-    ordered_ids.sort_by_key(ToString::to_string);
+    ordered_ids.sort_unstable();
     ordered_ids.dedup();
     // Match metadata/live writer lock order. Stale staging recovery above
     // owns moves first and must never wait for a local publication order.
@@ -1075,7 +1122,7 @@ async fn stage_thread_deletes_inner<'a>(
         }
     }
     // Retry recovery even if initial handle access deferred it.
-    require_staged_delete_recovery(store).await?;
+    require_staged_delete_recovery(store, &requested_ids).await?;
     let writers = acquire_delete_writers(store, &requested_ids).await?;
     let moves = acquire_delete_moves(store).await?;
     let mut inventory =
@@ -1136,27 +1183,34 @@ async fn stage_thread_deletes_prepared<'a>(
     let mut found_thread_ids = Vec::new();
     let mut candidates = Vec::new();
     let mut auxiliary_threads = Vec::new();
+    let indexed_batch = match store.state_db.as_ref() {
+        Some(db) if requested_ids.len() > 1 => {
+            // Keep the ordinary subtree path to a single SQLite read. If a
+            // row is invalid or the batch fails, surface the individual error
+            // at its original position relative to strict path validation.
+            db.get_threads_for_staged_deletion(&requested_ids).await.ok()
+        }
+        _ => None,
+    };
     for thread_id in &requested_ids {
         let paths = inventory.take_paths(*thread_id).await.map_err(delete_recovery_error)?;
         if archive_cutoff.is_some() && (paths.is_empty() || paths.iter().any(|p| p.parent() != Some(store.config.codex_home.join(ARCHIVED_SESSIONS_SUBDIR).as_path()))) {
             return Err(ThreadStoreError::Conflict {message: "archive has no unique archived location".into()});
         }
-        if !paths.is_empty() {
-            found_thread_ids.push(*thread_id);
-        }
-        let indexed = if let Some(db) = store.state_db.as_ref() {
-            db.get_thread(*thread_id)
+        let indexed = match (&indexed_batch, store.state_db.as_ref()) {
+            (Some(ids), _) => ids.contains(thread_id),
+            (None, Some(db)) => db
+                .get_thread(*thread_id)
                 .await
                 .map_err(delete_recovery_error)?
-                .is_some()
-        } else {
-            false
+                .is_some(),
+            (None, None) => false,
         };
-        // A filesystem-only batch needs a recoverable commit witness even
-        // for a requested ID whose primary rollout is already absent.
-        if !paths.is_empty() || indexed || staging_kind == SQLITE_LESS_STAGING {
-            auxiliary_threads.push(*thread_id);
+        if !paths.is_empty() || indexed || store.live_recorder(*thread_id).await.is_ok() {
+            found_thread_ids.push(*thread_id);
         }
+        // Every ID whose auxiliary storage will be retired needs a retry record.
+        auxiliary_threads.push(*thread_id);
         candidates.extend(paths.into_iter().map(|path| (*thread_id, path)));
     }
     check_rollback_staging_cutoff(rollback_retry.as_ref())?;
@@ -1265,6 +1319,17 @@ async fn stage_thread_deletes_prepared<'a>(
                     files.retirement_pending = true;
                 }
             }
+            #[cfg(not(windows))]
+            if !original_paths.is_empty() {
+                // The portable restore uses hard links. Verify each source can
+                // link into the stage before hiding any canonical rollout.
+                let probe = tempfile::tempdir_in(&codex_home).map_err(delete_recovery_error)?;
+                let target = probe.path().join("link");
+                for (_, source) in &original_paths {
+                    std::fs::hard_link(source, &target).map_err(delete_recovery_error)?;
+                    std::fs::remove_file(&target).map_err(delete_recovery_error)?;
+                }
+            }
             for (thread_id, original_path) in original_paths {
                 let relative = original_path
                     .strip_prefix(&canonical_home)
@@ -1340,7 +1405,6 @@ pub(super) async fn expire_archives(store: &LocalThreadStore, cutoff: i64) -> Th
     if archive != tokio::fs::canonicalize(&store.config.codex_home).await.map_err(delete_recovery_error)?.join(ARCHIVED_SESSIONS_SUBDIR) {
         return Err(delete_recovery_error("archive root is redirected"));
     }
-    let mut recovery_complete = false;
     let mut batch = Vec::with_capacity(MAX_ARCHIVE_BATCH);
     for id in db.expired_archive_ids(cutoff).await.map_err(delete_recovery_error)? {
         if !physical.contains(&id) {
@@ -1355,9 +1419,9 @@ pub(super) async fn expire_archives(store: &LocalThreadStore, cutoff: i64) -> Th
         if tokio::fs::canonicalize(parent).await.ok().as_ref() != Some(&archive) {
             continue;
         }
-        if !recovery_complete {
-            require_staged_delete_recovery(store).await?;
-            recovery_complete = true;
+        if let Err(error) = require_staged_delete_recovery(store, &[id]).await {
+            tracing::warn!(thread_id = %id, %error, "archive expiry deferred by staged recovery");
+            continue;
         }
         batch.push((id, indexed.rollout_path));
         if batch.len() == MAX_ARCHIVE_BATCH {
@@ -1480,8 +1544,14 @@ pub(super) async fn preflight_delete_thread(
     // destructive staging path independently requires a complete recovery pass.
     let _ = store.state_db().await;
     let rollout_paths = rollout_paths(store, thread_id).await?;
-    if rollout_paths.is_empty() {
-        return Err(ThreadStoreError::ThreadNotFound { thread_id });
+    if rollout_paths.is_empty() && store.live_recorder(thread_id).await.is_err() {
+        let indexed = match &store.state_db {
+            Some(db) => db.get_thread(thread_id).await.map_err(delete_recovery_error)?.is_some(),
+            None => false,
+        };
+        if !indexed {
+            return Err(ThreadStoreError::ThreadNotFound { thread_id });
+        }
     }
     let codex_home = store.config.codex_home.clone();
     tokio::task::spawn_blocking(move || {
@@ -1539,6 +1609,7 @@ fn preflight_rollout_file(
     Ok(())
 }
 
+#[cfg(windows)]
 fn preflight_delete_access(path: &Path) -> ThreadStoreResult<()> {
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -1555,6 +1626,15 @@ fn preflight_delete_access(path: &Path) -> ThreadStoreResult<()> {
         .map_err(|err| ThreadStoreError::Internal {
             message: format!("rollout file `{}` cannot be deleted: {err}", path.display()),
         })
+}
+
+#[cfg(not(windows))]
+fn preflight_delete_access(path: &Path) -> ThreadStoreResult<()> {
+    // Unix unlink permission belongs to the containing directory. The actual
+    // staged rename remains the permission check; here verify ordinary identity.
+    codex_rollout::open_regular_rollout_identity_file(path)
+        .map(drop)
+        .map_err(delete_recovery_error)
 }
 
 fn checked_rollout_path(

@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -22,8 +21,6 @@ use codex_exec_server::HttpHeader;
 use codex_exec_server::HttpRedirectPolicy;
 use codex_exec_server::HttpRequestParams;
 use codex_exec_server::HttpResponseBodyStream;
-use futures::StreamExt;
-use futures::stream;
 use futures::stream::BoxStream;
 use http::HeaderMap;
 use http::HeaderName;
@@ -37,21 +34,24 @@ use rmcp::model::ClientJsonRpcMessage;
 use rmcp::model::ClientNotification;
 use rmcp::model::ConstString;
 use rmcp::model::JsonRpcMessage;
+use rmcp::model::RequestId;
 use rmcp::model::ServerJsonRpcMessage;
 use rmcp::transport::streamable_http_client::AuthRequiredError;
 use rmcp::transport::streamable_http_client::InsufficientScopeError;
 use rmcp::transport::streamable_http_client::StreamableHttpClient;
 use rmcp::transport::streamable_http_client::StreamableHttpError;
 use rmcp::transport::streamable_http_client::StreamableHttpPostResponse;
+use rmcp::transport::streamable_http_client::StreamableHttpResponseLimits;
 use sse_stream::Sse;
-use sse_stream::SseStream;
 use tokio::time::Instant;
 use url::Url;
 
 use crate::oauth::OAuthRequestAuthority;
 
+mod sse_body;
 mod www_authenticate;
 
+use self::sse_body::sse_stream_from_body;
 use self::www_authenticate::insufficient_scope_challenge;
 
 const EVENT_STREAM_MIME_TYPE: &str = "text/event-stream";
@@ -74,7 +74,8 @@ pub(crate) struct StreamableHttpClientAdapter {
     initialize_session: Arc<InitializeSessionCleanup>,
 }
 
-const ORPHANED_SESSION_DELETE_TIMEOUT: Duration = Duration::from_secs(5);
+const SESSION_DELETE_TIMEOUT_MS: u64 = 5_000;
+const SESSION_DELETE_TIMEOUT: Duration = Duration::from_millis(SESSION_DELETE_TIMEOUT_MS);
 
 /// Tracks the session issued by one handshake attempt's `initialize` POST until
 /// RMCP takes ownership of its cleanup.
@@ -188,7 +189,7 @@ fn spawn_orphaned_session_delete(orphan: IssuedSession) {
             custom_headers,
         } = orphan;
         match tokio::time::timeout(
-            ORPHANED_SESSION_DELETE_TIMEOUT,
+            SESSION_DELETE_TIMEOUT,
             adapter.delete_session(uri, session, auth_token, custom_headers),
         )
         .await
@@ -198,7 +199,7 @@ fn spawn_orphaned_session_delete(orphan: IssuedSession) {
                 tracing::warn!("failed to delete abandoned streamable HTTP MCP session: {error}");
             }
             Err(_elapsed) => tracing::warn!(
-                "deleting an abandoned streamable HTTP MCP session timed out after {ORPHANED_SESSION_DELETE_TIMEOUT:?}"
+                "deleting an abandoned streamable HTTP MCP session timed out after {SESSION_DELETE_TIMEOUT:?}"
             ),
         }
     });
@@ -314,7 +315,31 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
         auth_token: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> std::result::Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.post_message_with_max_sse_event_size(
+            uri,
+            message,
+            session_id,
+            auth_token,
+            custom_headers,
+            StreamableHttpResponseLimits::default().max_sse_event_size,
+        )
+        .await
+    }
+
+    async fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> std::result::Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         let (mcp_method, mcp_request_id) = client_jsonrpc_message_fields(&message);
+        let outgoing_request_id = match &message {
+            JsonRpcMessage::Request(request) => Some(&request.id),
+            _ => None,
+        };
         let has_session_id = session_id.is_some();
         let initialized_session = if mcp_method.as_deref() == Some("notifications/initialized") {
             session_id.as_deref()
@@ -387,7 +412,7 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             .http_request_stream(HttpRequestParams {
                 method: "POST".to_string(),
                 url: uri.to_string(),
-                headers: protocol_headers(&headers)?,
+                headers: protocol_headers(&headers),
                 body: Some(body.into()),
                 timeout_ms,
                 redirect_policy,
@@ -457,32 +482,33 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             let received_wall_time = SystemTime::now();
             let retry_after_received_at = tokio::time::Instant::now();
             let retry_after = retry_after(&response.headers, received_wall_time);
-            let parse_error =
+            // Only a correlated error can complete this send as a JSON-RPC
+            // response. Notifications and replies to server requests have no
+            // pending client request for the worker to route an error to.
+            let error_request_id = outgoing_request_id.filter(|_| {
                 !retryable_post_response_status(mcp_method.as_deref(), response.status)
                     && content_type
                         .as_deref()
-                        .is_some_and(|content_type| has_media_type(content_type, JSON_MIME_TYPE));
-            let limit = if parse_error {
+                        .is_some_and(|content_type| has_media_type(content_type, JSON_MIME_TYPE))
+            });
+            let limit = if error_request_id.is_some() {
                 MAX_JSON_RPC_ERROR_BODY_BYTES
             } else {
                 NON_JSON_RESPONSE_BODY_PREVIEW_BYTES
             };
             // Give structured errors time to arrive, but never let optional
             // diagnostics hold a known failure hostage to EOF.
-            let preview_timeout = if parse_error {
+            let preview_timeout = if error_request_id.is_some() {
                 JSON_RPC_ERROR_BODY_TIMEOUT
             } else {
                 ERROR_BODY_PREVIEW_TIMEOUT
             };
             let (body, preview_status) =
                 collect_timed_body_prefix(&mut body_stream, limit, preview_timeout).await;
-            if parse_error
+            if let Some(request_id) = error_request_id
                 && matches!(&preview_status, BodyPreviewStatus::Complete)
-                && let Some(message) = parse_json_rpc_error(&body)
+                && let Some(message) = parse_json_rpc_error(&body, request_id)
             {
-                if let Some(session) = initialized_session {
-                    self.initialize_session.released(session);
-                }
                 return Ok(StreamableHttpPostResponse::Json(message, response_session_id));
             }
             let preview = preview_status.render(&body, "error body preview", || {
@@ -497,7 +523,7 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
         }
         match content_type.as_deref() {
             Some(content_type) if has_media_type(content_type, EVENT_STREAM_MIME_TYPE) => {
-                let event_stream = sse_stream_from_body(body_stream);
+                let event_stream = sse_stream_from_body(body_stream, max_sse_event_size);
                 // RMCP rejects an SSE reply to `initialized`, so never release here.
                 Ok(StreamableHttpPostResponse::Sse(
                     event_stream,
@@ -559,21 +585,23 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             StreamableHttpClientAdapterError::Header,
         )?;
 
-        let response = self
+        let (response, body_stream) = self
             .http_client
-            .http_request(HttpRequestParams {
+            .http_request_stream(HttpRequestParams {
                 method: "DELETE".to_string(),
                 url: uri.to_string(),
-                headers: protocol_headers(&headers)?,
+                headers: protocol_headers(&headers),
                 body: None,
-                timeout_ms: None,
+                timeout_ms: Some(SESSION_DELETE_TIMEOUT_MS),
                 redirect_policy,
                 request_id: "buffered-request".to_string(),
-                stream_response: false,
+                stream_response: true,
             })
             .await
             .map_err(StreamableHttpClientAdapterError::from)
             .map_err(StreamableHttpError::Client)?;
+        // Only response metadata matters; do not wait for the body or its EOF.
+        drop(body_stream);
 
         if response.status == StatusCode::METHOD_NOT_ALLOWED.as_u16() {
             return Ok(());
@@ -600,10 +628,32 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
         BoxStream<'static, std::result::Result<Sse, sse_stream::Error>>,
         StreamableHttpError<Self::Error>,
     > {
-        let redirect_policy = self.redirect_policy(
-            &custom_headers,
-            auth_token.is_some() || session_id.is_some(),
-        );
+        self.get_stream_with_max_sse_event_size(
+            uri,
+            session_id,
+            last_event_id,
+            auth_token,
+            custom_headers,
+            StreamableHttpResponseLimits::default().max_sse_event_size,
+        )
+        .await
+    }
+
+    async fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> std::result::Result<
+        BoxStream<'static, std::result::Result<Sse, sse_stream::Error>>,
+        StreamableHttpError<Self::Error>,
+    > {
+        let has_session_id = session_id.is_some();
+        let redirect_policy =
+            self.redirect_policy(&custom_headers, auth_token.is_some() || has_session_id);
         let mut headers = self.default_headers.clone();
         headers.extend(custom_headers);
         self.add_auth_headers(&mut headers).await?;
@@ -643,7 +693,7 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             .http_request_stream(HttpRequestParams {
                 method: "GET".to_string(),
                 url: uri.to_string(),
-                headers: protocol_headers(&headers)?,
+                headers: protocol_headers(&headers),
                 body: None,
                 timeout_ms: None,
                 redirect_policy,
@@ -657,10 +707,11 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
         if response.status == StatusCode::METHOD_NOT_ALLOWED.as_u16() {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
         }
-        if response.status == StatusCode::NOT_FOUND.as_u16() {
-            return Err(StreamableHttpError::Client(
-                StreamableHttpClientAdapterError::SessionExpired404,
-            ));
+        if response.status == StatusCode::NOT_FOUND.as_u16() && has_session_id {
+            // A listener/resume GET can signal expiry without replaying an
+            // interrupted POST. Keep the distinct POST error above so RMCP
+            // cannot automatically resend a state-changing request.
+            return Err(StreamableHttpError::SessionExpired);
         }
         if response.status == StatusCode::UNAUTHORIZED.as_u16()
             && let Some(challenge) = response_auth_challenge(&response.headers)
@@ -695,7 +746,7 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             }
         }
 
-        Ok(sse_stream_from_body(body_stream))
+        Ok(sse_stream_from_body(body_stream, max_sse_event_size))
     }
 }
 
@@ -838,22 +889,10 @@ fn has_media_type(content_type: &str, expected: &str) -> bool {
         .is_some_and(|essence| essence.trim().eq_ignore_ascii_case(expected))
 }
 
-fn protocol_headers(
-    headers: &HeaderMap,
-) -> Result<Vec<HttpHeader>, StreamableHttpError<StreamableHttpClientAdapterError>> {
+fn protocol_headers(headers: &HeaderMap) -> Vec<HttpHeader> {
     headers
         .iter()
-        .map(|(name, value)| {
-            let value = value.to_str().map_err(|_| {
-                StreamableHttpError::Client(StreamableHttpClientAdapterError::Header(format!(
-                    "header `{name}` cannot be represented as an ASCII HTTP header"
-                )))
-            })?;
-            Ok(HttpHeader {
-                name: name.as_str().to_string(),
-                value: value.to_string(),
-            })
-        })
+        .map(|(name, value)| HttpHeader::from_bytes(name.as_str(), value.as_bytes()))
         .collect()
 }
 
@@ -862,13 +901,14 @@ fn response_header(headers: &[HttpHeader], name: impl AsRef<str>) -> Option<Stri
     headers
         .iter()
         .find(|header| header.name.eq_ignore_ascii_case(name))
-        .map(|header| header.value.clone())
+        .and_then(|header| header.value.as_text())
+        .map(str::to_owned)
 }
 
 fn response_auth_challenge(headers: &[HttpHeader]) -> Option<String> {
     let values = headers.iter()
         .filter(|header| header.name.eq_ignore_ascii_case(WWW_AUTHENTICATE.as_str()))
-        .map(|header| header.value.as_str())
+        .filter_map(|header| header.value.as_text())
         .collect::<Vec<_>>();
     (!values.is_empty()).then(|| values.join(", "))
 }
@@ -933,9 +973,10 @@ fn unexpected_http_status_error(
     }
 }
 
-fn parse_json_rpc_error(body: &[u8]) -> Option<ServerJsonRpcMessage> {
-    match serde_json::from_slice::<ServerJsonRpcMessage>(body) {
-        Ok(message @ JsonRpcMessage::Error(_)) => Some(message),
+fn parse_json_rpc_error(body: &[u8], request_id: &RequestId) -> Option<ServerJsonRpcMessage> {
+    let message = serde_json::from_slice::<ServerJsonRpcMessage>(body).ok()?;
+    match &message {
+        JsonRpcMessage::Error(error) if error.id.as_ref() == Some(request_id) => Some(message),
         _ => None,
     }
 }
@@ -1021,17 +1062,5 @@ async fn collect_body(
     Ok(body)
 }
 
-fn sse_stream_from_body(
-    body_stream: HttpResponseBodyStream,
-) -> BoxStream<'static, std::result::Result<Sse, sse_stream::Error>> {
-    SseStream::from_bytes_stream(stream::unfold(body_stream, |mut body_stream| async move {
-        match body_stream.recv_bytes().await {
-            Ok(Some(bytes)) => Some((Ok(bytes), body_stream)),
-            Ok(None) => None,
-            Err(error) => Some((Err(io::Error::other(error)), body_stream)),
-        }
-    }))
-    .boxed()
-}
 
 

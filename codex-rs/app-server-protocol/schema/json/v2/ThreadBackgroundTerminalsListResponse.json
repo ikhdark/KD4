@@ -21,15 +21,36 @@
           ]
         },
         "cwd": {
-          "anyOf": [
+          "allOf": [
             {
-              "$ref": "#/definitions/AbsolutePathBuf"
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/AbsolutePathBuf"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Legacy host-native cwd, present when the terminal cwd can be represented on the app-server host."
             },
             {
-              "type": "null"
+              "not": {
+                "anyOf": [
+                  {
+                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
+                  },
+                  {
+                    "not": {
+                      "pattern": "^\\\\\\\\\\?\\\\"
+                    },
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
+                  }
+                ],
+                "type": "string"
+              },
+              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
             }
-          ],
-          "description": "Legacy host-native cwd, present when the terminal cwd can be represented on the app-server host."
+          ]
         },
         "cwdUri": {
           "allOf": [
@@ -44,7 +65,8 @@
         },
         "osPid": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -55,7 +77,8 @@
         },
         "rssKb": {
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"

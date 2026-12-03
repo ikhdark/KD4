@@ -59,7 +59,7 @@ pub(super) async fn revoke_auth_tokens(
     let context = auth_dot_json.and_then(|auth| auth.oauth_context.as_ref());
     let endpoint = match context {
         Some(context) => context.endpoint("/oauth/revoke")?,
-        None => revoke_token_endpoint(),
+        None => revoke_token_endpoint()?,
     };
     let client_id = match kind {
         RevokeTokenKind::Refresh => Some(
@@ -148,24 +148,29 @@ async fn revoke_oauth_token(
     )))
 }
 
-fn revoke_token_endpoint() -> String {
+fn revoke_token_endpoint() -> std::io::Result<String> {
     if let Ok(endpoint) = std::env::var(REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR) {
-        return endpoint;
+        return Ok(endpoint);
     }
 
-    if let Ok(refresh_endpoint) = std::env::var(REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR)
-        && let Some(endpoint) = derive_revoke_token_endpoint(&refresh_endpoint)
-    {
-        return endpoint;
+    if let Ok(refresh_endpoint) = std::env::var(REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR) {
+        return derive_revoke_token_endpoint(&refresh_endpoint).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a custom refresh endpoint without an /oauth/token suffix requires an explicit revoke endpoint",
+            )
+        });
     }
 
-    REVOKE_TOKEN_URL.to_string()
+    Ok(REVOKE_TOKEN_URL.to_string())
 }
 
 fn derive_revoke_token_endpoint(refresh_endpoint: &str) -> Option<String> {
     let mut url = url::Url::parse(refresh_endpoint).ok()?;
-    url.set_path("/oauth/revoke");
+    let prefix = url.path().strip_suffix("/oauth/token")?;
+    url.set_path(&format!("{prefix}/oauth/revoke"));
     url.set_query(None);
+    url.set_fragment(None);
     Some(url.to_string())
 }
 

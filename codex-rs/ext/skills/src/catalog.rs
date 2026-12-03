@@ -1,4 +1,7 @@
 use std::collections::HashSet;
+use std::sync::Arc;
+
+pub(crate) const MAX_QUALIFIED_SKILL_NAME_CHARS: usize = 128;
 
 use codex_core_skills::model::SkillDependencies;
 use codex_protocol::protocol::SkillScope;
@@ -67,7 +70,10 @@ pub struct SkillResourceId {
     id: String,
     environment_path: Option<EnvironmentSkillResource>,
     bound_root: Option<codex_exec_server::ResolvedSelectedCapabilityRoot>,
+    executor_authority_id: Option<String>,
+    unbound_environment: Option<SkillEnvironmentInstance>,
     host_catalog_locator: Option<String>,
+    host_skill_index: Option<usize>,
 }
 
 impl SkillResourceId {
@@ -76,7 +82,10 @@ impl SkillResourceId {
             id: id.into(),
             environment_path: None,
             bound_root: None,
+            executor_authority_id: None,
+            unbound_environment: None,
             host_catalog_locator: None,
+            host_skill_index: None,
         }
     }
 
@@ -92,7 +101,10 @@ impl SkillResourceId {
                 path,
             }),
             bound_root: None,
+            executor_authority_id: None,
+            unbound_environment: None,
             host_catalog_locator: None,
+            host_skill_index: None,
         }
     }
 
@@ -105,16 +117,45 @@ impl SkillResourceId {
         self
     }
 
+    pub(crate) fn with_host_skill_index(mut self, index: usize) -> Self {
+        self.host_skill_index = Some(index);
+        self
+    }
+
+    pub(crate) fn host_skill_index(&self) -> Option<usize> {
+        self.host_skill_index
+    }
+
     pub(crate) fn host_catalog_locator(&self) -> Option<&str> {
         self.host_catalog_locator.as_deref()
     }
 
-    pub(crate) fn with_bound_root(
+    pub(crate) fn with_executor_owner(
         mut self,
+        authority_id: String,
         root: Option<codex_exec_server::ResolvedSelectedCapabilityRoot>,
+        environment: Arc<codex_exec_server::Environment>,
     ) -> Self {
+        self.executor_authority_id = Some(authority_id);
+        if root.is_none() {
+            self.unbound_environment = Some(SkillEnvironmentInstance(environment));
+        }
         self.bound_root = root;
         self
+    }
+
+    pub(crate) fn executor_authority_id(&self) -> Option<&str> {
+        match &self.bound_root {
+            Some(root) => Some(root.selected_root().id.as_str()),
+            None => self.executor_authority_id.as_deref(),
+        }
+    }
+
+    pub(crate) fn executor_environment(&self) -> Option<&Arc<codex_exec_server::Environment>> {
+        self.bound_root
+            .as_ref()
+            .map(codex_exec_server::ResolvedSelectedCapabilityRoot::environment)
+            .or_else(|| self.unbound_environment.as_ref().map(|instance| &instance.0))
     }
 
     pub(crate) fn bound_root(&self) -> Option<&codex_exec_server::ResolvedSelectedCapabilityRoot> {
@@ -125,6 +166,24 @@ impl SkillResourceId {
         self.environment_path
             .as_ref()
             .map(|resource| (resource.environment_id.as_str(), &resource.path))
+    }
+}
+
+/// Process-local identity for public provider callers that omit a step binding.
+#[derive(Clone, Debug)]
+struct SkillEnvironmentInstance(Arc<codex_exec_server::Environment>);
+
+impl PartialEq for SkillEnvironmentInstance {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SkillEnvironmentInstance {}
+
+impl std::hash::Hash for SkillEnvironmentInstance {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(Arc::as_ptr(&self.0), state);
     }
 }
 
@@ -241,35 +300,6 @@ impl SkillCatalog {
         !self.discovery_incomplete && self.continuation.is_none()
     }
 
-    pub(crate) fn discovery_blocked(&self) -> bool {
-        self.continuation.as_ref().is_some_and(|progress| progress.blocked)
-    }
-
-    /// Merge ordered immutable snapshots using one membership index.
-    pub(crate) fn extend_refs<'a>(&mut self, others: impl IntoIterator<Item = &'a Self>) {
-        let mut seen: HashSet<_> = self
-            .entries
-            .iter()
-            .map(|entry| (&entry.authority, &entry.id))
-            .collect();
-        let mut additions = Vec::new();
-        for other in others {
-            additions.extend(
-                other
-                    .entries
-                    .iter()
-                    .filter(|entry| seen.insert((&entry.authority, &entry.id)))
-                    .cloned(),
-            );
-            self.warnings.extend(other.warnings.iter().cloned());
-            self.discovery_incomplete |= other.discovery_incomplete;
-            if other.continuation.is_some() {
-                self.continuation = other.continuation.clone();
-            }
-        }
-        self.entries.extend(additions);
-    }
-
     pub fn extend(&mut self, other: SkillCatalog) {
         self.extend_entries(other.entries);
         self.warnings.extend(other.warnings);
@@ -303,6 +333,169 @@ impl SkillCatalog {
         }
 
         self.entries.push(entry);
+    }
+}
+
+
+#[derive(Clone)]
+pub(crate) struct CatalogEntryRef(Arc<SkillCatalog>, usize);
+
+impl std::ops::Deref for CatalogEntryRef {
+    type Target = SkillCatalogEntry;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.entries[self.1]
+    }
+}
+
+pub(crate) fn provider_entry_refs(
+    catalog: Arc<SkillCatalog>,
+) -> impl Iterator<Item = CatalogEntryRef> {
+    (0..catalog.entries.len()).map(move |index| CatalogEntryRef(Arc::clone(&catalog), index))
+}
+
+struct EntryChunk {
+    previous: Option<Arc<Self>>,
+    entries: Vec<CatalogEntryRef>,
+}
+
+impl Drop for EntryChunk {
+    fn drop(&mut self) {
+        // Avoid a recursive destructor on the last snapshot of a long listing.
+        let mut previous = self.previous.take();
+        while let Some(chunk) = previous {
+            let Ok(mut chunk) = Arc::try_unwrap(chunk) else { break };
+            previous = chunk.previous.take();
+        }
+    }
+}
+
+/// The tail is append-only; a snapshot can never see changes to its prefix.
+#[derive(Clone, Default)]
+pub(crate) struct SharedSkillEntries {
+    lineage: Arc<()>,
+    tail: Option<Arc<EntryChunk>>,
+    len: usize,
+}
+
+pub(crate) struct SkillEntriesCheckpoint {
+    lineage: std::sync::Weak<()>,
+    tail: Option<std::sync::Weak<EntryChunk>>,
+}
+
+impl SharedSkillEntries {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn checkpoint(&self) -> SkillEntriesCheckpoint {
+        SkillEntriesCheckpoint {
+            lineage: Arc::downgrade(&self.lineage),
+            tail: self.tail.as_ref().map(Arc::downgrade),
+        }
+    }
+
+    pub(crate) fn append(&mut self, entries: Vec<CatalogEntryRef>) {
+        if !entries.is_empty() {
+            self.len += entries.len();
+            self.tail = Some(Arc::new(EntryChunk { previous: self.tail.take(), entries }));
+        }
+    }
+
+    fn chunks_after<'a>(
+        &'a self,
+        checkpoint: Option<&SkillEntriesCheckpoint>,
+    ) -> Option<Vec<&'a EntryChunk>> {
+        if checkpoint.is_some_and(|previous| previous.lineage.as_ptr() != Arc::as_ptr(&self.lineage)) {
+            return None;
+        }
+        let stop = checkpoint.and_then(|previous| previous.tail.as_ref()).map(std::sync::Weak::as_ptr);
+        let mut chunks = Vec::new();
+        let mut next = self.tail.as_deref();
+        while let Some(chunk) = next {
+            if stop == Some(std::ptr::from_ref(chunk)) {
+                return Some(chunks);
+            }
+            chunks.push(chunk);
+            next = chunk.previous.as_deref();
+        }
+        stop.is_none().then_some(chunks)
+    }
+
+    pub(crate) fn suffix<'a>(
+        &'a self,
+        checkpoint: &SkillEntriesCheckpoint,
+    ) -> Option<impl Iterator<Item = &'a CatalogEntryRef>> {
+        self.chunks_after(Some(checkpoint))
+            .map(|chunks| chunks.into_iter().rev().flat_map(|chunk| chunk.entries.iter()))
+    }
+
+    pub(crate) fn iter_refs(&self) -> impl Iterator<Item = &CatalogEntryRef> {
+        self.chunks_after(None).unwrap_or_default()
+            .into_iter().rev().flat_map(|chunk| chunk.entries.iter())
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &SkillCatalogEntry> {
+        self.iter_refs().map(std::ops::Deref::deref)
+    }
+}
+
+/// Internal snapshots share immutable entries; the provider API still accepts
+/// owned vectors so custom providers need not change their implementations.
+#[derive(Clone, Default)]
+pub(crate) struct SharedSkillCatalog {
+    pub(crate) continuation: Option<SkillDiscoveryContinuation>,
+    pub(crate) discovery_incomplete: bool,
+    pub(crate) entries: SharedSkillEntries,
+    pub(crate) warnings: Vec<String>,
+}
+
+impl SharedSkillCatalog {
+    pub(crate) fn is_complete(&self) -> bool {
+        !self.discovery_incomplete && self.continuation.is_none()
+    }
+
+    pub(crate) fn discovery_blocked(&self) -> bool {
+        self.continuation.as_ref().is_some_and(|progress| progress.blocked)
+    }
+
+    pub(crate) fn extend_refs<'a>(&mut self, others: impl IntoIterator<Item = &'a Self>) {
+        let mut others = others.into_iter();
+        if self.entries.len() == 0 && let Some(first) = others.next() {
+            self.entries = first.entries.clone();
+            self.merge_metadata(first);
+        }
+        let mut others = others.peekable();
+        if others.peek().is_none() {
+            return;
+        }
+        let mut seen: HashSet<_> = self.entries.iter()
+            .map(|entry| (&entry.authority, &entry.id))
+            .collect();
+        let mut additions = Vec::new();
+        let mut metadata = Vec::new();
+        for other in others {
+            additions.extend(other.entries.iter_refs()
+                .filter(|entry| seen.insert((&entry.authority, &entry.id)))
+                .cloned());
+            metadata.push(other);
+        }
+        self.entries.append(additions);
+        for other in metadata {
+            self.merge_metadata(other);
+        }
+    }
+
+    fn merge_metadata(&mut self, other: &Self) {
+        self.warnings.extend(other.warnings.iter().cloned());
+        self.discovery_incomplete |= other.discovery_incomplete;
+        if other.continuation.is_some() {
+            self.continuation = other.continuation.clone();
+        }
+    }
+
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.extend_refs(std::iter::once(&other));
     }
 }
 

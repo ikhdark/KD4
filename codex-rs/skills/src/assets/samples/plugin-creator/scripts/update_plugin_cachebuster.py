@@ -6,9 +6,13 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import secrets
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+from plugin_files import lock_destination, reject_json_constant, write_json_atomically
+from validate_plugin import SEMVER_RE
 
 
 CACHEBUSTER_PREFIX = "codex"
@@ -33,15 +37,24 @@ def main() -> None:
     args = parse_args()
     plugin_root = Path(args.plugin_path).expanduser().resolve()
     manifest_path = plugin_root / ".codex-plugin" / "plugin.json"
-    manifest = load_manifest(manifest_path)
-
-    version = manifest.get("version")
-    if not isinstance(version, str) or not version.strip():
-        raise ValueError(f"{manifest_path} must contain a non-empty string 'version'.")
-    cachebuster = sanitize_cachebuster(args.cachebuster or default_cachebuster())
-    next_version = with_cachebuster(version, cachebuster)
-    manifest["version"] = next_version
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"missing manifest: {manifest_path}")
+    with lock_destination(manifest_path):
+        manifest = load_manifest(manifest_path)
+        version = manifest.get("version")
+        if not isinstance(version, str) or not version.strip():
+            raise ValueError(f"{manifest_path} must contain a non-empty string 'version'.")
+        cachebuster = sanitize_cachebuster(args.cachebuster or default_cachebuster())
+        next_version = with_cachebuster(version, cachebuster)
+        while args.cachebuster is None and next_version == version:
+            next_version = with_cachebuster(version, default_cachebuster())
+        if SEMVER_RE.fullmatch(next_version) is None:
+            raise ValueError(f"{manifest_path} version prefix must be valid semantic versioning.")
+        if next_version == version:
+            print(f"Plugin version unchanged: {version}")
+            return
+        manifest["version"] = next_version
+        write_json_atomically(manifest_path, manifest, replace=True)
 
     print(f"Updated plugin version: {version} -> {next_version}")
 
@@ -49,7 +62,7 @@ def main() -> None:
 def load_manifest(manifest_path: Path) -> dict[str, object]:
     if not manifest_path.is_file():
         raise FileNotFoundError(f"missing manifest: {manifest_path}")
-    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
     if not isinstance(payload, dict):
         raise ValueError(f"{manifest_path} must contain a JSON object.")
     return payload
@@ -64,7 +77,8 @@ def sanitize_cachebuster(value: str) -> str:
 
 
 def default_cachebuster() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    return f"{timestamp}-{secrets.token_hex(8)}"
 
 
 def with_cachebuster(version: str, cachebuster: str) -> str:

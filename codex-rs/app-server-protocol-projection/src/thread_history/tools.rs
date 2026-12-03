@@ -35,36 +35,31 @@ use codex_protocol::protocol::WebSearchBeginEvent;
 use codex_protocol::protocol::WebSearchEndEvent;
 
 impl ThreadHistoryBuilder {
-    fn scoped_item(&self, turn_id: &str, item_id: &str) -> Option<&ThreadItem> {
-        if let Some(turn) = self.current_turn.as_ref().filter(|turn| turn_id.is_empty() || turn.id == turn_id) {
-            return turn.item_indexes.get(item_id).map(|&index| &turn.items[index]);
-        }
-        if turn_id.is_empty() {
-            return None;
-        }
-        let turn = if self.retained_turn_override.as_deref() == Some(turn_id) {
-            self.turns.last()
-        } else {
-            self.turns.iter().find(|turn| turn.id == turn_id)
-        }?;
-        turn.items.iter().find(|item| item.id() == item_id)
+    pub(super) fn skeletal_web_search(id: String) -> ThreadItem {
+        ThreadItem::WebSearch(WebSearchItem {
+            id,
+            status: None,
+            error: None,
+            query: String::new(),
+            action: None,
+        })
     }
 
     pub(super) fn handle_web_search_begin(&mut self, payload: &WebSearchBeginEvent) {
         if self.current_turn_has_item(&payload.call_id) {
             return;
         }
-        let item = ThreadItem::WebSearch(WebSearchItem {
-            status: None,
-            error: None,
-            id: payload.call_id.clone(),
-            query: String::new(),
-            action: None,
-        });
-        self.upsert_item_in_current_turn(item);
+        self.upsert_item_in_current_turn(Self::skeletal_web_search(payload.call_id.clone()));
     }
 
     pub(super) fn handle_web_search_end(&mut self, payload: &WebSearchEndEvent) {
+        if self.omit_page_payloads {
+            self.upsert_legacy_tool_end(
+                Self::skeletal_web_search(payload.call_id.clone()),
+                LegacyToolFamily::WebSearch,
+            );
+            return;
+        }
         let item = ThreadItem::WebSearch(WebSearchItem {
             status: None,
             error: None,
@@ -95,8 +90,8 @@ impl ThreadHistoryBuilder {
             );
             return;
         }
-        if self.scoped_item(&payload.turn_id, &payload.call_id)
-            .is_some_and(|item| command_end_is_noop(item, payload))
+        let location = self.scoped_item_location(&payload.turn_id, &payload.call_id);
+        if location.is_some_and(|location| command_end_is_noop(self.item_at(location), payload))
         {
             return;
         }
@@ -106,7 +101,11 @@ impl ThreadHistoryBuilder {
         // background exit watcher when that process finally exits. By then, a
         // newer user turn may already have started. Route by event turn_id so
         // replay preserves the original turn association.
-        self.upsert_item_in_turn_id(&payload.turn_id, item);
+        if let Some(location) = location {
+            self.store_item_at(location, item);
+        } else {
+            self.upsert_item_in_turn_id(&payload.turn_id, item);
+        }
     }
 
     pub(super) fn handle_apply_patch_approval_request(
@@ -201,8 +200,10 @@ impl ThreadHistoryBuilder {
             DynamicToolCallStatus::Failed
         };
         let duration_ms = i64::try_from(payload.duration.as_millis()).ok();
-        if self.scoped_item(&payload.turn_id, &payload.call_id)
-            .is_some_and(|item| dynamic_end_is_noop(item, payload, &status, duration_ms))
+        let location = self.scoped_item_location(&payload.turn_id, &payload.call_id);
+        if location.is_some_and(|location| {
+            dynamic_end_is_noop(self.item_at(location), payload, &status, duration_ms)
+        })
         {
             return;
         }
@@ -217,8 +218,8 @@ impl ThreadHistoryBuilder {
             error: payload.error.clone(),
             duration_ms,
         };
-        if payload.turn_id.is_empty() {
-            self.upsert_item_in_current_turn(item);
+        if let Some(location) = location {
+            self.store_item_at(location, item);
         } else {
             self.upsert_item_in_turn_id(&payload.turn_id, item);
         }
@@ -337,6 +338,10 @@ impl ThreadHistoryBuilder {
     }
 
     pub(super) fn handle_view_image_tool_call(&mut self, payload: &ViewImageToolCallEvent) {
+        if self.omit_page_payloads {
+            self.upsert_item_in_current_turn(Self::omitted_tool_item(payload.call_id.clone()));
+            return;
+        }
         let item = ThreadItem::ImageView {
             environment: payload.environment.clone(),
             id: payload.call_id.clone(),

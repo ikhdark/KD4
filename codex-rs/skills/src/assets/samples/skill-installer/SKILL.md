@@ -16,6 +16,15 @@ Use the helper scripts based on the task:
 
 Install skills with the helper scripts.
 
+ZIP downloads stream to temporary storage and validate the archive, including
+unselected members, before installing. Archive size and acquisition time are
+bounded; use `--method git` for a repository that exceeds the archive budget.
+GitHub listing requests have a 30-second response deadline. On Windows, Git
+acquisition requires a Job Object. If Windows refuses containment, the
+installer stops without launching Git; use ZIP installation where available.
+For a GitHub tree or blob URL whose ref contains slashes, provide the complete
+ref with `--ref` to disambiguate it from the skill path.
+
 ## Communication
 
 When listing skills, output approximately as follows, depending on the context of the user's request. If they ask about experimental skills, list from `.experimental` instead of `.curated` and label the source accordingly:

@@ -7,8 +7,6 @@ use crate::UpdateLineKind;
 use crate::json_edit::bounded_json_error;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
-use sha2::Digest;
-use sha2::Sha256;
 
 const EXACT: &str = "codex-anchor-exact";
 
@@ -25,9 +23,10 @@ pub(crate) fn is_anchor_chunk(chunk: &UpdateFileChunk) -> bool {
         .is_some_and(|context| context == "codex-anchor" || context.starts_with("codex-anchor "))
 }
 
-pub(crate) fn edit(
+pub(crate) fn edit<'a>(
     path: &PathUri,
     source: &str,
+    current_sha256: impl FnOnce() -> &'a str,
     chunks: &[UpdateFileChunk],
     materialize: bool,
 ) -> Result<Option<String>, ApplyPatchError> {
@@ -55,8 +54,8 @@ pub(crate) fn edit(
             .and_then(|context| context.strip_prefix("codex-anchor sha256:"))
             .ok_or_else(|| invalid(&format!("expected @@ codex-anchor {}", SourceHashRef::FORM)))?;
         let hash = SourceHashRef::parse(hash).map_err(|error| invalid(&error.to_string()))?;
-        let current = hex::encode(Sha256::digest(source.as_bytes()));
-        if !hash.matches(&current) {
+        let current = current_sha256();
+        if !hash.matches(current) {
             return Err(ApplyPatchError::RevisionGuardMismatch(format!(
                 "codex-anchor revision guard failed for {}: expected {hash}, current {current}. Re-read and reconcile before submitting a fresh patch.",
                 path.inferred_native_path_string()

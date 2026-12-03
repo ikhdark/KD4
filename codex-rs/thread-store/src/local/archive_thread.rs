@@ -26,13 +26,28 @@ async fn archive_thread_owned(
     params: ArchiveThreadParams,
 ) -> ThreadStoreResult<()> {
     let thread_id = params.thread_id;
-    if super::live_writer::rollout_path(store, thread_id)
-        .await
-        .is_ok()
-    {
-        super::live_writer::shutdown_thread(store, thread_id).await?;
-    }
-    let lease = store.acquire_writer_lease(thread_id, false).await?;
+    // Keep the live writer generation and close only its physical handle.
+    // A failed preflight or move resumes that same recorder under this order.
+    let order = std::sync::Arc::new(store.lock_rollout_publication(thread_id).await);
+    let (lease, paused) = match store.live_recorder(thread_id).await {
+        Ok(recorder) => {
+            let recorder = super::live_writer::recorder_before_rollout_write(
+                store, thread_id, Some(&recorder),
+            ).await?;
+            let lease = recorder.writer_lease().ok_or_else(|| ThreadStoreError::Conflict {
+                message: format!("thread {thread_id} no longer owns the rollout writer"),
+            })?;
+            // Allow a deferred writer with queued data to materialize before
+            // discovery. A failed archive still retains its writer.
+            super::live_writer::persist_recorder(store, thread_id, &recorder).await?;
+            let guard = recorder.pause_for_maintenance_ordered(std::sync::Arc::clone(&order), false)
+                .await.map_err(super::delete_thread::delete_recovery_error)?;
+            (lease, Some((recorder, guard)))
+        }
+        Err(ThreadStoreError::ThreadNotFound { .. }) =>
+            (store.acquire_writer_lease(thread_id, false).await?, None),
+        Err(error) => return Err(error),
+    };
     let state_db_ctx = store.state_db().await;
     let moves = codex_rollout::lock_rollout_moves(&store.config.codex_home)
         .await
@@ -151,6 +166,11 @@ async fn archive_thread_owned(
         message: format!("failed to archive thread: {err}"),
     })?;
 
+    if let Some((recorder, guard)) = paused {
+        guard.commit();
+        recorder.wait_for_writer_retirement().await;
+        super::live_writer::remove_current_recorder(store, thread_id, &recorder).await;
+    }
     if let Some(ctx) = state_db_ctx
         && let Err(err) = ctx
             .mark_archived(thread_id, archived_path.as_path(), Utc::now())

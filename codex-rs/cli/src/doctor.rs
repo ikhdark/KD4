@@ -2593,13 +2593,15 @@ async fn websocket_reachability_check(
     );
     let client = ResponsesWebsocketClient::new(api_provider, api_auth);
     let http_client_factory = config.http_client_factory();
-    match tokio::time::timeout(
-        provider.websocket_connect_timeout(),
-        client.probe_handshake(
+    let deadline = tokio::time::Instant::now() + provider.websocket_connect_timeout();
+    match tokio::time::timeout_at(
+        deadline,
+        client.probe_handshake_with_deadline(
             &http_client_factory,
             extra_headers,
             default_headers(),
             WEBSOCKET_IMMEDIATE_CLOSE_GRACE,
+            deadline,
         ),
     )
     .await
@@ -2662,7 +2664,10 @@ async fn websocket_reachability_check(
             )
             .details(details)
         }
-        Ok(Err(err)) => {
+        Ok(Err(err)) if !matches!(
+            err.error.as_ref(),
+            ApiError::Transport(codex_api::TransportError::ConnectionTimeout)
+        ) => {
             if let Some(status) = err.status {
                 details.push(format!("handshake result: HTTP {status}"));
             }
@@ -2677,7 +2682,7 @@ async fn websocket_reachability_check(
                 "Check proxy, VPN, firewall, DNS, custom CA, and WebSocket policy support.",
             )
         }
-        Err(_) => websocket_probe_warning(
+        Err(_) | Ok(Err(_)) => websocket_probe_warning(
             "Responses WebSocket timed out; HTTPS fallback may still work",
             details,
             "handshake timed out".to_string(),

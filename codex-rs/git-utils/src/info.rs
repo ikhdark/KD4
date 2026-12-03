@@ -221,6 +221,12 @@ pub async fn collect_git_info_assume_git_repo(cwd: &Path) -> GitInfo {
         }
     }
 
+    if git_info.commit_hash.is_none()
+        && let Some(branch) = unborn_branch_name(cwd).await
+    {
+        git_info.branch = Some(branch);
+    }
+
     // Process repository URL
     if let Some(output) = url_result
         && output.status.success()
@@ -230,6 +236,21 @@ pub async fn collect_git_info_assume_git_repo(cwd: &Path) -> GitInfo {
     }
 
     git_info
+}
+
+async fn unborn_branch_name(cwd: &Path) -> Option<String> {
+    let output = run_git_command_with_timeout(&["symbolic-ref", "--quiet", "HEAD"], cwd).await?;
+    if !output.status.success() {
+        return None;
+    }
+    let reference = String::from_utf8(output.stdout).ok()?;
+    let reference = crate::historical::strip_git_line_ending(&reference);
+    let branch = reference.strip_prefix("refs/heads/")?;
+    let existence = run_git_command_with_timeout(
+        &["show-ref", "--verify", "--quiet", reference], cwd,
+    ).await?;
+    (existence.status.code() == Some(1) && existence.stderr.is_empty())
+        .then(|| branch.to_owned())
 }
 
 /// Collect fetch remotes in a multi-root-friendly format: {"origin": "https://..."},
@@ -297,7 +318,7 @@ pub async fn get_head_commit_hash_result(cwd: &Path) -> std::io::Result<Option<G
 }
 
 pub fn canonicalize_git_remote_url(url: &str) -> Option<String> {
-    let url = trim_git_suffix(url.trim().trim_end_matches('/'));
+    let url = url.trim().trim_end_matches('/');
     if url.is_empty() {
         return None;
     }
@@ -331,19 +352,19 @@ fn canonicalize_git_url_like_remote(scheme: &str, rest: &str) -> Option<String> 
 }
 
 fn parse_scp_like_remote(remote: &str) -> Option<(&str, &str)> {
-    if remote.contains('/')
-        && remote
-            .find('/')
-            .is_some_and(|slash| remote.find(':').is_none_or(|colon| slash < colon))
-    {
-        return None;
-    }
-
-    let (host_part, path) = remote.split_once(':')?;
-    if host_part.is_empty() || path.is_empty() {
-        return None;
-    }
-    Some((host_part, path))
+    let head = remote.split('/').next()?;
+    let host = head.rsplit_once('@').map_or(head, |(_, host)| host);
+    let separator = if let Some(bracketed) = host.strip_prefix('[') {
+        let closing = bracketed.find(']')? + 1;
+        if host.as_bytes().get(closing + 1) != Some(&b':') {
+            return None;
+        }
+        head.len() - host.len() + closing + 1
+    } else {
+        head.find(':')?
+    };
+    let (host_part, path) = (&remote[..separator], &remote[separator + 1..]);
+    (!host_part.is_empty() && !path.is_empty()).then_some((host_part, path))
 }
 
 fn canonicalize_git_remote_host_path(
@@ -408,6 +429,14 @@ pub async fn get_has_changes(cwd: &Path) -> Option<bool> {
 fn parse_git_remote_urls(stdout: &str) -> Option<BTreeMap<String, String>> {
     let mut remotes = BTreeMap::new();
     for line in stdout.lines() {
+        let line = if let Some((prefix, annotation)) = line.rsplit_once(") [")
+            && annotation.ends_with(']')
+        {
+            // Keep the direction's closing parenthesis for ordinary parsing.
+            &line[..prefix.len() + 1]
+        } else {
+            line
+        };
         let Some(fetch_line) = line.strip_suffix(" (fetch)") else {
             continue;
         };
@@ -501,13 +530,13 @@ pub async fn git_diff_to_remote(cwd: &Path) -> Option<GitDiffToRemote> {
 }
 
 /// Distinguish bounded omission and timeout from an unavailable comparison.
-pub async fn git_diff_to_remote_result(cwd: &Path) -> Result<GitDiffToRemote, &'static str> {
+pub async fn git_diff_to_remote_result(cwd: &Path) -> Result<GitDiffToRemote, String> {
     timeout(GIT_REMOTE_WORKFLOW_TIMEOUT, git_diff_to_remote_inner(cwd))
         .await
-        .map_err(|_| "Git remote comparison exceeded its operation deadline; no diff returned")?
+        .map_err(|_| "Git remote comparison exceeded its operation deadline; no diff returned".to_owned())?
 }
 
-async fn git_diff_to_remote_inner(cwd: &Path) -> Result<GitDiffToRemote, &'static str> {
+async fn git_diff_to_remote_inner(cwd: &Path) -> Result<GitDiffToRemote, String> {
     // Tracked diffs cover the whole repository with root-relative paths, while untracked
     // listings cover only the command directory with paths relative to it. Run from the root.
     let cwd = cwd.to_path_buf();
@@ -521,14 +550,20 @@ async fn git_diff_to_remote_inner(cwd: &Path) -> Result<GitDiffToRemote, &'stati
         .await
         .ok_or("Git remote comparison base unavailable")?;
     let capture_limit_hit = AtomicBool::new(false);
-    let diff = diff_against_sha(&root, &base_sha, &capture_limit_hit)
+    let mut unsupported = None;
+    let diff = diff_against_sha(&root, &base_sha, &capture_limit_hit, &mut unsupported)
         .await
         .ok_or_else(|| {
+            if let Some(path) = unsupported {
+                return format!("Git remote patch cannot represent untracked embedded repository {path:?}; no partial diff returned");
+            }
+            (
             if capture_limit_hit.load(Ordering::Relaxed) {
                 "Git remote patch exceeded its bounded capture (16 MiB total patch or per-command diagnostics); no partial diff returned"
             } else {
                 "Git remote patch unavailable; no diff returned"
-            }
+            })
+            .to_owned()
         })?;
 
     Ok(GitDiffToRemote { sha: base_sha, diff })
@@ -606,6 +641,7 @@ async fn run_git_command_with_timeout_os_from(
 #[derive(Clone, Copy, Default)]
 struct GitInspectionOptions<'a> {
     index: Option<&'a Path>,
+    object_directory: Option<&'a Path>,
     config: &'a [(OsString, &'static str)],
     safe_directory: Option<&'a Path>,
     stdout_budget: Option<&'a AtomicUsize>,
@@ -816,6 +852,9 @@ async fn run_git_command_attempt_with_options(
     if let Some(index) = options.index {
         command.env("GIT_INDEX_FILE", index);
     }
+    if let Some(objects) = options.object_directory {
+        command.env("GIT_OBJECT_DIRECTORY", objects);
+    }
     if !options.config.is_empty() {
         // Unlike -c key=value, the numbered environment keys preserve a
         // driver name containing '='.
@@ -975,105 +1014,6 @@ async fn run_git_child(
     Ok(output)
 }
 
-#[cfg(unix)]
-struct UnixGitGroup(Option<u32>);
-
-#[cfg(unix)]
-impl Drop for UnixGitGroup {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0.take() {
-            let _ = codex_utils_pty::process_group::kill_process_group(pid);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-async fn run_git_child(
-    mut command: Command,
-    fsmonitor: crate::FsmonitorOverride,
-    stdout_limit: usize,
-    reservation: &mut GitOutputReservation<'_>,
-) -> std::io::Result<std::process::Output> {
-    #[cfg(unix)]
-    command.process_group(0);
-    let mut child = command.spawn()?;
-    // Declare after the child so a cancelled future signals the group before
-    // Tokio drops/kills/reaps the owned child.
-    #[cfg(unix)]
-    let mut group = UnixGitGroup(child.id());
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| std::io::Error::other("missing Git stdout"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| std::io::Error::other("missing Git stderr"))?;
-    let mut stderr_reservation = GitOutputReservation::new(None);
-    let stdout = read_git_pipe(stdout, stdout_limit, reservation);
-    let stderr = read_git_pipe(stderr, 1024 * 1024, &mut stderr_reservation);
-
-    #[cfg(unix)]
-    let (status, stdout, stderr) = {
-        let pid = group
-            .0
-            .ok_or_else(|| std::io::Error::other("missing Git process id"))?;
-        let observe = async {
-            let result = codex_utils_pty::process_group::wait_for_exit_without_reaping(pid).await;
-            if result.is_err() {
-                // An unobservable PID is no longer safe to signal numerically.
-                group.0 = None;
-            }
-            result
-        };
-        let ((), stdout, stderr) = tokio::try_join!(observe, stdout, stderr)?;
-        if fsmonitor == crate::FsmonitorOverride::BuiltIn {
-            // A completed capture may have started Git's built-in daemon.
-            // Cancellation and limit failures never reach this point.
-            group.0 = None;
-        }
-        // Finish any remaining ordinary descendants before releasing the PID.
-        drop(group);
-        (child.wait().await?, stdout, stderr)
-    };
-    #[cfg(not(unix))]
-    let (status, stdout, stderr) = {
-        let _ = fsmonitor;
-        tokio::try_join!(child.wait(), stdout, stderr)?
-    };
-
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
-#[cfg(not(windows))]
-async fn read_git_pipe(
-    mut reader: impl tokio::io::AsyncRead + Unpin,
-    limit: usize,
-    reservation: &mut GitOutputReservation<'_>,
-) -> std::io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-
-    let mut bytes = Vec::new();
-    let mut chunk = [0_u8; 8192];
-    loop {
-        let available = chunk.len().min(limit.saturating_sub(bytes.len()) + 1);
-        let len = reader.read(&mut chunk[..available]).await?;
-        if len == 0 {
-            return Ok(bytes);
-        }
-        let total = bytes.len() + len;
-        if total > limit {
-            return Err(git_output_limit_error());
-        }
-        reservation.cover_size(total)?;
-        bytes.extend_from_slice(&chunk[..len]);
-    }
-}
-
 async fn get_git_remotes(cwd: &Path) -> Option<Vec<String>> {
     let output = run_git_command_with_timeout(&["remote"], cwd).await?;
     if !output.status.success() {
@@ -1164,20 +1104,14 @@ async fn get_default_branch_local(cwd: &Path) -> Option<String> {
     None
 }
 
-/// Discover configured remote branches that contain or are reachable from the
-/// pinned HEAD. Ask Git once per ancestry direction rather than once per remote.
-async fn remote_refs_by_ancestry(
-    cwd: &Path,
-    head: &str,
-    relation: &str,
-) -> Option<BTreeMap<String, String>> {
-    let relation = format!("--{relation}={head}");
+/// Enumerate configured remote-tracking candidates once, binding later
+/// merge-base work to the exact tips rather than to mutable names.
+async fn remote_ref_tips(cwd: &Path) -> Option<BTreeMap<String, String>> {
     let output = run_git_command_with_timeout(
         &[
             "for-each-ref",
             "--sort=refname",
-            "--format=%(refname)%09%(objectname)",
-            &relation,
+            "--format=%(refname)%09%(objectname)%09%(symref)",
             "refs/remotes",
         ],
         cwd,
@@ -1186,19 +1120,19 @@ async fn remote_refs_by_ancestry(
     if !output.status.success() {
         return None;
     }
-    String::from_utf8(output.stdout)
-        .ok()?
-        .lines()
-        .map(|line| {
-            let (reference, oid) = line.split_once('\t')?;
-            crate::historical::valid_oid(oid).then(|| (reference.to_string(), oid.to_string()))
-        })
-        .collect()
-}
-
-fn branch_on_remote<'a>(reference: &'a str, prefix: &str) -> Option<&'a str> {
-    let branch = reference.strip_prefix(prefix)?;
-    (!branch.is_empty() && branch != "HEAD").then_some(branch)
+    let text = String::from_utf8(output.stdout).ok()?;
+    let mut tips = BTreeMap::new();
+    for line in text.lines() {
+        let (reference, tip) = line.split_once('\t')?;
+        let (oid, symref) = tip.split_once('\t')?;
+        if !crate::historical::valid_oid(oid) {
+            return None;
+        }
+        if symref.is_empty() {
+            tips.insert(reference.to_owned(), oid.to_owned());
+        }
+    }
+    Some(tips)
 }
 
 // Keep current branch, default, then additional branches; remotes stay
@@ -1226,22 +1160,11 @@ async fn find_closest_sha(cwd: &Path, remotes: &[String]) -> Option<GitSha> {
         .iter()
         .map(|remote| format!("refs/remotes/{remote}/"))
         .collect::<Vec<_>>();
-    let containing = remote_refs_by_ancestry(cwd, head, "contains").await?;
-    if containing.keys().any(|reference| {
-        prefixes
-            .iter()
-            .any(|prefix| branch_on_remote(reference, prefix).is_some())
-    }) {
-        // The pinned HEAD is itself the merge base. All zero-distance
-        // candidates return the same SHA; no branch tie or walk remains.
-        return Some(GitSha::new(head));
-    }
-
-    let (default_branch, merged) = tokio::join!(
+    let (default_branch, tips) = tokio::join!(
         get_default_branch(cwd, remotes),
-        remote_refs_by_ancestry(cwd, head, "merged"),
+        remote_ref_tips(cwd),
     );
-    let merged = merged?;
+    let tips = tips?;
     let mut branches = Vec::new();
     let mut seen = HashSet::new();
     let mut add_branch = |branch: &str| {
@@ -1254,7 +1177,7 @@ async fn find_closest_sha(cwd: &Path, remotes: &[String]) -> Option<GitSha> {
         add_branch(default_branch);
     }
     for prefix in &prefixes {
-        for (reference, _) in merged.range(prefix.clone()..) {
+        for (reference, _) in tips.range(prefix.clone()..) {
             let Some(branch) = reference.strip_prefix(prefix.as_str()) else {
                 break;
             };
@@ -1264,35 +1187,42 @@ async fn find_closest_sha(cwd: &Path, remotes: &[String]) -> Option<GitSha> {
 
     let mut closest = None::<(String, usize)>;
     let mut distances = BTreeMap::<String, usize>::new();
-    for branch in branches {
-        for prefix in &prefixes {
-            let reference = format!("{prefix}{branch}");
-            let base = match merged.get(&reference) {
-                Some(ancestor) => ancestor.clone(),
-                None => {
-                    let Some(output) =
-                        run_git_command_with_timeout(&["merge-base", head, &reference], cwd).await
-                    else {
-                        continue;
-                    };
-                    if !output.status.success() {
-                        // The branch may be absent or have unrelated history.
-                        continue;
-                    }
-                    let text = String::from_utf8(output.stdout).ok()?;
-                    let oid = text.trim();
-                    if !crate::historical::valid_oid(oid) {
-                        return None;
-                    }
-                    oid.to_string()
-                }
+    let mut candidates = BTreeMap::<&str, Vec<&str>>::new();
+    // Build candidates in remote preference order without enumerating absent
+    // branch/remote pairs. Branch priority is applied during evaluation.
+    for prefix in &prefixes {
+        for (reference, tip) in tips.range(prefix.clone()..) {
+            let Some(branch) = reference.strip_prefix(prefix) else {
+                break;
             };
-            // A ref can move since the containment query; compare the actual
-            // merge base with the original HEAD before counting distance.
+            if !branch.is_empty() && branch != "HEAD" {
+                candidates.entry(branch).or_default().push(tip);
+            }
+        }
+    }
+    let mut evaluated_tips = HashSet::new();
+    for branch in branches {
+        for tip in candidates.remove(branch.as_str()).unwrap_or_default() {
+            if !evaluated_tips.insert(tip) {
+                continue;
+            }
+            let output = run_git_command_with_timeout(&["merge-base", head, tip], cwd).await?;
+            if output.status.code() == Some(1) {
+                // This actual candidate has unrelated history.
+                continue;
+            }
+            if !output.status.success() {
+                return None;
+            }
+            let text = String::from_utf8(output.stdout).ok()?;
+            let base = text.trim();
+            if !crate::historical::valid_oid(base) {
+                return None;
+            }
             if base == head {
                 return Some(GitSha::new(head));
             }
-            let distance = if let Some(distance) = distances.get(&base) {
+            let distance = if let Some(distance) = distances.get(base) {
                 *distance
             } else {
                 let range = format!("{base}..{head}");
@@ -1306,11 +1236,11 @@ async fn find_closest_sha(cwd: &Path, remotes: &[String]) -> Option<GitSha> {
                 }
                 let text = String::from_utf8(output.stdout).ok()?;
                 let distance = text.trim().parse::<usize>().ok()?;
-                distances.insert(base.clone(), distance);
+                distances.insert(base.to_owned(), distance);
                 distance
             };
             if closest.as_ref().is_none_or(|(_, best)| distance < *best) {
-                closest = Some((base, distance));
+                closest = Some((base.to_owned(), distance));
             }
         }
     }
@@ -1381,6 +1311,8 @@ async fn remote_diff_private_index(
     let live = cwd.join(parse_git_path_record(&output.stdout)?);
     tokio::task::spawn_blocking(move || {
         let directory = tempfile::tempdir().ok()?;
+        #[cfg(windows)]
+        let _ = std::fs::create_dir(directory.path().join("untracked-empty"));
         let copy = directory.path().join("index");
         match std::fs::File::open(live) {
             Ok(mut source) => {
@@ -1405,6 +1337,7 @@ async fn diff_against_sha(
     cwd: &Path,
     sha: &GitSha,
     capture_limit_hit: &AtomicBool,
+    unsupported: &mut Option<OsString>,
 ) -> Option<String> {
     let git = crate::git_executable_async().await;
     let (fsmonitor, filters, private_index) = tokio::join!(
@@ -1431,6 +1364,10 @@ async fn diff_against_sha(
         "--no-textconv",
         "--no-ext-diff",
         "--no-color",
+        "--binary",
+        "--full-index",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         // Do not run a submodule's own worktree inspection and filters.
         "--ignore-submodules=dirty",
         &sha.0,
@@ -1470,18 +1407,58 @@ async fn diff_against_sha(
         return None;
     }
     let untracked = parse_nul_terminated_paths(untracked.stdout)?;
-    let futures = untracked.into_iter().enumerate().map(|(index, file)| async move {
-        let args = [
-            OsString::from("diff"),
-            OsString::from("--no-textconv"),
-            OsString::from("--no-ext-diff"),
-            OsString::from("--no-color"),
-            OsString::from("--binary"),
-            OsString::from("--no-index"),
-            OsString::from("--"),
-            OsString::from(DISABLED_HOOKS_PATH),
-            if file == "-" { OsString::from("./-") } else { file },
-        ];
+    if let Some(path) = untracked.iter().find(|path| path.as_encoded_bytes().ends_with(b"/")) {
+        *unsupported = Some(path.clone());
+        return None;
+    }
+    #[cfg(windows)]
+    append_windows_untracked_patches(
+        git,
+        cwd,
+        fsmonitor,
+        patch_options,
+        &untracked,
+        _private_directory.path(),
+        &mut diff,
+    )
+    .await?;
+    #[cfg(not(windows))]
+    append_untracked_patches(git, cwd, fsmonitor, patch_options, &untracked, &mut diff).await?;
+    Some(diff)
+}
+
+fn no_index_patch_args() -> [OsString; 9] {
+    [
+        "diff",
+        "--no-textconv",
+        "--no-ext-diff",
+        "--no-color",
+        "--binary",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-index",
+        "--",
+    ]
+    .map(OsString::from)
+}
+
+async fn append_untracked_patches(
+    git: &Path,
+    cwd: &Path,
+    fsmonitor: crate::FsmonitorOverride,
+    patch_options: GitInspectionOptions<'_>,
+    untracked: &[OsString],
+    diff: &mut String,
+) -> Option<()> {
+    let futures = (0..untracked.len()).map(|index| async move {
+        let file = &untracked[index];
+        let args = no_index_patch_args()
+            .into_iter()
+            .chain([
+                OsString::from(DISABLED_HOOKS_PATH),
+                if file == "-" { OsString::from("./-") } else { file.clone() },
+            ])
+            .collect::<Vec<_>>();
         let output = run_git_command_with_options(
             git,
             &args,
@@ -1501,12 +1478,303 @@ async fn diff_against_sha(
         parts.push(capture?);
     }
     parts.sort_unstable_by_key(|(index, _)| *index);
-    let captured_bytes = MAX_DIFF_OUTPUT_BYTES - remaining.load(Ordering::Relaxed);
+    let captured_bytes =
+        MAX_DIFF_OUTPUT_BYTES - patch_options.stdout_budget?.load(Ordering::Relaxed);
     diff.reserve_exact(captured_bytes.checked_sub(diff.len())?);
     for (_, bytes) in parts {
         diff.push_str(str::from_utf8(&bytes).ok()?);
     }
-    Some(diff)
+    Some(())
+}
+
+#[cfg(windows)]
+fn windows_untracked_batch_root(file: &std::ffi::OsStr) -> Option<&str> {
+    let file = file.to_str()?;
+    // This fast path validates the exact, unquoted patch headers without
+    // decoding Git's pathname quoting. Other names keep the single-path path.
+    if !file.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)) {
+        return None;
+    }
+    let (root, _) = file.split_once('/')?;
+    // Using "." for root-level files would change the paths Git looks up in
+    // attributes (including anchored rules), even if we fixed the headers.
+    (!matches!(root, "" | "-" | "." | "..")).then_some(root)
+}
+
+#[cfg(windows)]
+async fn append_windows_untracked_patches(
+    git: &Path,
+    cwd: &Path,
+    fsmonitor: crate::FsmonitorOverride,
+    patch_options: GitInspectionOptions<'_>,
+    untracked: &[OsString],
+    scratch: &Path,
+    diff: &mut String,
+) -> Option<()> {
+    // Bound both native setup and Windows command-line use. Twice the encoded
+    // path length covers UTF-16 and escaping for literal-path arguments.
+    const MAX_ARGUMENT_UNITS: usize = 8192;
+    const MAX_PATHS_PER_BATCH: usize = 256;
+    let empty_directory = scratch.join("untracked-empty");
+    let mut object_directory = None;
+    let mut directory_batch_supported = true;
+    let mut cursor = 0;
+    while cursor < untracked.len() {
+        let start = cursor;
+        let mut units = 0;
+        while let Some(file) = untracked.get(cursor) {
+            let next = units + file.as_encoded_bytes().len().saturating_mul(2) + 4;
+            if cursor - start == MAX_PATHS_PER_BATCH || next > MAX_ARGUMENT_UNITS {
+                break;
+            }
+            units = next;
+            cursor += 1;
+        }
+        // Oversized individual paths still reach the original path.
+        if cursor == start {
+            cursor += 1;
+        }
+        let paths = &untracked[start..cursor];
+        if paths.len() >= 2 {
+            if directory_batch_supported
+                && let Some(root) = windows_untracked_batch_root(&paths[0])
+                && paths.iter().all(|path| windows_untracked_batch_root(path) == Some(root))
+            {
+                if capture_windows_untracked_batch(
+                    git, cwd, fsmonitor, patch_options, paths, root, &empty_directory, diff,
+                )
+                .await
+                .is_some()
+                {
+                    continue;
+                }
+                // Older Git versions may reject directory-diff pathspecs.
+                directory_batch_supported = false;
+            }
+            if object_directory.is_none() {
+                object_directory = Some(windows_untracked_objects(git, cwd, fsmonitor, scratch).await);
+            }
+            if let Some(objects) = object_directory.as_ref().and_then(Option::as_deref)
+                && capture_windows_untracked_index(
+                    git, cwd, fsmonitor, patch_options, paths, objects, diff,
+                )
+                .await
+                .is_some()
+            {
+                continue;
+            }
+        }
+        append_untracked_patches(git, cwd, fsmonitor, patch_options, paths, diff).await?;
+    }
+    Some(())
+}
+
+#[cfg(windows)]
+async fn windows_untracked_objects(
+    git: &Path,
+    cwd: &Path,
+    fsmonitor: crate::FsmonitorOverride,
+    scratch: &Path,
+) -> Option<PathBuf> {
+    let output = run_git_command_with_options(
+        git,
+        &["rev-parse", "--path-format=absolute", "--git-path", "objects"].map(OsString::from),
+        cwd,
+        fsmonitor,
+        32 * 1024,
+        GitInspectionOptions::default(),
+    )
+    .await?;
+    if !output.status.success() {
+        return None;
+    }
+    let alternate = parse_git_path_record(&output.stdout)?;
+    if !alternate.is_absolute() {
+        return None;
+    }
+    let records = format!("{}\n", alternate.to_str()?);
+    let directory = scratch.join("untracked-objects");
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir(&directory).ok()?;
+        std::fs::create_dir(directory.join("info")).ok()?;
+        // Keep existing objects visible for the same abbreviated patch IDs,
+        // but never write intent-to-add's empty blob to the live object store.
+        std::fs::write(directory.join("info").join("alternates"), records).ok()?;
+        Some(directory)
+    })
+    .await
+    .ok()?
+}
+
+#[cfg(windows)]
+async fn capture_windows_untracked_index(
+    git: &Path,
+    cwd: &Path,
+    fsmonitor: crate::FsmonitorOverride,
+    patch_options: GitInspectionOptions<'_>,
+    paths: &[OsString],
+    objects: &Path,
+    diff: &mut String,
+) -> Option<()> {
+    use std::os::windows::fs::MetadataExt;
+
+    // Intent-to-add preserves exact repository-relative attribute lookup.
+    // Special files use no-index directly: an index entry can interpret
+    // symlinks, submodules, or reparse points differently than no-index.
+    let worktree = cwd.to_path_buf();
+    let candidates = paths.to_vec();
+    let parent = objects.parent()?.to_path_buf();
+    let index = tokio::task::spawn_blocking(move || {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        for path in candidates {
+            // The established single-file path spells "-" as "./-".
+            if path == "-" {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(worktree.join(path)).ok()?;
+            if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return None;
+            }
+        }
+        tempfile::tempdir_in(parent).ok()
+    })
+    .await
+    .ok()??;
+    let index_file = index.path().join("index");
+    let settings = GitInspectionOptions {
+        index: Some(&index_file),
+        object_directory: Some(objects),
+        stdout_budget: None,
+        capture_limit_hit: None,
+        ..patch_options
+    };
+    let mut add_args = ["--literal-pathspecs", "add", "--intent-to-add", "--sparse", "--"]
+        .map(OsString::from)
+        .to_vec();
+    add_args.extend_from_slice(paths);
+    let added = run_git_command_with_options(git, &add_args, cwd, fsmonitor, 32 * 1024, settings)
+        .await?;
+    if !added.status.success() || !added.stderr.is_empty() || !added.stdout.is_empty() {
+        return None;
+    }
+    let diff_args = [
+        "diff",
+        "--ita-invisible-in-index",
+        "--no-textconv",
+        "--no-ext-diff",
+        "--no-renames",
+        "--no-color",
+        "--binary",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--ignore-submodules=all",
+        "--",
+    ]
+    .map(OsString::from);
+    let remaining = patch_options.stdout_budget?;
+    let output = run_git_command_with_options(
+        git, &diff_args, cwd, fsmonitor, remaining.load(Ordering::Relaxed), settings,
+    )
+    .await?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return None;
+    }
+    append_validated_untracked_batch(paths, remaining, &output.stdout, diff)
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+async fn capture_windows_untracked_batch(
+    git: &Path,
+    cwd: &Path,
+    fsmonitor: crate::FsmonitorOverride,
+    patch_options: GitInspectionOptions<'_>,
+    paths: &[OsString],
+    root: &str,
+    empty_directory: &Path,
+    diff: &mut String,
+) -> Option<()> {
+    // Comparing two directories makes Git accept literal pathspecs. Use the
+    // actual root-relative directory name so Git reads the same paths, with
+    // the same attribute lookup and patch labels as single-path no-index.
+    let mut args = vec![OsString::from("--literal-pathspecs")];
+    args.extend(no_index_patch_args());
+    args.push(empty_directory.as_os_str().to_os_string());
+    args.push(OsString::from(root));
+    for path in paths {
+        let arg = path.to_str()?.strip_prefix(root)?.strip_prefix('/')?;
+        args.push(OsString::from(arg));
+    }
+    let remaining = patch_options.stdout_budget?;
+    let output = run_git_command_with_options(
+        git,
+        &args,
+        cwd,
+        fsmonitor,
+        remaining.load(Ordering::Relaxed),
+        GitInspectionOptions {
+            // Only debit the shared patch budget after validating this
+            // speculative capture. No other patch captures run concurrently.
+            stdout_budget: None,
+            capture_limit_hit: None,
+            ..patch_options
+        },
+    )
+    .await?;
+    if !capture_diff_succeeded(&output) {
+        return None;
+    }
+    append_validated_untracked_batch(paths, remaining, &output.stdout, diff)
+}
+
+#[cfg(windows)]
+fn append_validated_untracked_batch(
+    paths: &[OsString],
+    remaining: &AtomicUsize,
+    stdout: &[u8],
+    diff: &mut String,
+) -> Option<()> {
+    let patch = str::from_utf8(stdout).ok()?;
+    let mut parts = BTreeMap::new();
+    let ends = patch
+        .match_indices("\ndiff --git ")
+        .map(|(i, _)| i + 1)
+        .chain([patch.len()]);
+    let mut start = 0;
+    for end in ends {
+        let block = patch.get(start..end)?;
+        start = end;
+        let (header, body) = block.split_once('\n')?;
+        let (a, b) = crate::apply::parse_diff_git_paths(header.strip_prefix("diff --git ")?)?;
+        let a = a.strip_prefix(b"a/")?;
+        let b = b.strip_prefix(b"b/")?;
+        // Only accept a complete inventory of unchanged pathname identities
+        // and ordinary additions. Never take a partial or special-file patch.
+        if a != b
+            || !matches!(body.lines().next()?, "new file mode 100644" | "new file mode 100755")
+            || parts.insert(std::str::from_utf8(a).ok()?.to_owned(), block).is_some()
+        {
+            return None;
+        }
+    }
+    if parts.len() != paths.len() {
+        return None;
+    }
+    // diff.orderFile and directory traversal can reorder native output.
+    let ordered = paths
+        .iter()
+        .map(|path| parts.remove(path.to_str()?))
+        .collect::<Option<Vec<_>>>()?;
+    remaining
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.checked_sub(patch.len())
+        })
+        .ok()?;
+    diff.reserve_exact(patch.len());
+    for block in ordered {
+        diff.push_str(block);
+    }
+    Some(())
 }
 
 fn capture_diff_succeeded(output: &std::process::Output) -> bool {

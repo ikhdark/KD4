@@ -12,6 +12,7 @@ pub type Result<T> = StdResult<T, Error>;
 
 /// Error kinds
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// Generic error
     ///
@@ -31,8 +32,16 @@ pub enum ErrorKind {
     /// An invalid value was passed as runtime configuration.
     InvalidConfig(Config),
 
-    /// Can't watch (more) files, limit on the total number of inotify watches reached
+    /// A watch limit was reached: an inotify watch limit, a kqueue descriptor limit, or
+    /// notify's [FSEvents root limit](crate#macos-fsevents-limit-on-watched-paths).
     MaxFilesWatch,
+
+    /// Starting or restarting filesystem event delivery failed without a more specific error.
+    ///
+    /// The FSEvents backend returns this when `FSEventStreamCreate` returns null or
+    /// `FSEventStreamStart` returns `false`.
+    /// This kind does not indicate whether retrying will succeed.
+    WatchStartFailed,
 }
 
 /// Notify error type.
@@ -49,9 +58,36 @@ pub struct Error {
 
     /// Relevant paths to the error, if any.
     pub paths: Vec<PathBuf>,
+
+    user_data: Option<u64>,
 }
 
 impl Error {
+    /// Returns the application-defined value associated with this error.
+    ///
+    /// Errors returned by [`crate::Watcher::watch_with`] carry the value from its configuration.
+    /// For a failed watch operation in [`crate::Watcher::update_paths`], the source error carries
+    /// that operation's value. Errors delivered to the event handler carry the reporting watch's
+    /// value, including errors encountered while installing recursive watches.
+    ///
+    /// `None` means no value was configured or the error has no specific watch or watch operation.
+    /// `Some(value)` does not guarantee that other watches are unaffected.
+    #[must_use]
+    pub fn user_data(&self) -> Option<u64> {
+        self.user_data
+    }
+
+    /// Sets [`Error::user_data`].
+    #[must_use]
+    pub fn set_user_data(self, user_data: u64) -> Self {
+        self.set_user_data_opt(Some(user_data))
+    }
+
+    pub(crate) fn set_user_data_opt(mut self, user_data: Option<u64>) -> Self {
+        self.user_data = user_data;
+        self
+    }
+
     /// Adds a path to the error.
     #[must_use]
     pub fn add_path(mut self, path: PathBuf) -> Self {
@@ -72,6 +108,7 @@ impl Error {
         Self {
             kind,
             paths: Vec::new(),
+            user_data: None,
         }
     }
 
@@ -112,7 +149,7 @@ impl Error {
     /// Creates a new "invalid config" error from the given `Config`.
     #[must_use]
     pub fn invalid_config(config: &Config) -> Self {
-        Self::new(ErrorKind::InvalidConfig(*config))
+        Self::new(ErrorKind::InvalidConfig(config.clone()))
     }
 }
 
@@ -125,6 +162,7 @@ impl fmt::Display for Error {
             ErrorKind::Generic(ref err) => err.clone(),
             ErrorKind::Io(ref err) => err.to_string(),
             ErrorKind::MaxFilesWatch => "OS file watch limit reached.".into(),
+            ErrorKind::WatchStartFailed => "Failed to start watching.".into(),
         };
 
         if self.paths.is_empty() {
@@ -174,6 +212,7 @@ impl<T> From<std::sync::PoisonError<T>> for Error {
 /// error carries the failed operation (if known) and any remaining operations that
 /// were not attempted.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct UpdatePathsError {
     /// The original error
     pub source: Error,
@@ -190,6 +229,40 @@ pub struct UpdatePathsError {
     /// This list does not include `origin`. To retry in order, handle `origin`
     /// first (if present), then `remaining`.
     pub remaining: Vec<PathOp>,
+}
+
+impl UpdatePathsError {
+    pub(crate) fn with_origin_user_data(mut self) -> Self {
+        if let Some(PathOp::Watch(_, config)) = &self.origin {
+            self.source = self.source.set_user_data_opt(config.user_data());
+        }
+        self
+    }
+
+    /// Creates a batch update error.
+    ///
+    /// `origin` is the failed operation, if known. `remaining` contains only operations
+    /// that were not attempted and must not include `origin`.
+    ///
+    /// # Examples
+    ///
+    /// ```text
+    /// use notify::{Error, PathOp, UpdatePathsError};
+    ///
+    /// let error = UpdatePathsError::new(
+    ///     Error::watch_not_found(),
+    ///     Some(PathOp::unwatch("missing")),
+    ///     vec![PathOp::watch_recursive("next")],
+    /// );
+    /// ```
+    #[must_use]
+    pub fn new(source: Error, origin: Option<PathOp>, remaining: Vec<PathOp>) -> Self {
+        Self {
+            source,
+            origin,
+            remaining,
+        }
+    }
 }
 
 impl fmt::Display for UpdatePathsError {

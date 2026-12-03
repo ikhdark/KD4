@@ -66,41 +66,145 @@ pub(super) fn unsettled_tool_recovery_page(
         "recovery_path": (next < count).then(|| format!("context:unsettled-tools/{next}"))})
 }
 
-/// Cut off recovery before any live work from this turn. An unchanged
-/// world-state baseline has no new TurnContext record before its first call.
+/// A stable world-state baseline may not write TurnContext before live work.
+pub(super) fn recovery_item_turn(item: &RolloutItem) -> Option<&str> {
+    match item {
+        RolloutItem::TurnContext(context) => context.turn_id.as_deref(),
+        RolloutItem::SamplingBoundary(boundary) => boundary.turn_id.as_deref(),
+        RolloutItem::ResponseItem(response) => response.turn_id(),
+        _ => None,
+    }
+}
+
 pub(super) fn history_before_active_turn<'a>(
     items: &'a [RolloutItem],
     active_turn: &str,
 ) -> &'a [RolloutItem] {
-    let boundary = items.iter().position(|item| {
-        let turn = match item {
-            RolloutItem::TurnContext(context) => context.turn_id.as_deref(),
-            RolloutItem::SamplingBoundary(boundary) => boundary.turn_id.as_deref(),
-            RolloutItem::ResponseItem(response) => response.turn_id(),
-            _ => None,
-        };
-        turn == Some(active_turn)
-    });
+    let boundary = items.iter().position(|item| recovery_item_turn(item) == Some(active_turn));
     &items[..boundary.unwrap_or(items.len())]
 }
 
-pub(super) fn unsettled_tool_recovery_entries(
-    items: &[RolloutItem],
-) -> impl ExactSizeIterator<Item = serde_json::Value> + '_ {
-    use sha2::Digest;
-    use std::collections::BTreeMap;
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum RecoveryCallKind {
+    Function,
+    Custom,
+    ClientSearch,
+}
 
-    #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-    enum CallKind {
-        Function,
-        Custom,
-        ClientSearch,
+struct PendingInvocation<T> {
+    turn: Arc<str>,
+    call_id: Arc<str>,
+    cwd: Option<Arc<std::path::PathBuf>>,
+    response: T,
+}
+
+pub(super) struct PendingToolRecovery<T> {
+    pending: std::collections::BTreeMap<usize, PendingInvocation<T>>,
+    unmatched: std::collections::HashMap<(Arc<str>, RecoveryCallKind, Arc<str>), Option<usize>>,
+    previous_result: Option<(usize, Arc<str>)>,
+    turn: Arc<str>,
+    cwd: Option<Arc<std::path::PathBuf>>,
+}
+
+impl<T> Default for PendingToolRecovery<T> {
+    fn default() -> Self {
+        Self {
+            pending: Default::default(),
+            unmatched: Default::default(),
+            previous_result: None,
+            turn: Arc::from(""),
+            cwd: None,
+        }
+    }
+}
+
+impl<T: std::borrow::Borrow<ResponseItem>> PendingToolRecovery<T> {
+    fn finish_previous_result(&mut self, next: Option<&RolloutItem>) {
+        if let Some((source, call_id)) = self.previous_result.take()
+            && !matches!(next, Some(RolloutItem::ResponseItem(item))
+                if crate::tools::registry::is_model_delivery_unavailable_receipt(item, &call_id))
+        {
+            self.pending.remove(&source);
+        }
     }
 
-    let mut pending = BTreeMap::new();
-    let mut unmatched = std::collections::HashMap::new();
-    let mut turn = "";
-    let mut cwd = None;
+    pub(super) fn observe<'a>(
+        &mut self,
+        index: usize,
+        item: &'a RolloutItem,
+        call_filter: Option<&str>,
+        retain: impl FnOnce(&'a ResponseItem) -> T,
+    ) {
+        self.finish_previous_result(Some(item));
+        let response = match item {
+            RolloutItem::TurnContext(context) => {
+                self.turn = Arc::from(context.turn_id.as_deref().unwrap_or_default());
+                self.cwd = Some(Arc::new(context.cwd.to_path_buf()));
+                return;
+            }
+            RolloutItem::ResponseItem(response) => response,
+            _ => return,
+        };
+        let (kind, call_id, is_call, output) = match response {
+            ResponseItem::FunctionCall { call_id, .. } => {
+                (RecoveryCallKind::Function, call_id, true, None)
+            }
+            ResponseItem::CustomToolCall { call_id, .. } => {
+                (RecoveryCallKind::Custom, call_id, true, None)
+            }
+            ResponseItem::ToolSearchCall {
+                call_id: Some(call_id),
+                execution,
+                ..
+            } if execution == "client" => (RecoveryCallKind::ClientSearch, call_id, true, None),
+            ResponseItem::FunctionCallOutput {
+                call_id, output, ..
+            } => (RecoveryCallKind::Function, call_id, false, Some(output)),
+            ResponseItem::CustomToolCallOutput {
+                call_id, output, ..
+            } => (RecoveryCallKind::Custom, call_id, false, Some(output)),
+            ResponseItem::ToolSearchOutput {
+                call_id: Some(call_id),
+                execution,
+                ..
+            } if execution == "client" => (RecoveryCallKind::ClientSearch, call_id, false, None),
+            _ => return,
+        };
+        // Match the inventory's bounded display identifier, but reconcile
+        // results with the original untruncated identity.
+        if call_filter.is_some_and(|filter| !call_id.chars().take(240).eq(filter.chars())) {
+            return;
+        }
+        let call_id: Arc<str> = Arc::from(call_id.as_str());
+        let turn = response.turn_id().map_or_else(|| Arc::clone(&self.turn), Arc::from);
+        let key = (Arc::clone(&turn), kind, Arc::clone(&call_id));
+        if is_call {
+            self.pending.insert(index, PendingInvocation {
+                turn, call_id, cwd: self.cwd.clone(), response: retain(response),
+            });
+            // Only a unique unmatched preceding invocation can own a result.
+            self.unmatched.entry(key).and_modify(|prior| *prior = None).or_insert(Some(index));
+        } else if let Some(Some(source)) = self.unmatched.remove(&key)
+            && !output.and_then(|output| output.body.to_text()).is_some_and(|text|
+                text == "Tool execution completed, but its full result could not be preserved for model delivery.")
+        {
+            // Only the next typed item can be an adjacent host receipt. The
+            // active-turn cutoff and EOF finish with no following item.
+            self.previous_result = Some((source, call_id));
+        }
+    }
+
+    pub(super) fn into_entries(mut self) -> impl ExactSizeIterator<Item = serde_json::Value> {
+        self.finish_previous_result(None);
+        self.pending.into_iter().rev().map(|(index, pending)| recovery_entry(index, pending))
+    }
+}
+
+fn recovery_entry<T: std::borrow::Borrow<ResponseItem>>(
+    index: usize,
+    PendingInvocation { turn, call_id, cwd, response }: PendingInvocation<T>,
+) -> serde_json::Value {
+    use sha2::Digest;
     let bounded = |value: &str| value.chars().take(240).collect::<String>();
     let redacted_path = move |value: &str| {
         if value.contains("://") {
@@ -118,105 +222,49 @@ pub(super) fn unsettled_tool_recovery_entries(
             bounded(value)
         }
     };
-    for (index, item) in items.iter().enumerate() {
-        let response = match item {
-            RolloutItem::TurnContext(context) => {
-                turn = context.turn_id.as_deref().unwrap_or_default();
-                cwd = Some(context.cwd.as_path());
-                continue;
-            }
-            RolloutItem::ResponseItem(response) => response,
-            _ => continue,
-        };
-        let (kind, call_id, is_call, output) = match response {
-            ResponseItem::FunctionCall { call_id, .. } => {
-                (CallKind::Function, call_id, true, None)
-            }
-            ResponseItem::CustomToolCall { call_id, .. } => {
-                (CallKind::Custom, call_id, true, None)
-            }
-            ResponseItem::ToolSearchCall {
-                call_id: Some(call_id),
-                execution,
-                ..
-            } if execution == "client" => (CallKind::ClientSearch, call_id, true, None),
-            ResponseItem::FunctionCallOutput {
-                call_id, output, ..
-            } => (CallKind::Function, call_id, false, Some(output)),
-            ResponseItem::CustomToolCallOutput {
-                call_id, output, ..
-            } => (CallKind::Custom, call_id, false, Some(output)),
-            ResponseItem::ToolSearchOutput {
-                call_id: Some(call_id),
-                execution,
-                ..
-            } if execution == "client" => (CallKind::ClientSearch, call_id, false, None),
-            _ => continue,
-        };
-        let call_id = call_id.as_str();
-        // A TurnContext is an accepted baseline, not a delimiter for every turn.
-        let turn = response.turn_id().unwrap_or(turn);
-        let key = (turn, kind, call_id);
-        if is_call {
-            // Match borrowed invocation identities first. Settled calls
-            // never pay argument decoding, hashing or redaction costs.
-            pending.insert(index, (turn, call_id, cwd, response));
-            // Legacy raw IDs can recur within one turn. Only a unique
-            // unmatched preceding invocation can own a later result.
-            unmatched
-                .entry(key)
-                .and_modify(|prior| *prior = None)
-                .or_insert(Some(index));
-        } else if let Some(Some(source)) = unmatched.remove(&key) {
-            // An incomplete search output can be a real result. Only an
-            // adjacent host receipt proves a search result was unavailable.
-            let unavailable = items.get(index + 1).is_some_and(|next|
-                matches!(next, RolloutItem::ResponseItem(item)
-                    if crate::tools::registry::is_model_delivery_unavailable_receipt(item, call_id)))
-                // Conservative compatibility with legacy function/custom placeholders.
-                || output.and_then(|output| output.body.to_text()).is_some_and(|text|
-                text == "Tool execution completed, but its full result could not be preserved for model delivery.");
-            if !unavailable {
-                pending.remove(&source);
-            }
+    let response = response.borrow();
+    let (tool, argument_digest, args) = match response {
+        ResponseItem::FunctionCall { name, namespace, arguments, .. }
+        | ResponseItem::CustomToolCall { name, namespace, input: arguments, .. } => {
+            let tool = namespace.as_ref()
+                .map(|namespace| format!("{namespace}.{name}"))
+                .unwrap_or_else(|| name.clone());
+            let args = (arguments.len() <= 16 * 1024)
+                .then(|| serde_json::from_str::<serde_json::Value>(arguments).ok())
+                .flatten();
+            (tool, sha2::Sha256::digest(arguments.as_bytes()), args)
         }
-    }
-    let mut pending = pending.into_iter().collect::<Vec<_>>();
-    pending.sort_unstable_by_key(|(index, _)| std::cmp::Reverse(*index));
-    pending.into_iter().map(move |(index, (turn, call_id, cwd, response))| {
-        let (tool, argument_digest, args) = match response {
-            ResponseItem::FunctionCall { name, namespace, arguments, .. }
-            | ResponseItem::CustomToolCall { name, namespace, input: arguments, .. } => {
-                let tool = namespace.as_ref()
-                    .map(|namespace| format!("{namespace}.{name}"))
-                    .unwrap_or_else(|| name.clone());
-                let args = (arguments.len() <= 16 * 1024)
-                    .then(|| serde_json::from_str::<serde_json::Value>(arguments).ok())
-                    .flatten();
-                (tool, sha2::Sha256::digest(arguments.as_bytes()), args)
-            }
-            ResponseItem::ToolSearchCall { arguments, .. } => (
-                "tool_search".to_owned(),
-                sha2::Sha256::digest(arguments.to_string().as_bytes()),
-                None,
-            ),
-            _ => unreachable!("only invocations enter pending"),
-        };
-        let field = |keys: &[&str]| {
-            let args = args.as_ref()?;
-            keys.iter().find_map(|key| args.get(*key).and_then(serde_json::Value::as_str))
-        };
-        let cwd = cwd.map(|path| path.to_string_lossy()).unwrap_or_default();
-        serde_json::json!({
-            "turn_id": bounded(turn), "call_id": bounded(call_id), "rollout_item_index": index,
-            "tool": bounded(&tool),
-            "environment": field(&["environment_id"]).map(bounded),
-            "cwd": redacted_path(field(&["workdir", "cwd"]).unwrap_or(&cwd)),
-            "target": field(&["path", "file_path", "target"]).map(redacted_path),
-            "invocation_sha256": hex::encode(argument_digest),
-            "status": "result_not_durably_available_effects_unknown",
-        })
+        ResponseItem::ToolSearchCall { arguments, .. } => (
+            "tool_search".to_owned(),
+            sha2::Sha256::digest(arguments.to_string().as_bytes()),
+            None,
+        ),
+        _ => unreachable!("only invocations enter pending"),
+    };
+    let field = |keys: &[&str]| {
+        let args = args.as_ref()?;
+        keys.iter().find_map(|key| args.get(*key).and_then(serde_json::Value::as_str))
+    };
+    let cwd = cwd.as_deref().map(|path| path.to_string_lossy()).unwrap_or_default();
+    serde_json::json!({
+        "turn_id": bounded(&turn), "call_id": bounded(&call_id), "rollout_item_index": index,
+        "tool": bounded(&tool),
+        "environment": field(&["environment_id"]).map(bounded),
+        "cwd": redacted_path(field(&["workdir", "cwd"]).unwrap_or(&cwd)),
+        "target": field(&["path", "file_path", "target"]).map(redacted_path),
+        "invocation_sha256": hex::encode(argument_digest),
+        "status": "result_not_durably_available_effects_unknown",
     })
+}
+
+pub(super) fn unsettled_tool_recovery_entries(
+    items: &[RolloutItem],
+) -> impl ExactSizeIterator<Item = serde_json::Value> + '_ {
+    let mut recovery = PendingToolRecovery::default();
+    for (index, item) in items.iter().enumerate() {
+        recovery.observe(index, item, None, |response| response);
+    }
+    recovery.into_entries()
 }
 
 impl Session {
@@ -252,6 +300,20 @@ impl Session {
 
 /// Reserve handles from the entire reloaded rollout, including compacted and
 /// rolled-back spans. Those handles may still be present in retained receipts.
+fn recorded_native_command_process(
+    item: &RolloutItem,
+) -> Option<(u32, &codex_protocol::items::CommandExecutionItem)> {
+    let item = match item {
+        RolloutItem::EventMsg(EventMsg::ItemStarted(event)) => &event.item,
+        RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => &event.item,
+        _ => return None,
+    };
+    let codex_protocol::items::TurnItem::CommandExecution(command) = item else {
+        return None;
+    };
+    Some((command.process_id.as_deref()?.parse().ok()?, command))
+}
+
 pub(super) fn historical_process_ids(items: &[RolloutItem]) -> HashSet<u32> {
     fn text_ids(text: &str, ids: &mut HashSet<u32>) {
         for prefix in [
@@ -301,6 +363,10 @@ pub(super) fn historical_process_ids(items: &[RolloutItem]) -> HashSet<u32> {
     }
     let mut ids = HashSet::new();
     for item in items {
+        if let Some((id, _)) = recorded_native_command_process(item) {
+            ids.insert(id);
+            continue;
+        }
         let id = match item {
             RolloutItem::EventMsg(EventMsg::ExecCommandBegin(event)) => event.process_id.as_deref(),
             RolloutItem::EventMsg(EventMsg::ExecCommandEnd(event)) => event.process_id.as_deref(),
@@ -409,18 +475,7 @@ pub(super) fn append_unified_exec_resume_invalidation_with_rollout(
     // Canonical lifecycle items are host-produced and persisted independently
     // of script text. Never infer nested handles/artifacts from printed JSON.
     for (position, item) in rollout.iter().enumerate() {
-        let item = match item {
-            RolloutItem::EventMsg(EventMsg::ItemStarted(event)) => &event.item,
-            RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => &event.item,
-            _ => continue,
-        };
-        let codex_protocol::items::TurnItem::CommandExecution(command) = item else {
-            continue;
-        };
-        let Some(id) = command
-            .process_id
-            .as_deref()
-            .and_then(|id| id.parse::<u32>().ok())
+        let Some((id, command)) = recorded_native_command_process(item)
         else {
             continue;
         };
@@ -859,6 +914,11 @@ impl Session {
                 || matches!(item, RolloutItem::ResponseItem(response)
                     if crate::plan_store::PlanStore::is_rollout_snapshot(response))
         }) || !update_plan_call_ids.is_empty();
+        // A delta can depend on records older than the model-history checkpoint.
+        let has_plan_history = rollout_items.iter().any(|item| {
+            matches!(item, RolloutItem::ResponseItem(response)
+                if crate::plan_store::PlanHistoryReplay::is_record(response))
+        });
         let mut previous_turn_settings = None;
         let mut reference_context_item = TurnReferenceContextItem::NeverSet;
         let mut world_state_replay = Vec::new();
@@ -879,7 +939,8 @@ impl Session {
         let mut in_review = false;
         let mut saw_review_entry = false;
         let mut review_marker_gap = false;
-        let mut review_plan_events = HashSet::new();
+        let mut review_plan_indexes = HashSet::new();
+        let mut review_turn_start = 0;
         // Rollback markers recorded before typed inter-agent delivery counted
         // assistant-encoded mail as an instruction turn; replay them that way.
         let mut legacy_inter_agent_mail =
@@ -912,16 +973,23 @@ impl Session {
                         ..
                     },
                 )) => {
-                    review_marker_gap |= !saw_review_entry;
+                    if !saw_review_entry {
+                        review_marker_gap = true;
+                        // Entry is missing: this interval cannot prove plan ownership.
+                        review_plan_indexes.extend(review_turn_start..index);
+                    }
                     in_review = false;
                 }
                 RolloutItem::EventMsg(EventMsg::TurnStarted(_)) => {
                     review_marker_gap |= in_review;
                     in_review = false;
                     saw_review_entry = false;
+                    review_turn_start = index;
                 }
-                RolloutItem::EventMsg(EventMsg::PlanUpdate(_)) if in_review => {
-                    review_plan_events.insert(index);
+                RolloutItem::EventMsg(EventMsg::PlanUpdate(_))
+                | RolloutItem::ResponseItem(_)
+                | RolloutItem::Compacted(_) if in_review => {
+                    review_plan_indexes.insert(index);
                 }
                 _ => {}
             }
@@ -974,13 +1042,15 @@ impl Session {
         for (index, item) in rollout_items.iter().enumerate().rev() {
             match item {
                 RolloutItem::EventMsg(EventMsg::PlanUpdate(update)) => {
-                    if review_plan_events.contains(&index) {
+                    if review_plan_indexes.contains(&index) {
                         continue;
                     }
                     let active_segment =
                         active_segment.get_or_insert_with(ActiveReplaySegment::default);
                     // The newest committed update survives compaction, but belongs
-                    // to its turn so rollback can discard it with that turn.
+                    // to its turn so rollback can discard it with that turn, including
+                    // the later forward lineage pass's event corroboration.
+                    active_segment.history_effect_indexes.push(index);
                     if active_segment.plan.is_none() {
                         active_segment.plan = Some(update.clone());
                     }
@@ -1166,8 +1236,11 @@ impl Session {
                     active_segment.counts_as_user_turn |= is_user_turn_boundary(response_item)
                         || legacy_inter_agent_mail_indexes.contains(&index);
 
+                    if review_plan_indexes.contains(&index) {
+                        continue;
+                    }
                     if let Some(snapshot) =
-                        crate::plan_store::plan_snapshot_from_item(response_item)
+                        crate::plan_store::legacy_plan_snapshot_from_item(response_item)
                     {
                         let restoration = snapshot.restoration();
                         if plan_lineage.is_none()
@@ -1260,7 +1333,8 @@ impl Session {
                 );
             }
 
-            if base_replacement_history.is_some()
+            if !has_plan_history
+                && base_replacement_history.is_some()
                 && previous_turn_settings.is_some()
                 && !matches!(reference_context_item, TurnReferenceContextItem::NeverSet)
                 && window.is_some()
@@ -1303,7 +1377,7 @@ impl Session {
 
         let mut history = ContextManager::new();
         let mut saw_legacy_compaction_without_replacement_history = false;
-        if let Some(checkpoint) = base_replacement_history {
+        if let Some(checkpoint) = &base_replacement_history {
             let record_index = rollout_items.len() - checkpoint.suffix.len() - 1;
             history.replace(replay_checkpoint_history(
                 checkpoint.history,
@@ -1472,25 +1546,93 @@ impl Session {
         if let Some(notice) = reconstruction_notice {
             history.push(notice.clone());
         }
-        if (plan_revision.is_some() && plan_lineage.is_none()) || review_marker_gap {
+        // Reuse rollback ownership for the native plan stream. Compaction
+        // replaces model history, not the raw owner ledger. A checkpoint copy
+        // cannot donate a missing predecessor to this stream.
+        let mut native_plan = crate::plan_store::PlanHistoryReplay::default();
+        let mut latest_native_plan = None;
+        let mut latest_owned_plan_event = None;
+        if has_plan_history {
+            for (index, item) in rollout_items.iter().enumerate() {
+                if discarded_history_effect_indexes.contains(&index)
+                    || review_plan_indexes.contains(&index)
+                {
+                    continue;
+                }
+                match item {
+                    RolloutItem::ResponseItem(response)
+                        if crate::plan_store::PlanHistoryReplay::is_record(response) =>
+                    {
+                        native_plan.observe(response);
+                        latest_native_plan = Some(index);
+                    }
+                    RolloutItem::EventMsg(EventMsg::PlanUpdate(update)) => {
+                        // Unlike tool outputs, these events are emitted while
+                        // the publication gate still orders their revisions.
+                        latest_owned_plan_event = Some((index, update));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let newer_unmatched_event = latest_native_plan.zip(latest_owned_plan_event)
+            .filter(|(durable, (event, update))| event > durable && !native_plan.matches_plan_event(update));
+        let unsegmented_rollback = latest_native_plan.is_some()
+            && !has_segmented_turn_boundaries
+            && rollout_items.iter().any(|item| {
+                matches!(item, RolloutItem::EventMsg(EventMsg::ThreadRolledBack(_)))
+            });
+        if let Some((selected, lineage)) = native_plan.finish() {
+            if let Some((_, (_, update))) = newer_unmatched_event {
+                plan = Some(update.clone());
+                plan_lineage = Some(RestoredPlanLineage::with_gap(plan.as_ref(), None));
+            } else if let Some(selected) = selected.filter(|_| !unsegmented_rollback) {
+                plan = Some(selected);
+                plan_lineage = Some(lineage);
+            } else {
+                // A malformed record or ambiguous rollback cannot supply
+                // authority for the fallback checklist.
+                plan_lineage = Some(RestoredPlanLineage::with_gap(plan.as_ref(), None));
+            }
+        } else if plan.is_none() {
+            // Legacy eventless histories use the final rollback-filtered
+            // history, including captured full snapshots in checkpoint copies.
+            // New publications never put v2 envelopes into model history, so
+            // a copied delta cannot become a substitute native predecessor.
+            let review_checkpoint = base_replacement_history.as_ref().is_some_and(|checkpoint| {
+                review_plan_indexes.contains(&(rollout_items.len() - checkpoint.suffix.len() - 1))
+            });
+            let review_responses = review_plan_indexes.iter().filter_map(|index| {
+                match &rollout_items[*index] {
+                    RolloutItem::ResponseItem(response) => Some(response),
+                    _ => None,
+                }
+            }).collect::<Vec<_>>();
+            if let Some((selected, lineage)) = crate::plan_store::PlanStore::reconstruct_from_history(
+                &history, !review_checkpoint, |item| !review_responses.contains(&item),
+            ) {
+                plan = Some(selected);
+                plan_lineage = Some(lineage);
+            } else if !review_checkpoint
+                && history.iter().any(crate::plan_store::PlanHistoryReplay::is_record)
+            {
+                // A detached model checkpoint is not a v2 owner ledger.
+                plan_lineage = Some(RestoredPlanLineage::with_gap(None, None));
+            }
+        }
+        if plan_revision.is_some() && plan_lineage.is_none() {
+            plan_lineage = Some(RestoredPlanLineage::with_gap(plan.as_ref(), None));
+        }
+        if review_marker_gap || plan_lineage.as_ref().is_some_and(|lineage| !lineage.is_complete()) {
             history.push(ResponseItem::Message {
                 id: Some(codex_protocol::ResponseItemId::new("msg_plan_reconstruction_gap")),
                 role: "developer".into(),
                 content: vec![codex_protocol::models::ContentItem::InputText {
-                    text: "<plan_reconstruction_gap>Original plan scope could not be fully reconstructed: a modern projection has no matching surviving full lineage, or review ownership markers are incomplete. The restored checklist is not a complete original-requirement ledger. Reconcile affected scope with the user before relying on checklist completion.</plan_reconstruction_gap>".into(),
+                    text: "<plan_reconstruction_gap>Original plan scope could not be fully reconstructed from the surviving owner history. The restored checklist is not a complete original-requirement ledger. Recover the missing durable history before relying on checklist completion.</plan_reconstruction_gap>".into(),
                 }],
                 phase: None,
                 internal_chat_message_metadata_passthrough: None,
             });
-        }
-        // Legacy unsegmented histories recover from their final surviving
-        // history. Checkpoint copies may contain a durable plan snapshot; use
-        // it for restoration, but never pass its JSON on as a developer prompt.
-        if plan.is_none()
-            && let Some((selected, lineage)) = crate::plan_store::PlanStore::reconstruct_from_history(&history)
-        {
-            plan = Some(selected);
-            plan_lineage = Some(lineage);
         }
         if recovery_marker_retained && let Some((_, marker)) = recovery_marker {
             crate::context::append_replayed_work(

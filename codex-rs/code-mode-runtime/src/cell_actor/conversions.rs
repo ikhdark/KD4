@@ -30,6 +30,12 @@ pub(super) fn cell_tool_kind(kind: CodeModeToolKind) -> CellToolKind {
 pub(super) fn output_item(item: FunctionCallOutputContentItem) -> CellOutputItem {
     match item {
         FunctionCallOutputContentItem::InputText { text } => CellOutputItem::Text { text },
+        FunctionCallOutputContentItem::AttributedText { text, attribution } => {
+            CellOutputItem::AttributedText {
+                text,
+                attribution: Box::new(attribution),
+            }
+        }
         FunctionCallOutputContentItem::InputImage { image_url, detail } => CellOutputItem::Image {
             image_url,
             detail: detail.map(|detail| match detail {

@@ -426,6 +426,7 @@ impl ToolRouter {
             self.registry.model_visible_schemas()
         } else {
             let mut visible = self.model_visible_specs();
+            let mut membership = VisibleToolMembership::new(&visible);
             for tool in self.registry.manifest_entries() {
                 if tool.exposure() != crate::tools::registry::ToolExposure::Deferred
                     || !activated.contains(tool.tool_name())
@@ -435,7 +436,7 @@ impl ToolRouter {
                 let Some(spec) = filter_activated_deferred_spec(tool.spec(), activated) else {
                     continue;
                 };
-                merge_visible_tool_spec(&mut visible, spec);
+                membership.merge(&mut visible, spec);
             }
             // Registration keeps full namespace guidance for lazy resolution; an
             // activated namespace joins the final projection and shares its budget.
@@ -504,14 +505,12 @@ impl ToolRouter {
         // The activated surface is `model_visible` plus activated deferred tools.
         // Persist only those additions; storing the full activated snapshot
         // repeated every model-visible schema in each manifest definition.
+        let base_specs: HashSet<&serde_json::Value> =
+            model_visible.as_array().into_iter().flatten().collect();
         let activated_additional_schemas = match serde_json::to_value(schemas.specs()) {
             Ok(serde_json::Value::Array(specs)) => specs
                 .into_iter()
-                .filter(|spec| {
-                    !model_visible
-                        .as_array()
-                        .is_some_and(|visible| visible.contains(spec))
-                })
+                .filter(|spec| !base_specs.contains(spec))
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
         };
@@ -782,9 +781,11 @@ impl ToolRouter {
         let authorization_result = authorize_bound_typed_tool_call(
             session.as_ref(),
             step_context.as_ref(),
-            &call,
+            &call.tool_name,
+            &call.payload,
             class,
             &self.registry.semantic_tool_name(&call.tool_name).name,
+            true,
         )
         .await;
         record_authorization_state_coordination(authorization_state_started.elapsed());
@@ -856,36 +857,58 @@ fn filter_activated_deferred_spec(
     }
 }
 
-fn merge_visible_tool_spec(visible: &mut Vec<ToolSpec>, spec: ToolSpec) {
-    let mut namespace = match spec {
-        ToolSpec::Namespace(namespace) => namespace,
-        spec => {
+struct VisibleToolMembership {
+    callables: HashSet<String>,
+    namespaces: HashMap<String, (usize, HashSet<String>)>,
+}
+
+fn namespace_function_name(tool: &codex_tools::ResponsesApiNamespaceTool) -> &str {
+    let codex_tools::ResponsesApiNamespaceTool::Function(function) = tool;
+    &function.name
+}
+
+impl VisibleToolMembership {
+    fn new(visible: &[ToolSpec]) -> Self {
+        let mut membership = Self {
+            callables: HashSet::new(),
+            namespaces: HashMap::new(),
+        };
+        for (index, spec) in visible.iter().enumerate() {
+            if let ToolSpec::Namespace(namespace) = spec {
+                membership.namespaces.entry(namespace.name.clone()).or_insert_with(|| (
+                    index, namespace.tools.iter().map(namespace_function_name).map(str::to_owned).collect(),
+                ));
+            } else {
+                membership.callables.insert(spec.name().to_owned());
+            }
+        }
+        membership
+    }
+
+    fn merge(&mut self, visible: &mut Vec<ToolSpec>, spec: ToolSpec) {
+        let ToolSpec::Namespace(mut namespace) = spec else {
             // A bare callable and a namespace can share a container name.
-            if !visible.iter().any(|existing| {
-                !matches!(existing, ToolSpec::Namespace(_)) && existing.name() == spec.name()
-            }) {
+            if self.callables.insert(spec.name().to_owned()) {
                 visible.push(spec);
             }
             return;
-        }
-    };
-
-    if let Some(existing) = visible.iter_mut().find_map(|existing| match existing {
-        ToolSpec::Namespace(existing) if existing.name == namespace.name => Some(existing),
-        _ => None,
-    }) {
-        for tool in namespace.tools.drain(..) {
-            let codex_tools::ResponsesApiNamespaceTool::Function(candidate) = &tool;
-            let duplicate = existing.tools.iter().any(|existing_tool| {
-                let codex_tools::ResponsesApiNamespaceTool::Function(existing_tool) = existing_tool;
-                existing_tool.name == candidate.name
-            });
-            if !duplicate {
-                existing.tools.push(tool);
+        };
+        match self.namespaces.entry(namespace.name.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let (index, names) = entry.get_mut();
+                let ToolSpec::Namespace(existing) = &mut visible[*index] else {
+                    unreachable!("namespace membership points at its original container");
+                };
+                existing.tools.extend(namespace.tools.drain(..).filter(|tool| {
+                    names.insert(namespace_function_name(tool).to_owned())
+                }));
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((visible.len(), namespace.tools.iter()
+                    .map(namespace_function_name).map(str::to_owned).collect()));
+                visible.push(ToolSpec::Namespace(namespace));
             }
         }
-    } else {
-        visible.push(ToolSpec::Namespace(namespace));
     }
 }
 
@@ -910,12 +933,14 @@ fn apply_visible_namespace_description_budget(visible: &mut [ToolSpec]) {
 }
 
 
-async fn authorize_bound_typed_tool_call(
+pub(super) async fn authorize_bound_typed_tool_call(
     session: &Session,
     step_context: &StepContext,
-    call: &ToolCall,
+    tool_name: &ToolName,
+    payload: &ToolPayload,
     class: TypedToolClass,
     semantic_name: &str,
+    heartbeat: bool,
 ) -> Result<(), FunctionCallError> {
     let coordinator = session.services.agent_control.task_coordinator();
     let record_refusal = |_: &CapabilityDenied| {
@@ -934,11 +959,11 @@ async fn authorize_bound_typed_tool_call(
         {
             return Err(FunctionCallError::RequiredOperationBlocked(format!(
                 "{}: this turn has no bound typed assignment attempt",
-                call.tool_name.name
+                tool_name.name
             )));
         }
         if matches!(&step_context.turn.session_source, codex_protocol::protocol::SessionSource::SubAgent(_)) {
-            crate::agent::task_capabilities::authorize_assignment_tool(None, class, semantic_name, &call.payload)
+            crate::agent::task_capabilities::authorize_assignment_tool(None, class, semantic_name, payload)
                 .inspect_err(record_refusal)?;
         }
         return Ok(());
@@ -949,7 +974,7 @@ async fn authorize_bound_typed_tool_call(
         .map_err(|error| {
             FunctionCallError::RespondToModel(format!(
                 "{}: typed assignment state is unavailable: {error}",
-                call.tool_name.name
+                tool_name.name
             ))
         })?;
     if authorization.current_attempt.attempt_id != binding.attempt_id
@@ -957,14 +982,17 @@ async fn authorize_bound_typed_tool_call(
     {
         return Err(FunctionCallError::RequiredOperationBlocked(format!(
             "{}: the bound typed assignment attempt is no longer active",
-            call.tool_name.name
+            tool_name.name
         )));
     }
 
     crate::agent::task_capabilities::authorize_assignment_tool(
-        Some(&authorization), class, semantic_name, &call.payload,
+        Some(&authorization), class, semantic_name, payload,
     )
     .inspect_err(record_refusal)?;
+    if !heartbeat {
+        return Ok(());
+    }
     // Inherited tool permissions are intersected with the immutable assignment.
     // An authorized tool call is meaningful progress, not just liveness.
     let heartbeated = coordinator
@@ -973,13 +1001,13 @@ async fn authorize_bound_typed_tool_call(
         .map_err(|error| {
             FunctionCallError::RespondToModel(format!(
                 "{}: typed assignment heartbeat failed: {error}",
-                call.tool_name.name
+                tool_name.name
             ))
         })?;
     if !heartbeated {
         return Err(FunctionCallError::RequiredOperationBlocked(format!(
             "{}: the bound typed assignment attempt is no longer active",
-            call.tool_name.name
+            tool_name.name
         )));
     }
     Ok(())

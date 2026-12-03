@@ -56,7 +56,11 @@ impl ExternalAgentConfigRequestProcessor {
     ) -> Result<ExternalAgentConfigDetectResponse, JSONRPCErrorError> {
         let home = self.codex_home.clone();
         let detect_sessions = self.durable_session_import_store().is_some();
-        let mut items = tokio::task::spawn_blocking(move || files::detect(&home, params, detect_sessions))
+        let cancellation = self.shutdown.child_token();
+        let _cancel_on_drop = cancellation.clone().drop_guard();
+        let mut items = tokio::task::spawn_blocking(move || {
+            files::detect(&home, params, detect_sessions, &cancellation)
+        })
             .await
             .map_err(|err| internal_error(format!("external-agent detection task failed: {err}")))?
             .map_err(|err| internal_error(err.to_string()))?;
@@ -191,7 +195,7 @@ impl ExternalAgentConfigRequestProcessor {
             ExternalAgentConfigMigrationItemType::Sessions => 8,
         });
         let item_type_results = grouped;
-        if let Some(state_db) = self.state_db.as_ref() {
+        let history_persisted = if let Some(state_db) = self.state_db.as_ref() {
             let successes = item_type_results.iter().flat_map(|result| &result.successes)
                 .map(|success| ExternalAgentConfigImportSuccessRecord {
                     item_type: item_type_name(success.item_type),
@@ -208,21 +212,38 @@ impl ExternalAgentConfigRequestProcessor {
                     cwd: failure.cwd.clone(),
                     source: failure.source.clone(),
                 }).collect::<Vec<_>>();
-            if let Err(err) = state_db.record_external_agent_config_import_completed(
-                &import_id, &successes, &failures,
-            ).await {
-                tracing::warn!(%import_id, error = %err, "failed to record external-agent import completion");
+            match state_db
+                .record_external_agent_config_import_completed(&import_id, &successes, &failures)
+                .await
+            {
+                Ok(()) => None,
+                Err(err) => {
+                    tracing::warn!(%import_id, error = %err, "failed to record external-agent import completion");
+                    Some(false)
+                }
             }
-        }
+        } else {
+            Some(false)
+        };
         let delivery_deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
-        self.outgoing
+        let outcome = self.outgoing
             .send_terminal_broadcast_until(
                 ServerNotification::ExternalAgentConfigImportCompleted(
-                    ExternalAgentConfigImportCompletedNotification { import_id, item_type_results },
+                    ExternalAgentConfigImportCompletedNotification {
+                        import_id: import_id.clone(),
+                        item_type_results,
+                        history_persisted,
+                    },
                 ),
                 delivery_deadline,
             )
             .await;
+        if outcome == crate::outgoing_message::TerminalBroadcastOutcome::FailedBeforeRouteSnapshot {
+            // The import is already settled. Preserve its history and do not
+            // broadcast again to a newer route generation.
+            tracing::warn!(%import_id, history_persisted = history_persisted.unwrap_or(true),
+                "external-agent import completed without broadcast admission or route retirement");
+        }
     }
 
     pub(crate) async fn read_import_histories(

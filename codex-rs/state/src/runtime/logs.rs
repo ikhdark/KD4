@@ -16,6 +16,7 @@ pub(crate) struct LogRetentionScope {
     thread_ids: BTreeSet<String>,
     threadless_process_uuids: BTreeSet<String>,
     has_threadless_null_process_uuid: bool,
+    size_plan: Option<SizeRetentionPlan>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -55,6 +56,15 @@ enum LogPartition {
 }
 
 impl LogPartition {
+    fn kind(self) -> i64 {
+        // Stored by the log partition usage migration.
+        match self {
+            Self::Thread => 0,
+            Self::Process => 1,
+            Self::NullProcess => 2,
+        }
+    }
+
     fn key(self) -> &'static str {
         match self {
             Self::Thread => "thread_id",
@@ -147,9 +157,33 @@ impl LogRetentionScope {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SizeRetentionPlan {
+    partition: LogPartition,
+    keys: Vec<String>,
+    usage: Vec<PartitionUsage>,
+    candidates: Vec<i64>,
+    next: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, sqlx::FromRow)]
+struct PartitionUsage {
+    partition_key: String,
+    generation: i64,
+    revision: i64,
+    estimated_bytes: i64,
+    ordinary_rows: i64,
+}
+
 enum RetentionDeletion<'a> {
     Age { cutoff: i64, through_id: i64 },
-    Size { partition: LogPartition, keys: &'a [String] },
+    Size(&'a SizeRetentionPlan),
+}
+
+enum RetentionBatchResult {
+    AgeRows(u64),
+    SizeApplied { usage: Vec<PartitionUsage>, count: usize },
+    SizeStale,
 }
 
 
@@ -479,26 +513,57 @@ impl StateRuntime {
             }
             if let AgeRetention::Through { cutoff, id } = scope.age {
                 // Fence age work against concurrent insertion of older timestamps.
-                let deleted = self
+                let RetentionBatchResult::AgeRows(deleted) = self
                     .prune_log_retention_batch(RetentionDeletion::Age {
                         cutoff,
                         through_id: id,
                     })
-                    .await?;
+                    .await?
+                else {
+                    unreachable!("age-retention result");
+                };
                 if deleted < RETENTION_DELETE_ROW_BATCH as u64 {
                     scope.age = AgeRetention::Finished;
                 }
                 continue;
             }
+            if let Some(plan) = &mut scope.size_plan {
+                match self.prune_log_retention_batch(RetentionDeletion::Size(plan)).await? {
+                    RetentionBatchResult::SizeApplied { usage, count } => {
+                        plan.next += count;
+                        if plan.next == plan.candidates.len() {
+                            let plan = scope.size_plan.take().expect("active size retention plan");
+                            scope.complete_size_batch(plan.partition, plan.keys);
+                        } else {
+                            plan.usage = usage;
+                        }
+                    }
+                    RetentionBatchResult::SizeStale => scope.size_plan = None,
+                    RetentionBatchResult::AgeRows(_) => unreachable!("size-retention result"),
+                }
+                continue;
+            }
             if let Some((partition, keys)) = scope.size_batch() {
-                let deleted = self
-                    .prune_log_retention_batch(RetentionDeletion::Size {
-                        partition,
-                        keys: &keys,
-                    })
-                    .await?;
-                if deleted < RETENTION_DELETE_ROW_BATCH as u64 {
+                let started = Instant::now();
+                let plan = async {
+                    let pool = self.logs_pool().await?;
+                    plan_log_partition_size(pool, partition, &keys).await
+                }
+                .await;
+                crate::telemetry::record_log_phase(
+                    self.db_telemetry.as_deref(),
+                    "retention",
+                    "decision",
+                    started.elapsed(),
+                    &plan,
+                );
+                let (usage, candidates) = plan?;
+                if candidates.is_empty() {
                     scope.complete_size_batch(partition, keys);
+                } else {
+                    scope.size_plan = Some(SizeRetentionPlan {
+                        partition, keys, usage, candidates, next: 0,
+                    });
                 }
                 continue;
             }
@@ -620,7 +685,7 @@ impl StateRuntime {
     async fn prune_log_retention_batch(
         &self,
         deletion: RetentionDeletion<'_>,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<RetentionBatchResult> {
         let pool = self.logs_pool().await?;
         let started = Instant::now();
         let connection_result = pool.acquire().await.map_err(anyhow::Error::from);
@@ -633,8 +698,8 @@ impl StateRuntime {
         );
         let mut connection = connection_result?;
         let started = Instant::now();
-        // Reserve the writer before evaluating usage, so a WAL snapshot can
-        // never go stale between the size decision and deletion.
+        // Compare the read-side retention plan under the write reservation;
+        // its assumptions cannot change between this check and deletion.
         let transaction_result = sqlx::Connection::begin_with(&mut *connection, "BEGIN IMMEDIATE")
             .await
             .map_err(anyhow::Error::from);
@@ -647,7 +712,7 @@ impl StateRuntime {
         );
         let mut tx = transaction_result?;
         let started = Instant::now();
-        let deletion_result: anyhow::Result<u64> = match deletion {
+        let deletion_result: anyhow::Result<RetentionBatchResult> = match deletion {
             RetentionDeletion::Age { cutoff, through_id } => sqlx::query(
                 "DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE ts < ? AND id <= ? ORDER BY ts, ts_nanos, id LIMIT ?)",
             )
@@ -656,11 +721,9 @@ impl StateRuntime {
             .bind(RETENTION_DELETE_ROW_BATCH)
             .execute(&mut *tx)
             .await
-            .map(|result| result.rows_affected())
+            .map(|result| RetentionBatchResult::AgeRows(result.rows_affected()))
             .map_err(anyhow::Error::from),
-            RetentionDeletion::Size { partition, keys } => {
-                prune_log_partition_size(&mut tx, partition, keys).await
-            }
+            RetentionDeletion::Size(plan) => apply_log_partition_size_plan(&mut tx, plan).await,
         };
         crate::telemetry::record_log_phase(
             self.db_telemetry.as_deref(),
@@ -906,33 +969,50 @@ ORDER BY requested.key
 /// Enforce independent byte/ordinary-row caps for thread, threadless process,
 /// and threadless NULL-process partitions. Phase records count for bytes and
 /// age but are exempt from the ordinary row cap.
-async fn prune_log_partition_size(
-    tx: &mut SqliteConnection,
+async fn load_partition_usage(
+    connection: &mut SqliteConnection,
     partition: LogPartition,
     keys: &[String],
-) -> anyhow::Result<u64> {
-    let key = partition.key();
-    let predicate = partition.predicate();
-    let mut query = QueryBuilder::<Sqlite>::new("WITH over_limit AS (SELECT ");
-    query
-        .push(key)
-        .push(" FROM logs WHERE ")
-        .push(predicate);
+) -> anyhow::Result<Vec<PartitionUsage>> {
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT partition_key, generation, revision, estimated_bytes, ordinary_rows \
+         FROM log_partition_usage WHERE kind = ",
+    );
+    query.push_bind(partition.kind());
     if partition != LogPartition::NullProcess {
-        query.push(" AND ").push(key).push(" IN (SELECT value FROM json_each(");
-        query.push_bind(sqlx::types::Json(keys)).push("))");
+        query.push(" AND partition_key IN (SELECT value FROM json_each(")
+            .push_bind(sqlx::types::Json(keys))
+            .push("))");
     }
-    query
-        .push(" GROUP BY ")
-        .push(key)
-        .push(" HAVING SUM(estimated_bytes) > ")
-        .push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES)
-        .push(" OR SUM(target != 'codex_core::tools::execution_phase') > ")
-        .push_bind(LOG_PARTITION_ROW_LIMIT)
-        .push(r#"
-), ranked AS (
+    query.push(" ORDER BY partition_key");
+    Ok(query.build_query_as().fetch_all(connection).await?)
+}
+
+async fn plan_log_partition_size(
+    pool: &SqlitePool,
+    partition: LogPartition,
+    keys: &[String],
+) -> anyhow::Result<(Vec<PartitionUsage>, Vec<i64>)> {
+    // WAL planning does not reserve the writer. Pin usage and ranking to the
+    // same snapshot and carry only ordered IDs to the write quanta.
+    let mut tx = pool.begin().await?;
+    let usage = load_partition_usage(&mut tx, partition, keys).await?;
+    let over_limit = usage.iter()
+        .filter(|row| row.estimated_bytes > LOG_PARTITION_SIZE_LIMIT_BYTES
+            || row.ordinary_rows > LOG_PARTITION_ROW_LIMIT)
+        .map(|row| row.partition_key.as_str())
+        .collect::<Vec<_>>();
+    if over_limit.is_empty() {
+        tx.commit().await?;
+        return Ok((usage, Vec::new()));
+    }
+
+    let key = partition.key();
+    let mut query = QueryBuilder::<Sqlite>::new(r#"
+WITH ranked AS (
     SELECT id, ts, ts_nanos, target, estimated_bytes,
-        SUM(CASE WHEN estimated_bytes <= "#)
+        SUM(CASE WHEN estimated_bytes <= "#);
+    query
         .push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES)
         .push(r#" THEN estimated_bytes ELSE 0 END) OVER chronology AS kept_bytes,
         SUM(target != 'codex_core::tools::execution_phase' AND estimated_bytes <= "#)
@@ -940,11 +1020,11 @@ async fn prune_log_partition_size(
         .push(r#") OVER chronology AS kept_ordinary_rows
     FROM logs
     WHERE "#)
-        .push(predicate);
-    if partition == LogPartition::NullProcess {
-        query.push(" AND EXISTS (SELECT 1 FROM over_limit)");
-    } else {
-        query.push(" AND ").push(key).push(" IN (SELECT ").push(key).push(" FROM over_limit)");
+        .push(partition.predicate());
+    if partition != LogPartition::NullProcess {
+        query.push(" AND ").push(key).push(" IN (SELECT value FROM json_each(")
+            .push_bind(sqlx::types::Json(&over_limit))
+            .push("))");
     }
     query
         .push(" WINDOW chronology AS (PARTITION BY ")
@@ -952,19 +1032,42 @@ async fn prune_log_partition_size(
         .push(" ORDER BY ts DESC, ts_nanos DESC, id DESC)")
         .push(r#"
 )
-DELETE FROM logs WHERE id IN (
-    SELECT id FROM ranked WHERE estimated_bytes > "#)
+SELECT id FROM ranked WHERE estimated_bytes > "#)
         .push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES)
         .push(" OR kept_bytes > ")
         .push_bind(LOG_PARTITION_SIZE_LIMIT_BYTES)
         .push(" OR (target != 'codex_core::tools::execution_phase' AND kept_ordinary_rows > ")
         .push_bind(LOG_PARTITION_ROW_LIMIT)
-        // Oldest first: deleting row-count overflow in another order could
-        // shrink the byte prefix and change which older rows survive.
-        .push(") ORDER BY ts ASC, ts_nanos ASC, id ASC LIMIT ")
-        .push_bind(RETENTION_DELETE_ROW_BATCH)
-        .push(")");
-    Ok(query.build().execute(tx).await?.rows_affected())
+        .push(") ORDER BY ts ASC, ts_nanos ASC, id ASC");
+    let candidates = query.build_query_scalar().fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    Ok((usage, candidates))
+}
+
+async fn apply_log_partition_size_plan(
+    tx: &mut SqliteConnection,
+    plan: &SizeRetentionPlan,
+) -> anyhow::Result<RetentionBatchResult> {
+    if load_partition_usage(tx, plan.partition, &plan.keys).await? != plan.usage {
+        return Ok(RetentionBatchResult::SizeStale);
+    }
+    let end = plan.candidates.len().min(plan.next + RETENTION_DELETE_ROW_BATCH as usize);
+    let candidates = &plan.candidates[plan.next..end];
+    // Every remaining candidate is newer than these deletions. Its byte
+    // and ordinary-row prefixes therefore stay exactly the same. Older
+    // survivors can only see decreased usage, so none becomes a candidate.
+    let result = sqlx::query("DELETE FROM logs WHERE id IN (SELECT value FROM json_each(?))")
+        .bind(sqlx::types::Json(candidates))
+        .execute(&mut *tx)
+        .await?;
+    anyhow::ensure!(result.rows_affected() == candidates.len() as u64,
+        "size retention plan lost rows under the writer reservation");
+    let usage = if end == plan.candidates.len() {
+        Vec::new()
+    } else {
+        load_partition_usage(tx, plan.partition, &plan.keys).await?
+    };
+    Ok(RetentionBatchResult::SizeApplied { usage, count: candidates.len() })
 }
 
 /// Read-only access to an existing logs database, without initializing other stores.
@@ -1147,11 +1250,18 @@ fn push_log_filters(builder: &mut QueryBuilder<Sqlite>, query: &LogQuery) {
         }
         builder.push(")");
     }
-    if let Some(from_ts) = query.from_ts {
-        builder.push(" AND ts >= ").push_bind(from_ts);
-    }
-    if let Some(to_ts) = query.to_ts {
-        builder.push(" AND ts <= ").push_bind(to_ts);
+    for (seconds, nanos, operator) in [
+        (query.from_ts, query.from_ts_nanos, ">="),
+        (query.to_ts, query.to_ts_nanos, "<="),
+    ] {
+        if let Some(seconds) = seconds {
+            if let Some(nanos) = nanos {
+                builder.push(" AND (ts, ts_nanos) ").push(operator).push(" (")
+                    .push_bind(seconds).push(", ").push_bind(nanos).push(")");
+            } else {
+                builder.push(" AND ts ").push(operator).push(" ").push_bind(seconds);
+            }
+        }
     }
     push_like_filters(builder, "module_path", &query.module_like);
     push_like_filters(builder, "file", &query.file_like);

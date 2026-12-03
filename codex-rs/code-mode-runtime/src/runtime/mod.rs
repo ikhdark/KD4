@@ -206,25 +206,36 @@ impl OutputAdmission {
         self.yield_pending.store(false, Ordering::Release);
     }
 
-    fn admit(&self, item: FunctionCallOutputContentItem) -> Option<RuntimeEvent> {
-        let admitted_bytes = output_item_bytes(&item);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(next) = state
-            .admitted_bytes
-            .checked_add(admitted_bytes)
-            .filter(|next| *next <= self.max_bytes)
-        {
-            state.admitted_bytes = next;
-            return Some(RuntimeEvent::ContentItem {
-                item,
-                admitted_bytes,
-            });
-        }
+    fn admit(&self, mut item: FunctionCallOutputContentItem) -> Option<RuntimeEvent> {
+        loop {
+            let admitted_bytes = output_item_bytes(&item);
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(next) = state
+                .admitted_bytes
+                .checked_add(admitted_bytes)
+                .filter(|next| *next <= self.max_bytes)
+            {
+                state.admitted_bytes = next;
+                return Some(RuntimeEvent::ContentItem {
+                    item,
+                    admitted_bytes,
+                });
+            }
 
-        Self::record_loss(&mut state, output_payload_bytes(&item))
+            match item {
+                FunctionCallOutputContentItem::AttributedText { text, attribution } => {
+                    // Attribution is optional. Recheck plain text before reporting loss,
+                    // without holding the admission lock while encoding it.
+                    drop(state);
+                    drop(attribution);
+                    item = FunctionCallOutputContentItem::InputText { text };
+                }
+                _ => return Self::record_loss(&mut state, output_payload_bytes(&item)),
+            }
+        }
     }
 
     fn record_loss(state: &mut OutputAdmissionState, bytes: usize) -> Option<RuntimeEvent> {
@@ -302,7 +313,8 @@ fn output_item_bytes(item: &FunctionCallOutputContentItem) -> usize {
 /// Raw payload bytes, a lower bound on what discarding an item loses.
 fn output_payload_bytes(item: &FunctionCallOutputContentItem) -> usize {
     match item {
-        FunctionCallOutputContentItem::InputText { text } => text.len(),
+        FunctionCallOutputContentItem::InputText { text }
+        | FunctionCallOutputContentItem::AttributedText { text, .. } => text.len(),
         FunctionCallOutputContentItem::InputImage { image_url, .. } => image_url.len(),
     }
 }
@@ -374,21 +386,22 @@ fn create_spare_runtime() -> std::io::Result<std_mpsc::Sender<RuntimeStart>> {
             v8::scope!(let scope, isolate);
             let context = v8::Context::new(scope, Default::default());
             let scope = &mut v8::ContextScope::new(scope, context);
-            let projector = output_projection::prepare(scope);
+            let prepared = output_projection::prepare(scope)
+                .and_then(|projector| Ok((projector, globals::prepare_helpers(scope)?)));
             let Ok(start) = receiver.recv() else {
                 return;
             };
             let event_tx = start.event_tx.clone();
             let failure_handler = start.task_failure_handler.clone();
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                let projector = match projector {
-                    Ok(projector) => projector,
+                let (projector, helpers) = match prepared {
+                    Ok(prepared) => prepared,
                     Err(error) => {
                         let _ = start.isolate_handle_tx.send(Err(error));
                         return;
                     }
                 };
-                run_runtime(scope, projector, start);
+                run_runtime(scope, projector, helpers, start);
             })) {
                 report_runtime_panic(payload, event_tx, failure_handler);
             }
@@ -579,6 +592,12 @@ pub(crate) struct EnabledToolCatalog {
     compatibility_tools: HashSet<usize>,
     read_file_full_snapshot: bool,
     input_bytes: usize,
+}
+
+enum ScriptToolResolution<'a> {
+    Resolved(usize),
+    Ambiguous { name: &'a str, registered: bool },
+    Missing(&'a str),
 }
 
 fn admit_short_aliases(
@@ -884,16 +903,19 @@ impl EnabledToolCatalog {
     /// name harness text uses for a namespaced tool (`get_agent_task`) when
     /// exactly one tool has it. Registered and ambiguous identities keep their
     /// exact meaning.
-    fn resolve_script_spelling(&self, requested_name: &str) -> Option<usize> {
-        if self.by_requested_name.contains_key(requested_name) {
-            return self.resolve_requested_name(requested_name);
-        }
-        let name = ["tools.", "functions."]
-            .into_iter()
-            .find_map(|prefix| requested_name.strip_prefix(prefix))
-            .unwrap_or(requested_name);
-        if self.by_requested_name.contains_key(name) {
-            return self.resolve_requested_name(name);
+    fn script_resolution<'a>(&self, requested_name: &'a str) -> ScriptToolResolution<'a> {
+        let name = if self.by_requested_name.contains_key(requested_name) {
+            requested_name
+        } else {
+            ["tools.", "functions."]
+                .into_iter()
+                .find_map(|prefix| requested_name.strip_prefix(prefix))
+                .unwrap_or(requested_name)
+        };
+        match self.by_requested_name.get(name) {
+            Some(Some(index)) => return ScriptToolResolution::Resolved(*index),
+            Some(None) => return ScriptToolResolution::Ambiguous { name, registered: true },
+            None => {}
         }
         let mut local_matches = self
             .tools
@@ -901,33 +923,45 @@ impl EnabledToolCatalog {
             .enumerate()
             .filter(|(_, tool)| tool.tool_name.name == name)
             .map(|(index, _)| index);
-        let index = local_matches.next()?;
-        local_matches.next().is_none().then_some(index)
+        match (local_matches.next(), local_matches.next()) {
+            (Some(index), None) => ScriptToolResolution::Resolved(index),
+            (Some(_), Some(_)) => ScriptToolResolution::Ambiguous { name, registered: false },
+            _ => ScriptToolResolution::Missing(name),
+        }
+    }
+
+    fn resolve_script_spelling(&self, requested_name: &str) -> Option<usize> {
+        match self.script_resolution(requested_name) {
+            ScriptToolResolution::Resolved(index) => Some(index),
+            _ => None,
+        }
     }
 
     fn resolution_diagnostic(&self, requested: Option<&str>) -> serde_json::Value {
-        let valid = requested.is_some_and(|name| !name.trim().is_empty() && name.len() <= 4096);
-        let name = requested.filter(|_| valid).unwrap_or_default();
-        let exact = self
-            .tools
-            .iter()
-            .filter(|tool| {
-                tool.tool_name.to_string() == name
-                    || tool.tool_name.name == name
-                    || name.split_once('.').is_some_and(|(namespace, local_name)| {
-                        tool.tool_name.namespace.as_deref() == Some(namespace)
-                            && tool.tool_name.name == local_name
-                    })
-            })
-            .collect::<Vec<_>>();
-        let ambiguous = exact.len() > 1;
-        let candidates = if exact.is_empty() && valid {
-            self.tools
-                .iter()
-                .filter(|tool| tool.global_name.contains(name))
-                .collect::<Vec<_>>()
-        } else {
-            exact
+        let (status, candidates) = match requested
+            .filter(|name| !name.trim().is_empty() && name.len() <= 4096)
+            .map(|name| self.script_resolution(name))
+        {
+            Some(ScriptToolResolution::Ambiguous { name, registered }) => {
+                let matches = self.tools.iter().filter(|tool| {
+                    if !registered {
+                        return tool.tool_name.name == name;
+                    }
+                    tool.global_name == name
+                        || tool.tool_name.to_string() == name
+                        || name.split_once('.').is_some_and(|(namespace, local_name)| {
+                            tool.tool_name.namespace.as_deref() == Some(namespace)
+                                && tool.tool_name.name == local_name
+                        })
+                }).collect();
+                ("ambiguous", matches)
+            }
+            Some(ScriptToolResolution::Missing(name)) => ("not_found", self.tools.iter()
+                .filter(|tool| !name.is_empty() && tool.global_name.contains(name)).collect()),
+            // An error rendering a property call can refer to an enabled
+            // name that is callable through resolve_tool instead.
+            Some(ScriptToolResolution::Resolved(index)) => ("not_found", vec![&self.tools[index]]),
+            None => ("invalid_name", Vec::new()),
         };
         let total = candidates.len();
         let mut bytes = 0;
@@ -944,7 +978,7 @@ impl EnabledToolCatalog {
             .take(8)
             .collect::<Vec<_>>();
         serde_json::json!({
-            "status": if !valid { "invalid_name" } else if ambiguous { "ambiguous" } else { "not_found" },
+            "status": status,
             "omitted_candidate_count": total.saturating_sub(candidates.len()),
             "candidates": candidates,
             "recovery": "Resolve an exact canonical candidate with resolve_tool(name); otherwise use tool_search for capability discovery. No tool was invoked."
@@ -1097,9 +1131,10 @@ pub(super) enum CompletionState {
     },
 }
 
-fn run_runtime(
-    scope: &mut v8::PinScope<'_, '_>,
+fn run_runtime<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     projector: v8::Global<v8::Function>,
+    helpers: globals::PreparedHelpers<'s>,
     start: RuntimeStart,
 ) {
     let RuntimeStart {
@@ -1163,7 +1198,7 @@ fn run_runtime(
     });
 
     causal::install(scope);
-    if let Err(error_text) = globals::install_globals(scope) {
+    if let Err(error_text) = globals::install_globals(scope, helpers) {
         send_result(scope, &event_tx, HashMap::new(), Some(error_text));
         return;
     }

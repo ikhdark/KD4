@@ -30,7 +30,7 @@ use crate::state::ConfigLayerStack;
 use crate::state::ConfigLoadOptions;
 use crate::state::LoaderOverrides;
 use crate::state::ProjectDiscoveryContext;
-use crate::strict_config::config_error_from_ignored_toml_value_fields;
+use crate::strict_config::config_error_from_ignored_config_layer_toml_value_fields;
 use crate::strict_config::ignored_config_toml_value_field;
 use crate::strict_config::unknown_feature_toml_value_field;
 use crate::thread_config::ThreadConfigContext;
@@ -120,55 +120,87 @@ pub async fn load_config_layers_state(
     let ignore_user_config = overrides.ignore_user_config;
     let ignore_user_and_project_exec_policy_rules =
         overrides.ignore_user_and_project_exec_policy_rules;
-    let mut requirements_layers = Vec::new();
-    let mut system_requirements_layer = None;
-    let mut cloud_layers = CloudConfigBundleLayers::default();
-
-    if !ignore_managed_requirements {
-        if let Some(bundle) = cloud_config_bundle.get().await.map_err(io::Error::other)? {
-            let cloud_config_base_dir = AbsolutePathBuf::from_absolute_path(codex_home)?;
-            cloud_layers = if strict_config {
-                CloudConfigBundleLayers::from_bundle_strict_config(bundle, &cloud_config_base_dir)?
-            } else {
-                CloudConfigBundleLayers::from_bundle(bundle, &cloud_config_base_dir)?
-            };
-        }
-
-        // Honor the system requirements.toml location.
-        let requirements_toml_file = system_requirements_toml_file_with_overrides(&overrides)?;
-        system_requirements_layer = load_requirements_toml(fs, &requirements_toml_file).await?;
-    }
-
-    let CloudConfigBundleLayers {
-        baseline_config,
-        enterprise_managed_config,
-        system_overlay_config,
-        baseline_requirements,
-        enterprise_managed_requirements,
-        system_overlay_requirements,
-    } = cloud_layers;
-    let loaded_config_layers =
-        layer_io::load_config_layers_internal(fs, overrides.clone(), strict_config)
-            .await?;
-    if !ignore_managed_requirements {
-        requirements_layers.extend(baseline_requirements);
-        requirements_layers.extend(system_requirements_layer);
-        requirements_layers.extend(enterprise_managed_requirements);
-        requirements_layers.extend(system_overlay_requirements);
-        // Continue to support the legacy `managed_config.toml` locations as
-        // requirements layers for backwards compatibility.
-        requirements_layers.extend(requirements_layers_from_legacy_scheme(
-            loaded_config_layers.clone(),
-        )?);
-    }
-
-    let config_requirements_toml = compose_requirements(requirements_layers)?.unwrap_or_default();
-
     let thread_config_context = ThreadConfigContext {
         thread_id: None,
         cwd: cwd.clone(),
     };
-    let thread_layers_future = thread_config_loader.load_config_layers(thread_config_context);
+    let mut thread_layers_future = thread_config_loader.load_config_layers(thread_config_context);
+    let early_layers = async {
+        let mut requirements_layers = Vec::new();
+        let mut system_requirements_layer = None;
+        let mut cloud_layers = CloudConfigBundleLayers::default();
+
+        if !ignore_managed_requirements {
+            if let Some(layers) = cloud_config_bundle
+                .load_layers(codex_home, strict_config)
+                .await?
+            {
+                cloud_layers = layers;
+            }
+
+            // Honor the system requirements.toml location.
+            let requirements_toml_file = system_requirements_toml_file_with_overrides(&overrides)?;
+            system_requirements_layer = load_requirements_toml(fs, &requirements_toml_file).await?;
+        }
+
+        let CloudConfigBundleLayers {
+            baseline_config,
+            enterprise_managed_config,
+            system_overlay_config,
+            baseline_requirements,
+            enterprise_managed_requirements,
+            system_overlay_requirements,
+        } = cloud_layers;
+        let loaded_config_layers =
+            layer_io::load_config_layers_internal(fs, overrides.clone(), strict_config)
+                .await?;
+        if !ignore_managed_requirements {
+            requirements_layers.extend(baseline_requirements);
+            requirements_layers.extend(system_requirements_layer);
+            requirements_layers.extend(enterprise_managed_requirements);
+            requirements_layers.extend(system_overlay_requirements);
+            // Continue to support the legacy `managed_config.toml` locations as
+            // requirements layers for backwards compatibility.
+            requirements_layers.extend(requirements_layers_from_legacy_scheme(
+                &loaded_config_layers,
+            )?);
+        }
+
+        // Hook-directory identity can consult the local filesystem. Do not
+        // block an async worker or let cancellations multiply blocking work.
+        static COMPOSE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let config_requirements_toml = if requirements_layers.is_empty() {
+            Default::default()
+        } else {
+            let permit = COMPOSE_SLOTS.acquire().await.map_err(io::Error::other)?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                compose_requirements(requirements_layers)
+            }).await.map_err(io::Error::other)??.unwrap_or_default()
+        };
+        Ok::<_, io::Error>((
+            baseline_config, enterprise_managed_config, system_overlay_config,
+            loaded_config_layers, config_requirements_toml,
+        ))
+    };
+    tokio::pin!(early_layers);
+    let (early, thread_result) = tokio::select! {
+        biased;
+        early = &mut early_layers => (early, None),
+        remote = &mut thread_layers_future => (early_layers.await, Some(remote)),
+    };
+    // The early phase originally finished before the remote load was polled.
+    // Keep its precedence while allowing those independent operations to overlap.
+    let (
+        baseline_config, enterprise_managed_config, system_overlay_config,
+        loaded_config_layers, config_requirements_toml,
+    ) = early?;
+    let thread_layers_future = async move {
+        match thread_result {
+            Some(result) => result,
+            None => thread_layers_future.await,
+        }
+    };
     let local_layers_future = async {
         let mut layers = Vec::<ConfigLayerEntry>::new();
 
@@ -264,15 +296,41 @@ pub async fn load_config_layers_state(
             );
         }
 
+        let cli_layer = cli_overrides_layer
+            .map(|config| ConfigLayerEntry::new(ConfigLayerSource::SessionFlags, config));
+        // The legacy managed layer authoritatively overrides CLI and user
+        // settings. Resolve it once and reuse it for discovery and the final stack.
+        let LoadedConfigLayers { managed_config } = loaded_config_layers;
+        let managed_layer = if let Some(config) = managed_config {
+            let managed_parent = config.file.as_path().parent().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Managed config file {} has no parent directory",
+                        config.file.as_path().display()
+                    ),
+                )
+            })?;
+            let managed_config =
+                resolve_relative_paths_in_config_toml(config.managed_config, managed_parent)?;
+            let base_dir = AbsolutePathBuf::from_absolute_path(managed_parent)?;
+            Some(ConfigLayerEntry::new_with_raw_toml(
+                ConfigLayerSource::LegacyManagedConfigTomlFromFile { file: config.file },
+                managed_config,
+                config.raw_toml,
+                base_dir,
+            ))
+        } else {
+            None
+        };
+
         let mut startup_warnings = None;
         let mut project_discovery = None;
         if let Some(cwd) = cwd {
             let mut merged_so_far = TomlValue::Table(toml::map::Map::new());
-            for layer in &layers {
+            let discovery_layers = || layers.iter().chain(cli_layer.iter()).chain(managed_layer.iter());
+            for layer in discovery_layers().filter(|layer| !layer.is_disabled()) {
                 merge_toml_values(&mut merged_so_far, &layer.config);
-            }
-            if let Some(cli_overrides_layer) = cli_overrides_layer.as_ref() {
-                merge_toml_values(&mut merged_so_far, cli_overrides_layer);
             }
 
             let project_root_markers = project_root_markers_from_config(&merged_so_far)
@@ -286,8 +344,8 @@ pub async fn load_config_layers_state(
                         path.push(ConfigPathSegment::Index(index));
                     }
                     match config_error_for_layered_path(
-                        layers.iter().rev(),
-                        cli_overrides_layer.as_ref(),
+                        discovery_layers().rev(),
+                        None,
                         &path,
                         "project_root_markers must be an array of strings",
                         CONFIG_TOML_FILE,
@@ -309,9 +367,9 @@ pub async fn load_config_layers_state(
                     .map(|value| {
                         deserialize_layered_config(
                             value,
-                            || layers.iter().rev(),
+                            || discovery_layers().rev(),
                             Some("projects"),
-                            cli_overrides_layer.as_ref(),
+                            None,
                         )
                     })
                     .transpose()?
@@ -353,18 +411,14 @@ pub async fn load_config_layers_state(
         }
 
         // Add a layer for runtime overrides from the CLI or UI, if any exist.
-        if let Some(cli_overrides_layer) = cli_overrides_layer {
-            layers.push(ConfigLayerEntry::new(
-                ConfigLayerSource::SessionFlags,
-                cli_overrides_layer,
-            ));
-        }
+        layers.extend(cli_layer);
 
         Ok::<_, io::Error>((
             layers,
             startup_warnings,
             project_discovery,
             cli_needs_merged_validation,
+            managed_layer,
         ))
     };
     // A local failure must still wait for the thread result so remote errors keep
@@ -374,39 +428,14 @@ pub async fn load_config_layers_state(
         async { thread_layers_future.await.map_err(io::Error::other) },
         async { Ok::<_, io::Error>(local_layers_future.await) },
     )?;
-    let (mut layers, startup_warnings, project_discovery, cli_needs_merged_validation) =
+    let (mut layers, startup_warnings, project_discovery, cli_needs_merged_validation, managed_layer) =
         local_layers?;
 
     for thread_config_layer in thread_config_layers {
         insert_layer_by_precedence(&mut layers, thread_config_layer);
     }
 
-    // Make a best-effort to support the legacy `managed_config.toml` as a
-    // config layer on top of everything else. For fields in
-    // `managed_config.toml` that do not have an equivalent in
-    // `ConfigRequirements`, note users can still override these values on a
-    // per-turn basis in the TUI and VS Code.
-    let LoadedConfigLayers { managed_config } = loaded_config_layers;
-    if let Some(config) = managed_config {
-        let managed_parent = config.file.as_path().parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Managed config file {} has no parent directory",
-                    config.file.as_path().display()
-                ),
-            )
-        })?;
-        let managed_config =
-            resolve_relative_paths_in_config_toml(config.managed_config, managed_parent)?;
-        let base_dir = AbsolutePathBuf::from_absolute_path(managed_parent)?;
-        layers.push(ConfigLayerEntry::new_with_raw_toml(
-            ConfigLayerSource::LegacyManagedConfigTomlFromFile { file: config.file },
-            managed_config,
-            config.raw_toml,
-            base_dir,
-        ));
-    }
+    layers.extend(managed_layer);
 
     let mut config_layer_stack = ConfigLayerStack::new(
         layers,
@@ -857,7 +886,7 @@ fn validate_config_toml_strictly(
     base_dir: &Path,
 ) -> io::Result<()> {
     let _guard = AbsolutePathBufGuard::new(base_dir);
-    if let Some(config_error) = config_error_from_ignored_toml_value_fields::<ConfigToml>(
+    if let Some(config_error) = config_error_from_ignored_config_layer_toml_value_fields(
         toml_file,
         contents,
         value.clone(),
@@ -1103,36 +1132,25 @@ fn windows_program_data_dir_from_known_folder() -> io::Result<PathBuf> {
 }
 
 fn requirements_layers_from_legacy_scheme(
-    loaded_config_layers: LoadedConfigLayers,
+    loaded_config_layers: &LoadedConfigLayers,
 ) -> io::Result<Vec<RequirementsLayerEntry>> {
-    let LoadedConfigLayers { managed_config } = loaded_config_layers;
-
-    let layer_count = usize::from(managed_config.is_some());
-    let mut layers = Vec::with_capacity(layer_count);
-    for (source, config) in managed_config
-        .map(|c| {
-            (
-                RequirementSource::LegacyManagedConfigTomlFromFile { file: c.file },
-                c.managed_config,
+    let Some(config) = &loaded_config_layers.managed_config else {
+        return Ok(Vec::new());
+    };
+    let fields = ["approval_policy", "sandbox_mode"].into_iter()
+        .filter_map(|key| config.managed_config.get(key).map(|value| (key.to_owned(), value.clone())))
+        .collect();
+    let legacy_config: LegacyManagedConfigToml = TomlValue::Table(fields)
+        .try_into().map_err(|err: toml::de::Error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Failed to parse config requirements as TOML: {err}"),
             )
-        })
-        .into_iter()
-    {
-        let legacy_config: LegacyManagedConfigToml =
-            config.try_into().map_err(|err: toml::de::Error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Failed to parse config requirements as TOML: {err}"),
-                )
-            })?;
-
-        layers.push(RequirementsLayerEntry::from_toml_value(
-            source,
-            legacy_requirements_to_toml_value(legacy_config)?,
-        ));
-    }
-
-    Ok(layers)
+        })?;
+    Ok(vec![RequirementsLayerEntry::from_toml_value(
+        RequirementSource::LegacyManagedConfigTomlFromFile { file: config.file.clone() },
+        legacy_requirements_to_toml_value(legacy_config)?,
+    )])
 }
 
 fn legacy_requirements_to_toml_value(legacy: LegacyManagedConfigToml) -> io::Result<TomlValue> {
@@ -1482,6 +1500,13 @@ fn resolve_nested_path_fields(value: &mut TomlValue) -> io::Result<()> {
             }
         }
     }
+    if let Some(providers) = value.get_mut("model_providers").and_then(TomlValue::as_table_mut) {
+        for (_, provider) in providers.iter_mut() {
+            if let Some(cwd) = provider.get_mut("auth").and_then(|auth| auth.get_mut("cwd")) {
+                path(cwd)?;
+            }
+        }
+    }
     if let Some(profiles) = value.get_mut("profiles").and_then(TomlValue::as_table_mut) {
         for (_, profile) in profiles.iter_mut() {
             for key in [
@@ -1656,6 +1681,8 @@ async fn load_project_layers(
     let mut layers = Vec::new();
     let mut startup_warnings = Vec::new();
     for dir in dirs {
+        let decision = trust_context.decision_for_dir(&dir);
+        let disabled_reason = trust_context.disabled_reason_for_decision(&decision);
         let dot_codex_abs = dir.join(".codex");
         let hooks_config_folder_override = trust_context.root_checkout_hooks_folder_for_dir(&dir);
         let dot_codex_uri = PathUri::from_abs_path(&dot_codex_abs);
@@ -1663,6 +1690,9 @@ async fn load_project_layers(
             Ok(metadata) => (metadata.is_directory, false),
             Err(err) if err.kind() == io::ErrorKind::NotFound => (false, true),
             Err(err) if err.kind() == io::ErrorKind::NotADirectory => (false, false),
+            // Keep a disabled placeholder for an inaccessible project, but
+            // do not let irrelevant filesystem errors reject trusted layers.
+            Err(_) if disabled_reason.is_some() => (true, false),
             Err(err) => {
                 return Err(io::Error::new(
                     err.kind(),
@@ -1672,9 +1702,11 @@ async fn load_project_layers(
         };
         let hooks_exist = if !local_exists {
             if let Some(folder) = &hooks_config_folder_override {
-                discovery_metadata(fs, folder)
-                    .await?
-                    .is_some_and(|metadata| metadata.is_directory)
+                match discovery_metadata(fs, folder).await {
+                    Ok(metadata) => metadata.is_some_and(|metadata| metadata.is_directory),
+                    Err(_) if disabled_reason.is_some() => true,
+                    Err(error) => return Err(error),
+                }
             } else {
                 false
             }
@@ -1685,8 +1717,6 @@ async fn load_project_layers(
             continue;
         }
 
-        let decision = trust_context.decision_for_dir(&dir);
-        let disabled_reason = trust_context.disabled_reason_for_decision(&decision);
         // A missing worktree-local directory cannot alias CODEX_HOME or
         // contain config.toml. Keep probing present or non-directory paths
         // so symlink and read-error behavior is unchanged for those cases.
@@ -1763,6 +1793,13 @@ async fn load_project_layers(
                     }
                 };
                 let ignored_project_config_keys = sanitize_project_config(&mut config);
+                // Linked worktrees never use their local hooks. The effective
+                // root-checkout subtree is validated against its own source.
+                if decision.is_trusted() && hooks_config_folder_override.is_some()
+                    && let Some(table) = config.as_table_mut()
+                {
+                    table.remove("hooks");
+                }
                 if disabled_reason.is_none() && strict_config {
                     validate_config_toml_strictly(
                         config_file.as_path(),
@@ -1778,6 +1815,7 @@ async fn load_project_layers(
                     config,
                     hooks_config_folder_override.as_ref(),
                     decision.is_trusted(),
+                    strict_config,
                 )
                 .await?;
                 if disabled_reason.is_none() && !ignored_project_config_keys.is_empty() {
@@ -1802,6 +1840,7 @@ async fn load_project_layers(
                     TomlValue::Table(toml::map::Map::new()),
                     hooks_config_folder_override.as_ref(),
                     decision.is_trusted(),
+                    strict_config,
                 )
                 .await?;
                 layers.push(project_layer_entry(
@@ -1827,6 +1866,7 @@ async fn merge_root_checkout_project_hooks(
     mut config: TomlValue,
     hooks_config_folder_override: Option<&AbsolutePathBuf>,
     is_trusted: bool,
+    strict_config: bool,
 ) -> io::Result<TomlValue> {
     if !is_trusted {
         return Ok(config);
@@ -1836,36 +1876,41 @@ async fn merge_root_checkout_project_hooks(
     };
     let hooks_config_file = hooks_config_folder.join(CONFIG_TOML_FILE);
     let hooks_config_file_uri = PathUri::from_abs_path(&hooks_config_file);
-    let root_config = match fs
+    let root_hooks = match fs
         .read_file_text(&hooks_config_file_uri, /*sandbox*/ None)
         .await
     {
         Ok(contents) => {
-            let parsed: TomlValue = match toml::from_str(&contents) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    if is_trusted {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "Error parsing project hooks config file {}: {err}",
-                                hooks_config_file.as_path().display()
-                            ),
-                        ));
-                    }
-                    TomlValue::Table(toml::map::Map::new())
+            let parsed = toml::from_str(&contents).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "Error parsing project hooks config file {}: {err}",
+                        hooks_config_file.as_path().display()
+                    ),
+                )
+            })?;
+            let mut parsed = migrate_config_toml(parsed, hooks_config_file.as_path())?;
+            if let Some(hooks) = parsed.as_table_mut().and_then(|table| table.remove("hooks")) {
+                // Only hooks are imported. Check the original value before path
+                // resolution, and use the root-checkout file for diagnostics.
+                let hooks = TomlValue::Table(toml::map::Map::from_iter([("hooks".into(), hooks)]));
+                if strict_config {
+                    validate_config_toml_strictly(
+                        hooks_config_file.as_path(),
+                        &contents,
+                        &hooks,
+                        hooks_config_folder.as_path(),
+                    )?;
                 }
-            };
-            let parsed = match migrate_config_toml(parsed, hooks_config_file.as_path()) {
-                Ok(parsed) => parsed,
-                Err(err) if is_trusted => return Err(err),
-                Err(_) => TomlValue::Table(toml::map::Map::new()),
-            };
-            resolve_relative_paths_in_config_toml(parsed, hooks_config_folder.as_path())?
+                let mut resolved =
+                    resolve_relative_paths_in_config_toml(hooks, hooks_config_folder.as_path())?;
+                resolved.as_table_mut().and_then(|table| table.remove("hooks"))
+            } else {
+                None
+            }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            TomlValue::Table(toml::map::Map::new())
-        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => {
             return Err(io::Error::new(
                 err.kind(),
@@ -1881,8 +1926,8 @@ async fn merge_root_checkout_project_hooks(
         return Ok(config);
     };
     config_table.remove("hooks");
-    if let Some(hooks) = root_config.get("hooks") {
-        config_table.insert("hooks".to_string(), hooks.clone());
+    if let Some(hooks) = root_hooks {
+        config_table.insert("hooks".to_string(), hooks);
     }
     Ok(config)
 }

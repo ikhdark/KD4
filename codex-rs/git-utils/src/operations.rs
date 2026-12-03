@@ -46,9 +46,8 @@ pub(crate) fn ensure_git_repository_with_control(
 /// Resolves `HEAD`, returning `Ok(None)` only when it does not resolve yet
 /// (an unborn branch).
 ///
-/// `rev-parse --verify --quiet` exits with status 1 when the name does not
-/// resolve and with 128 for every fatal failure, so a corrupt or unreadable
-/// repository is reported as an error rather than as "no HEAD yet".
+/// A quiet revision lookup can also fail on a broken ref, so confirm an
+/// actual missing branch before treating it as unborn.
 pub(crate) fn resolve_head(path: &Path) -> Result<Option<String>, GitToolingError> {
     resolve_head_with_control(path, &GitCommandControl::new())
 }
@@ -70,7 +69,25 @@ pub(crate) fn resolve_head_with_control(
         control,
     ) {
         Ok(sha) => Ok(Some(sha)),
-        Err(GitToolingError::GitCommand { status, .. }) if status.code() == Some(1) => Ok(None),
+        Err(error)
+            if matches!(&error, GitToolingError::GitCommand { status, stderr, .. }
+                if status.code() == Some(1) && stderr.is_empty()) =>
+        {
+            let reference = run_git_for_stdout_with_control(
+                path, ["symbolic-ref", "--quiet", "HEAD"], None, control,
+            )?;
+            if !reference.starts_with("refs/heads/") {
+                return Err(error);
+            }
+            match run_git_for_stdout_with_control(
+                path, ["show-ref", "--verify", "--quiet", &reference], None, control,
+            ) {
+                Err(GitToolingError::GitCommand { status, stderr, .. })
+                    if status.code() == Some(1) && stderr.is_empty() => Ok(None),
+                Ok(_) => Err(error),
+                Err(other) => Err(other),
+            }
+        }
         Err(other) => Err(other),
     }
 }
@@ -409,11 +426,6 @@ pub(crate) fn run_git_output_with_input(
         .stdin(stdin)
         .stdout(stdout.try_clone()?)
         .stderr(stderr.try_clone()?);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
     #[cfg(windows)]
     let managed = {
         use std::os::windows::process::CommandExt;
@@ -423,8 +435,6 @@ pub(crate) fn run_git_output_with_input(
     control.check()?;
     let mut child = SyncGitChild {
         child: command.spawn()?,
-        #[cfg(unix)]
-        group_settled: false,
         #[cfg(windows)]
         managed,
     };
@@ -436,16 +446,6 @@ pub(crate) fn run_git_output_with_input(
     let status = loop {
         control.check()?;
         check_git_output_limits(&stdout, &stderr, stdout_limit)?;
-        #[cfg(unix)]
-        if codex_utils_pty::process_group::has_exited_without_reaping(child.child.id())? {
-            // Signal the remaining group while the root still reserves its
-            // numeric PID; never signal a reusable PID after wait reaps it.
-            child.terminate_group()?;
-            let status = child.child.wait()?;
-            control.check()?;
-            break status;
-        }
-        #[cfg(not(unix))]
         if let Some(status) = child.child.try_wait()? {
             control.check()?;
             break status;
@@ -458,8 +458,6 @@ pub(crate) fn run_git_output_with_input(
                 &child.child,
                 interval.as_millis() as u32,
             )?;
-            #[cfg(not(windows))]
-            std::thread::sleep(interval);
         }
     };
     let output = read_git_output(stdout, stderr, status, stdout_limit)?;
@@ -469,27 +467,12 @@ pub(crate) fn run_git_output_with_input(
 
 struct SyncGitChild {
     child: std::process::Child,
-    #[cfg(unix)]
-    group_settled: bool,
     #[cfg(windows)]
     managed: codex_utils_pty::ManagedRootProcess,
 }
 
-#[cfg(unix)]
-impl SyncGitChild {
-    fn terminate_group(&mut self) -> std::io::Result<()> {
-        if !self.group_settled {
-            codex_utils_pty::process_group::kill_process_group(self.child.id())?;
-            self.group_settled = true;
-        }
-        Ok(())
-    }
-}
-
 impl Drop for SyncGitChild {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        let _ = self.terminate_group();
         #[cfg(windows)]
         let _ = self.managed.terminate();
         if self.child.try_wait().ok().flatten().is_none() {

@@ -76,8 +76,10 @@ pub(super) async fn list_threads(
         .map(|cursor| encode_rollout_cursor(storage_path, cursor))
         .transpose()?;
     let (mut names, mut resolved_title_ids) = thread_item_titles(&page.items);
-    // Capture each ordering anchor before hydration. Scan-created timestamps
-    // come from physical filenames and can differ from canonical display metadata.
+    // Capture ordering anchors before hydration changes the displayed metadata.
+    let canonical_created_at = params.sort_key == ThreadSortKey::CreatedAt
+        && storage_path == ThreadListStoragePath::ScanAndRepair
+        && cursor.as_ref().is_none_or(|cursor| cursor.position.uses_canonical_created_at());
     let item_backwards_cursors = page
         .items
         .iter()
@@ -89,7 +91,7 @@ pub(super) async fn list_threads(
                 ThreadSortKey::CreatedAt
                     if storage_path == ThreadListStoragePath::ScanAndRepair =>
                 {
-                    codex_rollout::rollout_created_at_key(&item.path)
+                    item.created_at_scan_key(canonical_created_at)
                 }
                 ThreadSortKey::CreatedAt => item.created_at.clone(),
                 ThreadSortKey::UpdatedAt => item.updated_at.clone(),
@@ -101,6 +103,11 @@ pub(super) async fn list_threads(
                 .ok()?
                 .with_timezone(&chrono::Utc);
             let position = backwards_cursor_position(timestamp, params.sort_direction)?;
+            let position = if canonical_created_at {
+                format!("{}{position}", codex_rollout::Cursor::CANONICAL_CREATED_AT_PREFIX)
+            } else {
+                position
+            };
             Some((thread_id, bind_cursor(storage_path, &position)))
         })
         .collect::<HashMap<_, _>>();
@@ -120,6 +127,7 @@ pub(super) async fn list_threads(
         }
     }
     let mut items = Vec::with_capacity(page.items.len());
+    let mut hydration = Vec::with_capacity(page.items.len());
     for item in page.items {
         let Some(mut thread) = stored_thread_from_rollout_item(
             item,
@@ -146,36 +154,56 @@ pub(super) async fn list_threads(
                     .entry(thread.thread_id)
                     .or_insert_with(|| title.clone());
             }
-            if let Ok(authoritative_thread) =
-                stored_thread_from_sqlite_metadata_with_name(store, metadata, name).await
-            {
-                if storage_path == ThreadListStoragePath::StateDb {
-                    thread = authoritative_thread;
-                } else {
-                    // The recorder has already reconciled the scan and only overlaid
-                    // SQLite fields when repair succeeded. Do not replace its filesystem
-                    // evidence with a readable but stale row after a failed repair.
-                    thread.project_id = authoritative_thread.project_id;
-                    thread.parent_thread_id = authoritative_thread.parent_thread_id;
-                    thread.session_id = authoritative_thread.session_id;
-                    thread.extra_config = authoritative_thread.extra_config;
-                    thread.forked_from_id = authoritative_thread.forked_from_id;
-                    thread.model = authoritative_thread.model;
-                    thread.reasoning_effort = authoritative_thread.reasoning_effort;
-                    thread.thread_source = authoritative_thread.thread_source;
-                    thread.agent_path = authoritative_thread.agent_path;
-                    thread.approval_mode = authoritative_thread.approval_mode;
-                    thread.permission_profile = authoritative_thread.permission_profile;
-                    thread.token_usage = authoritative_thread.token_usage;
-                }
-                if params.relation_filter.is_some() {
-                    thread.parent_thread_id = relation_parent_thread_id;
-                }
-            }
+            hydration.push((items.len(), metadata, name, relation_parent_thread_id));
         }
         items.push(thread);
     }
-    hydrate_missing_session_headers(&mut items).await?;
+    let mut attempted_headers = HashSet::new();
+    let mut next = hydration.into_iter();
+    let mut pending = JoinSet::new();
+    loop {
+        while pending.len() < LIST_SESSION_HEADER_CONCURRENCY {
+            let Some((index, metadata, name, relation_parent_thread_id)) = next.next() else { break };
+            let store = store.clone();
+            pending.spawn(async move {
+                let authoritative =
+                    stored_thread_from_sqlite_metadata_with_name(&store, metadata, name).await;
+                (index, relation_parent_thread_id, authoritative)
+            });
+        }
+        let Some(result) = pending.join_next().await else { break };
+        let (index, relation_parent_thread_id, authoritative_thread) = result.map_err(|error|
+            ThreadStoreError::Internal {
+                message: format!("thread-list metadata hydration worker failed: {error}"),
+            }
+        )?;
+        let authoritative_thread = authoritative_thread?;
+        attempted_headers.insert(index);
+        let thread = &mut items[index];
+        if storage_path == ThreadListStoragePath::StateDb {
+            *thread = authoritative_thread;
+        } else {
+            // The recorder has already reconciled the scan and only overlaid
+            // SQLite fields when repair succeeded. Do not replace its filesystem
+            // evidence with a readable but stale row after a failed repair.
+            thread.project_id = authoritative_thread.project_id;
+            thread.parent_thread_id = authoritative_thread.parent_thread_id;
+            thread.session_id = authoritative_thread.session_id;
+            thread.extra_config = authoritative_thread.extra_config;
+            thread.forked_from_id = authoritative_thread.forked_from_id;
+            thread.model = authoritative_thread.model;
+            thread.reasoning_effort = authoritative_thread.reasoning_effort;
+            thread.thread_source = authoritative_thread.thread_source;
+            thread.agent_path = authoritative_thread.agent_path;
+            thread.approval_mode = authoritative_thread.approval_mode;
+            thread.permission_profile = authoritative_thread.permission_profile;
+            thread.token_usage = authoritative_thread.token_usage;
+        }
+        if params.relation_filter.is_some() {
+            thread.parent_thread_id = relation_parent_thread_id;
+        }
+    }
+    hydrate_missing_session_headers(&mut items, &attempted_headers).await?;
 
     let thread_ids = items
         .iter()
@@ -214,6 +242,7 @@ pub(super) async fn list_threads(
 
 async fn hydrate_missing_session_headers(
     items: &mut [crate::StoredThread],
+    attempted_headers: &HashSet<usize>,
 ) -> ThreadStoreResult<()> {
     let mut next = 0..items.len();
     let mut pending = JoinSet::new();
@@ -223,7 +252,8 @@ async fn hydrate_missing_session_headers(
                 break;
             };
             let thread = &items[index];
-            if thread.session_id.is_none()
+            if !attempted_headers.contains(&index)
+                && thread.session_id.is_none()
                 && let Some(path) = thread.rollout_path.clone()
             {
                 pending.spawn(async move {

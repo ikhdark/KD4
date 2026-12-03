@@ -1,10 +1,6 @@
-use std::num::NonZeroUsize;
-
 use super::shared::v2_enum_from_core;
 use codex_protocol::config_types::WindowsSandboxSetupMode as CoreWindowsSandboxSetupMode;
 use codex_protocol::models::PermissionProfile;
-use codex_protocol::permissions::FileSystemPath;
-use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -52,54 +48,9 @@ pub struct WindowsSandboxSetupStartParams {
     pub permission_profile_id: Option<String>,
     /// Optional inline profile. Cannot be combined with a non-null profile ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<WindowsSandboxSetupPermissionProfile>")]
+    #[schemars(schema_with = "super::permissions::optional_input_permission_profile_schema")]
     #[ts(optional)]
     pub permission_profile: Option<PermissionProfile>,
-}
-
-// Input-only views keep the accepted legacy spelling out of output schemas.
-// Serde still decodes the core profile and serializes only canonical values.
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WindowsSandboxSetupPermissionProfile {
-    Managed {
-        file_system: WindowsSandboxSetupFileSystemPermissions,
-        network: NetworkSandboxPolicy,
-    },
-    Disabled,
-    External {
-        network: NetworkSandboxPolicy,
-    },
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum WindowsSandboxSetupFileSystemPermissions {
-    Restricted {
-        entries: Vec<WindowsSandboxSetupFileSystemEntry>,
-        glob_scan_max_depth: Option<NonZeroUsize>,
-    },
-    Unrestricted,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-struct WindowsSandboxSetupFileSystemEntry {
-    path: FileSystemPath,
-    access: WindowsSandboxSetupFileSystemAccess,
-}
-
-#[allow(dead_code)]
-#[derive(JsonSchema)]
-#[serde(rename_all = "lowercase")]
-enum WindowsSandboxSetupFileSystemAccess {
-    Read,
-    Write,
-    Deny,
-    /// Legacy input alias, decoded as deny.
-    None,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

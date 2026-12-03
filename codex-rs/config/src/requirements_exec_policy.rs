@@ -7,22 +7,26 @@ use codex_execpolicy::rule::PrefixRule;
 use multimap::MultiMap;
 use serde::Deserialize;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use thiserror::Error;
 
 #[derive(Debug, Clone)]
 pub struct RequirementsExecPolicy {
     policy: Policy,
+    comparison_key: Arc<OnceLock<Vec<String>>>,
 }
 
 impl RequirementsExecPolicy {
     pub fn new(policy: Policy) -> Self {
-        Self { policy }
+        Self { policy, comparison_key: Arc::new(OnceLock::new()) }
     }
 }
 
 impl PartialEq for RequirementsExecPolicy {
     fn eq(&self, other: &Self) -> bool {
-        policy_fingerprint(&self.policy) == policy_fingerprint(&other.policy)
+        Arc::ptr_eq(&self.comparison_key, &other.comparison_key)
+            || self.comparison_key.get_or_init(|| policy_fingerprint(&self.policy))
+                == other.comparison_key.get_or_init(|| policy_fingerprint(&other.policy))
     }
 }
 
@@ -158,7 +162,7 @@ impl RequirementsExecPolicyToml {
                     return Err(RequirementsExecPolicyParseError::MissingDecision { rule_index });
                 }
             };
-            let justification = rule.justification.clone();
+            let justification = rule.justification.as_deref().map(Arc::<str>::from);
 
             let (first_token, remaining_tokens) = pattern_tokens
                 .split_first()

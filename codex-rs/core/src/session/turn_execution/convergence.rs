@@ -61,28 +61,56 @@ struct ContinuationProgressObservation {
 
 #[derive(Clone, Default, Eq, PartialEq, Serialize)]
 pub(super) struct DeliveredSourceCoverage {
-    ranges: Vec<(u64, u64)>,
+    #[serde(serialize_with = "serialize_coverage_ranges")]
+    ranges: std::collections::BTreeMap<u64, u64>,
     query_proofs: BTreeSet<String>,
+    #[serde(skip)]
+    generation: u64,
+}
+
+fn serialize_coverage_ranges<S: serde::Serializer>(
+    ranges: &std::collections::BTreeMap<u64, u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(ranges.iter())
 }
 
 impl DeliveredSourceCoverage {
+    fn insert_range(&mut self, mut start: u64, mut end: u64) -> bool {
+        if let Some((&previous_start, &previous_end)) = self.ranges.range(..=start).next_back()
+            && start <= previous_end
+        {
+            if end <= previous_end {
+                return false;
+            }
+            self.ranges.remove(&previous_start);
+            start = previous_start;
+        }
+        while let Some((&next_start, &next_end)) = self.ranges.range(start..).next()
+            && next_start <= end
+        {
+            end = end.max(next_end);
+            self.ranges.remove(&next_start);
+        }
+        self.ranges.insert(start, end);
+        true
+    }
+
     fn merge(&mut self, other: &Self) -> bool {
-        let previous = self.clone();
-        self.ranges.extend_from_slice(&other.ranges);
-        self.ranges.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::new();
-        for &(start, end) in &self.ranges {
-            if let Some(last) = merged.last_mut()
-                && start <= last.1
-            {
-                last.1 = last.1.max(end);
-            } else {
-                merged.push((start, end));
+        let mut novel = false;
+        for (&start, &end) in &other.ranges {
+            novel |= self.insert_range(start, end);
+        }
+        for proof in &other.query_proofs {
+            if !self.query_proofs.contains(proof) {
+                self.query_proofs.insert(proof.clone());
+                novel = true;
             }
         }
-        self.ranges = merged;
-        self.query_proofs.extend(other.query_proofs.iter().cloned());
-        *self != previous
+        if novel {
+            self.generation = self.generation.saturating_add(1);
+        }
+        novel
     }
 }
 
@@ -420,58 +448,49 @@ impl TurnExecutionControl {
             .collect::<Option<Vec<_>>>()?;
         let values = identity["values"].as_array()?;
         let key = value_evidence_identity(&serde_json::json!([source, scope, sha256]))?;
-        let delivered = DeliveredSourceCoverage {
-            ranges,
+        let mut delivered = DeliveredSourceCoverage {
             query_proofs: values.iter().filter_map(value_evidence_identity).collect(),
+            ..DeliveredSourceCoverage::default()
         };
-        let sources = self
-            .artifact_source_coverage
-            .get(&key)
-            .cloned()
-            .unwrap_or_default();
-        // Alias propagation can change the digest even without novel source bytes.
-        self.evidence_fingerprint.take();
-        // Other reads may have filled holes since this artifact was created.
-        // Import their coverage before deciding whether recovery adds evidence.
-        if source == "artifact" {
-            for source in &sources {
-                if let Some(coverage) = self.delivered_coverage.get(source).cloned() {
-                    self.delivered_coverage
-                        .entry(key.clone())
-                        .or_default()
-                        .merge(&coverage);
+        for (start, end) in ranges {
+            delivered.insert_range(start, end);
+        }
+        let mut current = self.delivered_coverage.remove(&key).unwrap_or_default();
+        let before_generation = current.generation;
+        if source == "artifact"
+            && let Some(sources) = self.artifact_source_coverage.get_mut(&key)
+        {
+            for (source, imported) in sources {
+                if let Some(coverage) = self.delivered_coverage.get_mut(source) {
+                    // Import changes by other readers, but never rescan unchanged
+                    // history merely because another recovery page arrived.
+                    if *imported != coverage.generation || *imported == u64::MAX {
+                        current.merge(coverage);
+                    }
+                    // Exact retained bytes update coverage, not source freshness.
+                    coverage.merge(&delivered);
+                    *imported = coverage.generation;
                 }
             }
         }
-        let novel = self
-            .delivered_coverage
-            .entry(key.clone())
-            .or_default()
-            .merge(&delivered);
-        if source == "read_file" {
-            if let Some(id) = artifact_id {
-                let artifact_key =
-                    value_evidence_identity(&serde_json::json!(["artifact", id, sha256]))?;
-                let coverage = self.delivered_coverage.get(&key)?.clone();
-                self.delivered_coverage
-                    .entry(artifact_key.clone())
-                    .or_default()
-                    .merge(&coverage);
-                self.artifact_source_coverage
-                    .entry(artifact_key)
-                    .or_default()
-                    .insert(key);
+        let novel = current.merge(&delivered);
+        if source == "read_file"
+            && let Some(id) = artifact_id
+        {
+            let artifact_key =
+                value_evidence_identity(&serde_json::json!(["artifact", id, sha256]))?;
+            let imports = self.artifact_source_coverage.entry(artifact_key.clone()).or_default();
+            let artifact = self.delivered_coverage.entry(artifact_key).or_default();
+            if imports.get(&key) == Some(&before_generation) && before_generation < u64::MAX {
+                artifact.merge(&delivered);
+            } else {
+                artifact.merge(&current);
             }
-        } else {
-            // Recovery delivered the exact bytes of these authenticated snapshots.
-            // It does not refresh their paths or authorize replay of stale files.
-            for source in sources {
-                self.delivered_coverage
-                    .entry(source)
-                    .or_default()
-                    .merge(&delivered);
-            }
+            imports.insert(key.clone(), current.generation);
         }
+        // Coverage fingerprints deliberately exclude the import generations.
+        self.evidence_fingerprint.take();
+        self.delivered_coverage.insert(key, current);
         Some(novel)
     }
 

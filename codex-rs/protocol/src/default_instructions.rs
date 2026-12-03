@@ -9,6 +9,8 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::RwLock;
 use std::sync::TryLockError;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use crate::models::BASE_INSTRUCTIONS_DEFAULT;
 
@@ -29,6 +31,7 @@ struct OverrideSource {
     initialized: OnceLock<()>,
     published: RwLock<Arc<str>>,
     reader: Mutex<OverrideReader>,
+    refresh_started: AtomicU64,
 }
 
 #[derive(Default)]
@@ -36,10 +39,12 @@ struct OverrideReader {
     read_buffer: String,
     normalized_buffer: String,
     last_error: Option<String>,
+    refresh_completed: u64,
 }
 
 impl OverrideSource {
     fn acquire(&self, mode: RefreshMode) -> Arc<str> {
+        let observed = self.refresh_started.load(Ordering::SeqCst);
         if self.initialized.get().is_none() {
             // Never return the embedded fallback merely because the first
             // observation of a configured override is still in progress.
@@ -63,7 +68,9 @@ impl OverrideSource {
                     Err(TryLockError::WouldBlock) => None,
                 },
             };
-            if let Some(mut reader) = reader {
+            if let Some(mut reader) = reader
+                && reader.refresh_completed <= observed
+            {
                 self.refresh(&mut reader);
             }
         }
@@ -80,6 +87,11 @@ impl OverrideSource {
     }
 
     fn refresh(&self, reader: &mut OverrideReader) {
+        // A waiting request may reuse this attempt only if its boundary
+        // preceded the start of the filesystem observation. Do not cache by
+        // timestamp: a replacement may have identical filesystem metadata.
+        let generation = self.refresh_started.load(Ordering::Relaxed).saturating_add(1);
+        self.refresh_started.store(generation, Ordering::SeqCst);
         match read_override(
             &self.path,
             &mut reader.read_buffer,
@@ -104,6 +116,7 @@ impl OverrideSource {
                 }
             }
         }
+        reader.refresh_completed = generation;
     }
 }
 
@@ -263,6 +276,7 @@ fn default_instructions(mode: RefreshMode) -> Arc<str> {
                 initialized: OnceLock::new(),
                 published: RwLock::new(embedded),
                 reader: Mutex::new(OverrideReader::default()),
+                refresh_started: AtomicU64::new(0),
             }),
             None => Source::Embedded(embedded),
         }

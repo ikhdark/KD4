@@ -258,8 +258,9 @@ pub(crate) struct PendingPluginUninstall {
 }
 
 impl PendingPluginUninstall {
-    pub(crate) fn commit(mut self) {
-        self.committed = true;
+    pub(crate) fn commit(self) {
+        // The retired tree is cleaned up after the per-entry lock is released.
+        drop(self.commit_with_retired_root());
     }
 
     pub(crate) fn commit_with_retired_root(mut self) -> Option<RetiredPluginRoot> {
@@ -379,6 +380,9 @@ impl PluginStore {
     }
 
     pub(crate) fn migrate_legacy_plugin_data_roots(&self, plugin_ids: &[PluginId]) {
+        let modern_marketplaces: Vec<_> = plugin_ids.iter()
+            .map(PluginId::marketplace_name)
+            .collect();
         let mut plugin_ids_by_legacy_root = BTreeMap::<PathBuf, Vec<&PluginId>>::new();
         for plugin_id in plugin_ids {
             plugin_ids_by_legacy_root
@@ -392,7 +396,27 @@ impl PluginStore {
         }
 
         for (legacy_root, plugin_ids) in plugin_ids_by_legacy_root {
-            if !legacy_root.exists() {
+            match fs::symlink_metadata(&legacy_root) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => {
+                    warn!(legacy_path = %legacy_root.display(), "leaving non-directory legacy data path unmigrated");
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    warn!(legacy_path = %legacy_root.display(), "failed to inspect legacy data path: {err}");
+                    continue;
+                }
+            }
+            let modern_marketplace = legacy_root.file_name().and_then(|name| name.to_str());
+            if modern_marketplace.is_some_and(|name| {
+                modern_marketplaces.iter().any(|marketplace| marketplace.eq_ignore_ascii_case(name))
+                    || self.root.join(name).as_path().is_dir()
+            }) {
+                warn!(
+                    legacy_path = %legacy_root.display(),
+                    "legacy plugin data path overlaps a modern marketplace; leaving it unmigrated"
+                );
                 continue;
             }
             if plugin_ids.len() != 1 {
@@ -405,6 +429,17 @@ impl PluginStore {
                     plugins = ?plugin_keys,
                     "legacy plugin data directory is ambiguous; leaving it unmigrated"
                 );
+                continue;
+            }
+
+            // An unconfigured marketplace can still have data after removal.
+            // Preserve any root shaped like a modern marketplace; only migrate
+            // roots containing entries that cannot represent nested plugin data.
+            if !is_unambiguous_legacy_data_root(&legacy_root).unwrap_or_else(|err| {
+                warn!(legacy_path = %legacy_root.display(), "failed to inspect legacy plugin data: {err}");
+                false
+            }) {
+                warn!(legacy_path = %legacy_root.display(), "legacy plugin data ownership is ambiguous; leaving it unmigrated");
                 continue;
             }
 
@@ -700,7 +735,7 @@ impl PluginStore {
         self.begin_install_with_version_and_manifest(
             source_path,
             plugin_id,
-            plugin_version,
+            Some(plugin_version),
             InstallManifest::OnDisk,
             None,
             || Ok(()),
@@ -720,7 +755,7 @@ impl PluginStore {
         self.begin_install_with_version_and_manifest(
             source_path,
             plugin_id,
-            plugin_version,
+            Some(plugin_version),
             InstallManifest::OnDisk,
             Some(extraction),
             before_publication,
@@ -738,7 +773,7 @@ impl PluginStore {
         self.begin_install_with_version_and_manifest(
             source_path,
             plugin_id,
-            plugin_version,
+            Some(plugin_version),
             InstallManifest::Fallback(manifest_contents),
             None,
             || Ok(()),
@@ -751,12 +786,10 @@ impl PluginStore {
         plugin_id: PluginId,
         manifest: InstallManifest<'_>,
     ) -> Result<PendingPluginInstall, PluginStoreError> {
-        let manifest = resolve_install_manifest(source_path.as_path(), manifest);
-        let plugin_version = plugin_version_for_install_manifest(source_path.as_path(), manifest)?;
         self.begin_install_with_version_and_manifest(
             source_path,
             plugin_id,
-            plugin_version,
+            None,
             manifest,
             None,
             || Ok(()),
@@ -767,7 +800,7 @@ impl PluginStore {
         &self,
         source_path: AbsolutePathBuf,
         plugin_id: PluginId,
-        plugin_version: String,
+        plugin_version: Option<String>,
         manifest: InstallManifest<'_>,
         extraction: Option<tempfile::TempDir>,
         before_publication: impl FnOnce() -> Result<G, PluginStoreError>,
@@ -779,16 +812,6 @@ impl PluginStore {
             )));
         }
 
-        let manifest = resolve_install_manifest(source_path.as_path(), manifest);
-        let plugin_name = plugin_name_for_source(source_path.as_path(), manifest)?;
-        if plugin_name != plugin_id.plugin_name() {
-            return Err(PluginStoreError::Invalid(format!(
-                "plugin.json name `{plugin_name}` does not match marketplace plugin name `{}`",
-                plugin_id.plugin_name()
-            )));
-        }
-        validate_plugin_version_segment(&plugin_version).map_err(PluginStoreError::Invalid)?;
-        let installed_path = self.plugin_root(&plugin_id, &plugin_version);
         let target_root = self.plugin_base_root(&plugin_id);
         replace_plugin_root_atomically(
             source_path.as_path(),
@@ -796,11 +819,8 @@ impl PluginStore {
             self,
             target_root.as_path(),
             manifest,
-            PluginInstallResult {
-                plugin_id,
-                plugin_version: plugin_version.clone(),
-                installed_path,
-            },
+            plugin_id,
+            plugin_version,
             before_publication,
         )
     }
@@ -815,6 +835,27 @@ impl PluginStore {
         plugin_id: &PluginId,
     ) -> Result<PendingPluginUninstall, PluginStoreError> {
         stage_plugin_uninstall(self.plugin_base_root(plugin_id).as_path())
+    }
+
+    /// Retire only the legacy cache names that cannot identify a modern entry.
+    pub(crate) fn uninstall_legacy_remote_cache(
+        &self,
+        plugin_id: &PluginId,
+        legacy_plugin_id: &str,
+    ) -> Result<(), PluginStoreError> {
+        // Legacy keys can contain '~', unlike any modern plugin name. Windows
+        // 8.3 aliases may also contain '~'; preserve all ambiguous paths.
+        if cfg!(windows)
+            || !legacy_plugin_id.contains('~')
+            || !legacy_plugin_id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'~')
+            })
+        {
+            return Ok(());
+        }
+
+        let path = self.root.join(plugin_id.marketplace_name()).join(legacy_plugin_id);
+        stage_plugin_uninstall(path.as_path()).map(PendingPluginUninstall::commit)
     }
 
     fn remote_plugin_install_metadata_path(&self, plugin_id: &PluginId) -> AbsolutePathBuf {
@@ -915,20 +956,28 @@ pub fn validate_plugin_version_segment(plugin_version: &str) -> Result<(), Strin
     Ok(())
 }
 
-fn plugin_manifest_for_source(
+fn plugin_manifest_for_source_at(
     source_path: &Path,
+    canonical_source: &Path,
     manifest: InstallManifest<'_>,
 ) -> Result<PluginManifest, PluginStoreError> {
-    match manifest {
-        InstallManifest::OnDisk => load_plugin_manifest(source_path)
-            .ok_or_else(|| PluginStoreError::Invalid("missing or invalid plugin.json".to_string())),
-        InstallManifest::Fallback(contents) => parse_plugin_manifest(
-            source_path,
-            &source_path.join(".codex-plugin/plugin.json"),
-            contents,
-        )
-        .map_err(|err| PluginStoreError::Invalid(format!("failed to parse plugin.json: {err}"))),
-    }
+    let (path, contents) = match manifest {
+        InstallManifest::OnDisk => {
+            let path = find_plugin_manifest_path(canonical_source)
+                .ok_or_else(|| PluginStoreError::Invalid("missing plugin.json".to_string()))?;
+            let contents = crate::manifest::read_manifest_text(&path)
+                .map_err(|err| PluginStoreError::io("failed to read plugin.json", err))?;
+            (path, contents)
+        }
+        InstallManifest::Fallback(contents) => {
+            if contents.len() > crate::manifest::MAX_MANIFEST_BYTES {
+                return Err(PluginStoreError::Invalid("fallback plugin manifest exceeds size limit".to_string()));
+            }
+            (canonical_source.join(".codex-plugin/plugin.json"), contents.to_string())
+        }
+    };
+    parse_plugin_manifest(source_path, &path, &contents)
+        .map_err(|err| PluginStoreError::Invalid(format!("failed to parse plugin.json: {err}")))
 }
 
 #[derive(Debug, Deserialize)]
@@ -946,12 +995,16 @@ fn plugin_manifest_version_for_source(
         InstallManifest::OnDisk => {
             let manifest_path = find_plugin_manifest_path(source_path)
                 .ok_or_else(|| PluginStoreError::Invalid("missing plugin.json".to_string()))?;
-            fs::read_to_string(&manifest_path)
+            crate::manifest::read_manifest_text(&manifest_path)
                 .map_err(|err| PluginStoreError::io("failed to read plugin.json", err))?
         }
         InstallManifest::Fallback(contents) => contents.to_string(),
     };
-    let manifest: RawPluginManifestVersion = serde_json::from_str(&contents)
+    plugin_manifest_version_from_text(&contents)
+}
+
+fn plugin_manifest_version_from_text(contents: &str) -> Result<Option<String>, PluginStoreError> {
+    let manifest: RawPluginManifestVersion = serde_json::from_str(contents)
         .map_err(|err| PluginStoreError::Invalid(format!("failed to parse plugin.json: {err}")))?;
     let Some(version) = manifest.version else {
         return Ok(None);
@@ -968,18 +1021,6 @@ fn plugin_manifest_version_for_source(
         ));
     }
     Ok(Some(version.to_string()))
-}
-
-fn plugin_name_for_source(
-    source_path: &Path,
-    manifest: InstallManifest<'_>,
-) -> Result<String, PluginStoreError> {
-    let manifest = plugin_manifest_for_source(source_path, manifest)?;
-
-    let plugin_name = manifest.name;
-    validate_plugin_segment(&plugin_name, "plugin name")
-        .map_err(PluginStoreError::Invalid)
-        .map(|_| plugin_name)
 }
 
 /// Stable per-entry ownership. Never unlink the lock file: another process may
@@ -1017,13 +1058,15 @@ fn open_plugin_cache_entry_lock(target_root: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+#[expect(clippy::too_many_arguments, reason = "Staged validation binds the source and destination publication")]
 fn replace_plugin_root_atomically<G>(
     source: &Path,
     extraction: Option<tempfile::TempDir>,
     store: &PluginStore,
     target_root: &Path,
     manifest: InstallManifest<'_>,
-    result: PluginInstallResult,
+    plugin_id: PluginId,
+    explicit_version: Option<String>,
     before_publication: impl FnOnce() -> Result<G, PluginStoreError>,
 ) -> Result<PendingPluginInstall<G>, PluginStoreError> {
     let Some(parent) = target_root.parent() else {
@@ -1045,7 +1088,7 @@ fn replace_plugin_root_atomically<G>(
         .map_err(|err| PluginStoreError::io("failed to resolve plugin source", err))?;
     let canonical_target = fs::canonicalize(parent)
         .map_err(|err| PluginStoreError::io("failed to resolve plugin cache parent", err))?
-        .join(result.plugin_id.plugin_name());
+        .join(plugin_id.plugin_name());
     // A source inside our own destination still needs exclusive authority
     // during staging: another publisher could otherwise remove it mid-copy.
     let lock_target = || {
@@ -1075,6 +1118,27 @@ fn replace_plugin_root_atomically<G>(
             "plugin source contains its installation staging directory".to_string(),
         ));
     }
+    // Validate the exact tree used for copying, while a cached source is leased.
+    let manifest = resolve_install_manifest(&canonical_source, manifest);
+    let expected_manifest = plugin_manifest_for_source_at(source, &canonical_source, manifest)?;
+    if expected_manifest.name != plugin_id.plugin_name() {
+        return Err(PluginStoreError::Invalid(format!(
+            "plugin.json name `{}` does not match marketplace plugin name `{}`",
+            expected_manifest.name,
+            plugin_id.plugin_name()
+        )));
+    }
+    let inferred_version = explicit_version.is_none();
+    let plugin_version = match explicit_version {
+        Some(version) => version,
+        None => plugin_version_for_install_manifest(&canonical_source, manifest)?,
+    };
+    validate_plugin_version_segment(&plugin_version).map_err(PluginStoreError::Invalid)?;
+    let result = PluginInstallResult {
+        installed_path: store.plugin_root(&plugin_id, &plugin_version),
+        plugin_id,
+        plugin_version,
+    };
     let staged_root = staged_dir.path().join("new-plugin-root");
     let staged_version_root = staged_root.join(&result.plugin_version);
     if let Some(extraction) = extraction {
@@ -1103,9 +1167,11 @@ fn replace_plugin_root_atomically<G>(
         copy_dir_recursive(&canonical_source, &staged_version_root, Some(&mut budget), 0)?;
     }
     drop(source_lease);
-    if let InstallManifest::Fallback(contents) = manifest {
-        // Inject the generated manifest into Store's existing atomic copy so install does not
-        // mutate the original source or require a second staging directory.
+    if let InstallManifest::Fallback(contents) = manifest
+        && find_plugin_manifest_path(&staged_version_root).is_none()
+    {
+        // Only fill a missing manifest in the private copy. If a real manifest
+        // appeared during the copy, validate it instead of overwriting it.
         let manifest_path = staged_version_root.join(".codex-plugin/plugin.json");
         let Some(manifest_parent) = manifest_path.parent() else {
             return Err(PluginStoreError::Invalid(
@@ -1118,6 +1184,8 @@ fn replace_plugin_root_atomically<G>(
         fs::write(&manifest_path, contents)
             .map_err(|err| PluginStoreError::io("failed to write fallback plugin manifest", err))?;
     }
+
+    validate_staged_manifest(source, &staged_version_root, &result, inferred_version)?;
 
     let Some(publication_id) = staged_dir.path().file_name() else {
         return Err(PluginStoreError::Invalid(
@@ -1174,6 +1242,65 @@ fn replace_plugin_root_atomically<G>(
     Ok(transaction)
 }
 
+fn validate_staged_manifest(
+    source: &Path,
+    staged_root: &Path,
+    result: &PluginInstallResult,
+    inferred_version: bool,
+) -> Result<(), PluginStoreError> {
+    #[derive(Deserialize)]
+    struct RawName {
+        #[serde(default)]
+        name: String,
+    }
+
+    let path = find_plugin_manifest_path(staged_root)
+        .ok_or_else(|| PluginStoreError::Invalid("staged plugin.json is missing".to_string()))?;
+    let mut contents = crate::manifest::read_manifest_text(&path)
+        .map_err(|err| PluginStoreError::io("failed to read staged plugin.json", err))?;
+    let raw_name: RawName = serde_json::from_str(&contents)
+        .map_err(|err| PluginStoreError::Invalid(format!("failed to parse staged plugin.json: {err}")))?;
+    let normalize_name = raw_name.name.trim().is_empty();
+    if inferred_version
+        && plugin_manifest_version_from_text(&contents)?.as_deref()
+            .unwrap_or(DEFAULT_PLUGIN_VERSION) != result.plugin_version
+    {
+        return Err(PluginStoreError::Invalid(
+            "staged plugin version differs from the selected source".to_string(),
+        ));
+    }
+    if normalize_name {
+        // Resolve against the original source basename, enforcing full
+        // manifest validation before a JSON map could collapse duplicate keys.
+        let original = parse_plugin_manifest(source, &path, &contents)
+            .map_err(|err| PluginStoreError::Invalid(format!("failed to validate staged plugin.json: {err}")))?;
+        let mut value: JsonValue = serde_json::from_str(&contents)
+            .map_err(|err| PluginStoreError::Invalid(format!("failed to parse staged plugin.json: {err}")))?;
+        let object = value.as_object_mut().ok_or_else(|| {
+            PluginStoreError::Invalid("staged plugin.json must be an object".to_string())
+        })?;
+        object.insert("name".to_string(), JsonValue::String(original.name));
+        contents = serde_json::to_string(&value).map_err(|err| {
+            PluginStoreError::Invalid(format!("failed to normalize staged plugin name: {err}"))
+        })?;
+        if contents.len() > crate::manifest::MAX_MANIFEST_BYTES {
+            return Err(PluginStoreError::Invalid("staged plugin manifest exceeds size limit".to_string()));
+        }
+    }
+    let finalized = parse_plugin_manifest(staged_root, &path, &contents)
+        .map_err(|err| PluginStoreError::Invalid(format!("failed to validate staged plugin.json: {err}")))?;
+    if finalized.name != result.plugin_id.plugin_name() {
+        return Err(PluginStoreError::Invalid(
+            "staged plugin name differs from the selected source".to_string(),
+        ));
+    }
+    if normalize_name {
+        write_bytes_atomically(&path, contents.as_bytes())
+            .map_err(|err| PluginStoreError::io("failed to persist staged plugin name", err))?;
+    }
+    Ok(())
+}
+
 fn cache_entry_containing_source(
     store: &PluginStore,
     canonical_source: &Path,
@@ -1193,6 +1320,24 @@ fn cache_entry_containing_source(
     AbsolutePathBuf::try_from(canonical_cache.join(marketplace).join(plugin))
         .map(Some)
         .map_err(|err| PluginStoreError::Invalid(format!("invalid cached plugin source: {err}")))
+}
+
+fn is_unambiguous_legacy_data_root(path: &Path) -> io::Result<bool> {
+    let mut has_legacy_entry = false;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink()
+            || (file_type.is_dir()
+                && entry.file_name().to_str().is_none_or(|name| {
+                    validate_plugin_segment(name, "plugin name").is_ok()
+                }))
+        {
+            return Ok(false);
+        }
+        has_legacy_entry = true;
+    }
+    Ok(has_legacy_entry)
 }
 
 fn stage_plugin_uninstall(path: &Path) -> Result<PendingPluginUninstall, PluginStoreError> {

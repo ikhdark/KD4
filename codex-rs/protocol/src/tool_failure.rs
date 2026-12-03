@@ -160,7 +160,13 @@ impl ToolFailure {
     }
 
     pub fn model_message(&self) -> String {
-        serde_json::json!({"tool_failure": self}).to_string()
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            tool_failure: &'a ToolFailure,
+        }
+
+        serde_json::to_string(&Envelope { tool_failure: self })
+            .unwrap_or_else(|error| panic!("failed to serialize tool failure: {error}"))
     }
 }
 

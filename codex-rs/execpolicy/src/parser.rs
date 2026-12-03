@@ -138,7 +138,10 @@ impl PolicyParser {
 
 #[derive(Debug, ProvidesStaticType)]
 struct PolicyBuilder {
-    rules_by_program: MultiMap<String, RuleRef>,
+    // Intern exact rules as they arrive. The sequence is updated for repeated
+    // declarations because equally specific diagnostic reasons are last-wins.
+    rules: HashMap<RuleRef, usize>,
+    next_rule: usize,
     network_rules: Vec<NetworkRule>,
     host_executables_by_name: Arc<HashMap<String, Arc<[AbsolutePathBuf]>>>,
     pending_example_validations: Vec<PendingExampleValidation>,
@@ -147,16 +150,30 @@ struct PolicyBuilder {
 impl PolicyBuilder {
     fn new() -> Self {
         Self {
-            rules_by_program: MultiMap::new(),
+            rules: HashMap::new(),
+            next_rule: 0,
             network_rules: Vec::new(),
             host_executables_by_name: Arc::new(HashMap::new()),
             pending_example_validations: Vec::new(),
         }
     }
 
-    fn add_rule(&mut self, rule: RuleRef) {
-        self.rules_by_program
-            .insert(rule.program().to_string(), rule);
+    fn add_rule(&mut self, rule: RuleRef) -> RuleRef {
+        use std::collections::hash_map::Entry;
+
+        let sequence = self.next_rule;
+        self.next_rule += 1;
+        match self.rules.entry(rule) {
+            Entry::Occupied(mut existing) => {
+                existing.insert(sequence);
+                existing.key().clone()
+            }
+            Entry::Vacant(vacant) => {
+                let rule = vacant.key().clone();
+                vacant.insert(sequence);
+                rule
+            }
+        }
     }
 
     fn add_network_rule(&mut self, rule: NetworkRule) {
@@ -205,8 +222,14 @@ impl PolicyBuilder {
     }
 
     fn build(self) -> crate::policy::Policy {
+        let mut ordered: Vec<_> = self.rules.into_iter().collect();
+        ordered.sort_unstable_by_key(|(_, sequence)| *sequence);
+        let mut rules_by_program = MultiMap::new();
+        for (rule, _) in ordered {
+            rules_by_program.insert(rule.program().to_owned(), rule);
+        }
         crate::policy::Policy::from_shared_parts(
-            self.rules_by_program,
+            rules_by_program,
             self.network_rules,
             self.host_executables_by_name,
         )
@@ -411,7 +434,7 @@ fn policy_builtins(builder: &mut GlobalsBuilder) {
             Some(raw) if raw.trim().is_empty() => {
                 return Err(Error::InvalidRule("justification cannot be empty".to_string()).into());
             }
-            Some(raw) => Some(raw.to_string()),
+            Some(raw) => Some(Arc::<str>::from(raw)),
             None => None,
         };
 
@@ -440,26 +463,28 @@ fn policy_builtins(builder: &mut GlobalsBuilder) {
         let rest: Arc<[PatternToken]> = remaining_tokens.to_vec().into();
 
         let mut seen_programs = HashSet::new();
-        let rules: Vec<RuleRef> = first_token
+        let mut rules = Vec::new();
+        for head in first_token
             .alternatives()
             .iter()
             .filter(|head| seen_programs.insert(head.as_str()))
-            .map(|head| {
-                Arc::new(PrefixRule {
+        {
+            let rule = builder.add_rule(Arc::new(PrefixRule {
                     pattern: PrefixPattern {
                         first: Arc::from(head.as_str()),
                         rest: rest.clone(),
                     },
                     decision,
                     justification: justification.clone(),
-                })
-            })
-            .collect();
+                }));
+            if has_examples {
+                rules.push(rule);
+            }
+        }
 
         if has_examples {
-            builder.add_pending_example_validation(rules.clone(), matches, not_matches, location);
+            builder.add_pending_example_validation(rules, matches, not_matches, location);
         }
-        rules.into_iter().for_each(|rule| builder.add_rule(rule));
         Ok(NoneType)
     }
 

@@ -121,17 +121,40 @@ pub const REMOTE_CONTROL_DISABLED_ENV_VAR: &str =
     "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED";
 
 /// Reads and removes the daemon's internal disabled-start marker before worker threads start.
-pub fn take_remote_control_disabled_env() -> bool {
+///
+/// # Safety
+///
+/// On non-Windows platforms, no other thread may concurrently read or write the
+/// process environment, including through C library calls or dependencies.
+/// Call this from single-threaded process startup.
+pub unsafe fn take_remote_control_disabled_env() -> bool {
     let disabled =
         std::env::var_os(REMOTE_CONTROL_DISABLED_ENV_VAR).is_some_and(|value| value == "1");
-    // SAFETY: app-server calls this synchronously at process startup, before spawning threads.
+    // SAFETY: The caller excludes concurrent environment access.
     unsafe { std::env::remove_var(REMOTE_CONTROL_DISABLED_ENV_VAR) };
     disabled
 }
 
+/// Formats a configured or derived endpoint for diagnostics, never for dispatch.
+fn diagnostic_remote_control_url(raw: &str) -> String {
+    let Ok(mut url) = url::Url::parse(raw) else {
+        return "<invalid endpoint>".to_owned();
+    };
+    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss")
+        || !url.has_host()
+        || url.set_password(None).is_err()
+        || url.set_username("").is_err()
+    {
+        return "<invalid endpoint>".to_owned();
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    url.into()
+}
+
 pub(super) struct QueuedServerEnvelope {
     pub(super) event: ServerEvent,
-    pub(super) prepared: Option<segment::PreparedServerMessage>,
+    prepared: Option<segment::PreparedServerMessage>,
     pub(super) message_observation_id: Option<uuid::Uuid>,
     pub(super) client_id: ClientId,
     pub(super) stream_id: StreamId,
@@ -805,8 +828,12 @@ impl RemoteControlHandle {
         let observation = DisableObservation::new(request_id);
         self.ensure_remote_control_allowed_io()?;
         let epoch = self.policy_auth_epoch()?;
-        // Runtime stop is an admission decision, not a successful storage write.
-        // Retire the old generation before waiting for auth or either commit lock.
+        // Join the fair RPC gate before publishing Disabled: an enable that sees the
+        // new lifecycle must queue behind this write. Poll only once, without waiting
+        // for a held permit. A cooperative-budget yield must not skip registration.
+        let mut transition = std::pin::pin!(self.desired_state_rpc_lock.acquire());
+        let queued = tokio::task::unconstrained(async { futures::poll!(transition.as_mut()) }).await;
+        // Retire the old generation without waiting for auth, either gate, or storage.
         let disabled = self.with_current_operation_policy(epoch, || Ok(self.transition_disabled()))?;
         // Capture the account while queued, not after an unrelated writer
         // settles. A later login must not retarget an already admitted write.
@@ -824,7 +851,13 @@ impl RemoteControlHandle {
                 }
                 Ok(auth.account_id)
             },
-            async { self.desired_state_rpc_lock.acquire().await.map_err(io::Error::other) },
+            async {
+                match queued {
+                    std::task::Poll::Ready(permit) => permit,
+                    std::task::Poll::Pending => transition.await,
+                }
+                .map_err(io::Error::other)
+            },
         )?;
         let _persistence = acquire_persistence_lock(&self.desired_state_persistence_lock).await;
         if let Some(probe) = &observation {
@@ -1746,13 +1779,7 @@ pub async fn start_remote_control(
     };
     let (status_tx, _status_rx) = watch::channel(initial_status);
     let status_publisher = RemoteControlStatusPublisher::new(status_tx.clone());
-    let remote_control_url_for_log = url::Url::parse(&remote_control_url).map(|mut url| {
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
-        url.set_query(None);
-        url.set_fragment(None);
-        url.to_string()
-    }).unwrap_or_else(|_| "<invalid endpoint>".into());
+    let remote_control_url_for_log = diagnostic_remote_control_url(&remote_control_url);
     info!(
         remote_control_url = %remote_control_url_for_log,
         installation_id = %installation_id,

@@ -15,6 +15,7 @@ mod projection;
 mod projects;
 mod read_thread;
 mod search_threads;
+mod search_visibility;
 mod unarchive_thread;
 mod update_thread_metadata;
 
@@ -81,6 +82,7 @@ pub struct LocalThreadStore {
     live_recorders: Arc<Mutex<HashMap<ThreadId, LiveRecorderEntry>>>,
     projections: Arc<Mutex<HashMap<ThreadId, projection::SharedLocalThreadProjection>>>,
     state_db: Option<StateDbHandle>,
+    search_snapshots: Arc<search_threads::SearchSnapshots>,
     deletion_recovery: Arc<tokio::sync::OnceCell<()>>,
     metadata_update_slots: Arc<tokio::sync::Semaphore>,
     metadata_update_order: Arc<std::sync::Mutex<HashMap<ThreadId, std::sync::Weak<Mutex<()>>>>>,
@@ -192,6 +194,7 @@ impl LocalThreadStore {
             live_recorders: Arc::new(Mutex::new(HashMap::new())),
             projections: Arc::new(Mutex::new(HashMap::new())),
             state_db,
+            search_snapshots: Arc::default(),
             deletion_recovery: Arc::new(tokio::sync::OnceCell::new()),
             metadata_update_slots: Arc::new(tokio::sync::Semaphore::new(32)),
             metadata_update_order: Default::default(),
@@ -315,7 +318,7 @@ impl LocalThreadStore {
         let maintenance_busy = || ThreadStoreError::Conflict {
             message: "rollout maintenance is busy; session import recovery deferred".into(),
         };
-        match delete_thread::recover_staged_deletes(self).await? {
+        match delete_thread::recover_deletes_for_threads(self, &[thread_id]).await? {
             delete_thread::DeleteRecovery::Complete => {}
             delete_thread::DeleteRecovery::More => {
                 return Err(ThreadStoreError::Conflict {
@@ -544,29 +547,18 @@ impl LocalThreadStore {
         thread_id: ThreadId,
         durable: bool,
     ) -> ThreadStoreResult<()> {
-        if let Some(projection) = projection::existing_entry(self, thread_id).await {
-            let _operation = projection.acquire_operation().await?;
-            let store = self.clone();
-            // Once writer work is admitted, retain its projection settlement
-            // and operation order even if the requesting future is cancelled.
-            tokio::spawn(async move {
-                let _operation = _operation;
-                live_writer::flush_thread(&store, thread_id, durable).await?;
-                projection.commit_pending().await
-            })
-            .await
-            .map_err(|error| ThreadStoreError::Internal {
-                message: format!("flush projection handoff failed: {error}"),
-            })??;
-        } else {
-            let store = self.clone();
-            tokio::spawn(async move { live_writer::flush_thread(&store, thread_id, durable).await })
-                .await
-                .map_err(|error| ThreadStoreError::Internal {
-                    message: format!("rollout flush handoff failed: {error}"),
-                })??;
-        }
-        Ok(())
+        let (recorder, projection, operation) = projection::live_entry(self, thread_id).await?;
+        let store = self.clone();
+        // Retain settlement and operation order if the observer cancels.
+        tokio::spawn(async move {
+            let _operation = operation;
+            live_writer::flush_thread(&store, thread_id, &recorder, durable).await?;
+            projection.commit_pending().await
+        })
+        .await
+        .map_err(|error| ThreadStoreError::Internal {
+            message: format!("flush projection handoff failed: {error}"),
+        })?
     }
 }
 
@@ -624,14 +616,15 @@ impl ThreadStore for LocalThreadStore {
             if persisted_items.is_empty() {
                 return Ok(());
             }
-            let (projection, _operation) =
-                projection::initialized_entry_for_append(self, thread_id).await?;
+            let (recorder, projection, _operation) =
+                projection::live_entry(self, thread_id).await?;
             let store = self.clone();
             tokio::spawn(async move {
                 let _operation = _operation;
-                live_writer::append_persisted_items_ordered(&store, thread_id, &persisted_items).await?;
+                let persisted_items =
+                    live_writer::append_persisted_items_ordered(&store, thread_id, &recorder, persisted_items).await?;
                 projection.append_pending(persisted_items).await;
-                live_writer::flush_thread(&store, thread_id, false).await?;
+                live_writer::flush_thread(&store, thread_id, &recorder, false).await?;
                 projection.commit_pending().await
             })
             .await
@@ -651,12 +644,13 @@ impl ThreadStore for LocalThreadStore {
             if persisted_items.is_empty() {
                 return Ok(());
             }
-            let (projection, _operation) =
-                projection::initialized_entry_for_append(self, thread_id).await?;
+            let (recorder, projection, _operation) =
+                projection::live_entry(self, thread_id).await?;
             let store = self.clone();
             tokio::spawn(async move {
                 let _operation = _operation;
-                live_writer::append_persisted_items_ordered(&store, thread_id, &persisted_items).await?;
+                let persisted_items =
+                    live_writer::append_persisted_items_ordered(&store, thread_id, &recorder, persisted_items).await?;
                 projection.append_pending(persisted_items).await;
                 Ok(())
             })
@@ -676,15 +670,16 @@ impl ThreadStore for LocalThreadStore {
             if items.is_empty() {
                 return Ok(());
             }
-            let (projection, _operation) =
-                projection::initialized_entry_for_append(self, thread_id).await?;
+            let (recorder, projection, _operation) =
+                projection::live_entry(self, thread_id).await?;
             let store = self.clone();
             let items = items.to_vec();
             tokio::spawn(async move {
                 let _operation = _operation;
-                live_writer::append_persisted_items_ordered(&store, thread_id, &items).await?;
+                let items =
+                    live_writer::append_persisted_items_ordered(&store, thread_id, &recorder, items).await?;
                 projection.append_pending(items).await;
-                live_writer::flush_thread(&store, thread_id, false).await?;
+                live_writer::flush_thread(&store, thread_id, &recorder, false).await?;
                 projection.commit_pending().await
             })
             .await
@@ -712,16 +707,16 @@ impl ThreadStore for LocalThreadStore {
             if items.is_empty() {
                 return Ok(());
             }
-            let (projection, _operation) =
-                projection::initialized_entry_for_append(self, thread_id).await?;
+            let (recorder, projection, _operation) =
+                projection::live_entry(self, thread_id).await?;
             let store = self.clone();
             let items = items.to_vec();
             // The operation permit bounds this to one admitted worker per thread.
             // Cancellation may drop the observer, never the queue/projection handoff.
             tokio::spawn(async move {
                 let _operation = _operation;
-                live_writer::append_persisted_items_ordered_with_origins(
-                    &store, thread_id, &items, &origins,
+                let items = live_writer::append_persisted_items_ordered_with_origins(
+                    &store, thread_id, &recorder, items, &origins,
                 ).await?;
                 projection.append_pending(items).await;
                 Ok(())
@@ -735,27 +730,17 @@ impl ThreadStore for LocalThreadStore {
 
     fn persist_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
         Box::pin(async move {
-            if let Some(projection) = projection::existing_entry(self, thread_id).await {
-                let _operation = projection.acquire_operation().await?;
-                let store = self.clone();
-                tokio::spawn(async move {
-                    let _operation = _operation;
-                    live_writer::persist_thread(&store, thread_id).await?;
-                    projection.commit_pending().await
-                })
-                .await
-                .map_err(|error| ThreadStoreError::Internal {
-                    message: format!("persist projection handoff failed: {error}"),
-                })??;
-            } else {
-                let store = self.clone();
-                tokio::spawn(async move { live_writer::persist_thread(&store, thread_id).await })
-                    .await
-                    .map_err(|error| ThreadStoreError::Internal {
-                        message: format!("rollout persist handoff failed: {error}"),
-                    })??;
-            }
-            Ok(())
+            let (recorder, projection, operation) = projection::live_entry(self, thread_id).await?;
+            let store = self.clone();
+            tokio::spawn(async move {
+                let _operation = operation;
+                live_writer::persist_thread(&store, thread_id, &recorder).await?;
+                projection.commit_pending().await
+            })
+            .await
+            .map_err(|error| ThreadStoreError::Internal {
+                message: format!("persist projection handoff failed: {error}"),
+            })?
         })
     }
 
@@ -769,24 +754,16 @@ impl ThreadStore for LocalThreadStore {
 
     fn shutdown_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
         Box::pin(async move {
-            if let Some(projection) = projection::existing_entry(self, thread_id).await {
-                let _operation = projection.acquire_operation().await?;
-                let store = self.clone();
-                tokio::spawn(async move {
-                    let _operation = _operation;
-                    live_writer::shutdown_thread(&store, thread_id).await?;
-                    projection.commit_pending().await?;
-                    projection::remove_if_current(&store, thread_id, &projection).await;
-                    Ok::<_, ThreadStoreError>(())
-                })
-                .await
-                .map_err(|error| ThreadStoreError::Internal {
-                    message: format!("shutdown projection handoff failed: {error}"),
-                })??;
-            } else {
-                live_writer::shutdown_thread(self, thread_id).await?;
-            }
-            Ok(())
+            let (recorder, _projection, operation) = projection::live_entry(self, thread_id).await?;
+            let store = self.clone();
+            tokio::spawn(async move {
+                let _operation = operation;
+                live_writer::shutdown_thread(&store, thread_id, Some(recorder)).await
+            })
+            .await
+            .map_err(|error| ThreadStoreError::Internal {
+                message: format!("shutdown projection handoff failed: {error}"),
+            })?
         })
     }
 
@@ -875,6 +852,17 @@ impl ThreadStore for LocalThreadStore {
 
     fn list_items(&self, params: crate::ListItemsParams) -> ThreadStoreFuture<'_, crate::ItemPage> {
         Box::pin(async move { projection::list_items(self, params).await })
+    }
+
+    fn command_output_artifact_id(
+        &self,
+        thread_id: ThreadId,
+        turn_id: String,
+        item_id: String,
+    ) -> ThreadStoreFuture<'_, Option<String>> {
+        Box::pin(async move {
+            projection::command_output_artifact_id(self, thread_id, &turn_id, &item_id).await
+        })
     }
 
     fn update_thread_metadata(

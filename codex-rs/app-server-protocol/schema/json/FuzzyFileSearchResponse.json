@@ -1,6 +1,45 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "FuzzyFileSearchIncompletenessDetail": {
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "occurrences": {
+          "format": "uint",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "Display only; may be truncated or lossy.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "$ref": "#/definitions/FuzzyFileSearchIncompletenessReason"
+        },
+        "walkLimit": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FuzzyFileSearchWalkLimit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "message",
+        "occurrences",
+        "reason"
+      ],
+      "type": "object"
+    },
     "FuzzyFileSearchIncompletenessReason": {
       "enum": [
         "walkLimit",
@@ -28,7 +67,8 @@
         "indices": {
           "items": {
             "format": "uint32",
-            "minimum": 0.0,
+            "maximum": 4294967295,
+            "minimum": 0,
             "type": "integer"
           },
           "type": [
@@ -47,7 +87,8 @@
         },
         "score": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -59,7 +100,78 @@
         "score"
       ],
       "type": "object"
+    },
+    "FuzzyFileSearchWalkLimit": {
+      "enum": [
+        "depth",
+        "directories",
+        "entries",
+        "rawEntries"
+      ],
+      "type": "string"
     }
+  },
+  "not": {
+    "anyOf": [
+      {
+        "properties": {
+          "incompletenessReasons": {
+            "minItems": 1,
+            "type": "array"
+          },
+          "walkComplete": {
+            "const": true
+          }
+        },
+        "required": [
+          "walkComplete",
+          "incompletenessReasons"
+        ]
+      },
+      {
+        "properties": {
+          "incompletenessDetails": {
+            "minItems": 1,
+            "type": "array"
+          },
+          "walkComplete": {
+            "const": true
+          }
+        },
+        "required": [
+          "walkComplete",
+          "incompletenessDetails"
+        ]
+      },
+      {
+        "properties": {
+          "files": {
+            "minItems": 1
+          },
+          "scannedFileCount": {
+            "const": 0
+          }
+        },
+        "required": [
+          "files",
+          "scannedFileCount"
+        ]
+      },
+      {
+        "properties": {
+          "files": {
+            "minItems": 1
+          },
+          "totalMatchCount": {
+            "const": 0
+          }
+        },
+        "required": [
+          "files",
+          "totalMatchCount"
+        ]
+      }
+    ]
   },
   "properties": {
     "files": {
@@ -68,8 +180,18 @@
       },
       "type": "array"
     },
+    "incompletenessDetails": {
+      "description": "Counts and one bounded example per reason or specific walk limit. A complete walk cannot have any incompleteness details.",
+      "items": {
+        "$ref": "#/definitions/FuzzyFileSearchIncompletenessDetail"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
     "incompletenessReasons": {
-      "description": "Known reasons for an incomplete terminal result. If walkComplete is false and reasons are absent, the cause is unknown.",
+      "description": "Known reasons for an incomplete terminal result. A complete walk cannot have any reasons. If incomplete and reasons are absent, the cause is unknown.",
       "items": {
         "$ref": "#/definitions/FuzzyFileSearchIncompletenessReason"
       },
@@ -80,16 +202,18 @@
     },
     "scannedFileCount": {
       "default": 0,
-      "description": "Number of indexed files and directories, including entries that did not match.",
+      "description": "Number of indexed files and directories, including entries that did not match. If sent, this count must be at least the number of returned files.",
       "format": "uint",
-      "minimum": 0.0,
+      "maximum": 18446744073709551615,
+      "minimum": 0,
       "type": "integer"
     },
     "totalMatchCount": {
       "default": 0,
-      "description": "Matches found among scanned entries, before the result limit is applied.",
+      "description": "Matches found among scanned entries, before the result limit is applied. If sent, this count must be at least the number of returned files.",
       "format": "uint",
-      "minimum": 0.0,
+      "maximum": 18446744073709551615,
+      "minimum": 0,
       "type": "integer"
     },
     "walkComplete": {

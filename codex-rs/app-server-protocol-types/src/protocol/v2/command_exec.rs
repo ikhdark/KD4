@@ -47,6 +47,7 @@ macro_rules! command_exec_params {
             $(#[$schema(length(min = 1))])?
             pub command: Vec<String>,
             /// Optional client-supplied, connection-scoped process id.
+            /// Must be at most 8192 UTF-8 bytes.
             ///
             /// Required for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`,
             /// and follow-up `command/exec/write`, `command/exec/resize`, and
@@ -226,7 +227,7 @@ fn negated_schema(schema: Schema) -> Schema {
     negated.into()
 }
 
-/// Schema-only representation of output encoded by base64's STANDARD engine.
+/// Schema-only representation of bytes encoded by base64's STANDARD engine.
 pub(super) struct ExactOutputBase64;
 
 impl JsonSchema for ExactOutputBase64 {
@@ -240,10 +241,16 @@ impl JsonSchema for ExactOutputBase64 {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let mut schema = String::json_schema(generator).into_object();
-        // Full groups or a padded tail with zero unused bits. Empty bytes encode as "".
+        // Spell out the quartet so V8 compiles the greedy loop as fixed-width
+        // text without pushing a stack frame per iteration. A nested {4}
+        // exceeded the regexp stack on valid multi-megabyte payloads.
+        // The optional tail requires zero unused bits; empty bytes encode as "".
         schema.string().pattern = Some(
-            "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$"
-                .to_owned(),
+            concat!(
+                "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*",
+                "(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+            )
+            .to_owned(),
         );
 
         // Some regex engines let $ match before a final newline. Exclude every
@@ -312,7 +319,8 @@ pub struct CommandExecWriteParams {
     /// Client-supplied, connection-scoped `processId` from the original
     /// `command/exec` request.
     pub process_id: String,
-    /// Optional base64-encoded stdin bytes to write.
+    /// Optional stdin bytes encoded as standard padded base64.
+    #[schemars(with = "Option<ExactOutputBase64>")]
     #[ts(optional = nullable)]
     pub delta_base64: Option<String>,
     /// Close pipe stdin after queued bytes. PTYs reject requests with this

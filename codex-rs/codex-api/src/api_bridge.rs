@@ -126,7 +126,10 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                 if let Ok(parsed) = serde_json::from_str::<Value>(&body_text)
                     && let Some(error) = parsed.get("error")
                     && let Some(classified) =
-                        crate::responses_stream::classify_provider_error(error)
+                        crate::responses_stream::classify_provider_error(
+                            error,
+                            !matches!(status, http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN),
+                        )
                 {
                     // Keep transient upgrade rejections in the transport
                     // retry/fallback path and preserve capacity status metadata.
@@ -276,7 +279,8 @@ fn api_error_user_message(status: http::StatusCode, body: &str) -> Option<String
     }
 }
 
-fn map_unexpected_response(error: UnexpectedResponseError) -> CodexErr {
+fn map_unexpected_response(mut error: UnexpectedResponseError) -> CodexErr {
+    error.prepare_display();
     CodexErr::UnexpectedStatus(error)
 }
 

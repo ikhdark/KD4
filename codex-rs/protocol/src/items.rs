@@ -450,7 +450,7 @@ pub struct ImageGenerationItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub revised_prompt: Option<String>,
-    pub result: Option<String>,
+    pub result: Option<Arc<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub error: Option<serde_json::Value>,
@@ -779,10 +779,15 @@ pub fn project_hook_prompt_messages_for_model(
             if role == "user" && is_hook_prompt_message_id(id))
     }
 
-    if !input.iter().any(is_host_hook_prompt) {
+    let Some(first_change) = input.iter().position(|item| {
+        is_host_hook_prompt(item)
+            && matches!(item, ResponseItem::Message { content, .. } if content.iter().any(
+                |part| matches!(part, ContentItem::InputText { text } if hook_run_id_attribute(text).is_some())
+            ))
+    }) else {
         return input;
-    }
-    for item in Arc::make_mut(&mut input)
+    };
+    for item in Arc::make_mut(&mut input)[first_change..]
         .iter_mut()
         .filter(|item| is_host_hook_prompt(item))
     {
@@ -790,21 +795,23 @@ pub fn project_hook_prompt_messages_for_model(
             continue;
         };
         for part in content {
-            let ContentItem::InputText { text } = part else {
-                continue;
-            };
-            // Match the serializer's opening tag without re-decoding or
-            // otherwise rewriting the escaped prompt content.
-            const OPEN: &str = "<hook_prompt";
-            const ATTR: &str = "<hook_prompt hook_run_id=\"";
-            if let Some((value, _)) = text.strip_prefix(ATTR).and_then(|rest| rest.split_once("\">"))
+            if let ContentItem::InputText { text } = part
+                && let Some(attribute) = hook_run_id_attribute(text)
             {
-                let attribute_end = ATTR.len() + value.len() + 1;
-                text.replace_range(OPEN.len()..attribute_end, "");
+                text.replace_range(attribute, "");
             }
         }
     }
     input
+}
+
+fn hook_run_id_attribute(text: &str) -> Option<std::ops::Range<usize>> {
+    // Match the serializer's opening tag without re-decoding or otherwise
+    // rewriting the escaped prompt content.
+    const OPEN: &str = "<hook_prompt";
+    const ATTR: &str = "<hook_prompt hook_run_id=\"";
+    let (value, _) = text.strip_prefix(ATTR)?.split_once("\">")?;
+    Some(OPEN.len()..ATTR.len() + value.len() + 1)
 }
 
 pub fn parse_hook_prompt_message(

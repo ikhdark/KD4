@@ -8,14 +8,17 @@
       ]
     },
     "limit": {
+      "description": "Defaults to 100. The server clamps supplied values to 1–100, including zero to one.",
       "format": "uint32",
-      "minimum": 0.0,
+      "maximum": 4294967295,
+      "minimum": 0,
       "type": [
         "integer",
         "null"
       ]
     },
     "threadId": {
+      "minLength": 1,
       "type": "string"
     }
   },

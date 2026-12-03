@@ -1,6 +1,9 @@
 //! `thread/delete` request handling.
 
+use futures::StreamExt as _;
+use futures::stream::FuturesUnordered;
 use tracing::Instrument;
+use super::thread_processor::SUBTREE_PREFLIGHT_CONCURRENCY;
 use super::thread_processor::unsupported_thread_store_operation;
 use super::ClientResponsePayload;
 use super::ConnectionRequestId;
@@ -36,14 +39,37 @@ impl ThreadRequestProcessor {
         self.background_tasks
             .spawn(
                 async move {
+                    let thread_id = ThreadId::from_string(&params.thread_id)
+                        .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+                    processor
+                        .thread_manager
+                        .await_agent_subtree_removal_coverage()
+                        .await
+                        .map_err(|err| internal_error(format!("failed to fence subtree deletion: {err}")))?;
+                    let delivery = processor
+                        .thread_list_state_permit
+                        .acquire_mutation_delivery()
+                        .await;
                     let mut deleted_thread_ids = Vec::new();
+                    let mut related_thread_ids = Vec::new();
                     let result = {
                         let _thread_list_state_permit =
                             processor.acquire_thread_list_state_permit().await;
                         processor
-                            .thread_delete_response(params, &mut deleted_thread_ids)
+                            .thread_delete_response(
+                                thread_id,
+                                &mut deleted_thread_ids,
+                                &mut related_thread_ids,
+                            )
                             .await
                     };
+                    let _delivery = processor.thread_list_state_permit.finish_subtree_delivery(
+                        delivery,
+                        thread_id,
+                        related_thread_ids
+                            .into_iter()
+                            .chain(deleted_thread_ids.iter().copied()),
+                    );
                     if !deleted_thread_ids.is_empty() {
                         let retire_processor = processor.clone();
                         let retire_ids = deleted_thread_ids.clone();
@@ -104,40 +130,82 @@ impl ThreadRequestProcessor {
 
     async fn thread_delete_response(
         &self,
-        params: ThreadDeleteParams,
+        thread_id: ThreadId,
         deleted_thread_ids: &mut Vec<ThreadId>,
+        related_thread_ids: &mut Vec<ThreadId>,
     ) -> Result<ThreadDeleteResponse, JSONRPCErrorError> {
-        let thread_id = ThreadId::from_string(&params.thread_id)
-            .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
-
-        let (mut removal_guard, thread_ids) = self
+        let (mut removal_guard, mut levels) = self
             .thread_manager
-            .begin_agent_subtree_removal(thread_id)
+            .begin_agent_subtree_removal_levels_if_covered(thread_id)
             .await
             .map_err(|err| internal_error(format!("failed to fence subtree deletion: {err}")))?;
 
-        self.validate_root_thread_delete(thread_id, thread_ids.len() > 1)
+        // Preserve the original deepest-first storage and receipt order.
+        // Keep depth boundaries only for the runtime quiescence barrier.
+        self.validate_root_thread_delete(thread_id, levels.len() > 1)
             .await?;
-        let mut delete_order: Vec<_> = thread_ids.iter().skip(1).rev().copied().collect();
-        delete_order.push(thread_id);
+        levels.reverse();
+        for level in &mut levels {
+            level.reverse();
+        }
+        let delete_order: Vec<_> = levels.iter().flatten().copied().collect();
+        // Keep one sentinel member over the bound so the delivery owner
+        // can distinguish an oversized subtree from a smaller complete set.
+        related_thread_ids.extend(
+            delete_order
+                .iter()
+                .take(super::thread_list_state::MAX_SUBTREE_DELIVERY_KEYS + 1)
+                .copied(),
+        );
 
-        for thread_id_to_delete in delete_order.iter().copied() {
-            match self
-                .thread_store
-                .preflight_delete_thread(StoreDeleteThreadParams {
-                    thread_id: thread_id_to_delete,
+        // Preflight is read-only. Buffer it in delete order to surface the
+        // same first failure, before stopping or deleting any thread.
+        {
+            let mut preflights = futures::stream::iter(delete_order.iter().copied())
+                .map(|thread_id| {
+                    self.thread_store
+                        .preflight_delete_thread(StoreDeleteThreadParams { thread_id })
                 })
-                .await
-            {
-                Ok(()) | Err(ThreadStoreError::ThreadNotFound { .. }) => {}
-                Err(err) => return Err(thread_store_delete_error(err)),
+                .buffered(SUBTREE_PREFLIGHT_CONCURRENCY);
+            while let Some(result) = preflights.next().await {
+                match result {
+                    Ok(()) | Err(ThreadStoreError::ThreadNotFound { .. }) => {}
+                    Err(err) => return Err(thread_store_delete_error(err)),
+                }
             }
         }
 
-        // Keep addressable runtime ownership while shutdown is uncertain. No
-        // durable deletion (including staging) may precede this subtree barrier.
-        for thread_id_to_delete in delete_order.iter().copied() {
-            self.quiesce_thread_for_removal(thread_id_to_delete).await?;
+        // Only same-depth peers share this bounded shutdown window. Refill
+        // it as peers finish so one slow peer doesn't block a free slot.
+        // On the first observed failure, stop admission and drain the peers
+        // already admitted. Report the earliest failure in storage order;
+        // never start an ancestor after a descendant failure.
+        // No durable deletion (including staging) precedes the full barrier.
+        for level in levels {
+            let retire = |(index, id)| async move {
+                (index, self.quiesce_thread_for_removal(id).await)
+            };
+            let mut remaining = level.into_iter().enumerate();
+            let mut running: FuturesUnordered<_> = remaining
+                .by_ref()
+                .take(SUBTREE_PREFLIGHT_CONCURRENCY)
+                .map(retire)
+                .collect();
+            let mut failure = None;
+            while let Some((index, outcome)) = running.next().await {
+                if let Err(error) = outcome {
+                    if failure.as_ref().is_none_or(|(first, _)| index < *first) {
+                        failure = Some((index, error));
+                    }
+                } else if failure.is_none()
+                    && let Some(next) = remaining.next()
+                {
+                    running.push(retire(next));
+                }
+            }
+            if let Some((_, error)) = failure {
+                return Err(error);
+            }
         }
 
         if let Some(local_store) = self

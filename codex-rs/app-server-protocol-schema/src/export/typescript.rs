@@ -46,25 +46,52 @@ pub(super) fn prettier_file_arguments(files: &[PathBuf], current_dir: &Path) -> 
         .collect()
 }
 
-// Conservative allowance for Windows quoting/escaping, below the process limit.
-pub(super) fn prettier_file_batches<'a>(prettier: &Path, files: &'a [PathBuf]) -> Result<Vec<&'a [PathBuf]>> {
-    // Batch wrappers are admitted through cmd.exe, whose ceiling is 8191 characters.
-    let limit = if prettier.extension().and_then(OsStr::to_str)
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat"))
-    { 7_000 } else { 30_000 };
-    let argument_size = |path: &Path| path.as_os_str().as_encoded_bytes().len() * 2 + 3;
+pub(super) fn prettier_file_batches<'a>(
+    prettier: &Path,
+    files: &'a [PathBuf],
+) -> Result<Vec<&'a [PathBuf]>> {
+    #[cfg(not(unix))]
+    let (limit, argument_size) = {
+        // Windows quoting/escaping and cmd.exe's lower batch-wrapper ceiling.
+        let is_batch = prettier
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+            });
+        let limit = if is_batch { 7_000 } else { 30_000 };
+        (limit, |path: &Path| path.as_os_str().as_encoded_bytes().len() * 2 + 3)
+    };
+    #[cfg(unix)]
+    let (limit, argument_size) = {
+        // Conservative initial budget, including environment, NUL terminators,
+        // and pointer tables. E2BIG at exec time splits the unstarted batch.
+        const EXEC_BYTES: usize = 128 * 1024;
+        const POINTER_BYTES: usize = std::mem::size_of::<*const ()>();
+        let environment_bytes = std::env::vars_os().fold(0usize, |bytes, (key, value)| {
+            bytes.saturating_add(
+                key.as_encoded_bytes().len() + value.as_encoded_bytes().len() + 2 + POINTER_BYTES,
+            )
+        });
+        (
+            EXEC_BYTES.saturating_sub(environment_bytes),
+            |path: &Path| path.as_os_str().as_encoded_bytes().len() + 1 + POINTER_BYTES,
+        )
+    };
     let base = argument_size(prettier) + 64;
     let mut batches = Vec::new();
     let mut start = 0;
     let mut size = base;
     for (index, file) in files.iter().enumerate() {
         let next = argument_size(file);
+        #[cfg(not(unix))]
         anyhow::ensure!(
             base + next <= limit,
             "Prettier file argument is too long: {}",
             file.display()
         );
-        if size + next > limit {
+        // On Unix the budget is an estimate, not a hard single-file limit.
+        if index > start && size + next > limit {
             batches.push(&files[start..index]);
             start = index;
             size = base;

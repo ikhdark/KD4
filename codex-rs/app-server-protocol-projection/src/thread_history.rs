@@ -53,11 +53,7 @@ pub fn turn_abort_status(reason: &TurnAbortReason) -> TurnStatus {
 /// Explicit lifecycle events preserve the original turn identifiers; legacy
 /// histories without those boundaries receive deterministic rollout-based IDs.
 pub fn build_turns_from_rollout_items(items: &[RolloutItem]) -> Vec<Turn> {
-    let mut builder = ThreadHistoryBuilder::new();
-    for item in items {
-        builder.handle_rollout_item(item);
-    }
-    builder.finish()
+    build_turns_from_rollout_items_with_items_view(items, TurnItemsView::Full)
 }
 
 /// Replay the same structural history while omitting tool payloads that this view cannot return.
@@ -80,24 +76,73 @@ pub fn build_turns_from_rollout_items_with_observer<'a>(
     build_rollout_turn_window(items, items_view, observe, |length| 0..length).0
 }
 
-/// Select the initial page before hydrating retained summary message sources.
+/// Select the initial page before hydrating retained item payloads.
 pub fn build_first_turns_page_from_rollout_items<'a>(
     items: impl IntoIterator<Item = &'a RolloutItem>,
     items_view: TurnItemsView,
     limit: usize,
     descending: bool,
 ) -> (Vec<Turn>, bool) {
-    let (mut turns, total) = build_rollout_turn_window(items, items_view, |_, _, _| {}, |length| {
+    let window = |length: usize| {
         if descending {
             length.saturating_sub(limit)..length
         } else {
             0..length.min(limit)
         }
-    });
+    };
+    let (mut turns, total) = if items_view == TurnItemsView::Full {
+        build_full_rollout_page(items, window)
+    } else {
+        build_rollout_turn_window(items, items_view, |_, _, _| {}, window)
+    };
     if descending {
         turns.reverse();
     }
     (turns, total > limit)
+}
+
+fn build_full_rollout_page<'a>(
+    items: impl IntoIterator<Item = &'a RolloutItem>,
+    window: impl FnOnce(usize) -> std::ops::Range<usize>,
+) -> (Vec<Turn>, usize) {
+    // Late events and rollback can revise already-finished turns, so collect
+    // event sources by their actual projected owner before choosing the page.
+    let mut structure = ThreadHistoryBuilder::new();
+    structure.omit_tool_payloads = true;
+    structure.omit_page_payloads = true;
+    structure.page_sources = Some(Vec::new());
+    let mut mirror = RolloutLegacyMirror::default();
+    let mut rollout = Vec::new();
+    for item in items {
+        structure.handle_borrowed_rollout_item(item, &mut mirror);
+        rollout.push(item);
+    }
+    structure.finish_current_turn();
+    let total = structure.turns.len();
+    let range = window(total);
+    if range.is_empty() {
+        return (Vec::new(), total);
+    }
+    let mut hydrate = vec![false; rollout.len()];
+    let sources = structure.page_sources.take().expect("page source tracking");
+    for source in sources.into_iter().skip(range.start).take(range.len()).flatten() {
+        hydrate[source] = true;
+    }
+    drop(structure);
+
+    // Apply the same reducer so selected turns keep legacy ordering, canonical
+    // fields merged by late events, and the original synthetic IDs. Unselected
+    // events still participate in structural/ownership decisions.
+    let mut builder = ThreadHistoryBuilder::new();
+    let mut mirror = RolloutLegacyMirror::default();
+    for (item, hydrate) in rollout.into_iter().zip(hydrate) {
+        builder.omit_tool_payloads = !hydrate;
+        builder.omit_page_payloads = !hydrate;
+        builder.handle_borrowed_rollout_item(item, &mut mirror);
+    }
+    let turns = builder.finish();
+    debug_assert_eq!(turns.len(), total);
+    (turns.into_iter().skip(range.start).take(range.len()).collect(), total)
 }
 
 fn build_rollout_turn_window<'a>(
@@ -110,38 +155,10 @@ fn build_rollout_turn_window<'a>(
     builder.omit_tool_payloads = items_view != TurnItemsView::Full;
     builder.capture_summary_sources = items_view == TurnItemsView::Summary;
     let mut message_sources = HashMap::new();
-    let mut deferred_mirror: Option<&ItemCompletedEvent> = None;
+    let mut mirror = RolloutLegacyMirror::default();
     for item in items {
-        if builder.omit_tool_payloads
-            && let RolloutItem::EventMsg(event) = item
-            && !(is_background_exec(event)
-                && deferred_mirror.is_some_and(|completion| {
-                    matches!(
-                        &completion.item,
-                        codex_protocol::items::TurnItem::UserMessage(_)
-                            | codex_protocol::items::TurnItem::AgentMessage(_)
-                            | codex_protocol::items::TurnItem::Reasoning(_)
-                            | codex_protocol::items::TurnItem::ContextCompaction(_)
-                            | codex_protocol::items::TurnItem::WebSearch(_)
-                            | codex_protocol::items::TurnItem::Extension(
-                                codex_extension_items::ExtensionItem::WebSearch(_),
-                            )
-                    )
-                }))
-        {
-            // Most persisted streams contain only canonical item events. Borrow
-            // their mirror source until a relevant legacy event actually arrives.
-            if let Some(completion) = deferred_mirror.take()
-                && could_mirror_completion(completion, event)
-            {
-                builder.capture_legacy_mirror(completion);
-            }
-            if let EventMsg::ItemCompleted(completion) = event {
-                deferred_mirror = Some(completion);
-            }
-        }
         observe(&builder, item, /*applied*/ false);
-        builder.handle_rollout_item(item);
+        builder.handle_borrowed_rollout_item(item, &mut mirror);
         observe(&builder, item, /*applied*/ true);
         if let RolloutItem::EventMsg(event) = item {
             if let Some(location) = builder.summary_source_location.take() {
@@ -201,19 +218,89 @@ fn is_background_exec(event: &EventMsg) -> bool {
     matches!(event, EventMsg::ExecCommandOutputDelta(_) | EventMsg::ExecCommandEnd(_))
 }
 
-fn could_mirror_completion(completion: &ItemCompletedEvent, event: &EventMsg) -> bool {
-    use codex_protocol::items::TurnItem as CoreItem;
-    matches!((&completion.item, event),
-        (CoreItem::UserMessage(_), EventMsg::UserMessage(_))
-        | (CoreItem::AgentMessage(_), EventMsg::AgentMessage(_))
-        | (CoreItem::Reasoning(_), EventMsg::AgentReasoning(_) | EventMsg::AgentReasoningRawContent(_))
-        | (CoreItem::FileChange(_), EventMsg::PatchApplyEnd(_))
-        | (CoreItem::McpToolCall(_), EventMsg::McpToolCallEnd(_))
-        | (CoreItem::ImageGeneration(_), EventMsg::ImageGenerationEnd(_))
-        | (CoreItem::SubAgentActivity(_), EventMsg::SubAgentActivity(_))
-        | (CoreItem::ContextCompaction(_), EventMsg::ContextCompacted(_))
-        | (CoreItem::WebSearch(_) | CoreItem::Extension(codex_extension_items::ExtensionItem::WebSearch(_)), EventMsg::WebSearchEnd(_))
-    )
+/// Replay already borrows each rollout event. Keep the source and consumption
+/// positions instead of cloning text just in case a legacy mirror follows it.
+#[derive(Default)]
+struct RolloutLegacyMirror<'a> {
+    completion: Option<&'a ItemCompletedEvent>,
+    next_summary: usize,
+    next_content: usize,
+}
+
+impl<'a> RolloutLegacyMirror<'a> {
+    fn suppress_or_prepare(&mut self, event: &'a EventMsg, builder: &mut ThreadHistoryBuilder) -> bool {
+        use codex_protocol::items::AgentMessageContent;
+        use codex_protocol::items::TurnItem as CoreItem;
+        if let Some(completion) = self.completion.take() {
+            if is_background_exec(event)
+                && matches!(
+                    &completion.item,
+                    CoreItem::UserMessage(_)
+                        | CoreItem::AgentMessage(_)
+                        | CoreItem::Reasoning(_)
+                        | CoreItem::ContextCompaction(_)
+                        | CoreItem::WebSearch(_)
+                        | CoreItem::Extension(codex_extension_items::ExtensionItem::WebSearch(_))
+                )
+            {
+                self.completion = Some(completion);
+                return false;
+            }
+            match (&completion.item, event) {
+                (CoreItem::AgentMessage(item), EventMsg::AgentMessage(payload))
+                    if item.interruption.is_none() && has_visible_agent_message(item)
+                        && item.phase == payload.phase
+                        && item.content.get(self.next_content).is_some_and(
+                            |AgentMessageContent::Text { text }| *text == payload.message,
+                        ) =>
+                {
+                    self.next_content += 1;
+                    if self.next_content < item.content.len() {
+                        self.completion = Some(completion);
+                    }
+                    return true;
+                }
+                (CoreItem::Reasoning(item), EventMsg::AgentReasoning(payload))
+                    if item.summary_text.get(self.next_summary) == Some(&payload.text) =>
+                {
+                    self.next_summary += 1;
+                    if self.next_summary < item.summary_text.len() || self.next_content < item.raw_content.len() {
+                        self.completion = Some(completion);
+                    }
+                    return true;
+                }
+                (CoreItem::Reasoning(item), EventMsg::AgentReasoningRawContent(payload))
+                    if self.next_summary == item.summary_text.len()
+                        && item.raw_content.get(self.next_content) == Some(&payload.text) =>
+                {
+                    self.next_content += 1;
+                    if self.next_content < item.raw_content.len() {
+                        self.completion = Some(completion);
+                    }
+                    return true;
+                }
+                (CoreItem::UserMessage(_), EventMsg::UserMessage(_))
+                | (CoreItem::McpToolCall(_), EventMsg::McpToolCallEnd(_))
+                | (CoreItem::ImageGeneration(_), EventMsg::ImageGenerationEnd(_))
+                | (CoreItem::SubAgentActivity(_), EventMsg::SubAgentActivity(_))
+                | (CoreItem::ContextCompaction(_), EventMsg::ContextCompacted(_))
+                | (
+                    CoreItem::WebSearch(_)
+                        | CoreItem::Extension(codex_extension_items::ExtensionItem::WebSearch(_)),
+                    EventMsg::WebSearchEnd(_),
+                ) => builder.capture_legacy_mirror(completion),
+                _ => {}
+            }
+        }
+        if let EventMsg::ItemCompleted(completion) = event
+            && !matches!(completion.item, CoreItem::FileChange(_))
+        {
+            self.completion = Some(completion);
+            self.next_summary = 0;
+            self.next_content = 0;
+        }
+        false
+    }
 }
 
 fn has_visible_agent_message(item: &codex_protocol::items::AgentMessageItem) -> bool {
@@ -234,7 +321,10 @@ enum LegacyItemMirror {
         summary: std::vec::IntoIter<String>,
         content: std::vec::IntoIter<String>,
     },
-    FileChange(String),
+    FileChange {
+        id: String,
+        turn_id: String,
+    },
     McpToolCall(String),
     ImageGeneration(String),
 }
@@ -267,9 +357,15 @@ struct LegacyItemLocation {
 
 pub struct ThreadHistoryBuilder {
     omit_tool_payloads: bool,
+    // Page replays also elide otherwise unreturned turn metadata and tool state.
+    omit_page_payloads: bool,
+    page_sources: Option<Vec<Vec<usize>>>,
     capture_summary_sources: bool,
     summary_source_location: Option<LegacyItemLocation>,
     turns: Vec<Turn>,
+    // Keep the earliest retained owner when a legacy rollout reuses a turn ID.
+    finished_turn_indexes: HashMap<String, Vec<usize>>,
+    finished_item_indexes: Vec<HashMap<String, usize>>,
     // Only families with unscoped legacy ends need a cross-turn lookup.
     finished_tool_items: HashMap<String, Vec<LegacyItemLocation>>,
     current_turn: Option<PendingTurn>,
@@ -278,9 +374,9 @@ pub struct ThreadHistoryBuilder {
     pending_legacy_user_mirror: Option<UserMessageEvent>,
     rollback_eligible_turn_ids: std::collections::HashSet<String>,
     legacy_inter_agent_mail: codex_context_fragments::LegacyInterAgentMailReader,
-    // Remember only removed wait identities so end-only legacy compatibility
+    // Remember only removed unscoped tool identities so end-only legacy compatibility
     // cannot resurrect an operation that an explicit rollback discarded.
-    rolled_back_wait_ids: std::collections::HashSet<String>,
+    rolled_back_tool_ids: std::collections::HashSet<String>,
     rolled_back_turn_ids: std::collections::HashSet<String>,
     retained_turn_override: Option<String>,
     replaying_rollout_item: bool,
@@ -341,9 +437,13 @@ impl ThreadHistoryBuilder {
     pub fn new() -> Self {
         Self {
             omit_tool_payloads: false,
+            omit_page_payloads: false,
+            page_sources: None,
             capture_summary_sources: false,
             summary_source_location: None,
             turns: Vec::new(),
+            finished_turn_indexes: HashMap::new(),
+            finished_item_indexes: Vec::new(),
             finished_tool_items: HashMap::new(),
             current_turn: None,
             next_item_index: 1,
@@ -351,7 +451,7 @@ impl ThreadHistoryBuilder {
             pending_legacy_user_mirror: None,
             rollback_eligible_turn_ids: std::collections::HashSet::new(),
             legacy_inter_agent_mail: Default::default(),
-            rolled_back_wait_ids: std::collections::HashSet::new(),
+            rolled_back_tool_ids: std::collections::HashSet::new(),
             rolled_back_turn_ids: std::collections::HashSet::new(),
             retained_turn_override: None,
             replaying_rollout_item: false,
@@ -462,6 +562,10 @@ impl ThreadHistoryBuilder {
     /// This function should handle all EventMsg variants that can be persisted in a rollout file.
     /// See `should_persist_event_msg` in `codex-rs/rollout/src/policy.rs`.
     pub fn handle_event(&mut self, event: &EventMsg) {
+        self.apply_event(event, /*capture_owned_mirror*/ true);
+    }
+
+    fn apply_event(&mut self, event: &EventMsg, capture_owned_mirror: bool) {
         // Background command events can interleave with a canonical completion
         // and its legacy mirror without ending their match.
         let is_background_exec = is_background_exec(event);
@@ -515,7 +619,11 @@ impl ThreadHistoryBuilder {
                     content.next();
                     true
                 }
-                (LegacyItemMirror::FileChange(id), EventMsg::PatchApplyEnd(payload)) => id.as_str() == payload.call_id.as_str(),
+                (LegacyItemMirror::FileChange { id, turn_id }, EventMsg::PatchApplyEnd(payload)) => {
+                    // Old mirror events could omit the owner; retain adjacent ID-only
+                    // matching for those records, but never ignore a supplied owner.
+                    *id == payload.call_id && (payload.turn_id.is_empty() || *turn_id == payload.turn_id)
+                }
                 (LegacyItemMirror::McpToolCall(id), EventMsg::McpToolCallEnd(payload)) => id.as_str() == payload.call_id.as_str(),
                 (LegacyItemMirror::ImageGeneration(id), EventMsg::ImageGenerationEnd(payload)) => id.as_str() == payload.call_id.as_str(),
                 _ => false,
@@ -578,7 +686,7 @@ impl ThreadHistoryBuilder {
             EventMsg::EnteredReviewMode(payload) => self.handle_entered_review_mode(payload),
             EventMsg::ExitedReviewMode(payload) => self.handle_exited_review_mode(payload),
             EventMsg::ItemStarted(payload) => self.handle_item_started(payload),
-            EventMsg::ItemCompleted(payload) => self.handle_item_completed(payload),
+            EventMsg::ItemCompleted(payload) => self.handle_item_completed(payload, capture_owned_mirror),
             EventMsg::HookStarted(_) | EventMsg::HookCompleted(_) => {}
             EventMsg::Error(payload) => self.handle_error(payload),
             EventMsg::TokenCount(_) => {}
@@ -588,11 +696,7 @@ impl ThreadHistoryBuilder {
             EventMsg::TurnComplete(payload) => self.handle_turn_complete(payload),
             EventMsg::ImportedTurnClosed(payload) => {
                 self.handle_turn_complete(payload);
-                if let Some(index) = self
-                    .turns
-                    .iter()
-                    .position(|turn| turn.id == payload.turn_id)
-                {
+                if let Some(index) = self.finished_turn_index(&payload.turn_id) {
                     // The stable wire status stays `completed`; completion facts
                     // the imported source never asserted remain absent.
                     let turn = &mut self.turns[index];
@@ -641,7 +745,36 @@ impl ThreadHistoryBuilder {
         self.current_turn
             .as_ref()
             .is_some_and(|turn| turn.id == turn_id)
-            || self.turns.iter().any(|turn| turn.id == turn_id)
+            || self.finished_turn_index(turn_id).is_some()
+    }
+
+    fn finished_turn_index(&self, turn_id: &str) -> Option<usize> {
+        if self.retained_turn_override.as_deref() == Some(turn_id) {
+            return Some(self.turns.len() - 1);
+        }
+        self.finished_turn_indexes.get(turn_id)?.first().copied()
+    }
+
+    fn finished_item_index(&self, turn_index: usize, item_id: &str) -> Option<usize> {
+        if let Some(indexes) = self.finished_item_indexes.get(turn_index) {
+            indexes.get(item_id).copied()
+        } else {
+            // Live history lends just one turn for the duration of this event.
+            self.turns[turn_index].items.iter().position(|item| item.id() == item_id)
+        }
+    }
+
+    fn scoped_item_location(&self, turn_id: &str, item_id: &str) -> Option<LegacyItemLocation> {
+        if let Some(turn) = self.current_turn.as_ref().filter(|turn| turn_id.is_empty() || turn.id == turn_id) {
+            let item = *turn.item_indexes.get(item_id)?;
+            return Some(LegacyItemLocation { turn: self.turns.len(), item });
+        }
+        if turn_id.is_empty() {
+            return None;
+        }
+        let turn = self.finished_turn_index(turn_id)?;
+        let item = self.finished_item_index(turn, item_id)?;
+        Some(LegacyItemLocation { turn, item })
     }
 
     /// Reduce a late scoped event against a turn retained by an external index.
@@ -671,12 +804,28 @@ impl ThreadHistoryBuilder {
     }
 
     pub fn handle_rollout_item(&mut self, item: &RolloutItem) {
+        self.apply_rollout_item(item, /*capture_owned_mirror*/ true, /*suppress_event*/ false);
+    }
+
+    fn handle_borrowed_rollout_item<'a>(&mut self, item: &'a RolloutItem, mirror: &mut RolloutLegacyMirror<'a>) {
+        let suppress_event = match item {
+            RolloutItem::EventMsg(event) => mirror.suppress_or_prepare(event, self),
+            _ => false,
+        };
+        self.apply_rollout_item(item, /*capture_owned_mirror*/ false, suppress_event);
+    }
+
+    fn apply_rollout_item(&mut self, item: &RolloutItem, capture_owned_mirror: bool, suppress_event: bool) {
         self.current_rollout_index = self.next_rollout_index;
         self.next_rollout_index += 1;
         self.replaying_rollout_item = true;
         let legacy_inter_agent_mail = self.legacy_inter_agent_mail.observe(item).is_some();
         match item {
-            RolloutItem::EventMsg(event) => self.handle_event(event),
+            RolloutItem::EventMsg(event) => {
+                if !suppress_event {
+                    self.apply_event(event, capture_owned_mirror);
+                }
+            }
             RolloutItem::Compacted(payload) => self.handle_compacted(payload),
             RolloutItem::ResponseItem(item) => {
                 self.handle_response_item(item);
@@ -900,16 +1049,28 @@ impl ThreadHistoryBuilder {
         self.handle_materialized_item_lifecycle(&payload.turn_id, &payload.item);
     }
 
-    fn handle_item_completed(&mut self, payload: &ItemCompletedEvent) {
+    fn handle_item_completed(&mut self, payload: &ItemCompletedEvent, capture_owned_mirror: bool) {
         use codex_protocol::items::TurnItem as CoreItem;
-        if !self.omit_tool_payloads {
+        if capture_owned_mirror {
             self.capture_legacy_mirror(payload);
         }
         match &payload.item {
             CoreItem::AgentMessage(agent) if !has_visible_agent_message(agent) => {}
+            CoreItem::FileChange(change) => {
+                let item = self.materialize_item(&payload.item);
+                self.upsert_item_in_turn_id(&payload.turn_id, item);
+                let turn_id = if payload.turn_id.is_empty() {
+                    self.current_turn.as_ref().map(|turn| turn.id.clone()).unwrap_or_default()
+                } else {
+                    payload.turn_id.clone()
+                };
+                self.pending_legacy_item_mirror = Some(LegacyItemMirror::FileChange {
+                    id: change.id.clone(),
+                    turn_id,
+                });
+            }
             CoreItem::AgentMessage(_)
             | CoreItem::Reasoning(_)
-            | CoreItem::FileChange(_)
             | CoreItem::McpToolCall(_)
             | CoreItem::ImageGeneration(_)
             | CoreItem::SubAgentActivity(_)
@@ -941,14 +1102,13 @@ impl ThreadHistoryBuilder {
                 summary: item.summary_text.clone().into_iter(),
                 content: item.raw_content.clone().into_iter(),
             }),
-            CoreItem::FileChange(item) => Some(LegacyItemMirror::FileChange(item.id.clone())),
             CoreItem::McpToolCall(item) => Some(LegacyItemMirror::McpToolCall(item.id.clone())),
             CoreItem::ImageGeneration(item) => Some(LegacyItemMirror::ImageGeneration(item.id.clone())),
             CoreItem::SubAgentActivity(item) => Some(LegacyItemMirror::SubAgentActivity(item.clone())),
             CoreItem::ContextCompaction(_) => Some(LegacyItemMirror::ContextCompaction),
             CoreItem::WebSearch(_)
             | CoreItem::Extension(codex_extension_items::ExtensionItem::WebSearch(_)) => {
-                Some(LegacyItemMirror::Item(self.materialize_item(&payload.item)))
+                Some(LegacyItemMirror::Item(ThreadItem::from(payload.item.clone())))
             }
             _ => None,
         };
@@ -1069,7 +1229,7 @@ impl ThreadHistoryBuilder {
             .current_turn
             .as_ref()
             .is_some_and(|turn| turn.id == turn_id);
-        if !current_turn_matches && !self.turns.iter().any(|turn| turn.id == turn_id) {
+        if !current_turn_matches && self.finished_turn_index(turn_id).is_none() {
             if self.rolled_back_turn_ids.contains(turn_id)
                 || self.current_turn.as_ref().is_some_and(|turn| turn.opened_explicitly)
             {
@@ -1096,22 +1256,30 @@ impl ThreadHistoryBuilder {
                 return;
             }
             turn.status = TurnStatus::Failed;
-            turn.error = Some(V2TurnError {
-                message: payload.message.clone(),
-                codex_error_info: payload.codex_error_info.clone().map(Into::into),
-                additional_details: None,
-            });
+            if !self.omit_page_payloads {
+                turn.error = Some(V2TurnError {
+                    message: payload.message.clone(),
+                    codex_error_info: payload.codex_error_info.clone().map(Into::into),
+                    additional_details: None,
+                });
+            }
             self.record_changed_turn(self.turns.len());
         }
     }
 
     fn handle_turn_aborted(&mut self, payload: &TurnAbortedEvent) {
         let abort_status = turn_abort_status(&payload.reason);
+        let omit_page_payloads = self.omit_page_payloads;
         let apply_abort = |turn: &mut PendingTurn| {
             turn.status = abort_status.clone();
+            if abort_status != TurnStatus::Failed {
+                turn.error = None;
+            }
             turn.completed_at = payload.completed_at;
             turn.duration_ms = payload.duration_ms;
-            turn.timing = payload.timing.clone();
+            turn.timing = (!omit_page_payloads)
+                .then(|| payload.timing.as_deref().cloned())
+                .flatten();
             turn.surfaced_result = None;
             turn.closed_by_abort = true;
         };
@@ -1125,16 +1293,25 @@ impl ThreadHistoryBuilder {
                 return;
             }
 
-            if let Some(turn_index) = self.turns.iter().position(|turn| turn.id == turn_id) {
+            if let Some(turn_index) = self.finished_turn_index(turn_id) {
                 let turn = &mut self.turns[turn_index];
                 turn.status = abort_status.clone();
+                if abort_status != TurnStatus::Failed {
+                    turn.error = None;
+                }
                 turn.completed_at = payload.completed_at;
                 turn.duration_ms = payload.duration_ms;
-                turn.timing = payload.timing.clone();
+                turn.timing = (!omit_page_payloads)
+                    .then(|| payload.timing.as_deref().cloned())
+                    .flatten();
                 turn.surfaced_result = None;
                 let aborted_turn_id = turn.id.clone();
                 self.record_changed_turn(turn_index);
                 self.fail_running_wait_items(&aborted_turn_id);
+                return;
+            }
+
+            if !turn_id.is_empty() && self.rolled_back_turn_ids.contains(turn_id) {
                 return;
             }
         }
@@ -1158,7 +1335,7 @@ impl ThreadHistoryBuilder {
         let (turn_index, items) =
             if let Some(turn) = self.current_turn.as_mut().filter(|turn| turn.id == turn_id) {
                 (self.turns.len(), &mut turn.items)
-            } else if let Some(index) = self.turns.iter().position(|turn| turn.id == turn_id) {
+            } else if let Some(index) = self.finished_turn_index(turn_id) {
                 (index, &mut self.turns[index].items)
             } else {
                 return;
@@ -1195,22 +1372,25 @@ impl ThreadHistoryBuilder {
     }
 
     fn handle_turn_complete(&mut self, payload: &TurnCompleteEvent) {
-        let terminal_error = payload.error.as_ref().map(|error| V2TurnError {
+        let omit_page_payloads = self.omit_page_payloads;
+        let terminal_error = payload.error.as_ref().filter(|_| !omit_page_payloads).map(|error| V2TurnError {
             message: error.message.clone(),
             codex_error_info: error.codex_error_info.clone().map(Into::into),
             additional_details: None,
         });
         let apply_completion = |turn: &mut PendingTurn| {
-            if let Some(error) = terminal_error.as_ref() {
+            if payload.error.is_some() {
                 turn.status = TurnStatus::Failed;
-                turn.error = Some(error.clone());
+                turn.error = terminal_error.clone();
             } else if matches!(turn.status, TurnStatus::Completed | TurnStatus::InProgress) {
                 turn.status = TurnStatus::Completed;
             }
             turn.completed_at = payload.completed_at;
             turn.duration_ms = payload.duration_ms;
-            turn.timing = payload.timing.clone();
-            turn.surfaced_result = payload.surfaced_result.clone();
+            turn.timing = (!omit_page_payloads)
+                .then(|| payload.timing.as_deref().cloned())
+                .flatten();
+            turn.surfaced_result = (!omit_page_payloads).then(|| payload.surfaced_result.clone()).flatten();
         };
 
         // Prefer an exact ID match from the active turn and then close it.
@@ -1225,23 +1405,25 @@ impl ThreadHistoryBuilder {
             return;
         }
 
-        if let Some(turn_index) = self
-            .turns
-            .iter()
-            .position(|turn| turn.id == payload.turn_id)
-        {
+        if let Some(turn_index) = self.finished_turn_index(&payload.turn_id) {
             let turn = &mut self.turns[turn_index];
-            if let Some(error) = terminal_error.as_ref() {
+            if payload.error.is_some() {
                 turn.status = TurnStatus::Failed;
-                turn.error = Some(error.clone());
+                turn.error = terminal_error.clone();
             } else if matches!(turn.status, TurnStatus::Completed | TurnStatus::InProgress) {
                 turn.status = TurnStatus::Completed;
             }
             turn.completed_at = payload.completed_at;
             turn.duration_ms = payload.duration_ms;
-            turn.timing = payload.timing.clone();
-            turn.surfaced_result = payload.surfaced_result.clone();
+            turn.timing = (!omit_page_payloads)
+                .then(|| payload.timing.as_deref().cloned())
+                .flatten();
+            turn.surfaced_result = (!omit_page_payloads).then(|| payload.surfaced_result.clone()).flatten();
             self.record_changed_turn(turn_index);
+            return;
+        }
+
+        if !payload.turn_id.is_empty() && self.rolled_back_turn_ids.contains(&payload.turn_id) {
             return;
         }
 
@@ -1298,27 +1480,39 @@ impl ThreadHistoryBuilder {
         for turn in &self.turns[retained_len..] {
             self.rollback_eligible_turn_ids.remove(&turn.id);
             self.rolled_back_turn_ids.insert(turn.id.clone());
-            self.rolled_back_wait_ids.extend(turn.items.iter().map(|item| item.id().to_string()));
         }
-        for turn in retained_len..self.turns.len() {
-            for (index, item) in self.turns[turn].items.iter().enumerate() {
+        for position in (retained_len..self.turns.len()).rev() {
+            let turn = &self.turns[position];
+            if let Some(positions) = self.finished_turn_indexes.get_mut(&turn.id) {
+                let removed = positions.pop();
+                debug_assert_eq!(removed, Some(position));
+                if positions.is_empty() {
+                    self.finished_turn_indexes.remove(&turn.id);
+                }
+            }
+            for (index, item) in turn.items.iter().enumerate() {
                 if LegacyToolFamily::of(item).is_some() {
+                    self.rolled_back_tool_ids.insert(item.id().to_string());
                     Self::unindex_tool_item(
                         &mut self.finished_tool_items,
                         item.id(),
-                        LegacyItemLocation { turn, item: index },
+                        LegacyItemLocation { turn: position, item: index },
                     );
                 }
             }
         }
+        self.finished_item_indexes.truncate(retained_len);
         self.turns.truncate(retained_len);
+        if let Some(sources) = self.page_sources.as_mut() {
+            sources.truncate(retained_len);
+        }
 
         let item_count: usize = self.turns.iter().map(|t| t.items.len()).sum();
         self.next_item_index = i64::try_from(item_count.saturating_add(1)).unwrap_or(i64::MAX);
     }
 
     fn finish_current_turn(&mut self) {
-        if let Some(turn) = self.current_turn.take() {
+        if let Some(mut turn) = self.current_turn.take() {
             if turn.items.is_empty()
                 && !turn.opened_explicitly
                 && !turn.saw_compaction
@@ -1326,6 +1520,9 @@ impl ThreadHistoryBuilder {
             {
                 if let Some(changes) = self.active_change_set.as_mut() {
                     changes.changed_turns.shift_remove(&self.turns.len());
+                }
+                if let Some(sources) = self.page_sources.as_mut() {
+                    sources.truncate(self.turns.len());
                 }
                 return;
             }
@@ -1336,6 +1533,8 @@ impl ThreadHistoryBuilder {
                         .push(LegacyItemLocation { turn: position, item: index });
                 }
             }
+            self.finished_turn_indexes.entry(turn.id.clone()).or_default().push(position);
+            self.finished_item_indexes.push(std::mem::take(&mut turn.item_indexes));
             self.turns.push(Turn::from(turn));
         }
     }
@@ -1400,9 +1599,9 @@ impl ThreadHistoryBuilder {
         if let Some(turn) = self.current_turn.as_mut().filter(|turn| turn.id == turn_id) {
             let index = turn.upsert_item(item);
             self.record_changed_item(self.turns.len(), index);
-        } else if let Some(turn_index) = self.turns.iter().position(|turn| turn.id == turn_id) {
-            let items = &self.turns[turn_index].items;
-            let index = items.iter().position(|old| old.id() == item.id()).unwrap_or(items.len());
+        } else if let Some(turn_index) = self.finished_turn_index(turn_id) {
+            let index = self.finished_item_index(turn_index, item.id())
+                .unwrap_or(self.turns[turn_index].items.len());
             self.store_item_at(LegacyItemLocation { turn: turn_index, item: index }, item);
         } else {
             warn!(
@@ -1470,7 +1669,7 @@ impl ThreadHistoryBuilder {
                 .filter(|&location| matches(self.item_at(location))),
         );
         let owner = owners.next();
-        if owners.next().is_some() || (owner.is_none() && self.rolled_back_wait_ids.contains(id)) {
+        if owners.next().is_some() || (owner.is_none() && self.rolled_back_tool_ids.contains(id)) {
             return Err(());
         }
         Ok(owner)
@@ -1490,11 +1689,11 @@ impl ThreadHistoryBuilder {
             replace_turn_item(&mut self.current_turn.as_mut().expect("active item owner").items[index], item);
         } else {
             let turn = &mut self.turns[turn];
-            let borrowed = self.retained_turn_override.as_ref().is_some_and(|id| id == &turn.id);
+            let owned = self.finished_item_indexes.get_mut(location.turn);
             let items = &mut turn.items;
             let old_indexed = items.get(index).and_then(LegacyToolFamily::of).is_some();
             let new_indexed = LegacyToolFamily::of(&item).is_some();
-            if !borrowed && old_indexed != new_indexed {
+            if owned.is_some() && old_indexed != new_indexed {
                 if new_indexed {
                     self.finished_tool_items.entry(item.id().to_string()).or_default().push(location);
                 } else {
@@ -1504,6 +1703,9 @@ impl ThreadHistoryBuilder {
             if let Some(previous) = items.get_mut(index) {
                 replace_turn_item(previous, item);
             } else {
+                if let Some(indexes) = owned {
+                    indexes.insert(item.id().to_string(), index);
+                }
                 items.push(item);
             }
         }
@@ -1571,7 +1773,20 @@ impl ThreadHistoryBuilder {
         self.active_change_set.is_some()
     }
 
+    fn record_page_source(&mut self, turn_index: usize) {
+        if let Some(sources) = self.page_sources.as_mut() {
+            if turn_index >= sources.len() {
+                sources.resize_with(turn_index + 1, Vec::new);
+            }
+            let owned = &mut sources[turn_index];
+            if owned.last() != Some(&self.current_rollout_index) {
+                owned.push(self.current_rollout_index);
+            }
+        }
+    }
+
     fn record_changed_item(&mut self, turn_index: usize, item_index: usize) {
+        self.record_page_source(turn_index);
         if self.capture_summary_sources {
             let location = LegacyItemLocation { turn: turn_index, item: item_index };
             if matches!(self.item_at(location), ThreadItem::UserMessage { .. } | ThreadItem::AgentMessage { .. }) {
@@ -1584,6 +1799,7 @@ impl ThreadHistoryBuilder {
     }
 
     fn record_changed_turn(&mut self, turn_index: usize) {
+        self.record_page_source(turn_index);
         if let Some(changes) = self.active_change_set.as_mut() {
             changes.changed_turns.insert(turn_index);
         }
@@ -1672,7 +1888,11 @@ impl ThreadHistoryBuilder {
             },
             CoreItem::WebSearch(_)
             | CoreItem::Extension(codex_extension_items::ExtensionItem::WebSearch(_)) => {
-                ThreadItem::from(item.clone())
+                if self.omit_page_payloads {
+                    Self::skeletal_web_search(item.id())
+                } else {
+                    ThreadItem::from(item.clone())
+                }
             }
             CoreItem::McpToolCall(call) => Self::skeletal_mcp_call(call.id.clone()),
             CoreItem::ImageGeneration(call) => Self::skeletal_image_generation(call.id.clone()),

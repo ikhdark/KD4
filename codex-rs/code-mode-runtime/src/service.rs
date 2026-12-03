@@ -23,7 +23,6 @@ use codex_code_mode_protocol::RuntimeResponse;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::WaitRequest;
-use codex_protocol::protocol::TurnAbortReason;
 use serde_json::Value as JsonValue;
 use tokio_util::sync::CancellationToken;
 
@@ -147,16 +146,22 @@ impl InProcessCodeModeSession {
             Err(runtime::Error::MissingCell(_) | runtime::Error::ClosedCell(_))
         ) && let Some(recovery) = recovery
         {
-            if let Err(error) = self
-                .runtime
-                .restore_existing_durable_state(&recovery.path)
-                .await
-            {
+            let restore = self.runtime.restore_existing_durable_state(&recovery.path);
+            let restored = if let Some(release) = &release {
+                tokio::select! {
+                    biased;
+                    _ = release.cancelled() => return Box::pin(async { Err("code-mode request cancelled".into()) }),
+                    restored = restore => restored,
+                }
+            } else {
+                restore.await
+            };
+            if let Err(error) = restored {
                 return Box::pin(async move { Err(error.to_string()) });
             }
             observation = if terminal_only {
                 self.runtime
-                    .recovered_terminal_observation(&runtime_cell_id)
+                    .recovered_terminal_observation(&runtime_cell_id, release.clone())
                     .await
             } else {
                 self.runtime
@@ -190,14 +195,7 @@ impl InProcessCodeModeSession {
         cell_id: CellId,
         interrupt_cause: Option<CancellationCause>,
     ) -> Result<WaitOutcome, String> {
-        let cause = match interrupt_cause {
-            Some(
-                cause @ CancellationCause::TurnAborted {
-                    reason: TurnAbortReason::Interrupted,
-                },
-            ) => cause,
-            _ => CancellationCause::RuntimeShutdown,
-        };
+        let cause = interrupt_cause.unwrap_or(CancellationCause::RuntimeShutdown);
         match self
             .runtime
             .terminate(&runtime_cell_id(&cell_id), cause)
@@ -392,6 +390,12 @@ fn runtime_response(
 fn output_item(item: runtime::OutputItem) -> FunctionCallOutputContentItem {
     match item {
         runtime::OutputItem::Text { text } => FunctionCallOutputContentItem::InputText { text },
+        runtime::OutputItem::AttributedText { text, attribution } => {
+            FunctionCallOutputContentItem::AttributedText {
+                text,
+                attribution: *attribution,
+            }
+        }
         runtime::OutputItem::Image { image_url, detail } => {
             FunctionCallOutputContentItem::InputImage {
                 image_url,

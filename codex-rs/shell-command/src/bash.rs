@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use tree_sitter::Node;
@@ -152,34 +154,82 @@ pub fn possible_command_argvs(script: &str) -> Vec<Vec<String>> {
     let Some(tree) = try_parse_shell(script) else {
         return Vec::new();
     };
-    let mut stack = vec![tree.root_node()];
-    let mut commands = Vec::new();
-    while let Some(node) = stack.pop() {
+    possible_command_argvs_from_tree(&tree, script)
+}
+
+pub(crate) fn possible_command_argvs_from_tree(tree: &Tree, script: &str) -> Vec<Vec<String>> {
+    struct CommandSource<'tree> {
+        node: Node<'tree>,
+        nested: Vec<Range<usize>>,
+    }
+
+    // Attribute each nested command to its nearest enclosing command. The
+    // stack walks right to left, preserving the order of opaque candidates.
+    let mut stack = vec![(tree.root_node(), None::<usize>)];
+    let mut sources: Vec<CommandSource<'_>> = Vec::new();
+    while let Some((node, mut owner)) = stack.pop() {
         if node.kind() == "command" {
-            if let Some(argv) = parse_plain_command_from_node(node, script) {
-                commands.push(argv);
-            } else if let Ok(source) = node.utf8_text(script.as_bytes())
-                && let Some(mut argv) = shlex::split(source)
-            {
-                let assignments = argv
-                    .iter()
-                    .take_while(|arg| {
-                        arg.split_once('=').is_some_and(|(name, _)| {
-                            !name.is_empty()
-                                && name
-                                    .chars()
-                                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                        })
-                    })
-                    .count();
-                argv.drain(..assignments);
-                commands.push(argv);
+            if let Some(owner) = owner {
+                sources[owner].nested.push(node.byte_range());
             }
+            owner = Some(sources.len());
+            sources.push(CommandSource {
+                node,
+                nested: Vec::new(),
+            });
         }
         let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
+        stack.extend(node.named_children(&mut cursor).map(|child| (child, owner)));
     }
-    commands
+
+    sources
+        .into_iter()
+        .filter_map(|CommandSource { node, nested }| {
+            if nested.is_empty()
+                && let Some(argv) = parse_plain_command_from_node(node, script)
+            {
+                return Some(argv);
+            }
+            let source = opaque_command_source(script, node.byte_range(), &nested)?;
+            let mut argv = shlex::split(&source)?;
+            let assignments = argv
+                .iter()
+                .take_while(|arg| {
+                    arg.split_once('=').is_some_and(|(name, _)| {
+                        !name.is_empty()
+                            && name
+                                .chars()
+                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    })
+                })
+                .count();
+            argv.drain(..assignments);
+            Some(argv)
+        })
+        .collect()
+}
+
+fn opaque_command_source<'a>(
+    script: &'a str,
+    command: Range<usize>,
+    nested: &[Range<usize>],
+) -> Option<Cow<'a, str>> {
+    if nested.is_empty() {
+        return script.get(command).map(Cow::Borrowed);
+    }
+
+    // Do not lex/copy descendant command text again as an ancestor argument.
+    // Keep outer text (including trailing flags), and mask each descendant
+    // with a nonliteral marker instead of joining the surrounding characters.
+    let mut source = String::new();
+    let mut start = command.start;
+    for range in nested.iter().rev() {
+        source.push_str(script.get(start..range.start)?);
+        source.push('$');
+        start = range.end;
+    }
+    source.push_str(script.get(start..command.end)?);
+    Some(Cow::Owned(source))
 }
 
 pub fn extract_bash_command(command: &[String]) -> Option<(&str, &str)> {

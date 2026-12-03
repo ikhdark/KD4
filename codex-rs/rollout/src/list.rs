@@ -80,8 +80,8 @@ pub struct ThreadItem {
     pub model_provider: Option<String>,
     /// CLI version from session metadata.
     pub cli_version: Option<String>,
-    /// RFC3339 timestamp string for when the session was created, if available.
-    /// created_at comes from the filename timestamp with second precision.
+    /// RFC3339 creation instant from canonical SessionMeta when available.
+    /// A damaged legacy header may fall back to the filename's second precision.
     pub created_at: Option<String>,
     /// RFC3339 timestamp string for the most recent update (from file mtime).
     pub updated_at: Option<String>,
@@ -142,14 +142,23 @@ pub struct ThreadListConfig<'a> {
 pub struct Cursor {
     ts: OffsetDateTime,
     id: Option<ThreadId>,
+    canonical_created_at: bool,
 }
 
 impl Cursor {
     pub(crate) fn with_thread_id(ts: OffsetDateTime, id: ThreadId) -> Self {
-        Self { ts, id: Some(id) }
+        Self { ts, id: Some(id), canonical_created_at: false }
     }
 
-    pub(crate) fn timestamp(&self) -> OffsetDateTime {
+    /// Prefix on filesystem CreatedAt cursors using the canonical UTC key.
+    /// Unversioned cursors resume their original filename ordering.
+    pub const CANONICAL_CREATED_AT_PREFIX: &str = "created-at-v2|";
+
+    pub fn uses_canonical_created_at(&self) -> bool {
+        self.canonical_created_at
+    }
+
+    pub fn timestamp(&self) -> OffsetDateTime {
         self.ts
     }
 
@@ -229,10 +238,12 @@ impl<V: RolloutFileVisitor> RolloutFileVisitor for FilteredRolloutVisitor<'_, V>
 
 /// Collects thread items during directory traversal in created_at order,
 /// applying pagination and filters inline.
-struct FilesByCreatedAtVisitor<'a> {
+struct FilesByCreatedAtVisitor<'a, 'search, S> {
     items: &'a mut Vec<ThreadItem>,
     page_size: usize,
     more_matches_available: bool,
+    search: Option<SearchPage<'search, S>>,
+    search_error: Option<io::Error>,
     allowed_sources: &'a [SessionSource],
     provider_matcher: Option<&'a ProviderMatcher<'a>>,
     cwd_filters: Option<&'a [PathBuf]>,
@@ -240,7 +251,7 @@ struct FilesByCreatedAtVisitor<'a> {
     include_empty_preview: bool,
 }
 
-impl<'a> RolloutFileVisitor for FilesByCreatedAtVisitor<'a> {
+impl<S: ListingSearch> RolloutFileVisitor for FilesByCreatedAtVisitor<'_, '_, S> {
     async fn visit(&mut self, _ts: OffsetDateTime, _id: Uuid, path: PathBuf) -> ControlFlow<()> {
         if self.page_size == 0 {
             return ControlFlow::Break(());
@@ -260,6 +271,19 @@ impl<'a> RolloutFileVisitor for FilesByCreatedAtVisitor<'a> {
         )
         .await
         {
+            if let Some(search) = self.search.as_mut() {
+                return match search.push(item).await {
+                    Ok(false) => ControlFlow::Continue(()),
+                    Ok(true) => {
+                        self.more_matches_available = true;
+                        ControlFlow::Break(())
+                    }
+                    Err(error) => {
+                        self.search_error = Some(error);
+                        ControlFlow::Break(())
+                    }
+                };
+            }
             if self.items.len() == self.page_size {
                 self.more_matches_available = true;
                 return ControlFlow::Break(());
@@ -305,9 +329,10 @@ impl serde::Serialize for Cursor {
             .ts
             .format(&Rfc3339)
             .map_err(|e| serde::ser::Error::custom(format!("format error: {e}")))?;
+        let prefix = if self.canonical_created_at { Self::CANONICAL_CREATED_AT_PREFIX } else { "" };
         match self.id {
-            Some(id) => serializer.serialize_str(&format!("{ts_str}|{id}")),
-            None => serializer.serialize_str(&ts_str),
+            Some(id) => serializer.serialize_str(&format!("{prefix}{ts_str}|{id}")),
+            None => serializer.serialize_str(&format!("{prefix}{ts_str}")),
         }
     }
 }
@@ -336,7 +361,7 @@ impl TryFrom<codex_state::Anchor> for Cursor {
                 "thread listing cursor timestamp is outside the RFC 3339 year range",
             ));
         }
-        Ok(Self { ts, id: anchor.id })
+        Ok(Self { ts, id: anchor.id, canonical_created_at: false })
     }
 }
 
@@ -430,6 +455,103 @@ pub async fn get_threads_in_root_ascending(
     get_threads_in_root_by_summary(root, page_size, cursor, sort_key, config, true, None).await
 }
 
+/// Async filtering over small, ordered batches of filesystem summaries.
+pub(crate) trait ListingSearch: Sync {
+    fn retain(&self, items: &mut Vec<ThreadItem>) -> impl std::future::Future<Output = io::Result<()>> + Send;
+}
+
+struct NoListingSearch;
+impl ListingSearch for NoListingSearch {
+    async fn retain(&self, _: &mut Vec<ThreadItem>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One ordered traversal can examine a larger candidate window for sparse
+/// searches without projecting the whole window again for each dense page.
+struct SearchPage<'a, S> {
+    search: &'a S,
+    items: Vec<ThreadItem>,
+    batch: Vec<ThreadItem>,
+    remaining: usize,
+    page_size: usize,
+    sort_key: ThreadSortKey,
+    canonical_created_at: bool,
+    last_candidate: Option<Cursor>,
+    batch_target: usize,
+}
+
+impl<'a, S: ListingSearch> SearchPage<'a, S> {
+    fn new(search: &'a S, page_size: usize, sort_key: ThreadSortKey, canonical_created_at: bool) -> Self {
+        Self {
+            search,
+            items: Vec::new(),
+            batch: Vec::new(),
+            remaining: page_size.saturating_mul(8).clamp(256, 2048),
+            page_size,
+            sort_key,
+            canonical_created_at,
+            last_candidate: None,
+            batch_target: page_size.saturating_add(1).max(1),
+        }
+    }
+
+    // The first candidate after the budget is only a continuation sentinel.
+    async fn push(&mut self, item: ThreadItem) -> io::Result<bool> {
+        if self.remaining == 0 {
+            return Ok(true);
+        }
+        self.remaining -= 1;
+        self.last_candidate = build_next_cursor(std::slice::from_ref(&item), self.sort_key, self.canonical_created_at);
+        self.batch.push(item);
+        if self.batch.len() >= self.batch_target {
+            let examined = self.batch.len();
+            let before = self.items.len();
+            self.flush().await?;
+            let found = self.items.len() - before;
+            let needed = self.page_size.saturating_add(1).saturating_sub(self.items.len());
+            // Preserve dense early-stop when rejected candidates are rare.
+            // After sparse batches, grow the work per title-index lookup;
+            // the total candidate budget remains unchanged.
+            self.batch_target = if found >= examined.div_ceil(2) {
+                needed.max(1)
+            } else if self.batch_target < 16 {
+                16
+            } else {
+                self.batch_target.saturating_mul(2)
+            };
+        }
+        Ok(self.items.len() > self.page_size)
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        if !self.batch.is_empty() {
+            self.search.retain(&mut self.batch).await?;
+            self.items.append(&mut self.batch);
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self, scanned_files: usize, has_more_candidates: bool) -> io::Result<ThreadsPage> {
+        self.flush().await?;
+        let more_matches = self.items.len() > self.page_size;
+        self.items.truncate(self.page_size);
+        let next_cursor = if more_matches {
+            build_next_cursor(&self.items, self.sort_key, self.canonical_created_at)
+        } else if has_more_candidates {
+            self.last_candidate
+        } else {
+            None
+        };
+        Ok(ThreadsPage {
+            reached_scan_cap: !more_matches && next_cursor.is_some(),
+            items: self.items,
+            next_cursor,
+            num_scanned_files: scanned_files,
+        })
+    }
+}
+
 pub(crate) async fn get_threads_in_root_by_summary(
     root: PathBuf,
     page_size: usize,
@@ -439,6 +561,25 @@ pub(crate) async fn get_threads_in_root_by_summary(
     ascending: bool,
     path_filter: RolloutPathFilter<'_>,
 ) -> io::Result<ThreadsPage> {
+    search_threads_in_root_by_summary(
+        root, page_size, cursor, sort_key, config, ascending, path_filter, None::<&NoListingSearch>,
+    ).await
+}
+
+#[expect(clippy::too_many_arguments, reason = "The search shares the normal filesystem traversal")]
+pub(crate) async fn search_threads_in_root_by_summary<S: ListingSearch>(
+    root: PathBuf,
+    page_size: usize,
+    cursor: Option<&Cursor>,
+    sort_key: ThreadSortKey,
+    config: ThreadListConfig<'_>,
+    ascending: bool,
+    path_filter: RolloutPathFilter<'_>,
+    search: Option<&S>,
+) -> io::Result<ThreadsPage> {
+    let canonical_created_at = sort_key == ThreadSortKey::CreatedAt
+        && cursor.is_none_or(Cursor::uses_canonical_created_at);
+    let mut search = search.map(|search| SearchPage::new(search, page_size, sort_key, canonical_created_at));
     if !tokio::fs::try_exists(&root).await? {
         return Ok(ThreadsPage::default());
     }
@@ -446,7 +587,7 @@ pub(crate) async fn get_threads_in_root_by_summary(
     let provider_matcher = config
         .model_providers
         .and_then(|filters| ProviderMatcher::new(filters, config.default_provider));
-    if sort_key == ThreadSortKey::CreatedAt {
+    if sort_key == ThreadSortKey::CreatedAt && !canonical_created_at {
         return match config.layout {
             ThreadListLayout::NestedByDate => {
                 traverse_directories_for_paths_created(
@@ -460,6 +601,7 @@ pub(crate) async fn get_threads_in_root_by_summary(
                     config.include_empty_preview,
                     ascending,
                     path_filter,
+                    search,
                 )
                 .await
             }
@@ -475,15 +617,17 @@ pub(crate) async fn get_threads_in_root_by_summary(
                     config.include_empty_preview,
                     ascending,
                     path_filter,
+                    search,
                 )
                 .await
             }
         };
     }
+    let candidate_limit = search.as_ref().map_or(page_size, |search| search.remaining);
     let mut scanned_files = 0usize;
     let anchor = cursor.map(ListingAnchor::from_cursor);
     let mut selection = SummaryPageSelection {
-        page_size,
+        page_size: candidate_limit,
         sort_key,
         ascending,
         anchor,
@@ -493,11 +637,10 @@ pub(crate) async fn get_threads_in_root_by_summary(
         next_ordinal: 0,
     };
 
-    // A RecencyAt scan must hydrate every candidate. If no cached summary in
-    // this root needs priority, select the page directly from the directory walk.
-    // With cached summaries, preserve the warm-before-cold order so the scan
-    // cannot evict entries it has not visited yet.
-    if sort_key == ThreadSortKey::RecencyAt
+    // Canonical CreatedAt and RecencyAt cannot prune by filename. Hydrate
+    // every candidate, keeping only a bounded ordered page. Preserve the
+    // warm-before-cold path when a summary must be read before cache eviction.
+    if (canonical_created_at || sort_key == ThreadSortKey::RecencyAt)
         && !crate::metadata::cached_summary_paths(config.default_provider)
             .iter()
             .any(|path| path.starts_with(&root))
@@ -512,7 +655,7 @@ pub(crate) async fn get_threads_in_root_by_summary(
             },
         )
         .await?;
-        return Ok(selection.finish(scanned_files));
+        return finish_summary_search(selection.finish(scanned_files), search).await;
     }
 
     // Preserve early anchor pruning for the descending UpdatedAt fast path.
@@ -569,6 +712,13 @@ pub(crate) async fn get_threads_in_root_by_summary(
             )
             .await
             {
+                if let Some(search) = search.as_mut() {
+                    if search.push(item).await? {
+                        more_matches_available = true;
+                        break;
+                    }
+                    continue;
+                }
                 // Probe the next *matching* summary so filtering/damaged files
                 // cannot manufacture a next-page cursor.
                 if items.len() == page_size {
@@ -578,8 +728,11 @@ pub(crate) async fn get_threads_in_root_by_summary(
                 items.push(item);
             }
         }
+        if let Some(search) = search {
+            return search.finish(scanned_files, more_matches_available).await;
+        }
         let next_cursor = more_matches_available
-            .then(|| build_next_cursor(&items, sort_key))
+            .then(|| build_next_cursor(&items, sort_key, false))
             .flatten();
         return Ok(ThreadsPage {
             items,
@@ -605,7 +758,24 @@ pub(crate) async fn get_threads_in_root_by_summary(
             .consider(candidate.path, candidate.updated_at, candidate.ordinal)
             .await;
     }
-    Ok(selection.finish(scanned_files))
+    finish_summary_search(selection.finish(scanned_files), search).await
+}
+
+async fn finish_summary_search<S: ListingSearch>(
+    page: ThreadsPage,
+    search: Option<SearchPage<'_, S>>,
+) -> io::Result<ThreadsPage> {
+    let Some(mut search) = search else {
+        return Ok(page);
+    };
+    let mut more = page.next_cursor.is_some();
+    for item in page.items {
+        if search.push(item).await? {
+            more = true;
+            break;
+        }
+    }
+    search.finish(page.num_scanned_files, more).await
 }
 
 struct SummaryPageSelection<'a, 'config> {
@@ -677,7 +847,7 @@ impl SummaryPageSelection<'_, '_> {
             .map(|(_, _, item)| item)
             .collect::<Vec<_>>();
         let next_cursor = more_matches_available
-            .then(|| build_next_cursor(&items, self.sort_key))
+            .then(|| build_next_cursor(&items, self.sort_key, self.sort_key == ThreadSortKey::CreatedAt))
             .flatten();
         ThreadsPage {
             items,
@@ -708,7 +878,7 @@ impl RolloutFileVisitor for SummaryPageSelection<'_, '_> {
     clippy::too_many_arguments,
     reason = "Keep the traversal arguments aligned with the existing pagination and filter inputs"
 )]
-async fn traverse_directories_for_paths_created(
+async fn traverse_directories_for_paths_created<S: ListingSearch>(
     root: PathBuf,
     page_size: usize,
     anchor: Option<Cursor>,
@@ -719,6 +889,7 @@ async fn traverse_directories_for_paths_created(
     include_empty_preview: bool,
     ascending: bool,
     path_filter: RolloutPathFilter<'_>,
+    search: Option<SearchPage<'_, S>>,
 ) -> io::Result<ThreadsPage> {
     let mut items: Vec<ThreadItem> = Vec::with_capacity(page_size);
     let mut scanned_files = 0usize;
@@ -727,6 +898,8 @@ async fn traverse_directories_for_paths_created(
         items: &mut items,
         page_size,
         more_matches_available,
+        search,
+        search_error: None,
         allowed_sources,
         provider_matcher,
         cwd_filters,
@@ -745,9 +918,15 @@ async fn traverse_directories_for_paths_created(
     )
     .await?;
     more_matches_available = visitor.more_matches_available;
+    if let Some(error) = visitor.search_error {
+        return Err(error);
+    }
+    if let Some(search) = visitor.search {
+        return search.finish(scanned_files, more_matches_available).await;
+    }
 
     let next = if more_matches_available {
-        build_next_cursor(&items, ThreadSortKey::CreatedAt)
+        build_next_cursor(&items, ThreadSortKey::CreatedAt, false)
     } else {
         None
     };
@@ -763,7 +942,7 @@ async fn traverse_directories_for_paths_created(
     clippy::too_many_arguments,
     reason = "Keep the traversal arguments aligned with the existing pagination and filter inputs"
 )]
-async fn traverse_flat_paths_created(
+async fn traverse_flat_paths_created<S: ListingSearch>(
     root: PathBuf,
     page_size: usize,
     anchor: Option<Cursor>,
@@ -774,6 +953,7 @@ async fn traverse_flat_paths_created(
     include_empty_preview: bool,
     ascending: bool,
     path_filter: RolloutPathFilter<'_>,
+    mut search: Option<SearchPage<'_, S>>,
 ) -> io::Result<ThreadsPage> {
     let mut items: Vec<ThreadItem> = Vec::with_capacity(page_size);
     let mut scanned_files = 0usize;
@@ -819,6 +999,13 @@ async fn traverse_flat_paths_created(
         )
         .await
         {
+            if let Some(search) = search.as_mut() {
+                if search.push(item).await? {
+                    more_matches_available = true;
+                    break;
+                }
+                continue;
+            }
             if items.len() == page_size {
                 more_matches_available = true;
                 break;
@@ -827,8 +1014,11 @@ async fn traverse_flat_paths_created(
         }
     }
 
+    if let Some(search) = search {
+        return search.finish(scanned_files, more_matches_available).await;
+    }
     let next = if more_matches_available {
-        build_next_cursor(&items, ThreadSortKey::CreatedAt)
+        build_next_cursor(&items, ThreadSortKey::CreatedAt, false)
     } else {
         None
     };
@@ -842,7 +1032,8 @@ async fn traverse_flat_paths_created(
 
 /// Pagination cursor token format: an RFC3339 timestamp with an optional thread ID tie-breaker.
 pub fn parse_cursor(token: &str) -> Option<Cursor> {
-    let (timestamp, id) = match token.rsplit_once('|') {
+    let canonical = token.strip_prefix(Cursor::CANONICAL_CREATED_AT_PREFIX);
+    let (timestamp, id) = match canonical.unwrap_or(token).rsplit_once('|') {
         Some((timestamp, id)) => (timestamp, Some(ThreadId::from_string(id).ok()?)),
         None => (token, None),
     };
@@ -857,15 +1048,23 @@ pub fn parse_cursor(token: &str) -> Option<Cursor> {
                 .map(PrimitiveDateTime::assume_utc)
         })?;
 
-    Some(Cursor { ts, id })
+    Some(Cursor { ts, id, canonical_created_at: canonical.is_some() })
 }
 
-fn build_next_cursor(items: &[ThreadItem], sort_key: ThreadSortKey) -> Option<Cursor> {
-    let (timestamp, id) = thread_item_sort_key(items.last()?, sort_key)?;
-    Some(Cursor::with_thread_id(
-        timestamp,
-        ThreadId::from_string(&id.to_string()).ok()?,
-    ))
+fn build_next_cursor(
+    items: &[ThreadItem],
+    sort_key: ThreadSortKey,
+    canonical_created_at: bool,
+) -> Option<Cursor> {
+    let item = items.last()?;
+    let (timestamp, id) = if sort_key == ThreadSortKey::CreatedAt && !canonical_created_at {
+        parse_timestamp_uuid_from_filename(item.path.file_name()?.to_str()?)?
+    } else {
+        thread_item_sort_key(item, sort_key)?
+    };
+    let mut cursor = Cursor::with_thread_id(timestamp, ThreadId::from_string(&id.to_string()).ok()?);
+    cursor.canonical_created_at = canonical_created_at;
+    Some(cursor)
 }
 
 pub(crate) fn thread_item_sort_key(
@@ -875,7 +1074,9 @@ pub(crate) fn thread_item_sort_key(
     let file_name = item.path.file_name()?.to_str()?;
     let (created_at, id) = parse_timestamp_uuid_from_filename(file_name)?;
     let timestamp = match sort_key {
-        ThreadSortKey::CreatedAt => created_at,
+        ThreadSortKey::CreatedAt => item.created_at.as_deref()
+            .and_then(|timestamp| OffsetDateTime::parse(timestamp, &Rfc3339).ok())
+            .unwrap_or(created_at),
         ThreadSortKey::UpdatedAt => {
             let updated_at = item.updated_at.as_deref().or(item.created_at.as_deref())?;
             OffsetDateTime::parse(updated_at, &Rfc3339).ok()?
@@ -1059,7 +1260,7 @@ pub async fn read_thread_preview_from_rollout(path: &Path) -> io::Result<Option<
         if thread_id.is_none() {
             crate::recorder::reject_unknown_thread_history_mode(&value)?;
         }
-        let Ok(line) = serde_json::from_value::<RolloutLine>(value) else { continue };
+        let Ok(line) = RolloutLine::from_json_value(value) else { continue };
         match line.item {
             RolloutItem::SessionMeta(meta) if thread_id.is_none() => thread_id = Some(meta.meta.id),
             RolloutItem::EventMsg(event) if preview.is_none()
@@ -1206,7 +1407,26 @@ pub(crate) fn parse_timestamp_uuid_from_filename(name: &str) -> Option<(OffsetDa
     Some((ts, uuid))
 }
 
-/// The physical CreatedAt scanner key, not the canonical header timestamp.
+impl ThreadItem {
+    /// The CreatedAt key used by a filesystem listing. Missing or invalid
+    /// canonical metadata falls back to the same physical cursor used for
+    /// damaged rollouts. Legacy cursor chains always use the physical key.
+    pub fn created_at_scan_key(&self, canonical: bool) -> Option<String> {
+        if canonical {
+            let (timestamp, _) = thread_item_sort_key(self, ThreadSortKey::CreatedAt)?;
+            return format_rfc3339(timestamp);
+        }
+        rollout_created_at_key(&self.path)
+    }
+
+    /// Resume a filesystem CreatedAt page using the same timestamp and
+    /// filename identity used by the ordering walk.
+    pub fn created_at_scan_cursor(&self, canonical: bool) -> Option<Cursor> {
+        build_next_cursor(std::slice::from_ref(self), ThreadSortKey::CreatedAt, canonical)
+    }
+}
+
+/// The legacy physical CreatedAt scanner key, not the canonical header timestamp.
 pub fn rollout_created_at_key(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
     let (timestamp, _) = parse_timestamp_uuid_from_filename(name)?;
@@ -1351,23 +1571,21 @@ impl<'a> ProviderMatcher<'a> {
 }
 
 struct HeadSummaryProjection {
-    head_limit: usize,
     summary: HeadTailSummary,
     canonical_session_id: Option<codex_protocol::SessionId>,
     settings_reducer: PersistedThreadSettingsReducer,
 }
 
 impl HeadSummaryProjection {
-    fn new(head_limit: usize) -> Self {
+    fn new() -> Self {
         Self {
-            head_limit,
             summary: HeadTailSummary::default(),
             canonical_session_id: None,
             settings_reducer: PersistedThreadSettingsReducer::default(),
         }
     }
 
-    fn observe(&mut self, item: &RolloutItem, record_number: usize) {
+    fn observe(&mut self, item: &RolloutItem) {
         let summary = &mut self.summary;
         self.settings_reducer.apply_item(item);
         if let Some(recency_at) =
@@ -1376,10 +1594,9 @@ impl HeadSummaryProjection {
             summary.recency_at =
                 Some(recency_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         }
-        let may_collect_preview = record_number <= self.head_limit
-            || (summary.saw_session_meta
-                && (summary.preview.is_none() || summary.first_user_message.is_none())
-                && record_number <= self.head_limit + USER_EVENT_SCAN_LIMIT);
+        // A late first message still makes the thread nonempty. The bounded
+        // preview-only probe is separate from this full summary scan.
+        let may_collect_preview = summary.preview.is_none() || summary.first_user_message.is_none();
 
         match item {
             RolloutItem::SessionMeta(session_meta_line) => {
@@ -1488,13 +1705,13 @@ pub async fn load_rollout_history_with_summary(
         .ok()
         .flatten()
         .and_then(format_rfc3339);
-    let mut projection = HeadSummaryProjection::new(HEAD_RECORD_LIMIT);
+    let mut projection = HeadSummaryProjection::new();
     let (items, thread_id, parse_errors, payload_versions, diagnostic_origins) =
         crate::recorder::RolloutRecorder::load_rollout_items_observed(
             &path,
             capture_payload_versions,
             true,
-            |item, record_number| projection.observe(item, record_number),
+            |item, _| projection.observe(item),
         )
         .await?;
     let summary = projection.finish(&path, thread_id, parse_errors);
@@ -1517,7 +1734,7 @@ async fn read_head_summary(
         return Ok(summary);
     }
 
-    let mut projection = HeadSummaryProjection::new(HEAD_RECORD_LIMIT);
+    let mut projection = HeadSummaryProjection::new();
     let (
         projection,
         accumulator,
@@ -1536,8 +1753,8 @@ async fn read_head_summary(
                 false,
                 true,
                 /*exclude_context_replay*/ true,
-                |item, record_number| {
-                    projection.observe(&item, record_number);
+                |item, _| {
+                    projection.observe(&item);
                     accumulator.push(item, path, default_provider);
                 },
             )
@@ -1564,7 +1781,7 @@ async fn read_head_summary(
                 /*populate_cache*/ true,
                 Some(&stop),
                 /*tolerate_unknown_record_types*/ true,
-                |item, record_number| projection.observe(item, record_number),
+                |item, _| projection.observe(item),
             )?;
             Ok::<_, io::Error>((projection, scan))
         })
@@ -1688,7 +1905,7 @@ pub async fn read_session_meta_line(path: &Path) -> io::Result<SessionMetaLine> 
         };
         crate::recorder::reject_unknown_thread_history_mode(&value)?;
         if value.get("type").and_then(serde_json::Value::as_str) == Some("session_meta") {
-            return match serde_json::from_value::<RolloutLine>(value) {
+            return match RolloutLine::from_json_value(value) {
                 Ok(RolloutLine {
                     item: RolloutItem::SessionMeta(meta),
                     ..
@@ -1876,6 +2093,10 @@ pub(crate) enum NameRolloutLookup {
     Unscanned,
     Complete(HashMap<Uuid, Vec<PathBuf>>),
     TooLarge,
+    Batch {
+        targets: std::collections::HashSet<Uuid>,
+        paths: Option<HashMap<Uuid, Vec<PathBuf>>>,
+    },
 }
 
 async fn find_rollout_location_by_id_from_filenames(
@@ -1886,7 +2107,9 @@ async fn find_rollout_location_by_id_from_filenames(
     let Ok(target) = Uuid::parse_str(id_str) else {
         return Ok(None);
     };
-    if let Some(NameRolloutLookup::Complete(paths)) = lookup.as_deref_mut() {
+    if let Some(NameRolloutLookup::Complete(paths) | NameRolloutLookup::Batch { paths: Some(paths), .. }) =
+        lookup.as_deref_mut()
+    {
         let mut found = None;
         for path in paths.remove(&target).unwrap_or_default() {
             consider_rollout_location(path, target, &mut found).await;
@@ -1894,7 +2117,11 @@ async fn find_rollout_location_by_id_from_filenames(
         return Ok(found);
     }
     const MAX_NAME_LOOKUP_PATHS: usize = 16_384;
-    let mut names = matches!(lookup.as_deref(), Some(NameRolloutLookup::Unscanned))
+    let targets = match lookup.as_deref() {
+        Some(NameRolloutLookup::Batch { targets, .. }) => Some(targets),
+        _ => None,
+    };
+    let mut names = (targets.is_some() || matches!(lookup.as_deref(), Some(NameRolloutLookup::Unscanned)))
         .then(HashMap::<Uuid, Vec<PathBuf>>::new);
     let mut retained = 0;
     let mut stack = vec![root.to_path_buf()];
@@ -1922,13 +2149,18 @@ async fn find_rollout_location_by_id_from_filenames(
                 continue;
             };
             let path = rollout_file.into_path();
-            if let Some(names) = names.as_mut() {
+            if let Some(names) = names.as_mut()
+                && targets.is_none_or(|targets| targets.contains(&id))
+            {
                 names.entry(id).or_default().push(path.clone());
                 retained += 1;
+                if retained >= MAX_NAME_LOOKUP_PATHS {
+                    // A partial inventory cannot prove absence, even if there
+                    // are pathological numbers of paths for a single ID.
+                    names.clear();
+                }
             }
-            if retained == MAX_NAME_LOOKUP_PATHS {
-                // Keep exceptionally large collections on the original
-                // bounded-memory path; a partial inventory cannot prove absence.
+            if retained >= MAX_NAME_LOOKUP_PATHS {
                 names = None;
             }
             if id == target {
@@ -1936,16 +2168,17 @@ async fn find_rollout_location_by_id_from_filenames(
             }
         }
     }
-    if let Some(lookup) = lookup
-        && matches!(lookup, NameRolloutLookup::Unscanned)
-    {
-        *lookup = match names {
-            Some(mut names) => {
-                names.remove(&target);
-                NameRolloutLookup::Complete(names)
+    if let Some(lookup) = lookup {
+        if let Some(names) = names.as_mut() {
+            names.remove(&target);
+        }
+        match lookup {
+            NameRolloutLookup::Unscanned => {
+                *lookup = names.map_or(NameRolloutLookup::TooLarge, NameRolloutLookup::Complete);
             }
-            None => NameRolloutLookup::TooLarge,
-        };
+            NameRolloutLookup::Batch { paths, .. } => *paths = names,
+            _ => {}
+        }
     }
     Ok(found)
 }
@@ -1982,7 +2215,7 @@ fn rollout_filename_uuid(name: &str) -> Option<Uuid> {
 #[derive(Debug)]
 pub struct ThreadRolloutInventory {
     paths: HashMap<ThreadId, Vec<PathBuf>>,
-    enumeration_error: Option<io::Error>,
+    enumeration_error: Option<std::sync::Arc<io::Error>>,
 }
 
 impl ThreadRolloutInventory {
@@ -2044,7 +2277,7 @@ impl ThreadRolloutInventory {
         // An earlier matching header error must still precede a later scan
         // error. Keep the traversed prefix and report the latter after those
         // headers, exactly where a first per-ID traversal would encounter it.
-        inventory.enumeration_error = result.err();
+        inventory.enumeration_error = result.err().map(std::sync::Arc::new);
         if let Some(started) = observed {
             tracing::trace!(target: "codex_storage_runtime", stage = "rollout_inventory",
                 elapsed_us = started.elapsed().as_micros() as u64, visited_entries = *visited,
@@ -2067,7 +2300,9 @@ impl ThreadRolloutInventory {
                 paths.push(path);
             }
         }
-        if let Some(error) = self.enumeration_error.take() { return Err(error); }
+        if let Some(error) = &self.enumeration_error {
+            return Err(io::Error::new(error.kind(), std::sync::Arc::clone(error)));
+        }
         paths.sort();
         paths.dedup();
         Ok(paths)

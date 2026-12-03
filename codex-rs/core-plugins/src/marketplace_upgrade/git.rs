@@ -6,15 +6,15 @@ use std::time::Duration;
 
 use crate::startup_sync::run_git_command_with_timeout;
 
-pub(super) fn git_remote_revision(
+pub(super) fn resolve_git_revision(
     source: &str,
     ref_name: Option<&str>,
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     if let Some(ref_name) = ref_name
         && is_full_git_sha(ref_name)
     {
-        return Ok(ref_name.to_ascii_lowercase());
+        return Ok((ref_name.to_ascii_lowercase(), None));
     }
 
     let ref_name = ref_name.unwrap_or("HEAD");
@@ -61,7 +61,7 @@ pub(super) fn git_remote_revision(
     if !is_full_git_sha(revision) {
         return Err("git ls-remote returned an invalid marketplace revision".to_string());
     }
-    Ok(revision.to_ascii_lowercase())
+    Ok((revision.to_ascii_lowercase(), Some(selected.to_string())))
 }
 
 pub(crate) fn clone_git_source(
@@ -71,21 +71,87 @@ pub(crate) fn clone_git_source(
     destination: &Path,
     timeout: Duration,
 ) -> Result<String, String> {
-    let revision = ref_name
-        .map(|ref_name| git_remote_revision(source, Some(ref_name), timeout))
-        .transpose()?;
+    let (revision, resolved_ref) = resolve_git_revision(source, ref_name, timeout)?;
+    acquire_git_revision(source, resolved_ref.as_deref(), &revision, sparse_paths, destination, timeout)
+}
+
+pub(super) fn acquire_git_revision(
+    source: &str,
+    resolved_ref: Option<&str>,
+    revision: &str,
+    sparse_paths: &[String],
+    destination: &Path,
+    timeout: Duration,
+) -> Result<String, String> {
+    if !is_full_git_sha(revision) {
+        return Err("invalid requested marketplace commit".to_string());
+    }
     let git_destination = git_path_arg(destination);
-    let mut clone = git_command();
-    clone.arg("clone");
-    if revision.is_some() || !sparse_paths.is_empty() {
-        clone.arg("--no-checkout");
+    let mut init = git_command();
+    init.arg("init")
+        .arg(if revision.len() == 64 { "--object-format=sha256" } else { "--object-format=sha1" })
+        .arg("--").arg(&git_destination);
+    let output = run_git_command_with_timeout(&mut init, "git initialize marketplace checkout", timeout)?;
+    ensure_git_success(&output, "git initialize marketplace checkout")?;
+    let output = run_git_command_with_timeout(
+        git_command().arg("-C").arg(&git_destination)
+            .args(["remote", "add", "--", "origin"]).arg(source),
+        "git configure marketplace remote",
+        timeout,
+    )?;
+    ensure_git_success(&output, "git configure marketplace remote")?;
+
+    let sparse = !sparse_paths.is_empty();
+    if sparse {
+        // Keep lazy acquisition of selected blobs for sparse marketplaces.
+        // The remote can decline filtering; Git retains its ordinary fallback.
+        for (key, value) in [
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.partialclonefilter", "blob:none"),
+        ] {
+            let output = run_git_command_with_timeout(
+                git_command().arg("-C").arg(&git_destination).args(["config", "--local", key, value]),
+                "git configure sparse marketplace object acquisition",
+                timeout,
+            )?;
+            ensure_git_success(&output, "git configure sparse marketplace object acquisition")?;
+        }
     }
-    if !sparse_paths.is_empty() {
-        clone.arg("--filter=blob:none");
+
+    let fetch = |selector: &str, shallow: bool| {
+        let mut command = git_command();
+        command.arg("-C").arg(&git_destination).arg("fetch").arg("--no-tags");
+        if shallow {
+            command.arg("--depth=1");
+        }
+        if sparse {
+            command.arg("--filter=blob:none");
+        }
+        command.args(["--", "origin"]).arg(selector);
+        run_git_command_with_timeout(&mut command, "git fetch marketplace revision", timeout)
+    };
+    let exact = fetch(revision, true)?;
+    if !exact.status.success() {
+        // A server may deny direct OID fetches. Fetch the named ref instead,
+        // then compare its peeled commit to the originally selected revision.
+        let selector = resolved_ref.unwrap_or(revision);
+        let targeted = if selector != revision { fetch(selector, true)? } else { exact };
+        if !targeted.status.success() {
+            let fallback = fetch(selector, false)?;
+            if !fallback.status.success() && resolved_ref.is_none() {
+                // Preserve the historical ability to select a reachable
+                // commit on servers that deny all direct OID fetches.
+                let mut history = git_command();
+                history.arg("-C").arg(&git_destination).args(["fetch", "--no-tags", "--"])
+                    .arg("origin")
+                    .args(["+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"]);
+                let history = run_git_command_with_timeout(&mut history, "git fetch marketplace history fallback", timeout)?;
+                ensure_git_success(&history, "git fetch marketplace history fallback")?;
+            } else {
+                ensure_git_success(&fallback, "git fetch marketplace revision")?;
+            }
+        }
     }
-    clone.arg("--").arg(source).arg(&git_destination);
-    let output = run_git_command_with_timeout(&mut clone, "git clone marketplace source", timeout)?;
-    ensure_git_success(&output, "git clone marketplace source")?;
 
     if !sparse_paths.is_empty() {
         let output = run_git_command_with_timeout(
@@ -99,24 +165,22 @@ pub(crate) fn clone_git_source(
         )?;
         ensure_git_success(&output, "git sparse-checkout marketplace source")?;
     }
-    if revision.is_some() || !sparse_paths.is_empty() {
-        // Verify a commit object before checkout: a path or an option is never a ref.
+    {
+        // Verify the acquired commit before checkout: a moved ref cannot
+        // silently replace the already selected marketplace revision.
         let output = run_git_command_with_timeout(
             git_command()
                 .arg("-C")
                 .arg(&git_destination)
                 .args(["rev-parse", "--verify", "--end-of-options"])
-                .arg(format!(
-                    "{}^{{commit}}",
-                    revision.as_deref().unwrap_or("HEAD")
-                )),
+                .arg(if resolved_ref.is_some() { "FETCH_HEAD^{commit}".into() } else { format!("{revision}^{{commit}}") }),
             "git resolve marketplace commit",
             timeout,
         )?;
         ensure_git_success(&output, "git resolve marketplace commit")?;
         let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !is_full_git_sha(&commit) {
-            return Err("git returned an invalid marketplace commit".to_string());
+        if !is_full_git_sha(&commit) || !commit.eq_ignore_ascii_case(revision) {
+            return Err("marketplace ref changed before checkout; retry the operation".to_string());
         }
         let output = run_git_command_with_timeout(
             git_command()
@@ -138,8 +202,7 @@ fn git_worktree_revision(destination: &Path, timeout: Duration) -> Result<String
         git_command()
             .arg("-C")
             .arg(destination)
-            .arg("rev-parse")
-            .arg("HEAD"),
+            .args(["rev-parse", "--verify", "HEAD^{commit}"]),
         "git rev-parse marketplace revision",
         timeout,
     )?;
@@ -154,7 +217,7 @@ fn git_worktree_revision(destination: &Path, timeout: Duration) -> Result<String
 }
 
 fn is_full_git_sha(value: &str) -> bool {
-    value.len() == 40 && value.chars().all(|ch| ch.is_ascii_hexdigit())
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn git_command() -> Command {

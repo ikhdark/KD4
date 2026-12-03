@@ -4,6 +4,21 @@ use codex_protocol::ThreadId;
 use codex_shell_command::parse_command::shlex_join;
 
 pub fn resume_command(thread_name: Option<&str>, thread_id: Option<ThreadId>) -> Option<String> {
+    #[cfg(windows)]
+    let thread_name = {
+        // One hint must work in cmd.exe and PowerShell. A UUID needs no
+        // quoting in either; use the picker when only a shell-sensitive name
+        // is available.
+        if let Some(id) = thread_id {
+            return Some(format!("codex resume {id}"));
+        }
+        if thread_name.is_some_and(|name| {
+            !name.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.'))
+        }) {
+            return Some("codex resume".to_string());
+        }
+        thread_name
+    };
     let resume_target = thread_name
         .filter(|name| !name.is_empty())
         .map(str::to_string)

@@ -113,7 +113,7 @@ impl LocalAgentTaskStore {
     ) -> StoreResult<AgentPartialResult> {
         draft.validate(/*source_required*/ true)?;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let attempt = require_active_current_attempt_tx(&mut transaction, attempt_id).await?;
+        let attempt = load_attempt_tx(&mut transaction, attempt_id).await?;
         let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;
         TaskActor::RootSession(root_session_id).require_root_for(&assignment.root_session_id)?;
         let latest = sqlx::query_scalar::<_, String>(
@@ -149,6 +149,8 @@ impl LocalAgentTaskStore {
                 "partial result version exhausted".into(),
             ));
         }
+        // Historical attempts can replay committed data, but cannot append.
+        require_loaded_active_current_attempt_tx(&mut transaction, &attempt).await?;
         let result = Self::persist_partial_result_tx(
             &mut transaction,
             &assignment,
@@ -193,11 +195,11 @@ impl LocalAgentTaskStore {
         let attempt = require_active_current_attempt_tx(&mut transaction, attempt_id).await?;
         let assignment = load_assignment_tx(&mut transaction, attempt.assignment_id).await?;
         TaskActor::RootSession(root_session_id).require_root_for(&assignment.root_session_id)?;
-        let worker_rows = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM partial_results WHERE attempt_id = ? AND version < ?",
+        let has_worker_row = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM partial_results WHERE attempt_id = ? AND version < ?)",
         ).bind(attempt_id.to_string()).bind(i64::from(HOST_PARTIAL_VERSION_BASE))
             .fetch_one(&mut *transaction).await?;
-        if worker_rows > 0 {
+        if has_worker_row {
             return Ok(None);
         }
         let latest_host = sqlx::query_scalar::<_, Option<i64>>(
@@ -358,10 +360,19 @@ impl LocalAgentTaskStore {
                 "SELECT body_json FROM partial_results WHERE attempt_id = ? AND version = ?",
             ).bind(attempt.attempt_id.to_string()).bind(i64::from(version))
                 .fetch_optional(&mut *transaction).await?,
-            None => sqlx::query_scalar::<_, String>(
-                "SELECT body_json FROM partial_results WHERE attempt_id = ? ORDER BY (version >= ?) ASC, version DESC LIMIT 1",
-            ).bind(attempt.attempt_id.to_string()).bind(i64::from(HOST_PARTIAL_VERSION_BASE))
-                .fetch_optional(&mut *transaction).await?,
+            None => {
+                let worker = sqlx::query_scalar::<_, String>(
+                    "SELECT body_json FROM partial_results WHERE attempt_id = ? AND version < ? ORDER BY version DESC LIMIT 1",
+                ).bind(attempt.attempt_id.to_string()).bind(i64::from(HOST_PARTIAL_VERSION_BASE))
+                    .fetch_optional(&mut *transaction).await?;
+                match worker {
+                    Some(body) => Some(body),
+                    None => sqlx::query_scalar::<_, String>(
+                        "SELECT body_json FROM partial_results WHERE attempt_id = ? AND version >= ? ORDER BY version DESC LIMIT 1",
+                    ).bind(attempt.attempt_id.to_string()).bind(i64::from(HOST_PARTIAL_VERSION_BASE))
+                        .fetch_optional(&mut *transaction).await?,
+                }
+            }
         };
         transaction.commit().await?;
         body.map(|body| decode(&body)).transpose()

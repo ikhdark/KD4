@@ -5,7 +5,14 @@
       "description": "A directory entry returned by `fs/readDirectory`.",
       "properties": {
         "fileName": {
-          "description": "Direct child entry name only, not an absolute or relative path.",
+          "description": "Direct child entry name only, not an absolute or relative path. Names follow the server filesystem's rules (for example, on POSIX a backslash is a literal character, not a separator).",
+          "not": {
+            "enum": [
+              ".",
+              ".."
+            ]
+          },
+          "pattern": "^[^/\\u0000]+$",
           "type": "string"
         },
         "isDirectory": {
@@ -23,6 +30,19 @@
         "isFile"
       ],
       "type": "object"
+    },
+    "FsReadDirectoryPageInfo": {
+      "description": "Pages are live reads, not a snapshot: additions before the cursor can be missed, and other entries can change. Retrying the same cursor and limit on an unchanged directory repeats the same range. Cursors expire on restart.",
+      "properties": {
+        "nextCursor": {
+          "description": "Continue until this is absent, even if the current page has no entries.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     }
   },
   "description": "Directory entries returned by `fs/readDirectory`.",
@@ -32,7 +52,19 @@
       "items": {
         "$ref": "#/definitions/FsReadDirectoryEntry"
       },
+      "maxItems": 10000,
       "type": "array"
+    },
+    "pagination": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/FsReadDirectoryPageInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Present only when the server applied opt-in pagination."
     }
   },
   "required": [

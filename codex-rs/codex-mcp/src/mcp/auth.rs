@@ -12,7 +12,7 @@ use codex_exec_server::HttpClient;
 use codex_login::CodexAuth;
 use codex_rmcp_client::McpAuthState;
 use codex_rmcp_client::OAuthProviderError;
-use codex_rmcp_client::determine_streamable_http_auth_status_with_http_client;
+use codex_rmcp_client::determine_streamable_http_auth_status_with_lazy_client;
 use codex_rmcp_client::discover_streamable_http_oauth;
 use codex_rmcp_client::discover_streamable_http_oauth_with_http_client;
 use futures::FutureExt;
@@ -369,14 +369,11 @@ async fn compute_auth_status(
                     "Credential status did not finish within the {startup_timeout:?} startup timeout"
                 ))?;
             }
-            let http_client = runtime_context
-                .resolve_http_client(server_name, config)
-                .map_err(anyhow::Error::msg)?;
             // Discovery belongs to this server, so bound it by that server's
             // startup budget even when only diagnosing a startup failure.
             tokio::time::timeout(
                 startup_timeout,
-                determine_streamable_http_auth_status_with_http_client(
+                determine_streamable_http_auth_status_with_lazy_client(
                     codex_home,
                     server_name,
                     url,
@@ -385,7 +382,8 @@ async fn compute_auth_status(
                     env_http_headers.clone(),
                     store_mode,
                     keyring_backend_kind,
-                    http_client,
+                    || runtime_context.resolve_http_client(server_name, config)
+                        .map_err(anyhow::Error::msg),
                 )
                 .boxed(),
             )

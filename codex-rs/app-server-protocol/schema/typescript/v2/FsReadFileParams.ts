@@ -4,10 +4,17 @@
 import type { AbsolutePathBuf } from "../AbsolutePathBuf";
 
 /**
- * Read a file from the host filesystem.
+ * Read an entire file of up to 10 MiB from the host filesystem.
+ * Use `fs/readFileRange` when only part of a file is needed.
  */
 export type FsReadFileParams = {
 /**
- * Absolute path to read.
+ * Absolute path to read. Accepts a native path or a `file:` URI.
  */
-path: AbsolutePathBuf, };
+path: AbsolutePathBuf,
+/**
+ * Refuse a file above this many bytes without returning partial data.
+ * Defaults to 10 MiB. Zero permits only empty files.
+ * A size or revision refusal has error data reason `fileReadLimitOrRevisionChanged`.
+ */
+maxBytes?: number | null, };

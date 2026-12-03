@@ -54,9 +54,28 @@ pub(super) fn path_uri_from_segments<'a>(
     {
         normalized_segments.push("");
     }
-    {
-        let mut url_segments = url.path_segments_mut().ok()?;
-        url_segments.clear().extend(normalized_segments);
+    let mut encoded = String::new();
+    for segment in normalized_segments {
+        push_native_segment(&mut encoded, segment);
     }
+    url.set_path(if encoded.is_empty() { "/" } else { &encoded });
     PathUri::try_from(url).ok()
+}
+
+/// Encodes a native component for a special URL path. The URL parser ignores
+/// raw TAB/CR/LF, so these must be escaped before passing it the complete path.
+pub(super) fn push_native_segment(path: &mut String, segment: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    path.push('/');
+    for byte in segment.bytes() {
+        if matches!(byte, 0..=b' ' | 0x7f..=0xff | b'"' | b'#' | b'%' | b'/'
+            | b'<' | b'>' | b'?' | b'\\' | b'^' | b'`' | b'{' | b'}')
+        {
+            path.push('%');
+            path.push(char::from(HEX[usize::from(byte >> 4)]));
+            path.push(char::from(HEX[usize::from(byte & 0xf)]));
+        } else {
+            path.push(char::from(byte));
+        }
+    }
 }

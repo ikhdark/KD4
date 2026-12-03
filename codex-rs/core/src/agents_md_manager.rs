@@ -399,19 +399,28 @@ impl AgentsMdManager {
             AgentsMdFreshness::IncompleteRead
         };
         let loaded = load.loaded;
-        let source_snapshot = loaded.as_ref().map(|loaded| {
-            let mut snapshot =
-                loaded.accepted_project_sources(&key.active_cwd, &load.retained_sources);
-            snapshot["observation_scope"] = key.persisted_scope(environments);
-            Arc::new(snapshot)
-        });
-        cache.retained_sources = load.retained_sources;
         let semantically_unchanged = cache.key.as_ref() == Some(&key)
             && match (cache.loaded.as_ref(), loaded.as_ref()) {
                 (Some(current), Some(candidate)) => current.as_ref() == candidate,
                 (None, None) => true,
                 _ => false,
             };
+        let scope = key.persisted_scope(environments);
+        let snapshot_unchanged = semantically_unchanged
+            && cache.retained_sources == load.retained_sources
+            && cache.stable_context.as_ref().and_then(|bundle| bundle.source_snapshot.as_deref())
+                .and_then(|snapshot| snapshot.get("observation_scope")) == Some(&scope);
+        let source_snapshot = if snapshot_unchanged {
+            cache.stable_context.as_ref().and_then(|bundle| bundle.source_snapshot.clone())
+        } else {
+            loaded.as_ref().map(|loaded| {
+                let mut snapshot =
+                    loaded.accepted_project_sources(&key.active_cwd, &load.retained_sources);
+                snapshot["observation_scope"] = scope;
+                Arc::new(snapshot)
+            })
+        };
+        cache.retained_sources = load.retained_sources;
         if !semantically_unchanged {
             let loaded = loaded.map(Arc::new);
             let mut stable_context = loaded

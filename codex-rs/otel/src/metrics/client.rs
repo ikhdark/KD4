@@ -10,6 +10,7 @@ use crate::metrics::validation::validate_metric_name;
 use crate::metrics::validation::validate_tag;
 use crate::metrics::validation::validate_tags;
 use codex_utils_string::sanitize_metric_tag_value;
+use opentelemetry::InstrumentationScope;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
 use opentelemetry::metrics::Gauge;
@@ -33,7 +34,6 @@ use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use opentelemetry_sdk::metrics::reader::MetricReader;
 use opentelemetry_semantic_conventions as semconv;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -59,6 +59,11 @@ const OPERATION_DURATION_BOUNDARIES_MS: &[f64] = &[
     0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
     10000.0, 15000.0, 30000.0, 60000.0, 120000.0, 300000.0, 600000.0,
 ];
+const WIRE_BYTE_BOUNDARIES: &[f64] = &[
+    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
+    10000.0, 16384.0, 32768.0, 65536.0, 131072.0, 262144.0, 524288.0, 1048576.0, 4194304.0, 16777216.0,
+    67108864.0,
+];
 const SECOND_DURATION_UNIT: &str = "s";
 const SECOND_DURATION_BOUNDARIES: &[f64] = &[
     0.0, 0.00001, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075,
@@ -78,7 +83,13 @@ fn millisecond_duration_boundaries(name: &str) -> &'static [f64] {
         | names::TURN_TTFT_DURATION_METRIC
         | names::TURN_TTFM_DURATION_METRIC
         | names::RESPONSES_API_OVERHEAD_DURATION_METRIC
-        | names::RESPONSES_API_INFERENCE_TIME_DURATION_METRIC => OPERATION_DURATION_BOUNDARIES_MS,
+        | names::RESPONSES_API_INFERENCE_TIME_DURATION_METRIC
+        | names::SSE_EVENT_DURATION_METRIC
+        | names::WEBSOCKET_EVENT_DURATION_METRIC
+        | names::RESPONSES_API_ENGINE_IAPI_TTFT_DURATION_METRIC
+        | names::RESPONSES_API_ENGINE_SERVICE_TTFT_DURATION_METRIC
+        | names::RESPONSES_API_ENGINE_IAPI_TBT_DURATION_METRIC
+        | names::RESPONSES_API_ENGINE_SERVICE_TBT_DURATION_METRIC => OPERATION_DURATION_BOUNDARIES_MS,
         _ => MILLISECOND_DURATION_BOUNDARIES,
     }
 }
@@ -133,17 +144,38 @@ impl MetricReader for SharedManualReader {
     }
 }
 
+/// Request tags layered over the client's defaults or a prepared session base.
+#[derive(Clone, Copy)]
+pub(crate) struct MetricTags<'a> {
+    pub(crate) base: Option<&'a [KeyValue]>,
+    pub(crate) overrides: &'a [(&'a str, &'a str)],
+}
+
+impl<'a> From<&'a [(&'a str, &'a str)]> for MetricTags<'a> {
+    fn from(overrides: &'a [(&'a str, &'a str)]) -> Self {
+        Self {
+            base: None,
+            overrides,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct MetricsClientInner {
     meter_provider: SdkMeterProvider,
     meter: Meter,
     counters: Mutex<HashMap<InstrumentKey<'static>, Counter<u64>>>,
     gauges: Mutex<HashMap<InstrumentKey<'static>, Gauge<i64>>>,
-    histograms: Mutex<HashMap<String, Histogram<f64>>>,
+    histograms: Mutex<HashMap<String, IntegerHistogram>>,
     duration_histograms: Mutex<HashMap<InstrumentKey<'static>, Histogram<f64>>>,
     runtime_reader: Option<Arc<ManualReader>>,
-    default_tags: BTreeMap<String, String>,
     default_attributes: Vec<KeyValue>,
+}
+
+#[derive(Clone, Debug)]
+struct IntegerHistogram {
+    distribution: Histogram<f64>,
+    exact_sample: Gauge<i64>,
 }
 
 impl MetricsClientInner {
@@ -152,7 +184,7 @@ impl MetricsClientInner {
         name: &str,
         description: Option<&str>,
         inc: i64,
-        tags: &[(&str, &str)],
+        tags: MetricTags<'_>,
     ) -> Result<()> {
         validate_metric_name(name)?;
         if inc < 0 {
@@ -203,7 +235,7 @@ impl MetricsClientInner {
         counter.add(inc as u64, attributes);
     }
 
-    fn histogram(&self, name: &str, value: i64, tags: &[(&str, &str)]) -> Result<()> {
+    fn histogram(&self, name: &str, value: i64, tags: MetricTags<'_>) -> Result<()> {
         validate_metric_name(name)?;
         let attributes = self.attributes(tags)?;
 
@@ -213,8 +245,29 @@ impl MetricsClientInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(name)
             .cloned();
-        let histogram = cached.unwrap_or_else(|| {
-            let created = self.meter.f64_histogram(name.to_string()).build();
+        let instruments = cached.unwrap_or_else(|| {
+            // Isolate each source histogram in its own scope so that the
+            // exact gauge needs neither a new tag nor shared cardinality
+            // across unrelated histograms. SDK callbacks stay outside locks.
+            let scope = InstrumentationScope::builder(format!(
+                "{}{name}",
+                names::EXACT_INTEGER_HISTOGRAM_SCOPE_PREFIX,
+            ))
+            .build();
+            let exact_meter = self.meter_provider.meter_with_scope(scope);
+            let distribution = self.meter.f64_histogram(name.to_string());
+            let distribution = if name == "codex.transport_phase.wire_bytes" {
+                distribution.with_boundaries(WIRE_BYTE_BOUNDARIES.to_vec())
+            } else {
+                distribution
+            };
+            let created = IntegerHistogram {
+                distribution: distribution.build(),
+                exact_sample: exact_meter
+                    .i64_gauge(names::EXACT_INTEGER_HISTOGRAM_SAMPLE_METRIC)
+                    .with_description("Most recent signed integer sample of the scoped histogram")
+                    .build(),
+            };
             self.histograms
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -222,7 +275,8 @@ impl MetricsClientInner {
                 .or_insert(created)
                 .clone()
         });
-        histogram.record(value as f64, &attributes);
+        instruments.distribution.record(value as f64, &attributes);
+        instruments.exact_sample.record(value, &attributes);
         Ok(())
     }
 
@@ -234,7 +288,7 @@ impl MetricsClientInner {
         tags: &[(&str, &str)],
     ) -> Result<()> {
         validate_metric_name(name)?;
-        let attributes = self.attributes(tags)?;
+        let attributes = self.attributes(tags.into())?;
 
         let key = InstrumentKey {
             name: Cow::Borrowed(name),
@@ -272,7 +326,7 @@ impl MetricsClientInner {
         tags: &[(&str, &str)],
     ) -> Result<()> {
         validate_metric_name(name)?;
-        let attributes = self.attributes(tags)?.into_owned();
+        let attributes = self.attributes(tags.into())?.into_owned();
         let _gauge = self
             .meter
             .i64_observable_gauge(name.to_string())
@@ -289,7 +343,7 @@ impl MetricsClientInner {
         unit: &'static str,
         description: &str,
         boundaries: &'static [f64],
-        tags: &[(&str, &str)],
+        tags: MetricTags<'_>,
     ) -> Result<()> {
         validate_metric_name(name)?;
         let attributes = self.attributes(tags)?;
@@ -342,7 +396,7 @@ impl MetricsClientInner {
         duration_name: &str,
         inc: i64,
         duration: Duration,
-        tags: &[(&str, &str)],
+        tags: MetricTags<'_>,
     ) -> Result<()> {
         validate_metric_name(count_name)?;
         validate_metric_name(duration_name)?;
@@ -365,27 +419,25 @@ impl MetricsClientInner {
         Ok(())
     }
 
-    fn attributes(&self, tags: &[(&str, &str)]) -> Result<Cow<'_, [KeyValue]>> {
-        if tags.is_empty() {
-            return Ok(Cow::Borrowed(&self.default_attributes));
+    fn attributes<'a>(&'a self, tags: MetricTags<'a>) -> Result<Cow<'a, [KeyValue]>> {
+        let base = tags.base.unwrap_or(&self.default_attributes);
+        if tags.overrides.is_empty() {
+            return Ok(Cow::Borrowed(base));
         }
 
-        let mut merged: BTreeMap<&str, &str> = self
-            .default_tags
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect();
-        for (key, value) in tags {
+        // The base is already sorted and validated. Clone only the handles to
+        // its shared strings, and validate/allocate for the event tags alone.
+        let mut merged = Vec::with_capacity(base.len() + tags.overrides.len());
+        merged.extend_from_slice(base);
+        for &(key, value) in tags.overrides {
             validate_tag(key, value)?;
-            merged.insert(key, value);
+            let attribute = KeyValue::new(Arc::<str>::from(key), Arc::<str>::from(value));
+            match merged.binary_search_by(|item| item.key.as_str().cmp(key)) {
+                Ok(index) => merged[index] = attribute,
+                Err(index) => merged.insert(index, attribute),
+            }
         }
-
-        Ok(Cow::Owned(
-            merged
-                .into_iter()
-                .map(|(key, value)| KeyValue::new(key.to_owned(), value.to_owned()))
-                .collect(),
-        ))
+        Ok(Cow::Owned(merged))
     }
 
     fn shutdown(&self) -> Result<()> {
@@ -457,15 +509,29 @@ impl MetricsClient {
             duration_histograms: Mutex::new(HashMap::new()),
             runtime_reader,
             default_attributes: default_tags
-                .iter()
-                .map(|(key, value)| KeyValue::new(key.clone(), value.clone()))
+                .into_iter()
+                .map(|(key, value)| KeyValue::new(Arc::<str>::from(key), Arc::<str>::from(value)))
                 .collect(),
-            default_tags,
         })))
+    }
+
+    pub(crate) fn prepare_attributes(&self, tags: &[(&str, &str)]) -> Result<Arc<[KeyValue]>> {
+        Ok(self.0.attributes(tags.into())?.into())
+    }
+
+    pub(crate) fn attributes_for_tags<'a>(
+        &'a self,
+        tags: MetricTags<'a>,
+    ) -> Result<Cow<'a, [KeyValue]>> {
+        self.0.attributes(tags)
     }
 
     /// Send a single counter increment.
     pub fn counter(&self, name: &str, inc: i64, tags: &[(&str, &str)]) -> Result<()> {
+        self.counter_with_tags(name, inc, tags.into())
+    }
+
+    pub(crate) fn counter_with_tags(&self, name: &str, inc: i64, tags: MetricTags<'_>) -> Result<()> {
         self.0.counter(name, /*description*/ None, inc, tags)
     }
 
@@ -477,11 +543,26 @@ impl MetricsClient {
         inc: i64,
         tags: &[(&str, &str)],
     ) -> Result<()> {
-        self.0.counter(name, Some(description), inc, tags)
+        self.0.counter(name, Some(description), inc, tags.into())
     }
 
-    /// Send a single histogram sample.
+    /// Record an integer sample in the existing floating-point distribution
+    /// and its signed 64-bit last-sample companion.
+    ///
+    /// The distribution may round outside `[-2^53, 2^53]`. To read the
+    /// exact latest value per attribute set, select the companion metric
+    /// in the instrumentation scope formed from the prefix and this name.
+    /// The companion is a gauge, not a history of individual observations.
     pub fn histogram(&self, name: &str, value: i64, tags: &[(&str, &str)]) -> Result<()> {
+        self.histogram_with_tags(name, value, tags.into())
+    }
+
+    pub(crate) fn histogram_with_tags(
+        &self,
+        name: &str,
+        value: i64,
+        tags: MetricTags<'_>,
+    ) -> Result<()> {
         self.0.histogram(name, value, tags)
     }
 
@@ -520,6 +601,15 @@ impl MetricsClient {
         duration: Duration,
         tags: &[(&str, &str)],
     ) -> Result<()> {
+        self.record_duration_with_tags(name, duration, tags.into())
+    }
+
+    pub(crate) fn record_duration_with_tags(
+        &self,
+        name: &str,
+        duration: Duration,
+        tags: MetricTags<'_>,
+    ) -> Result<()> {
         self.0.duration_histogram(
             name,
             (duration.as_secs_f64() * 1000.0).min(i64::MAX as f64),
@@ -539,6 +629,17 @@ impl MetricsClient {
         duration: Duration,
         tags: &[(&str, &str)],
     ) -> Result<()> {
+        self.record_count_and_duration_with_tags(count_name, duration_name, inc, duration, tags.into())
+    }
+
+    pub(crate) fn record_count_and_duration_with_tags(
+        &self,
+        count_name: &str,
+        duration_name: &str,
+        inc: i64,
+        duration: Duration,
+        tags: MetricTags<'_>,
+    ) -> Result<()> {
         self.0
             .counter_and_duration(count_name, duration_name, inc, duration, tags)
     }
@@ -556,7 +657,7 @@ impl MetricsClient {
     ) -> Result<()> {
         validate_metric_name(count_name)?;
         validate_metric_name(duration_name)?;
-        let attributes = self.0.attributes(tags)?;
+        let attributes = self.0.attributes(tags.into())?;
         self.0.record_counter(
             count_name,
             Some(count_description),
@@ -588,7 +689,7 @@ impl MetricsClient {
             SECOND_DURATION_UNIT,
             description,
             SECOND_DURATION_BOUNDARIES,
-            tags,
+            tags.into(),
         )
     }
 
@@ -598,10 +699,7 @@ impl MetricsClient {
         tags: &[(&str, &str)],
     ) -> std::result::Result<Timer, MetricsError> {
         validate_metric_name(name)?;
-        for (key, value) in tags {
-            validate_tag(key, value)?;
-        }
-        Ok(Timer::new(name, tags, self))
+        Ok(Timer::new(name, self.prepare_attributes(tags)?, self))
     }
 
     /// Collect a runtime metrics snapshot without shutting down the provider.

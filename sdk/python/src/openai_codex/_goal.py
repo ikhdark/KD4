@@ -5,7 +5,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Awaitable, Callable, Iterator
 
-from ._limits import _NotificationQueue
+from ._limits import _NotificationQueue, _NotificationSize, _StickyFailure
+from ._presence import UNSET
 from .generated.notification_registry import notification_turn_id
 from .generated.v2_all import (
     ThreadGoalClearedNotification,
@@ -48,11 +49,12 @@ class _GoalOperationState:
     _notifications: _NotificationQueue = field(
         default_factory=lambda: _NotificationQueue(operation_deadline=True)
     )
-    _failure: BaseException | None = None
+    _failure: _StickyFailure | None = None
+    _turn_timeout_s: float | None = None
     _finished: bool = False
     _turn_routing_active: bool = False
 
-    def observe(self, notification: Notification) -> bool:
+    def observe(self, notification: Notification, *, size: _NotificationSize | None = None) -> bool:
         payload = notification.payload
         with self._condition:
             if self._failure is not None:
@@ -62,31 +64,50 @@ class _GoalOperationState:
                 ThreadGoalClearedNotification | ThreadGoalUpdatedNotification,
             ):
                 return False
-            # Retain before changing lifecycle state: overflow can be retried
-            # after another congested route is failed, without duplicate state.
-            if not self._notifications.put(notification):
+            current = self.current_turn_id
+            completed = self.completed_turn
+            status = self.status
+            cleared = self.cleared
+            first_start = isinstance(payload, TurnStartedNotification) and self.started_turn is None
+            interrupted = False
+            if isinstance(payload, TurnStartedNotification):
+                current = payload.turn.id
+            elif isinstance(payload, TurnCompletedNotification):
+                completed = payload.turn
+                if current == payload.turn.id:
+                    current = None
+                    interrupted = payload.turn.status == TurnStatus.interrupted
+            elif isinstance(payload, ThreadGoalUpdatedNotification):
+                status = payload.goal.status
+                if status == ThreadGoalStatus.active:
+                    cleared = False
+            elif isinstance(payload, ThreadGoalClearedNotification):
+                cleared = True
+            terminal = (
+                current is None
+                and completed is not None
+                and (interrupted or cleared or _terminal_goal_status(status))
+            )
+            # Switch from startup to execution on first retained start, and
+            # clear the execution deadline only with a retained logical terminal.
+            # Publish state only after admission so overflow can safely retry.
+            if not self._notifications.put(
+                notification,
+                terminal=terminal,
+                size=size,
+                start_timeout_s=self._turn_timeout_s if first_start else UNSET,
+            ):
                 return True
             if isinstance(payload, TurnStartedNotification):
                 if self.logical_turn_id is None:
                     self.logical_turn_id = payload.turn.id
-                self.current_turn_id = payload.turn.id
-                if self.started_turn is None:
+                if first_start:
                     self.started_turn = payload.turn
-            elif isinstance(payload, TurnCompletedNotification):
-                self.completed_turn = payload.turn
-                if self.current_turn_id == payload.turn.id:
-                    self.current_turn_id = None
-            elif isinstance(payload, ThreadGoalUpdatedNotification):
-                self.status = payload.goal.status
-                if self.status == ThreadGoalStatus.active:
-                    self.cleared = False
-            elif isinstance(payload, ThreadGoalClearedNotification):
-                self.cleared = True
-            if (
-                self.current_turn_id is None
-                and self.completed_turn is not None
-                and (self.cleared or _terminal_goal_status(self.status))
-            ):
+            self.current_turn_id = current
+            self.completed_turn = completed
+            self.status = status
+            self.cleared = cleared
+            if terminal:
                 self._finished = True
             self._condition.notify_all()
         return True
@@ -102,18 +123,20 @@ class _GoalOperationState:
         with self._condition:
             while self.started_turn is None or self.logical_turn_id is None:
                 if self._failure is not None:
-                    raise self._failure
+                    raise self._failure.exception()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
                 self._condition.wait(remaining)
             return self.logical_turn_id
 
-    def fail(self, exc: BaseException) -> None:
+    def fail(self, exc: BaseException | _StickyFailure) -> None:
         with self._condition:
-            self._failure = exc
+            if self._failure is None:
+                self._failure = exc if isinstance(exc, _StickyFailure) else _StickyFailure(exc)
+            failure = self._failure
             self._condition.notify_all()
-        self._notifications.put(exc)
+        self._notifications.fail(failure)
 
     def next_notification(self, timeout_s: float | None = None) -> Notification:
         item = self._notifications.get(timeout=timeout_s)
@@ -192,7 +215,16 @@ def _logical_completion(
     final_turn = completed.turn
     started_at = started.started_at if started is not None else final_turn.started_at
     duration_ms = final_turn.duration_ms
-    if started_at is not None and final_turn.completed_at is not None:
+    if (
+        (
+            duration_ms is None
+            or (started is not None and started.id != final_turn.id)
+        )
+        and started_at is not None
+        and final_turn.completed_at is not None
+    ):
+        # For a multi-turn goal, preserve elapsed wall time including the gaps
+        # between turns. The legacy server only supplies whole-second endpoints.
         duration_ms = max(0, final_turn.completed_at - started_at) * 1000
     updates: dict[str, object] = {
         "id": logical_turn_id,

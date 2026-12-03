@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 
 use codex_utils_string::xml_text_len;
 
-use crate::catalog::SkillCatalog;
+use crate::catalog::SharedSkillCatalog;
 use crate::catalog::SkillCatalogEntry;
 use crate::catalog::SkillSourceKind;
 use crate::fragments::AvailableSkillsInstructions;
@@ -25,7 +25,7 @@ const TRUNCATED_SKILL_DESCRIPTION_SUFFIX: &str = "...";
     fields(catalog_entry_count = catalog.entries.len())
 )]
 pub(crate) fn available_skills_fragment(
-    catalog: &SkillCatalog,
+    catalog: &SharedSkillCatalog,
 ) -> Option<AvailableSkillsInstructions> {
     // Reserve space for bounded omission and recovery guidance.
     let mut total_bytes = 1_024usize;
@@ -59,14 +59,16 @@ pub(crate) fn available_skills_fragment(
         skill_lines.push(line);
     }
 
-    let incomplete = catalog.continuation.is_some();
-    if skill_lines.is_empty() && omitted == 0 && !incomplete {
+    let can_continue = catalog.continuation.is_some();
+    if skill_lines.is_empty() && omitted == 0 && !can_continue {
         return None;
     }
     if catalog.discovery_blocked() {
         skill_lines.push("- Orchestrator skill discovery stopped on repeated pagination. Known skills remain available; use skills.list and follow next_cursor to retry incomplete discovery.".to_string());
-    } else if incomplete {
+    } else if can_continue {
         skill_lines.push("- Orchestrator skill discovery is incomplete; undiscovered skills may still be available. Continue discovery only if needed for this task.".to_string());
+    } else if !catalog.is_complete() {
+        skill_lines.push("- Skill discovery is incomplete. This listing does not establish absence or uniqueness; check provider availability or metadata if a needed skill is missing.".to_string());
     }
     if omitted > 0 {
         let skill_word = if omitted == 1 { "skill" } else { "skills" };
@@ -74,7 +76,7 @@ pub(crate) fn available_skills_fragment(
             "- {omitted} additional {skill_word} omitted from this bounded skills list."
         ));
     }
-    if incomplete
+    if can_continue
         || catalog.entries.iter().any(|entry| {
             entry.enabled
                 && entry.prompt_visible
@@ -161,8 +163,34 @@ pub(crate) fn minimum_selected_prompt_bytes(entry: &SkillCatalogEntry) -> usize 
     )
 }
 
+pub(crate) struct PreparedSkillPrompt {
+    prefix: String,
+    full_escaped_bytes: usize,
+    fingerprint: u64,
+}
+
+impl PreparedSkillPrompt {
+    pub(crate) fn new(contents: &str, entry: &SkillCatalogEntry) -> Self {
+        let full_escaped_bytes = xml_text_len(contents);
+        let fingerprint = if entry.authority.kind == SkillSourceKind::Orchestrator {
+            // Even a small body may be truncated by sharing the contribution budget.
+            crate::tools::read::value_fingerprint(contents)
+        } else {
+            0
+        };
+        // XML escaping cannot shrink the body, so no selected fragment needs
+        // source bytes beyond this valid UTF-8 prefix.
+        let (prefix, _) = truncate_utf8_to_bytes(contents, MAX_SELECTED_PROMPT_BYTES);
+        Self { prefix, full_escaped_bytes, fingerprint }
+    }
+
+    pub(crate) fn complete_cost(&self, entry: &SkillCatalogEntry) -> usize {
+        prompt_envelope_len(entry).saturating_add(self.full_escaped_bytes)
+    }
+}
+
 pub(crate) fn main_prompt_fragment(
-    contents: &str,
+    prompt: PreparedSkillPrompt,
     entry: &SkillCatalogEntry,
     budget: usize,
 ) -> Option<(SkillInstructions, bool)> {
@@ -173,15 +201,10 @@ pub(crate) fn main_prompt_fragment(
         source_scope: entry.source_scope,
     };
     let body_room = budget.checked_sub(prompt_envelope_len(entry))?;
-    if contents.len() <= body_room && xml_text_len(contents) <= body_room {
-        return Some((fragment(contents.to_string()), false));
+    if prompt.full_escaped_bytes <= body_room {
+        return Some((fragment(prompt.prefix), false));
     }
-    let fingerprint = if entry.authority.kind == SkillSourceKind::Orchestrator {
-        crate::tools::read::value_fingerprint(contents)
-    } else {
-        0
-    };
-    let recovery = PromptRecovery::new(entry, fingerprint);
+    let recovery = PromptRecovery::new(entry, prompt.fingerprint);
     let remaining = body_room.checked_sub(recovery.rendered_base_len)?;
     if recovery.offset_digits(0) > remaining {
         return None;
@@ -189,7 +212,7 @@ pub(crate) fn main_prompt_fragment(
     let mut escaped_len = 0usize;
     let mut end = 0usize;
     let mut utf8 = [0u8; 4];
-    for ch in contents.chars() {
+    for ch in prompt.prefix.chars() {
         escaped_len += xml_text_len(ch.encode_utf8(&mut utf8));
         let next = end + ch.len_utf8();
         if escaped_len + recovery.offset_digits(next) > remaining {
@@ -197,7 +220,8 @@ pub(crate) fn main_prompt_fragment(
         }
         end = next;
     }
-    let mut recovered_contents = contents[..end].to_string();
+    let mut recovered_contents = prompt.prefix;
+    recovered_contents.truncate(end);
     recovery.append_to(&mut recovered_contents, end);
     Some((fragment(recovered_contents), true))
 }

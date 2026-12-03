@@ -1,3 +1,4 @@
+use super::thread_list_state::WeakGateRegistry;
 use super::token_usage_replay::TokenUsageReplaySnapshot;
 use super::AgentStatus;
 use super::Arc;
@@ -38,6 +39,7 @@ use super::ThreadWatchManager;
 use super::Turn;
 use super::TurnItemsView;
 use super::apply_bespoke_event_handling;
+use crate::bespoke_event_handling::CommandOutputDecoder;
 use super::build_legacy_api_turns_from_rollout_items;
 use super::info;
 use super::internal_error;
@@ -141,7 +143,7 @@ impl ThreadUnloadAuthorityState {
 
 pub(crate) struct PendingThreadUnloads {
     state: Mutex<ThreadUnloadAuthorityState>,
-    admission_gates: std::sync::Mutex<HashMap<ThreadId, std::sync::Weak<Semaphore>>>,
+    admission_gates: std::sync::Mutex<WeakGateRegistry<ThreadId, Semaphore>>,
 }
 
 impl Default for PendingThreadUnloads {
@@ -155,17 +157,10 @@ impl Default for PendingThreadUnloads {
 
 impl PendingThreadUnloads {
     fn admission_gate(&self, thread_id: ThreadId) -> Arc<Semaphore> {
-        let mut gates = self
-            .admission_gates
+        self.admission_gates
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        gates.retain(|_, gate| gate.strong_count() > 0);
-        if let Some(gate) = gates.get(&thread_id).and_then(std::sync::Weak::upgrade) {
-            return gate;
-        }
-        let gate = Arc::new(Semaphore::new(1));
-        gates.insert(thread_id, Arc::downgrade(&gate));
-        gate
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(thread_id, || Semaphore::new(1))
     }
 
     pub(super) async fn begin(&self, thread_id: ThreadId) -> bool {
@@ -818,6 +813,7 @@ pub(super) async fn ensure_listener_task_running(
     tokio::spawn(async move {
         unloading_state.register_listener(listener_generation).await;
         let mut shutdown_observed = false;
+        let mut command_output = CommandOutputDecoder::default();
         let mut prefer_event = false;
         loop {
             tokio::select! {
@@ -884,6 +880,7 @@ pub(super) async fn ensure_listener_task_running(
                             &conversation,
                             &thread_state,
                             event,
+                            &mut command_output,
                         ).await;
                     },
                 },
@@ -996,6 +993,7 @@ async fn process_thread_listener_event(
     conversation: &Arc<CodexThread>,
     thread_state: &Arc<Mutex<ThreadState>>,
     event: codex_protocol::protocol::Event,
+    command_output: &mut CommandOutputDecoder,
 ) {
     let (is_current_turn, summary_failed) = {
         let state = thread_state.lock().await;
@@ -1034,8 +1032,11 @@ async fn process_thread_listener_event(
     };
     let (active_turn_id, raw_events_enabled, reconciled_wait_items) = {
         let mut state = thread_state.lock().await;
-        let reconciled_wait_items =
-            state.track_current_turn_event_with_reconciled_wait_items(&event.id, &event.msg);
+        let reconciled_wait_items = state.track_current_turn_event_with_reconciled_wait_items(
+            conversation_id,
+            &event.id,
+            &event.msg,
+        );
         (
             state.open_turn_id().map(str::to_owned),
             state.experimental_raw_events,
@@ -1086,6 +1087,7 @@ async fn process_thread_listener_event(
         Arc::clone(&context.thread_list_state_permit),
         context.fallback_model_provider.clone(),
         queue_pause_error,
+        command_output,
     )
     .await;
     if queue_completed
@@ -1167,7 +1169,7 @@ pub(super) async fn finish_thread_unload(
                     if removed_expected && emit_thread_closed {
                         // The sender owns the remaining budget and records admission or
                         // failure before this exact unload marker and registry lease are released.
-                        outgoing
+                        let outcome = outgoing
                             .send_terminal_broadcast_until(
                                 ServerNotification::ThreadClosed(ThreadClosedNotification {
                                     thread_id: thread_id_string,
@@ -1175,6 +1177,11 @@ pub(super) async fn finish_thread_unload(
                                 deadline,
                             )
                             .await;
+                        if outcome == crate::outgoing_message::TerminalBroadcastOutcome::FailedBeforeRouteSnapshot {
+                            // Retirement already committed. Do not retry against a
+                            // newer set of routes or undo the thread removal.
+                            warn!(%thread_id, "thread closed without broadcast admission or route retirement");
+                        }
                     }
                 } else {
                     warn!("thread {thread_id} was replaced before teardown finalized; preserving and rearming the replacement");

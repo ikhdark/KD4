@@ -3,8 +3,6 @@ use codex_config::McpServerEnvVar;
 use codex_config::McpServerTransportConfig;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
-use serde::Deserialize;
-use serde::Deserializer;
 use serde_json::Map as JsonMap;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
@@ -36,64 +34,36 @@ pub struct PluginMcpConfigParseOutcome {
     pub errors: Vec<PluginMcpServerParseError>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PluginMcpServersFile {
-    #[serde(alias = "mcp_servers", deserialize_with = "deserialize_server_map")]
-    mcp_servers: BTreeMap<String, JsonValue>,
+fn declares_transport(value: &JsonValue) -> bool {
+    value.get("command").is_some_and(JsonValue::is_string)
+        || value.get("url").is_some_and(JsonValue::is_string)
 }
 
-fn is_transport_declaration(servers: &BTreeMap<String, JsonValue>) -> bool {
-    servers.get("command").is_some_and(JsonValue::is_string)
-        || servers.get("url").is_some_and(JsonValue::is_string)
-}
-
-fn deserialize_server_map<'de, D>(deserializer: D) -> Result<BTreeMap<String, JsonValue>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let servers = BTreeMap::deserialize(deserializer)?;
-    // Let the untagged fallback retain a bare server named after a wrapper.
-    if is_transport_declaration(&servers) {
-        return Err(serde::de::Error::custom(
-            "expected a server map, not a transport",
-        ));
-    }
-    Ok(servers)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum PluginMcpFile {
-    McpServersObject(PluginMcpServersFile),
-    ServerMap(BTreeMap<String, JsonValue>),
-}
-
-impl PluginMcpFile {
-    fn into_mcp_servers(self) -> Result<BTreeMap<String, JsonValue>, serde_json::Error> {
-        match self {
-            Self::McpServersObject(file) => Ok(file.mcp_servers),
-            Self::ServerMap(servers) => {
-                // Duplicate aliases make the wrapped variant fail. Do not then
-                // reinterpret two wrapper maps as individual server configs.
-                let wrapper = |key: &str| {
-                    servers
-                        .get(key)
-                        .and_then(JsonValue::as_object)
-                        .is_some_and(|object| {
-                            !object.get("command").is_some_and(JsonValue::is_string)
-                                && !object.get("url").is_some_and(JsonValue::is_string)
-                        })
-                };
-                if wrapper("mcpServers") && wrapper("mcp_servers") {
-                    return Err(serde::de::Error::custom(
-                        "plugin MCP config must not contain both mcpServers and mcp_servers wrappers",
-                    ));
-                }
-                Ok(servers)
-            }
+fn plugin_mcp_server_map(
+    mut servers: BTreeMap<String, JsonValue>,
+) -> Result<BTreeMap<String, JsonValue>, serde_json::Error> {
+    let is_wrapper_candidate = |key: &str| {
+        servers.get(key).is_some_and(|value| value.is_object() && !declares_transport(value))
+    };
+    let wrapper = match (is_wrapper_candidate("mcpServers"), is_wrapper_candidate("mcp_servers")) {
+        (true, true) => {
+            return Err(<serde_json::Error as serde::de::Error>::custom(
+                "plugin MCP config must not contain both mcpServers and mcp_servers wrappers",
+            ));
         }
+        (true, false) => "mcpServers",
+        (false, true) => "mcp_servers",
+        (false, false) => return Ok(servers),
+    };
+    // A sibling transport is a bare server declaration, not wrapper metadata.
+    // Keep it even if the alias-named bare server has malformed transport fields.
+    if servers.iter().any(|(key, value)| key != wrapper && declares_transport(value)) {
+        return Ok(servers);
     }
+    let Some(JsonValue::Object(wrapped)) = servers.remove(wrapper) else {
+        unreachable!("wrapper was classified as an object");
+    };
+    Ok(wrapped.into_iter().collect())
 }
 
 /// Parses camelCase/snake_case wrappers or a bare server map and normalizes each server.
@@ -136,10 +106,10 @@ fn parse_plugin_mcp_config_from(
     contents: &str,
     source: PluginMcpSource<'_>,
 ) -> Result<PluginMcpConfigParseOutcome, serde_json::Error> {
-    let parsed = serde_json::from_str::<PluginMcpFile>(contents)?;
+    let parsed = serde_json::from_str::<BTreeMap<String, JsonValue>>(contents)?;
     let mut outcome = PluginMcpConfigParseOutcome::default();
 
-    for (name, config_value) in parsed.into_mcp_servers()? {
+    for (name, config_value) in plugin_mcp_server_map(parsed)? {
         match normalize_plugin_mcp_server(config_value, source) {
             Ok(config) => {
                 outcome.servers.insert(name, config);

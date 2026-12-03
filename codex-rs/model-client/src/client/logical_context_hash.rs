@@ -1,5 +1,7 @@
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::Weak;
 use std::time::Instant;
 
 use codex_api::ResponsesApiRequest;
@@ -9,13 +11,13 @@ use codex_turn_timing::TurnTimingState;
 use sha2::Digest;
 use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
 
 /// Only the preceding logical request in this turn. This is measurement state,
 /// not proof of a dispatch or authority to reuse a provider response ID.
 #[derive(Default)]
 pub(super) struct LogicalContextHash {
-    previous: Option<Prefix>,
+    previous: Arc<Mutex<Option<(u64, Arc<Prefix>)>>>,
+    next_sequence: u64,
 }
 
 struct Prefix {
@@ -55,57 +57,78 @@ impl Write for HashWriter {
     }
 }
 
-pub(super) struct PendingLogicalContextHash {
-    task: AbortOnDropHandle<(LogicalContextHash, Option<String>)>,
-    _cancel_on_drop: tokio_util::sync::DropGuard,
+pub(super) struct LogicalContextHashMeasurement {
+    owner: Weak<Mutex<Option<(u64, Arc<Prefix>)>>>,
+    sequence: u64,
 }
 
 impl LogicalContextHash {
-    pub(super) fn start(&mut self, request: ResponsesApiRequest) -> PendingLogicalContextHash {
-        let mut context = std::mem::take(self);
-        let cancellation = CancellationToken::new();
-        let cancel_on_drop = cancellation.clone().drop_guard();
-        let span = tracing::Span::current();
-        let task = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-            let _span = span.enter();
-            let started = tracing::enabled!(target: "codex.prompt_measurement", tracing::Level::DEBUG)
-                .then(Instant::now);
-            let hash = context.measure(&request, cancellation).ok().map(|(hash, bytes, reused_bytes)| {
-                if let Some(started) = started {
-                    tracing::debug!(target: "codex.prompt_measurement",
-                        measurement_phase = "logical_context_hash",
-                        elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                        serialized_bytes = bytes,
-                        reused_prefix_bytes = reused_bytes,
-                        logical_sha256 = hash.as_str(),
-                        "logical prompt measurement");
-                }
-                hash
-            });
-            (context, hash)
-        }));
-        PendingLogicalContextHash { task, _cancel_on_drop: cancel_on_drop }
+    pub(super) fn begin(&mut self) -> LogicalContextHashMeasurement {
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        LogicalContextHashMeasurement {
+            owner: Arc::downgrade(&self.previous),
+            sequence: self.next_sequence,
+        }
     }
+}
 
-    pub(super) async fn collect(
-        &mut self,
-        mut pending: PendingLogicalContextHash,
+impl LogicalContextHashMeasurement {
+    pub(super) fn measure_and_publish(
+        self,
+        request: &ResponsesApiRequest,
+        cancellation: &CancellationToken,
         timing: &TurnTimingState,
+        identity: &super::ResponseAttemptIdentity,
     ) {
-        if let Ok((context, hash)) = (&mut pending.task).await {
-            *self = context;
-            if let Some(hash) = hash {
-                timing.record_model_context_sha256(hash);
-            }
+        let owner = self.owner.upgrade();
+        let previous = owner.as_ref().and_then(|owner| {
+            let previous = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            previous.as_ref().filter(|(sequence, _)| *sequence < self.sequence)
+                .map(|(_, prefix)| Arc::clone(prefix))
+        });
+        let started = tracing::enabled!(target: "codex.prompt_measurement", tracing::Level::DEBUG)
+            .then(Instant::now);
+        let Ok((hash, bytes, reused_bytes, prefix)) =
+            Self::measure(previous.as_deref(), request, cancellation)
+        else {
+            return;
+        };
+        if cancellation.is_cancelled() {
+            return;
+        }
+        if let Some(started) = started {
+            tracing::debug!(target: "codex.prompt_measurement",
+                measurement_phase = "logical_context_hash",
+                elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                serialized_bytes = bytes,
+                reused_prefix_bytes = reused_bytes,
+                logical_sha256 = hash.as_str(),
+                "logical prompt measurement");
+        }
+        timing.record_model_context_sha256_for_request(
+            &identity.sampling_request_id,
+            &identity.physical_attempt_id,
+            hash,
+        );
+        if let Some(owner) = owner {
+            let old_prefix = {
+                let mut current = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if current.as_ref().is_none_or(|(sequence, _)| *sequence < self.sequence) {
+                    current.replace((self.sequence, Arc::new(prefix)))
+                } else {
+                    None
+                }
+            };
+            drop(old_prefix);
         }
     }
 
     fn measure(
-        &mut self,
+        previous: Option<&Prefix>,
         request: &ResponsesApiRequest,
-        cancellation: CancellationToken,
-    ) -> serde_json::Result<(String, u64, u64)> {
-        let previous = self.previous.as_ref().filter(|previous| {
+        cancellation: &CancellationToken,
+    ) -> serde_json::Result<(String, u64, u64, Prefix)> {
+        let previous = previous.filter(|previous| {
             (Arc::ptr_eq(&previous.instructions, &request.instructions)
                 || previous.instructions == request.instructions)
                 && previous.input.len() <= request.input.len()
@@ -128,7 +151,7 @@ impl LogicalContextHash {
                 (writer, 0)
             }
         };
-        writer.cancellation = cancellation;
+        writer.cancellation = cancellation.clone();
         let reused_bytes = previous.map_or(0, |previous| previous.writer.bytes);
         for (index, item) in request.input.iter().enumerate().skip(skip) {
             if index != 0 {
@@ -144,22 +167,16 @@ impl LogicalContextHash {
         complete.feed(b"]");
         let hash = hex::encode(complete.hash.finalize());
 
-        if let Some(previous) = &mut self.previous {
-            previous.instructions = Arc::clone(&request.instructions);
-            previous.input = request.input.clone();
-            previous.writer = writer;
-        } else {
-            self.previous = Some(Prefix {
-                instructions: Arc::clone(&request.instructions),
-                input: request.input.clone(),
-                writer,
-            });
-        }
-        Ok((hash, complete.bytes, reused_bytes))
+        let prefix = Prefix {
+            instructions: Arc::clone(&request.instructions),
+            input: request.input.clone(),
+            writer,
+        };
+        Ok((hash, complete.bytes, reused_bytes, prefix))
     }
 }
 
-fn same_serialized_item(before: &ResponseItem, after: &ResponseItem) -> bool {
+pub(super) fn same_serialized_item(before: &ResponseItem, after: &ResponseItem) -> bool {
     if std::ptr::eq(before, after) {
         return true;
     }

@@ -45,12 +45,22 @@ pub struct RateLimitResetCreditDetails {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RateLimitsWithResetCredits {
     pub rate_limits: Vec<RateLimitSnapshot>,
+    /// Backend-supplied model associations for additional quotas, in snapshot order.
+    pub additional_rate_limit_models: Vec<AdditionalRateLimitModel>,
     /// Backend decision for ordinary included usage; absence is not permission to recover.
     pub ordinary_usage_allowed: Option<bool>,
     pub rate_limit_reset_credits: Option<RateLimitResetCreditsSummary>,
     pub account_id: Option<String>,
     pub user_id: Option<String>,
     pub rate_limit_upsell: Option<Value>,
+}
+
+/// Picker metadata association for one quota, without relying on unique names or limit IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdditionalRateLimitModel {
+    /// Position of this quota in the response's `rate_limits` vector.
+    pub rate_limit_index: usize,
+    pub normal_model_slug: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -406,13 +416,6 @@ impl ContentFragment {
 }
 
 impl TurnItem {
-    fn text_values(&self) -> Vec<String> {
-        self.content
-            .iter()
-            .filter_map(|fragment| fragment.text().map(str::to_string))
-            .collect()
-    }
-
     fn diff_text(&self) -> Option<String> {
         if self.kind == "output_diff" {
             if let Some(diff) = &self.diff
@@ -467,7 +470,7 @@ impl Turn {
     }
 
     fn user_prompt(&self) -> Option<String> {
-        let parts: Vec<String> = self
+        let parts: Vec<&str> = self
             .input_items
             .iter()
             .filter(|item| item.kind == "message")
@@ -477,17 +480,13 @@ impl Turn {
                     .map(|r| r.eq_ignore_ascii_case("user"))
                     .unwrap_or(true)
             })
-            .flat_map(TurnItem::text_values)
+            .flat_map(|item| item.content.iter().filter_map(ContentFragment::text))
             .collect();
 
         if parts.is_empty() {
             None
         } else {
-            Some(parts.join(
-                "
-
-",
-            ))
+            Some(parts.join("\n\n"))
         }
     }
 

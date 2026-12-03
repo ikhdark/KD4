@@ -1,7 +1,6 @@
+use crate::dispatch::DispatchEvents;
 use crate::accepted_lines::AcceptedLineFingerprintEventInput;
-use crate::accepted_lines::accepted_line_counts_from_unified_diff;
 use crate::accepted_lines::accepted_line_fingerprint_event_request;
-use crate::accepted_lines::accepted_line_repo_hash_for_cwd;
 use crate::events::AppServerRpcTransport;
 use crate::events::CodexAppMentionedEventRequest;
 use crate::events::CodexAppServerClientMetadata;
@@ -62,6 +61,7 @@ use crate::events::plugin_state_event_type;
 use crate::events::subagent_source_name;
 use crate::events::subagent_thread_started_event_request;
 use crate::facts::AnalyticsFact;
+use crate::facts::AnalyticsNotification;
 use crate::facts::AnalyticsJsonRpcError;
 use crate::facts::AppMentionedInput;
 use crate::facts::AppUsedInput;
@@ -91,7 +91,6 @@ use crate::serialize_enum_as_string;
 use crate::usize_to_u64;
 use codex_app_server_protocol::ClientResponse;
 use codex_app_server_protocol::CodexErrorInfo;
-use codex_app_server_protocol::CollabAgentState;
 use codex_app_server_protocol::CollabAgentStatus;
 use codex_app_server_protocol::CollabAgentTool;
 use codex_app_server_protocol::CollabAgentToolCallStatus;
@@ -102,10 +101,7 @@ use codex_app_server_protocol::CommandExecutionStatus;
 use codex_app_server_protocol::DynamicToolCallOutputContentItem;
 use codex_app_server_protocol::DynamicToolCallStatus;
 use codex_app_server_protocol::FileChangeApprovalDecision;
-use codex_app_server_protocol::FileUpdateChange;
-use codex_app_server_protocol::ImageGenerationItem;
 use codex_app_server_protocol::InitializeParams;
-use codex_app_server_protocol::McpToolCallError;
 use codex_app_server_protocol::McpToolCallStatus;
 use codex_app_server_protocol::NetworkPolicyRuleAction;
 use codex_app_server_protocol::PatchApplyStatus;
@@ -118,8 +114,6 @@ use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::TurnSteerResponse;
 use codex_app_server_protocol::UserInput;
 use codex_app_server_protocol::WebSearchAction;
-use codex_git_utils::collect_git_info;
-use codex_git_utils::get_git_repo_root;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
@@ -134,36 +128,91 @@ use codex_protocol::request_permissions::PermissionGrantScope as CorePermissionG
 use codex_protocol::request_permissions::RequestPermissionsResponse as CoreRequestPermissionsResponse;
 use sha1::Digest;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::hash::Hash;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
+use tokio::time::Instant;
 
 // Terminal facts can be dropped by the bounded analytics queue. Keep pending
 // correlation state bounded even when those facts never reach the reducer.
 const MAX_PENDING_ANALYTICS_ITEMS: usize = 4096;
+// Core normally queues profile and usage before terminal publication.
+// Give incomplete terminals a bounded catch-up window for reordered producers.
+const TURN_ENRICHMENT_GRACE: Duration = Duration::from_millis(250);
 
-fn insert_pending<K: Eq + Hash, V>(pending: &mut HashMap<K, V>, key: K, value: V) {
-    if pending.len() >= MAX_PENDING_ANALYTICS_ITEMS && !pending.contains_key(&key) {
-        tracing::warn!("dropping analytics correlation: pending item limit reached");
-        return;
+// A global capacity limit with per-turn lookup/drop work.
+struct ToolCorrelations<V> {
+    by_turn: HashMap<String, HashMap<ToolItemKey, V>>,
+    len: usize,
+}
+
+impl<V> Default for ToolCorrelations<V> {
+    fn default() -> Self {
+        Self { by_turn: HashMap::new(), len: 0 }
     }
-    pending.insert(key, value);
+}
+
+impl<V> ToolCorrelations<V> {
+    fn get_mut(&mut self, key: &ToolItemKey) -> Option<&mut V> {
+        self.by_turn.get_mut(&key.turn_id)?.get_mut(key)
+    }
+
+    fn try_insert(&mut self, key: ToolItemKey, value: V) -> bool {
+        if self.len >= MAX_PENDING_ANALYTICS_ITEMS
+            && !self.by_turn.get(&key.turn_id).is_some_and(|items| items.contains_key(&key))
+        {
+            tracing::warn!("dropping analytics tool correlation at capacity");
+            return false;
+        }
+        let replaces = self.by_turn.entry(key.turn_id.clone()).or_default()
+            .insert(key, value).is_some();
+        if !replaces {
+            self.len += 1;
+        }
+        true
+    }
+
+    fn remove(&mut self, key: &ToolItemKey) -> Option<V> {
+        let items = self.by_turn.get_mut(&key.turn_id)?;
+        let value = items.remove(key)?;
+        self.len -= 1;
+        if items.is_empty() {
+            self.by_turn.remove(&key.turn_id);
+        }
+        Some(value)
+    }
+
+    fn take_turn(&mut self, turn_id: &str) -> HashMap<ToolItemKey, V> {
+        let items = self.by_turn.remove(turn_id).unwrap_or_default();
+        self.len -= items.len();
+        items
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &ToolItemKey> {
+        self.by_turn.values().flat_map(HashMap::keys)
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct AnalyticsReducer {
     retirement_pending: bool,
+    retirement_dirty: bool,
     delivery_loss_epoch: u64,
     delivery_gap_active: bool,
-    requests: HashMap<(u64, RequestId), RequestState>,
+    requests: HashMap<(u64, RequestId), (Instant, RequestState)>,
+    pending_steers_by_turn: HashMap<String, usize>,
     turns: HashMap<String, TurnState>,
     turn_order: VecDeque<String>,
+    pending_completions: HashSet<String>,
     connections: HashMap<u64, ConnectionState>,
     threads: HashMap<String, ThreadAnalyticsState>,
-    tool_items_in_progress: HashMap<ToolItemKey, PendingToolItem>,
+    tool_items_in_progress: ToolCorrelations<PendingToolItem>,
     pending_reviews: HashMap<RequestId, PendingReviewState>,
-    item_review_summaries: HashMap<ToolItemKey, ItemReviewSummary>,
+    pending_review_ids_by_turn: HashMap<String, HashSet<RequestId>>,
+    pending_review_ids_by_item: HashMap<ToolItemKey, HashSet<RequestId>>,
+    item_review_summaries: ToolCorrelations<ItemReviewSummary>,
 }
 
 struct ConnectionState {
@@ -225,13 +274,6 @@ impl<'a> AnalyticsDropSite<'a> {
 
 
 
-    fn tool_item(
-        notification: &'a codex_app_server_protocol::ItemCompletedNotification,
-        item_id: &'a str,
-    ) -> Self {
-        Self::tool_item_parts(&notification.thread_id, &notification.turn_id, item_id)
-    }
-
     fn tool_item_parts(thread_id: &'a str, turn_id: &'a str, item_id: &'a str) -> Self {
         Self {
             event_name: "tool item",
@@ -270,7 +312,7 @@ enum MissingAnalyticsContext {
 }
 
 #[derive(Clone)]
-struct PendingReviewState {
+pub(crate) struct PendingReviewState {
     thread_id: String,
     turn_id: String,
     item_id: Option<String>,
@@ -349,6 +391,8 @@ struct PendingTurnSteerState {
 
 #[derive(Clone)]
 struct CompletedTurnState {
+    finalize_after: Instant,
+    abandoned_tools: Option<(ToolItemTerminalStatus, u64)>,
     status: Option<TurnStatus>,
     turn_error: Option<CodexErrorInfo>,
     completed_at: Option<u64>,
@@ -372,7 +416,7 @@ struct TurnState {
     timing: Option<TurnTiming>,
     completed: Option<CompletedTurnState>,
     codex_error: Option<TurnCodexError>,
-    latest_diff: Option<String>,
+    accepted_line_counts: Option<crate::accepted_lines::AcceptedLineCounts>,
     steer_count: usize,
     tool_counts: TurnToolCounts,
 }
@@ -386,7 +430,7 @@ struct ToolItemKey {
 
 struct PendingToolItem {
     started_at_ms: u64,
-    item: ThreadItem,
+    item: AnalyticsToolItem,
 }
 
 #[derive(Default)]
@@ -402,27 +446,15 @@ struct TurnToolCounts {
 }
 
 impl TurnToolCounts {
-    fn record(&mut self, item: &ThreadItem) {
-        match item {
-            ThreadItem::CommandExecution { .. } => self.shell_command += 1,
-            ThreadItem::FileChange { .. } => self.file_change += 1,
-            ThreadItem::McpToolCall { .. } => self.mcp_tool_call += 1,
-            ThreadItem::DynamicToolCall { .. } => self.dynamic_tool_call += 1,
-            ThreadItem::CollabAgentToolCall { .. } | ThreadItem::SubAgentActivity { .. } => {
-                self.subagent_tool_call += 1;
-            }
-            ThreadItem::WebSearch(_) => self.web_search += 1,
-            ThreadItem::ImageGeneration(_) => self.image_generation += 1,
-            ThreadItem::UserMessage { .. }
-            | ThreadItem::HookPrompt { .. }
-            | ThreadItem::AgentMessage { .. }
-            | ThreadItem::Plan { .. }
-            | ThreadItem::Reasoning { .. }
-            | ThreadItem::ImageView { .. }
-            | ThreadItem::Sleep { .. }
-            | ThreadItem::EnteredReviewMode { .. }
-            | ThreadItem::ExitedReviewMode { .. }
-            | ThreadItem::ContextCompaction { .. } => return,
+    fn record(&mut self, item: &AnalyticsToolItem) {
+        match &item.kind {
+            ToolAnalyticsKind::Command { .. } => self.shell_command += 1,
+            ToolAnalyticsKind::FileChange { .. } => self.file_change += 1,
+            ToolAnalyticsKind::Mcp { .. } => self.mcp_tool_call += 1,
+            ToolAnalyticsKind::Dynamic { .. } => self.dynamic_tool_call += 1,
+            ToolAnalyticsKind::Collab { .. } => self.subagent_tool_call += 1,
+            ToolAnalyticsKind::WebSearch { .. } => self.web_search += 1,
+            ToolAnalyticsKind::ImageGeneration { .. } => self.image_generation += 1,
         }
         self.total += 1;
     }
@@ -432,7 +464,8 @@ impl AnalyticsReducer {
     pub(crate) fn reset_for_auth_transition(&mut self) {
         // Connection capabilities/runtime are account-independent. Everything
         // tied to threads, turns, approvals and pending requests is retired.
-        let connections = std::mem::take(&mut self.connections);
+        let mut connections = std::mem::take(&mut self.connections);
+        connections.retain(|_, connection| !connection.closed);
         let loss_epoch = self.delivery_loss_epoch;
         let gap_active = self.delivery_gap_active;
         *self = Self::default();
@@ -441,7 +474,7 @@ impl AnalyticsReducer {
         self.delivery_gap_active = gap_active;
     }
     fn retire_closed_metadata(&mut self) {
-        if !self.retirement_pending {
+        if !self.retirement_pending || !std::mem::take(&mut self.retirement_dirty) {
             return;
         }
         let mut protected = self
@@ -450,7 +483,7 @@ impl AnalyticsReducer {
             .filter(|turn| !turn.emitted)
             .filter_map(|turn| turn.thread_id.clone())
             .collect::<std::collections::HashSet<_>>();
-        protected.extend(self.requests.values().map(|request| match request {
+        protected.extend(self.requests.values().map(|(_, request)| match request {
             RequestState::TurnStart(request) => request.thread_id.clone(),
             RequestState::TurnSteer(request) => request.thread_id.clone(),
         }));
@@ -537,16 +570,28 @@ impl AnalyticsReducer {
         if let Some(connection) = self.connections.get_mut(&connection_id) {
             connection.closed = true;
             self.retirement_pending = true;
+            self.retirement_dirty = true;
         }
         // A closed connection cannot produce a new acknowledged RPC response.
-        self.requests.retain(|(id, _), _| *id != connection_id);
-        for thread in self
-            .threads
-            .values_mut()
-            .filter(|thread| thread.connection_id == Some(connection_id))
-        {
-            thread.retire_when_unreferenced = true;
-            self.retirement_pending = true;
+        let requests = self.requests.keys()
+            .filter(|(id, _)| *id == connection_id)
+            .cloned().collect::<Vec<_>>();
+        for key in requests {
+            if let Some(RequestState::TurnSteer(request)) = self.remove_request(&key)
+                && let Some(turn) = self.turns.get_mut(&request.expected_turn_id)
+            {
+                turn.steer_history_incomplete = true;
+            }
+        }
+        let affected_threads = self.threads.keys().filter(|thread_id| {
+            self.thread_connection_id(thread_id) == Some(connection_id)
+        }).cloned().collect::<Vec<_>>();
+        for thread_id in affected_threads {
+            if let Some(thread) = self.threads.get_mut(&thread_id) {
+                thread.retire_when_unreferenced = true;
+                self.retirement_pending = true;
+            self.retirement_dirty = true;
+            }
         }
     }
 
@@ -575,7 +620,7 @@ impl AnalyticsReducer {
     async fn turn_state(
         &mut self,
         turn_id: &str,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) -> Option<&mut TurnState> {
         if !self.turns.contains_key(turn_id) {
             if self.turns.len() >= MAX_PENDING_ANALYTICS_ITEMS
@@ -589,7 +634,10 @@ impl AnalyticsReducer {
                     self.emit_turn_event(&oldest, out, true).await;
                 }
                 self.turns.remove(&oldest);
+                self.pending_completions.remove(&oldest);
                 self.clear_turn_items(&oldest);
+                self.clear_pending_reviews(&oldest);
+                self.retirement_dirty = true;
             }
             self.turn_order.push_back(turn_id.to_string());
             self.turns.insert(
@@ -606,31 +654,11 @@ impl AnalyticsReducer {
     }
 
     fn clear_turn_items(&mut self, turn_id: &str) {
-        self.tool_items_in_progress
-            .retain(|key, _| key.turn_id != turn_id);
-        self.item_review_summaries
-            .retain(|key, _| key.turn_id != turn_id);
-        self.pending_reviews
-            .retain(|_, review| review.turn_id != turn_id);
+        self.tool_items_in_progress.take_turn(turn_id);
+        self.item_review_summaries.take_turn(turn_id);
     }
 
-    pub(crate) async fn ingest(&mut self, input: AnalyticsFact, out: &mut Vec<TrackEventRequest>) {
-        let may_retire = match &input {
-            AnalyticsFact::ConnectionClosed { .. }
-            | AnalyticsFact::ClientResponse { .. }
-            | AnalyticsFact::ErrorResponse { .. }
-            | AnalyticsFact::ServerResponse { .. }
-            | AnalyticsFact::ServerRequestAborted { .. }
-            | AnalyticsFact::EffectivePermissionsApprovalResponse { .. } => true,
-            AnalyticsFact::Notification(notification) => matches!(
-                notification.as_ref(),
-                ServerNotification::ItemCompleted(_)
-                    | ServerNotification::TurnCompleted(_)
-                    | ServerNotification::ThreadClosed(_)
-                    | ServerNotification::ThreadArchived(_)
-            ),
-            _ => false,
-        };
+    pub(crate) async fn ingest(&mut self, input: AnalyticsFact, out: &mut DispatchEvents) {
         match input {
             AnalyticsFact::AuthBound { .. } => {
                 // Queue admission owns unbinding; never ingest a nested or
@@ -656,7 +684,7 @@ impl AnalyticsReducer {
                 );
             }
             AnalyticsFact::TurnRequest { connection_id, request_id, request } => {
-                self.ingest_turn_request(connection_id, request_id, request);
+                self.ingest_turn_request(connection_id, request_id, request, out).await;
             }
             AnalyticsFact::ClientResponse {
                 connection_id,
@@ -679,8 +707,8 @@ impl AnalyticsReducer {
             AnalyticsFact::Notification(notification) => {
                 self.ingest_notification(*notification, out).await;
             }
-            AnalyticsFact::ServerRequest { request } => {
-                self.ingest_server_request(*request);
+            AnalyticsFact::ServerRequest { request_id, review } => {
+                self.insert_pending_review(request_id, *review, out).await;
             }
             AnalyticsFact::ServerResponse {
                 completed_at_ms,
@@ -735,7 +763,7 @@ impl AnalyticsReducer {
                     self.ingest_turn_codex_error(*input, out).await;
                 }
                 CustomAnalyticsFact::SkillInvoked(input) => {
-                    self.ingest_skill_invoked(input, out).await;
+                    self.ingest_skill_invoked(input, out);
                 }
                 CustomAnalyticsFact::AppMentioned(input) => {
                     self.ingest_app_mentioned(input, out);
@@ -760,9 +788,7 @@ impl AnalyticsReducer {
                 }
             },
         }
-        if may_retire {
-            self.retire_closed_metadata();
-        }
+        self.retire_closed_metadata();
     }
 
     fn ingest_initialize(
@@ -806,17 +832,17 @@ impl AnalyticsReducer {
     fn ingest_subagent_thread_started(
         &mut self,
         input: SubAgentThreadStartedInput,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         if !self.admit_thread_metadata(&input.thread_id) {
             return;
         }
         let parent_thread_id = input.parent_thread_id.clone();
-        let parent_connection_id = parent_thread_id
-            .as_ref()
-            .and_then(|parent_thread_id| self.threads.get(parent_thread_id))
-            .and_then(|thread| thread.connection_id);
+        let inherited = parent_thread_id.as_deref().and_then(|id| self.thread_connection_id(id));
         let thread_state = self.threads.entry(input.thread_id.clone()).or_default();
+        if thread_state.connection_id.is_none() {
+            thread_state.connection_id = inherited;
+        }
         thread_state.retire_when_unreferenced = false;
         thread_state
             .originator
@@ -830,29 +856,70 @@ impl AnalyticsReducer {
                 subagent_source: Some(subagent_source_name(&input.subagent_source)),
                 parent_thread_id,
             });
-        if thread_state.connection_id.is_none() {
-            thread_state.connection_id = parent_connection_id;
-        }
         out.push(TrackEventRequest::ThreadInitialized(
             subagent_thread_started_event_request(input),
         ));
     }
 
-    fn ingest_turn_request(&mut self, connection_id: u64, request_id: RequestId, request: crate::facts::TurnRequestFact) {
+    async fn ingest_turn_request(
+        &mut self,
+        connection_id: u64,
+        request_id: RequestId,
+        request: crate::facts::TurnRequestFact,
+        out: &mut DispatchEvents,
+    ) {
         let state = match request {
             crate::facts::TurnRequestFact::Start { thread_id, num_input_images } => RequestState::TurnStart(
                 PendingTurnStartState { thread_id, num_input_images }),
             crate::facts::TurnRequestFact::Steer { thread_id, expected_turn_id, num_input_images } => RequestState::TurnSteer(
                 PendingTurnSteerState { thread_id, expected_turn_id, num_input_images, created_at: now_unix_seconds() }),
         };
-        insert_pending(&mut self.requests, (connection_id, request_id), state);
+        let key = (connection_id, request_id);
+        if self.requests.len() >= MAX_PENDING_ANALYTICS_ITEMS
+            && !self.requests.contains_key(&key)
+        {
+            let oldest = self.requests.iter().min_by_key(|(_, (admitted_at, state))| {
+                let known_finished = match state {
+                    RequestState::TurnStart(_) => false,
+                    RequestState::TurnSteer(request) => self.turns.get(&request.expected_turn_id)
+                        .is_some_and(|turn| turn.completed.is_some() || turn.emitted),
+                };
+                (!known_finished, *admitted_at)
+            }).map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest
+                && let Some(RequestState::TurnSteer(request)) = self.remove_request(&oldest)
+                && let Some(turn) = self.turn_state(&request.expected_turn_id, out).await
+            {
+                turn.steer_history_incomplete = true;
+            }
+            tracing::warn!("retiring analytics RPC correlation at capacity");
+        }
+        self.remove_request(&key);
+        if let RequestState::TurnSteer(request) = &state {
+            *self.pending_steers_by_turn.entry(request.expected_turn_id.clone()).or_default() += 1;
+        }
+        self.requests.insert(key, (Instant::now(), state));
+    }
+
+    fn remove_request(&mut self, key: &(u64, RequestId)) -> Option<RequestState> {
+        let (_, state) = self.requests.remove(key)?;
+        if let RequestState::TurnSteer(request) = &state
+            && let Some(count) = self.pending_steers_by_turn.get_mut(&request.expected_turn_id)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.pending_steers_by_turn.remove(&request.expected_turn_id);
+            }
+        }
+        self.retirement_dirty = true;
+        Some(state)
     }
 
 
     async fn ingest_turn_resolved_config(
         &mut self,
         input: TurnResolvedConfigFact,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         let turn_id = input.turn_id.clone();
         let thread_id = input.thread_id.clone();
@@ -863,13 +930,12 @@ impl AnalyticsReducer {
         turn_state.thread_id = Some(thread_id);
         turn_state.num_input_images = Some(num_input_images);
         turn_state.resolved_config = Some(input);
-        self.maybe_emit_turn_event(&turn_id, out).await;
     }
 
     async fn ingest_turn_token_usage(
         &mut self,
         input: TurnTokenUsageFact,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         let turn_id = input.turn_id.clone();
         let Some(turn_state) = self.turn_state(&turn_id, out).await else {
@@ -877,13 +943,12 @@ impl AnalyticsReducer {
         };
         turn_state.thread_id = Some(input.thread_id);
         turn_state.token_usage = Some(input.token_usage);
-        self.maybe_emit_turn_event(&turn_id, out).await;
     }
 
     async fn ingest_turn_profile(
         &mut self,
         input: TurnProfileFact,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         let TurnProfileFact {
             turn_id,
@@ -894,14 +959,15 @@ impl AnalyticsReducer {
             return;
         };
         turn_state.profile = Some(profile);
-        turn_state.timing = timing;
-        self.maybe_emit_turn_event(&turn_id, out).await;
+        if let Some(timing) = timing {
+            turn_state.timing = Some(timing);
+        }
     }
 
     async fn ingest_turn_codex_error(
         &mut self,
         input: TurnCodexErrorFact,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         let TurnCodexErrorFact {
             turn_id,
@@ -915,75 +981,52 @@ impl AnalyticsReducer {
         turn_state.codex_error = Some(error);
     }
 
-    async fn ingest_skill_invoked(
-        &mut self,
-        input: SkillInvokedInput,
-        out: &mut Vec<TrackEventRequest>,
-    ) {
-        let SkillInvokedInput {
-            tracking,
-            invocations,
-        } = input;
-        let mut repo_urls: HashMap<PathBuf, Option<String>> = HashMap::new();
+    fn ingest_skill_invoked(&mut self, input: SkillInvokedInput, out: &mut DispatchEvents) {
+        let SkillInvokedInput { tracking, invocations } = input;
         for invocation in invocations {
+            if out.is_full() {
+                out.dropped = true;
+                break;
+            }
             let skill_scope = match invocation.skill_scope {
                 SkillScope::User => "user",
                 SkillScope::Repo => "repo",
                 SkillScope::System => "system",
                 SkillScope::Admin => "admin",
             };
-            let repo_root = get_git_repo_root(invocation.skill_path.as_path());
-            let repo_url = if let Some(root) = repo_root.as_ref() {
-                if let Some(url) = repo_urls.get(root) {
-                    url.clone()
-                } else {
-                    let url = collect_git_info(root)
-                        .await
-                        .and_then(|info| info.repository_url);
-                    repo_urls.insert(root.clone(), url.clone());
-                    url
-                }
-            } else {
-                None
-            };
-            let skill_id = skill_id_for_local_skill(
-                repo_url.as_deref(),
-                repo_root.as_deref(),
-                invocation.skill_path.as_path(),
-                invocation.skill_name.as_str(),
-            );
-            out.push(TrackEventRequest::SkillInvocation(
-                SkillInvocationEventRequest {
-                    event_type: "skill_invocation",
-                    skill_id,
-                    skill_name: invocation.skill_name.clone(),
-                    event_params: SkillInvocationEventParams {
-                        thread_id: Some(tracking.thread_id.clone()),
-                        turn_id: Some(tracking.turn_id.clone()),
-                        invoke_type: Some(invocation.invocation_type),
-                        model_slug: Some(tracking.model_slug.clone()),
-                        product_client_id: Some(tracking.product_client_id.clone()),
-                        repo_url,
-                        skill_scope: Some(skill_scope.to_string()),
-                        plugin_id: invocation.plugin_id,
-                    },
+            out.push_with_repo(TrackEventRequest::SkillInvocation(SkillInvocationEventRequest {
+                event_type: "skill_invocation",
+                skill_id: String::new(), // filled only after repository resolution
+                skill_name: invocation.skill_name,
+                event_params: SkillInvocationEventParams {
+                    thread_id: Some(tracking.thread_id.clone()),
+                    turn_id: Some(tracking.turn_id.clone()),
+                    invoke_type: Some(invocation.invocation_type),
+                    model_slug: Some(tracking.model_slug.clone()),
+                    product_client_id: Some(tracking.product_client_id.clone()),
+                    repo_url: None,
+                    skill_scope: Some(skill_scope.to_string()),
+                    plugin_id: invocation.plugin_id,
                 },
-            ));
+            }), Some(invocation.skill_path));
         }
     }
 
-    fn ingest_app_mentioned(&mut self, input: AppMentionedInput, out: &mut Vec<TrackEventRequest>) {
+    fn ingest_app_mentioned(&mut self, input: AppMentionedInput, out: &mut DispatchEvents) {
         let AppMentionedInput { tracking, mentions } = input;
-        out.extend(mentions.into_iter().map(|mention| {
-            let event_params = codex_app_metadata(&tracking, mention);
-            TrackEventRequest::AppMentioned(CodexAppMentionedEventRequest {
+        for mention in mentions {
+            if out.is_full() {
+                out.dropped = true;
+                break;
+            }
+            out.push(TrackEventRequest::AppMentioned(CodexAppMentionedEventRequest {
                 event_type: "codex_app_mentioned",
-                event_params,
-            })
-        }));
+                event_params: codex_app_metadata(&tracking, mention),
+            }));
+        }
     }
 
-    fn ingest_app_used(&mut self, input: AppUsedInput, out: &mut Vec<TrackEventRequest>) {
+    fn ingest_app_used(&mut self, input: AppUsedInput, out: &mut DispatchEvents) {
         let AppUsedInput { tracking, app } = input;
         let event_params = codex_app_metadata(&tracking, app);
         out.push(TrackEventRequest::AppUsed(CodexAppUsedEventRequest {
@@ -992,7 +1035,7 @@ impl AnalyticsReducer {
         }));
     }
 
-    fn ingest_hook_run(&mut self, input: HookRunInput, out: &mut Vec<TrackEventRequest>) {
+    fn ingest_hook_run(&mut self, input: HookRunInput, out: &mut DispatchEvents) {
         let HookRunInput { tracking, hook } = input;
         out.push(TrackEventRequest::HookRun(CodexHookRunEventRequest {
             event_type: "codex_hook_run",
@@ -1000,7 +1043,7 @@ impl AnalyticsReducer {
         }));
     }
 
-    fn ingest_plugin_used(&mut self, input: PluginUsedInput, out: &mut Vec<TrackEventRequest>) {
+    fn ingest_plugin_used(&mut self, input: PluginUsedInput, out: &mut DispatchEvents) {
         let PluginUsedInput { tracking, plugin } = input;
         out.push(TrackEventRequest::PluginUsed(CodexPluginUsedEventRequest {
             event_type: "codex_plugin_used",
@@ -1011,7 +1054,7 @@ impl AnalyticsReducer {
     fn ingest_plugin_install_requested(
         &mut self,
         input: PluginInstallRequestedInput,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         let PluginInstallRequestedInput { tracking, request } = input;
         out.push(TrackEventRequest::PluginInstallRequested(
@@ -1025,7 +1068,7 @@ impl AnalyticsReducer {
     fn ingest_plugin_state_changed(
         &mut self,
         input: PluginStateChangedInput,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         let PluginStateChangedInput { plugin, state } = input;
         let event = CodexPluginEventRequest {
@@ -1038,7 +1081,7 @@ impl AnalyticsReducer {
     fn ingest_plugin_install_failed(
         &mut self,
         input: PluginInstallFailedInput,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         let PluginInstallFailedInput {
             plugin,
@@ -1064,7 +1107,7 @@ impl AnalyticsReducer {
         connection_id: u64,
         response: ClientResponse,
         thread_originator: Option<String>,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         match response {
             ClientResponse::ThreadStart { response, .. } => {
@@ -1103,7 +1146,7 @@ impl AnalyticsReducer {
             } => {
                 let turn_id = response.turn.id;
                 let Some(RequestState::TurnStart(pending_request)) =
-                    self.requests.remove(&(connection_id, request_id))
+                    self.remove_request(&(connection_id, request_id))
                 else {
                     return;
                 };
@@ -1113,7 +1156,6 @@ impl AnalyticsReducer {
                 turn_state.connection_id = Some(connection_id);
                 turn_state.thread_id = Some(pending_request.thread_id);
                 turn_state.num_input_images = Some(pending_request.num_input_images);
-                self.maybe_emit_turn_event(&turn_id, out).await;
             }
             ClientResponse::TurnSteer {
                 request_id,
@@ -1125,137 +1167,91 @@ impl AnalyticsReducer {
         }
     }
 
-    fn ingest_server_request(&mut self, request: ServerRequest) {
-        match request {
-            ServerRequest::CommandExecutionRequestApproval { request_id, params } => {
-                let is_network_access_review = params.network_approval_context.is_some();
-                let requested_network_access = is_network_access_review
-                    || params
-                        .proposed_network_policy_amendments
-                        .as_ref()
-                        .is_some_and(|amendments| !amendments.is_empty())
-                    || params
-                        .additional_permissions
-                        .as_ref()
-                        .and_then(|permissions| permissions.network.as_ref())
-                        .and_then(|network| network.enabled)
-                        .unwrap_or(false);
-                let requested_additional_permissions = params.additional_permissions.is_some();
-                let trigger = if params.approval_id.is_some() {
-                    ReviewTrigger::ExecveIntercept
-                } else if requested_network_access {
-                    ReviewTrigger::NetworkPolicyDenial
-                } else if requested_additional_permissions {
-                    ReviewTrigger::SandboxDenial
-                } else {
-                    ReviewTrigger::Initial
-                };
-                let Some(started_at_ms) = option_i64_to_u64(Some(params.started_at_ms)) else {
-                    return;
-                };
-                insert_pending(
-                    &mut self.pending_reviews,
-                    request_id.clone(),
-                    PendingReviewState {
-                        thread_id: params.thread_id,
-                        turn_id: params.turn_id,
-                        item_id: Some(params.item_id),
-                        review_id: user_review_id(&request_id),
-                        subject_kind: if is_network_access_review {
-                            ReviewSubjectKind::NetworkAccess
-                        } else {
-                            ReviewSubjectKind::CommandExecution
-                        },
-                        subject_name: if is_network_access_review {
-                            "network_access".to_string()
-                        } else {
-                            "command_execution".to_string()
-                        },
-                        trigger,
-                        started_at_ms,
-                        requested_additional_permissions,
-                        requested_network_access,
-                    },
-                );
-            }
-            ServerRequest::FileChangeRequestApproval { request_id, params } => {
-                let requested_additional_permissions = params.grant_root.is_some();
-                let Some(started_at_ms) = option_i64_to_u64(Some(params.started_at_ms)) else {
-                    return;
-                };
-                insert_pending(
-                    &mut self.pending_reviews,
-                    request_id.clone(),
-                    PendingReviewState {
-                        thread_id: params.thread_id,
-                        turn_id: params.turn_id,
-                        item_id: Some(params.item_id),
-                        review_id: user_review_id(&request_id),
-                        subject_kind: ReviewSubjectKind::FileChange,
-                        subject_name: "apply_patch".to_string(),
-                        trigger: if requested_additional_permissions {
-                            ReviewTrigger::SandboxDenial
-                        } else {
-                            ReviewTrigger::Initial
-                        },
-                        started_at_ms,
-                        requested_additional_permissions,
-                        requested_network_access: false,
-                    },
-                );
-            }
-            ServerRequest::PermissionsRequestApproval { request_id, params } => {
-                let requested_network_access = params
-                    .permissions
-                    .network
-                    .as_ref()
-                    .and_then(|network| network.enabled)
-                    .unwrap_or(false);
-                let requested_additional_permissions =
-                    requested_network_access || params.permissions.file_system.is_some();
-                let trigger = if requested_network_access {
-                    ReviewTrigger::NetworkPolicyDenial
-                } else if requested_additional_permissions {
-                    ReviewTrigger::SandboxDenial
-                } else {
-                    ReviewTrigger::Initial
-                };
-                let Some(started_at_ms) = option_i64_to_u64(Some(params.started_at_ms)) else {
-                    return;
-                };
-                insert_pending(
-                    &mut self.pending_reviews,
-                    request_id.clone(),
-                    PendingReviewState {
-                        thread_id: params.thread_id,
-                        turn_id: params.turn_id,
-                        item_id: Some(params.item_id),
-                        review_id: user_review_id(&request_id),
-                        subject_kind: ReviewSubjectKind::Permissions,
-                        subject_name: "permissions".to_string(),
-                        trigger,
-                        started_at_ms,
-                        requested_additional_permissions,
-                        requested_network_access,
-                    },
-                );
-            }
-            _ => {}
+    async fn insert_pending_review(
+        &mut self,
+        request_id: RequestId,
+        review: PendingReviewState,
+        out: &mut DispatchEvents,
+    ) {
+        // Seed state before retaining the review, so summary pressure can
+        // qualify the turn even if its normal baseline has not arrived yet.
+        if self.turn_state(&review.turn_id, out).await.is_none() {
+            return;
         }
+        if self.pending_reviews.len() >= MAX_PENDING_ANALYTICS_ITEMS
+            && !self.pending_reviews.contains_key(&request_id)
+        {
+            tracing::warn!("dropping analytics review correlation at capacity");
+            if let Some(turn) = self.turns.get_mut(&review.turn_id) {
+                turn.review_history_incomplete = true;
+            }
+            return;
+        }
+        self.remove_pending_review(&request_id);
+        self.pending_review_ids_by_turn.entry(review.turn_id.clone())
+            .or_default().insert(request_id.clone());
+        if let Some(key) = item_review_summary_key(&review) {
+            self.pending_review_ids_by_item.entry(key).or_default().insert(request_id.clone());
+        }
+        self.pending_reviews.insert(request_id, review);
+    }
+
+    fn remove_pending_review(&mut self, request_id: &RequestId) -> Option<PendingReviewState> {
+        let review = self.pending_reviews.remove(request_id)?;
+        if let Some(ids) = self.pending_review_ids_by_turn.get_mut(&review.turn_id) {
+            ids.remove(request_id);
+            if ids.is_empty() {
+                self.pending_review_ids_by_turn.remove(&review.turn_id);
+            }
+        }
+        if let Some(key) = item_review_summary_key(&review)
+            && let Some(ids) = self.pending_review_ids_by_item.get_mut(&key)
+        {
+            ids.remove(request_id);
+            if ids.is_empty() {
+                self.pending_review_ids_by_item.remove(&key);
+            }
+        }
+        self.retirement_dirty = true;
+        Some(review)
+    }
+
+    fn clear_pending_reviews(&mut self, turn_id: &str) {
+        if let Some(reviews) = self.pending_review_ids_by_turn.remove(turn_id) {
+            for request_id in reviews {
+                self.remove_pending_review(&request_id);
+            }
+        }
+    }
+
+    fn review_at_tool_terminal(
+        &self,
+        key: &ToolItemKey,
+        mut summary: Option<ItemReviewSummary>,
+    ) -> (Option<ItemReviewSummary>, bool) {
+        let mut pending = false;
+        for request in self.pending_review_ids_by_item.get(key).into_iter().flatten() {
+            let Some(review) = self.pending_reviews.get(request) else { continue };
+            pending = true;
+            let summary = summary.get_or_insert_with(ItemReviewSummary::default);
+            summary.requested_additional_permissions |= review.requested_additional_permissions;
+            summary.requested_network_access |= review.requested_network_access;
+        }
+        (summary, pending)
     }
 
     fn ingest_server_response(
         &mut self,
         completed_at_ms: u64,
         response: ServerResponse,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         match response {
             ServerResponse::CommandExecutionRequestApproval {
                 request_id,
                 response,
             } => {
-                let Some(pending_review) = self.pending_reviews.remove(&request_id) else {
+                let Some(pending_review) = self.remove_pending_review(&request_id) else {
                     return;
                 };
                 let (status, resolution) = command_execution_review_result(response.decision);
@@ -1272,7 +1268,7 @@ impl AnalyticsReducer {
                 request_id,
                 response,
             } => {
-                let Some(pending_review) = self.pending_reviews.remove(&request_id) else {
+                let Some(pending_review) = self.remove_pending_review(&request_id) else {
                     return;
                 };
                 let (status, resolution) = file_change_review_result(response.decision);
@@ -1294,9 +1290,9 @@ impl AnalyticsReducer {
         completed_at_ms: u64,
         request_id: RequestId,
         response: CoreRequestPermissionsResponse,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
-        let Some(pending_review) = self.pending_reviews.remove(&request_id) else {
+        let Some(pending_review) = self.remove_pending_review(&request_id) else {
             return;
         };
         let (status, resolution) = effective_permissions_review_result(&response);
@@ -1314,9 +1310,9 @@ impl AnalyticsReducer {
         &mut self,
         completed_at_ms: u64,
         request_id: RequestId,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
-        let Some(pending_review) = self.pending_reviews.remove(&request_id) else {
+        let Some(pending_review) = self.remove_pending_review(&request_id) else {
             return;
         };
         self.emit_review_event(
@@ -1334,9 +1330,9 @@ impl AnalyticsReducer {
         connection_id: u64,
         request_id: RequestId,
         error_type: Option<AnalyticsJsonRpcError>,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
-        let Some(request) = self.requests.remove(&(connection_id, request_id)) else {
+        let Some(request) = self.remove_request(&(connection_id, request_id)) else {
             return;
         };
         self.ingest_request_error_response(connection_id, request, error_type, out);
@@ -1347,7 +1343,7 @@ impl AnalyticsReducer {
         connection_id: u64,
         request: RequestState,
         error_type: Option<AnalyticsJsonRpcError>,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         match request {
             RequestState::TurnStart(_) => {}
@@ -1367,7 +1363,7 @@ impl AnalyticsReducer {
         connection_id: u64,
         pending_request: PendingTurnSteerState,
         error_type: Option<AnalyticsJsonRpcError>,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         self.emit_turn_steer_event(
             connection_id,
@@ -1381,125 +1377,108 @@ impl AnalyticsReducer {
 
     async fn ingest_notification(
         &mut self,
-        notification: ServerNotification,
-        out: &mut Vec<TrackEventRequest>,
+        notification: AnalyticsNotification,
+        out: &mut DispatchEvents,
     ) {
         match notification {
-            ServerNotification::ThreadClosed(notification) => {
+            AnalyticsNotification::Protocol(ServerNotification::ThreadClosed(notification)) => {
                 if let Some(thread) = self.threads.get_mut(&notification.thread_id) {
                     thread.retire_when_unreferenced = true;
                     self.retirement_pending = true;
+                    self.retirement_dirty = true;
                 }
             }
-            ServerNotification::ThreadArchived(notification) => {
+            AnalyticsNotification::Protocol(ServerNotification::ThreadArchived(notification)) => {
                 if let Some(thread) = self.threads.get_mut(&notification.thread_id) {
                     thread.retire_when_unreferenced = true;
                     self.retirement_pending = true;
+                    self.retirement_dirty = true;
                 }
             }
-            ServerNotification::ThreadUnarchived(notification) => {
+            AnalyticsNotification::Protocol(ServerNotification::ThreadUnarchived(notification)) => {
                 if let Some(thread) = self.threads.get_mut(&notification.thread_id) {
                     thread.retire_when_unreferenced = false;
                 }
             }
-            ServerNotification::ItemStarted(notification) => {
-                let Some(item_id) = tracked_tool_item_id(&notification.item) else {
-                    return;
-                };
-                let Some(started_at_ms) = option_i64_to_u64(Some(notification.started_at_ms))
+            AnalyticsNotification::ToolStarted { item, thread_id, turn_id, started_at_ms } => {
+                let Some(started_at_ms) = option_i64_to_u64(Some(started_at_ms))
                 else {
                     return;
                 };
-                let item_id = item_id.to_string();
+                let item_id = item.id.clone();
                 if self
                     .turns
-                    .get(&notification.turn_id)
+                    .get(&turn_id)
                     .is_some_and(|turn| turn.emitted || turn.completed.is_some())
                 {
                     return;
                 }
                 let key = ToolItemKey {
-                    thread_id: notification.thread_id,
-                    turn_id: notification.turn_id,
+                    thread_id,
+                    turn_id: turn_id.clone(),
                     item_id,
                 };
-                if self.tool_items_in_progress.len() >= MAX_PENDING_ANALYTICS_ITEMS
-                    && !self.tool_items_in_progress.contains_key(&key)
-                    && let Some(turn) = self.turn_state(&key.turn_id, out).await
+                if !self.tool_items_in_progress.try_insert(key, PendingToolItem {
+                    started_at_ms,
+                    item,
+                }) && let Some(turn) = self.turn_state(&turn_id, out).await
                 {
                     turn.tool_counts_incomplete = true;
                 }
-                insert_pending(
-                    &mut self.tool_items_in_progress,
-                    key,
-                    PendingToolItem {
-                        started_at_ms,
-                        item: notification.item,
-                    },
-                );
             }
-            ServerNotification::ItemCompleted(notification) => {
-                if matches!(notification.item, ThreadItem::SubAgentActivity { .. }) {
-                    let Some(turn_state) = self.turns.get_mut(&notification.turn_id) else {
-                        tracing::warn!(
-                            thread_id = %notification.thread_id,
-                            turn_id = %notification.turn_id,
-                            "dropping sub-agent activity tool count update: missing turn state"
-                        );
-                        return;
-                    };
-                    turn_state.tool_counts.record(&notification.item);
-                    return;
-                }
-                let Some(item_id) = tracked_tool_item_id(&notification.item) else {
-                    return;
-                };
+            AnalyticsNotification::ToolCompleted { item, thread_id, turn_id, completed_at_ms } => {
+                let item_id = item.id.as_str();
                 let key = ToolItemKey {
-                    thread_id: notification.thread_id.clone(),
-                    turn_id: notification.turn_id.clone(),
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
                     item_id: item_id.to_string(),
                 };
                 let pending_item = self.tool_items_in_progress.remove(&key);
                 let review_summary = self.item_review_summaries.remove(&key);
-                let Some(turn_state) = self.turns.get_mut(&notification.turn_id) else {
+                self.retirement_dirty |= pending_item.is_some() || review_summary.is_some();
+                let Some(turn_state) = self.turns.get_mut(&turn_id) else {
                     tracing::warn!(
-                        thread_id = %notification.thread_id,
-                        turn_id = %notification.turn_id,
+                        thread_id = %thread_id,
+                        turn_id = %turn_id,
                         item_id,
                         "dropping turn tool count update: missing turn state"
                     );
                     return;
                 };
-                turn_state.tool_counts.record(&notification.item);
+                if turn_state.emitted {
+                    return;
+                }
+                turn_state.tool_counts.record(&item);
                 let Some(pending_item) = pending_item else {
                     tracing::warn!(
-                        thread_id = %notification.thread_id,
-                        turn_id = %notification.turn_id,
+                        thread_id = %thread_id,
+                        turn_id = %turn_id,
                         item_id,
                         "dropping tool item analytics event: missing item started notification"
                     );
                     return;
                 };
-                let Some(completed_at_ms) = option_i64_to_u64(Some(notification.completed_at_ms))
+                let Some(completed_at_ms) = option_i64_to_u64(Some(completed_at_ms))
                 else {
                     return;
                 };
                 let approval_policy = self
                     .turns
-                    .get(&notification.turn_id)
+                    .get(&turn_id)
                     .and_then(|turn| turn.resolved_config.as_ref())
                     .map(|config| &config.approval_policy);
-                let review_history_complete = self.turns.get(&notification.turn_id)
+                let (review_summary, pending_review) = self.review_at_tool_terminal(&key, review_summary);
+                let review_history_complete = !pending_review && self.turns.get(&turn_id)
                     .is_some_and(|turn| !turn.review_history_incomplete);
                 let Some((connection_state, thread_state, thread_metadata)) = self
-                    .thread_context_or_warn(AnalyticsDropSite::tool_item(&notification, item_id))
+                    .thread_context_or_warn(AnalyticsDropSite::tool_item_parts(&thread_id, &turn_id, item_id))
                 else {
                     return;
                 };
                 if let Some(event) = tool_item_event(ToolItemEventInput {
-                    thread_id: &notification.thread_id,
-                    turn_id: &notification.turn_id,
-                    item: &notification.item,
+                    thread_id: &thread_id,
+                    turn_id: &turn_id,
+                    item: &item,
                     started_at_ms: pending_item.started_at_ms,
                     completed_at_ms,
                     terminal_status_override: None,
@@ -1513,28 +1492,36 @@ impl AnalyticsReducer {
                     out.push(event);
                 }
             }
-            ServerNotification::TurnStarted(notification) => {
-                let Some(turn_state) = self.turn_state(&notification.turn.id, out).await else {
+            AnalyticsNotification::SubAgentActivityCompleted { turn_id } => {
+                if let Some(turn) = self.turns.get_mut(&turn_id)
+                    && !turn.emitted
+                {
+                    turn.tool_counts.subagent_tool_call += 1;
+                    turn.tool_counts.total += 1;
+                }
+            }
+            AnalyticsNotification::TurnStarted { thread_id, turn_id, started_at } => {
+                let Some(turn_state) = self.turn_state(&turn_id, out).await else {
                     return;
                 };
-                turn_state.thread_id = Some(notification.thread_id);
+                turn_state.thread_id = Some(thread_id);
                 turn_state.start_baseline_seen = true;
-                turn_state.started_at = notification
-                    .turn
-                    .started_at
-                    .and_then(|started_at| u64::try_from(started_at).ok());
+                if let Some(started_at) = option_i64_to_u64(started_at) {
+                    turn_state.started_at = Some(started_at);
+                }
             }
-            ServerNotification::TurnDiffUpdated(notification) => {
-                let Some(turn_state) = self.turn_state(&notification.turn_id, out).await else {
+            AnalyticsNotification::TurnDiffUpdated { thread_id, turn_id, counts } => {
+                let Some(turn_state) = self.turn_state(&turn_id, out).await else {
                     return;
                 };
-                turn_state.thread_id = Some(notification.thread_id);
-                turn_state.latest_diff = Some(notification.diff);
+                turn_state.thread_id = Some(thread_id);
+                turn_state.accepted_line_counts = Some(counts);
             }
-            ServerNotification::TurnCompleted(notification) => {
-                let thread_id = notification.thread_id;
-                let turn_id = notification.turn.id;
-                let abandoned_tool_status = match &notification.turn.status {
+            AnalyticsNotification::TurnCompleted {
+                thread_id, turn_id, status, error, started_at, completed_at, duration_ms,
+                timing, timing_completed_at_ms,
+            } => {
+                let abandoned_tool_status = match &status {
                     codex_app_server_protocol::TurnStatus::Interrupted => {
                         Some(ToolItemTerminalStatus::Interrupted)
                     }
@@ -1544,57 +1531,36 @@ impl AnalyticsReducer {
                     codex_app_server_protocol::TurnStatus::Completed
                     | codex_app_server_protocol::TurnStatus::InProgress => None,
                 };
-                let completed_at = notification
-                    .turn
-                    .completed_at
-                    .and_then(|completed_at| u64::try_from(completed_at).ok());
-                // `completed_at` is whole seconds; prefer core's millisecond timing so
-                // abandoned items that started in the final second keep a valid duration.
-                let completed_at_ms = notification
-                    .timing
-                    .as_ref()
-                    .or(notification.turn.timing.as_ref())
-                    .and_then(|timing| timing.completed_at_unix_ms)
-                    .and_then(|milliseconds| u64::try_from(milliseconds).ok())
+                let timing_completed_at_ms = option_i64_to_u64(timing_completed_at_ms);
+                let completed_at = option_i64_to_u64(completed_at)
+                    .or_else(|| timing_completed_at_ms.map(|ms| ms / 1000));
+                // Prefer core's millisecond timing so items in the final
+                // second keep a valid duration.
+                let completed_at_ms = timing_completed_at_ms
                     .or_else(|| completed_at.and_then(|seconds| seconds.checked_mul(1000)));
-                // Interrupted and failed turns flush and count their abandoned
-                // items below. Only items cleared without being counted leave a gap.
-                let flushes_abandoned_tools =
-                    abandoned_tool_status.is_some() && completed_at_ms.is_some();
-                let has_uncounted_tools = self.tool_items_in_progress.keys().any(|key| {
-                    key.turn_id == turn_id
-                        && (!flushes_abandoned_tools || key.thread_id != thread_id)
-                });
                 let Some(turn_state) = self.turn_state(&turn_id, out).await else {
                     return;
                 };
-                turn_state.thread_id = Some(thread_id.clone());
-                turn_state.tool_counts_incomplete |= has_uncounted_tools;
-                turn_state.completed = Some(CompletedTurnState {
-                    status: analytics_turn_status(notification.turn.status),
-                    turn_error: notification
-                        .turn
-                        .error
-                        .and_then(|error| error.codex_error_info),
-                    completed_at,
-                    duration_ms: notification
-                        .turn
-                        .duration_ms
-                        .and_then(|duration_ms| u64::try_from(duration_ms).ok()),
-                });
-                if let (Some(terminal_status), Some(completed_at_ms)) =
-                    (abandoned_tool_status, completed_at_ms)
-                {
-                    self.emit_abandoned_tool_items(
-                        &thread_id,
-                        &turn_id,
-                        completed_at_ms,
-                        terminal_status,
-                        out,
-                    );
+                turn_state.thread_id = Some(thread_id);
+                if turn_state.timing.is_none() {
+                    turn_state.timing = timing;
                 }
-                self.clear_turn_items(&turn_id);
-                self.maybe_emit_turn_event(&turn_id, out).await;
+                if turn_state.started_at.is_none() {
+                    turn_state.started_at = option_i64_to_u64(started_at);
+                }
+                let finalize_after = turn_state.completed.as_ref().map_or_else(
+                    || Instant::now() + TURN_ENRICHMENT_GRACE,
+                    |terminal| terminal.finalize_after,
+                );
+                turn_state.completed = Some(CompletedTurnState {
+                    finalize_after,
+                    abandoned_tools: abandoned_tool_status.zip(completed_at_ms),
+                    status: analytics_turn_status(status),
+                    turn_error: error,
+                    completed_at,
+                    duration_ms: option_i64_to_u64(duration_ms),
+                });
+                self.pending_completions.insert(turn_id);
             }
             _ => {}
         }
@@ -1607,7 +1573,7 @@ impl AnalyticsReducer {
         model: String,
         initialization_mode: ThreadInitializationMode,
         thread_originator: Option<String>,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         let session_source: SessionSource = thread.source.into();
         let session_id = thread.session_id;
@@ -1632,6 +1598,7 @@ impl AnalyticsReducer {
         if let Some(originator) = thread_originator {
             thread_state.originator = Some(originator);
         }
+        self.retirement_dirty |= thread_state.connection_id.is_some() || thread_state.metadata.is_some();
         thread_state.connection_id = Some(connection_id);
         thread_state.metadata = Some(thread_metadata.clone());
         let app_server_client = thread_state.app_server_client(connection_state);
@@ -1656,7 +1623,7 @@ impl AnalyticsReducer {
         ));
     }
 
-    fn ingest_compaction(&mut self, input: CodexCompactionEvent, out: &mut Vec<TrackEventRequest>) {
+    fn ingest_compaction(&mut self, input: CodexCompactionEvent, out: &mut DispatchEvents) {
         let Some((connection_state, thread_state, thread_metadata)) =
             self.thread_context_or_warn(AnalyticsDropSite::compaction(&input))
         else {
@@ -1685,14 +1652,16 @@ impl AnalyticsReducer {
         connection_id: u64,
         request_id: RequestId,
         response: TurnSteerResponse,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         let Some(RequestState::TurnSteer(pending_request)) =
-            self.requests.remove(&(connection_id, request_id))
+            self.remove_request(&(connection_id, request_id))
         else {
             return;
         };
-        if let Some(turn_state) = self.turns.get_mut(&response.turn_id) {
+        if let Some(turn_state) = self.turns.get_mut(&response.turn_id)
+            && !turn_state.emitted
+        {
             turn_state.steer_count += 1;
         }
         self.emit_turn_steer_event(
@@ -1712,7 +1681,7 @@ impl AnalyticsReducer {
         accepted_turn_id: Option<String>,
         result: TurnSteerResult,
         rejection_reason: Option<TurnSteerRejectionReason>,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         let Some(connection_state) = self.connections.get(&connection_id) else {
             return;
@@ -1753,7 +1722,7 @@ impl AnalyticsReducer {
         status: ReviewStatus,
         resolution: ReviewResolution,
         completed_at_ms: u64,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
         if let Some(item_key) = item_review_summary_key(&pending_review) {
             self.record_item_review_summary(
@@ -1805,16 +1774,17 @@ impl AnalyticsReducer {
         if self
             .turns
             .get(&item_key.turn_id)
-            .is_some_and(|turn| turn.emitted || turn.completed.is_some())
+            .is_some_and(|turn| turn.emitted)
         {
             return;
         }
-        if !self.item_review_summaries.contains_key(&item_key) {
-            insert_pending(
-                &mut self.item_review_summaries,
-                item_key.clone(),
-                ItemReviewSummary::default(),
-            );
+        if self.item_review_summaries.get_mut(&item_key).is_none()
+            && !self.item_review_summaries.try_insert(item_key.clone(), ItemReviewSummary::default())
+        {
+            if let Some(turn) = self.turns.get_mut(&item_key.turn_id) {
+                turn.review_history_incomplete = true;
+            }
+            return;
         }
         let Some(summary) = self.item_review_summaries.get_mut(&item_key) else {
             return;
@@ -1836,19 +1806,17 @@ impl AnalyticsReducer {
         turn_id: &str,
         completed_at_ms: u64,
         terminal_status: ToolItemTerminalStatus,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
     ) {
-        let keys = self
-            .tool_items_in_progress
-            .keys()
-            .filter(|key| key.thread_id == thread_id && key.turn_id == turn_id)
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in keys {
-            let Some(pending_item) = self.tool_items_in_progress.remove(&key) else {
+        for (key, pending_item) in self.tool_items_in_progress.take_turn(turn_id) {
+            if key.thread_id != thread_id {
+                if let Some(turn) = self.turns.get_mut(turn_id) {
+                    turn.tool_counts_incomplete = true;
+                }
                 continue;
-            };
+            }
             let review_summary = self.item_review_summaries.remove(&key);
+            let (review_summary, pending_review) = self.review_at_tool_terminal(&key, review_summary);
             let (approval_policy, review_history_complete) = {
                 let Some(turn_state) = self.turns.get_mut(turn_id) else {
                     continue;
@@ -1858,7 +1826,7 @@ impl AnalyticsReducer {
                     .resolved_config
                     .as_ref()
                     .map(|config| config.approval_policy);
-                (policy, !turn_state.review_history_incomplete)
+                (policy, !pending_review && !turn_state.review_history_incomplete)
             };
             let Some((connection_state, thread_state, thread_metadata)) = self
                 .thread_context_or_warn(AnalyticsDropSite::tool_item_parts(
@@ -1888,55 +1856,59 @@ impl AnalyticsReducer {
         }
     }
 
-    async fn maybe_emit_turn_event(&mut self, turn_id: &str, out: &mut Vec<TrackEventRequest>) {
-        if self.emit_turn_event(turn_id, out, false).await {
-            self.retire_closed_metadata();
-        }
-    }
-
-    pub(crate) async fn flush_completed_turns(&mut self, out: &mut Vec<TrackEventRequest>) {
-        // The queue owner has reduced every already-queued fact. A completion
-        // must survive even if all of its earlier enrichment was dropped before
-        // the reducer first saw this turn. Keep the existing bounded turn store.
-        let pending = self.turns.iter()
-            .filter(|(_, turn)| !turn.emitted && turn.completed.is_some())
-            .map(|(turn_id, _)| turn_id.clone())
-            .collect::<Vec<_>>();
+    pub(crate) async fn flush_completed_turns(
+        &mut self,
+        out: &mut DispatchEvents,
+        caught_up: bool,
+        expired_prefix_drained: bool,
+        closing: bool,
+    ) -> Option<Instant> {
+        let now = Instant::now();
+        let mut next_deadline = None;
+        let pending = self.pending_completions.iter().cloned().collect::<Vec<_>>();
         for turn_id in pending {
-            if self.emit_turn_event(&turn_id, out, true).await {
-                self.retire_closed_metadata();
+            let Some(terminal) = self.turns.get(&turn_id).and_then(|turn| turn.completed.as_ref()) else {
+                continue;
+            };
+            let deadline = terminal.finalize_after;
+            if closing || (deadline <= now && (caught_up || expired_prefix_drained)) {
+                self.emit_turn_event(&turn_id, out, true).await;
+            } else if !caught_up || !self.emit_turn_event(&turn_id, out, false).await {
+                next_deadline = Some(next_deadline.map_or(deadline, |prior: Instant| prior.min(deadline)));
             }
         }
+        self.retire_closed_metadata();
+        next_deadline
     }
 
     async fn emit_turn_event(
         &mut self,
         turn_id: &str,
-        out: &mut Vec<TrackEventRequest>,
+        out: &mut DispatchEvents,
         allow_incomplete: bool,
     ) -> bool {
         let Some(turn_state) = self.turns.get(turn_id) else {
             return false;
         };
-        if turn_state.completed.is_none() {
+        let Some(terminal) = turn_state.completed.as_ref() else {
             return false;
-        }
+        };
+        let steer_pending = self.pending_steers_by_turn.contains_key(turn_id);
         if !allow_incomplete
-            && (turn_state.num_input_images.is_none()
+            && (steer_pending
+                || turn_state.num_input_images.is_none()
                 || turn_state.resolved_config.is_none()
-                || turn_state.profile.is_none())
+                || turn_state.profile.is_none()
+                || turn_state.token_usage.is_none())
         {
             return false;
         }
-        let Some(thread_id) = turn_state.thread_id.as_ref() else {
+        let Some(thread_id) = turn_state.thread_id.clone() else {
             return false;
         };
-        let drop_site = AnalyticsDropSite::turn(thread_id, turn_id);
-        let connection_id = turn_state.connection_id.or_else(|| {
-            self.threads
-                .get(drop_site.thread_id)
-                .and_then(|thread| thread.connection_id)
-        });
+        let abandoned_tools = terminal.abandoned_tools;
+        let drop_site = AnalyticsDropSite::turn(&thread_id, turn_id);
+        let connection_id = turn_state.connection_id.or_else(|| self.thread_connection_id(&thread_id));
         let Some(connection_id) = connection_id else {
             warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadConnection);
             return false;
@@ -1956,24 +1928,41 @@ impl AnalyticsReducer {
             warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadMetadata);
             return false;
         };
+        let app_server_client = thread_state.app_server_client(connection_state);
+        let runtime = connection_state.runtime.clone();
+        let thread_metadata = thread_metadata.clone();
+        // A real completion reduced before publication consumes its start,
+        // so it cannot also be counted as a synthetic abandonment.
+        let remaining_tools = if let Some((status, completed_at_ms)) = abandoned_tools {
+            self.emit_abandoned_tool_items(&thread_id, turn_id, completed_at_ms, status, out);
+            false
+        } else {
+            !self.tool_items_in_progress.take_turn(turn_id).is_empty()
+        };
+        let Some(turn_state) = self.turns.get_mut(turn_id) else {
+            return false;
+        };
+        turn_state.tool_counts_incomplete |= remaining_tools;
+        turn_state.steer_history_incomplete |= steer_pending;
         let turn_event = TrackEventRequest::TurnEvent(Box::new(CodexTurnEventRequest {
             event_type: "codex_turn_event",
             event_params: codex_turn_event_params(
-                thread_state.app_server_client(connection_state),
-                connection_state.runtime.clone(),
+                app_server_client,
+                runtime,
                 turn_id.to_string(),
                 turn_state,
-                thread_metadata,
+                &thread_metadata,
             ),
         }));
         let accepted_line_event = accepted_line_event_input(turn_id, turn_state);
 
         out.push(turn_event);
-        if let Some((mut input, cwd)) = accepted_line_event {
-            input.repo_hash = accepted_line_repo_hash_for_cwd(cwd.as_path()).await;
-            out.push(accepted_line_fingerprint_event_request(input));
+        if let Some((input, cwd)) = accepted_line_event {
+            out.push_with_repo(accepted_line_fingerprint_event_request(input), Some(cwd));
         }
-        self.clear_turn_items(turn_id);
+        self.item_review_summaries.take_turn(turn_id);
+        self.pending_completions.remove(turn_id);
+        self.retirement_dirty = true;
         self.turns.insert(
             turn_id.to_string(),
             TurnState {
@@ -1984,15 +1973,23 @@ impl AnalyticsReducer {
         true
     }
 
+    fn thread_connection_id<'a>(&'a self, mut thread_id: &'a str) -> Option<u64> {
+        // Even malformed ancestry cannot loop. Existing direct bindings win.
+        for _ in 0..self.threads.len() {
+            let thread = self.threads.get(thread_id)?;
+            if thread.connection_id.is_some() {
+                return thread.connection_id;
+            }
+            thread_id = thread.metadata.as_ref()?.parent_thread_id.as_deref()?;
+        }
+        None
+    }
+
     fn thread_connection_or_warn(
         &self,
         drop_site: AnalyticsDropSite<'_>,
     ) -> Option<&ConnectionState> {
-        let Some(thread_state) = self.threads.get(drop_site.thread_id) else {
-            warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadConnection);
-            return None;
-        };
-        let Some(connection_id) = thread_state.connection_id else {
+        let Some(connection_id) = self.thread_connection_id(drop_site.thread_id) else {
             warn_missing_analytics_context(&drop_site, MissingAnalyticsContext::ThreadConnection);
             return None;
         };
@@ -2021,6 +2018,116 @@ impl AnalyticsReducer {
             return None;
         };
         Some((connection_state, thread_state, thread_metadata))
+    }
+}
+
+pub(crate) fn analytics_review_request(request: &ServerRequest) -> Option<(RequestId, PendingReviewState)> {
+    match request {
+        ServerRequest::CommandExecutionRequestApproval { request_id, params } => {
+            let is_network_access_review = params.network_approval_context.is_some();
+            let requested_network_access = is_network_access_review
+                || params
+                    .proposed_network_policy_amendments
+                    .as_ref()
+                    .is_some_and(|amendments| !amendments.is_empty())
+                || params
+                    .additional_permissions
+                    .as_ref()
+                    .and_then(|permissions| permissions.network.as_ref())
+                    .and_then(|network| network.enabled)
+                    .unwrap_or(false);
+            let requested_additional_permissions = params.additional_permissions.is_some();
+            let trigger = if params.approval_id.is_some() {
+                ReviewTrigger::ExecveIntercept
+            } else if requested_network_access {
+                ReviewTrigger::NetworkPolicyDenial
+            } else if requested_additional_permissions {
+                ReviewTrigger::SandboxDenial
+            } else {
+                ReviewTrigger::Initial
+            };
+            let Some(started_at_ms) = option_i64_to_u64(Some(params.started_at_ms)) else {
+                return None;
+            };
+            let review = PendingReviewState {
+                    thread_id: params.thread_id.clone(),
+                    turn_id: params.turn_id.clone(),
+                    item_id: Some(params.item_id.clone()),
+                    review_id: user_review_id(request_id),
+                    subject_kind: if is_network_access_review {
+                        ReviewSubjectKind::NetworkAccess
+                    } else {
+                        ReviewSubjectKind::CommandExecution
+                    },
+                    subject_name: if is_network_access_review {
+                        "network_access".to_string()
+                    } else {
+                        "command_execution".to_string()
+                    },
+                    trigger,
+                    started_at_ms,
+                    requested_additional_permissions,
+                    requested_network_access,
+            };
+            Some((request_id.clone(), review))
+        }
+        ServerRequest::FileChangeRequestApproval { request_id, params } => {
+            let requested_additional_permissions = params.grant_root.is_some();
+            let Some(started_at_ms) = option_i64_to_u64(Some(params.started_at_ms)) else {
+                return None;
+            };
+            let review = PendingReviewState {
+                    thread_id: params.thread_id.clone(),
+                    turn_id: params.turn_id.clone(),
+                    item_id: Some(params.item_id.clone()),
+                    review_id: user_review_id(request_id),
+                    subject_kind: ReviewSubjectKind::FileChange,
+                    subject_name: "apply_patch".to_string(),
+                    trigger: if requested_additional_permissions {
+                        ReviewTrigger::SandboxDenial
+                    } else {
+                        ReviewTrigger::Initial
+                    },
+                    started_at_ms,
+                    requested_additional_permissions,
+                    requested_network_access: false,
+            };
+            Some((request_id.clone(), review))
+        }
+        ServerRequest::PermissionsRequestApproval { request_id, params } => {
+            let requested_network_access = params
+                .permissions
+                .network
+                .as_ref()
+                .and_then(|network| network.enabled)
+                .unwrap_or(false);
+            let requested_additional_permissions =
+                requested_network_access || params.permissions.file_system.is_some();
+            let trigger = if requested_network_access {
+                ReviewTrigger::NetworkPolicyDenial
+            } else if requested_additional_permissions {
+                ReviewTrigger::SandboxDenial
+            } else {
+                ReviewTrigger::Initial
+            };
+            let Some(started_at_ms) = option_i64_to_u64(Some(params.started_at_ms)) else {
+                return None;
+            };
+            let review = PendingReviewState {
+                    thread_id: params.thread_id.clone(),
+                    turn_id: params.turn_id.clone(),
+                    item_id: Some(params.item_id.clone()),
+                    review_id: user_review_id(request_id),
+                    subject_kind: ReviewSubjectKind::Permissions,
+                    subject_name: "permissions".to_string(),
+                    trigger,
+                    started_at_ms,
+                    requested_additional_permissions,
+                    requested_network_access,
+            };
+            Some((request_id.clone(), review))
+        }
+        _ => None
     }
 }
 
@@ -2070,208 +2177,113 @@ pub(crate) fn tracked_tool_item_id(item: &ThreadItem) -> Option<&str> {
     }
 }
 
-/// Copies a tracked tool item for queueing, or returns `None` for untracked items.
-/// Payloads the reducer never reads (command output, MCP arguments and results,
-/// dynamic tool content, collab prompts and agent messages, per-file diffs, and
-/// generated images) can each reach megabytes; queued facts must not retain them.
-pub(crate) fn analytics_tool_item(item: &ThreadItem) -> Option<ThreadItem> {
-    Some(match item {
-        ThreadItem::CommandExecution {
-            id,
-            cwd,
-            source,
-            status,
-            command_actions,
-            exit_code,
-            duration_ms,
-            ..
-        } => ThreadItem::CommandExecution {
-            environment: None,
-            output_metadata: None,
-            stdout: None,
-            stderr: None,
-            id: id.clone(),
-            command: String::new(),
-            cwd: cwd.clone(),
-            process_id: None,
-            parent_call_id: None,
-            parent_cell_id: None,
-            runtime_tool_call_id: None,
-            execution_id: None,
-            source: *source,
-            status: status.clone(),
-            // Analytics consumes action categories/counts, never command,
-            // query or display text. Keep only valid category-shaped values.
-            command_actions: command_actions.iter().map(|action| match action {
-                CommandAction::Read { path, .. } => CommandAction::Read {
-                    command: String::new(), name: String::new(), path: path.clone(),
-                },
-                CommandAction::ListFiles { .. } => CommandAction::ListFiles {
-                    command: String::new(), path: None,
-                },
-                CommandAction::Search { .. } => CommandAction::Search {
-                    command: String::new(), query: None, path: None,
-                },
-                CommandAction::Unknown { .. } => CommandAction::Unknown { command: String::new() },
-            }).collect(),
-            aggregated_output: None,
-            exit_code: *exit_code,
-            duration_ms: *duration_ms,
-        },
-        ThreadItem::FileChange {
-            id,
-            changes,
-            status,
-            ..
-        } => ThreadItem::FileChange {
-            environment: None,
-            effects: None,
-            id: id.clone(),
-            changes: changes
-                .iter()
-                .map(|change| FileUpdateChange {
-                    path: String::new(),
-                    path_uri: None,
-                    kind: change.kind.clone(),
-                    diff: String::new(),
-                })
-                .collect(),
-            status: status.clone(),
-        },
-        ThreadItem::McpToolCall {
-            id,
-            server,
-            tool,
-            status,
-            plugin_id,
-            error,
-            duration_ms,
-            ..
-        } => ThreadItem::McpToolCall {
-            id: id.clone(),
-            server: server.clone(),
-            tool: tool.clone(),
-            status: status.clone(),
-            arguments: serde_json::Value::Null,
-            app_context: None,
-            mcp_app_resource_uri: None,
-            plugin_id: plugin_id.clone(),
-            result: None,
-            error: error.as_ref().map(|_| McpToolCallError {
-                message: String::new(),
-            }),
-            duration_ms: *duration_ms,
-        },
-        ThreadItem::DynamicToolCall {
-            id,
-            tool,
-            status,
-            content_items,
-            success,
-            duration_ms,
-            ..
-        } => ThreadItem::DynamicToolCall {
-            id: id.clone(),
-            namespace: None,
-            tool: tool.clone(),
-            arguments: serde_json::Value::Null,
-            status: status.clone(),
-            content_items: content_items.as_ref().map(|items| {
-                items
-                    .iter()
-                    .map(|item| match item {
-                        DynamicToolCallOutputContentItem::InputText { .. } => {
-                            DynamicToolCallOutputContentItem::InputText {
-                                text: String::new(),
-                            }
-                        }
-                        DynamicToolCallOutputContentItem::InputImage { .. } => {
-                            DynamicToolCallOutputContentItem::InputImage {
-                                image_url: String::new(),
-                            }
-                        }
-                    })
-                    .collect()
-            }),
-            success: *success,
-            error: None,
-            duration_ms: *duration_ms,
-        },
-        ThreadItem::CollabAgentToolCall {
-            id,
-            tool,
-            status,
-            sender_thread_id,
-            receiver_thread_ids,
-            model,
-            reasoning_effort,
-            agents_states,
-            ..
-        } => ThreadItem::CollabAgentToolCall {
-            id: id.clone(),
-            tool: tool.clone(),
-            status: status.clone(),
-            sender_thread_id: sender_thread_id.clone(),
-            receiver_thread_ids: receiver_thread_ids.clone(),
-            prompt: None,
-            model: model.clone(),
-            reasoning_effort: reasoning_effort.clone(),
-            agents_states: agents_states
-                .iter()
-                .map(|(thread_id, state)| {
-                    (
-                        thread_id.clone(),
-                        CollabAgentState {
-                            completion: None,
-                            stop_cause: state.stop_cause,
-                            status: state.status.clone(),
-                            message: None,
-                            surfaced_result: None,
-                            last_agent_message: None,
-                        },
-                    )
-                })
-                .collect(),
-        },
-        ThreadItem::WebSearch(item) => ThreadItem::WebSearch(item.clone()),
-        ThreadItem::ImageGeneration(item) => ThreadItem::ImageGeneration(ImageGenerationItem {
-            id: item.id.clone(),
-            status: item.status.clone(),
-            revised_prompt: item.revised_prompt.as_ref().map(|_| String::new()),
-            result: None,
-            error: None,
-            saved_path: item.saved_path.clone(),
-            provider_usage: item.provider_usage.clone(),
-        }),
-        ThreadItem::UserMessage { .. }
-        | ThreadItem::HookPrompt { .. }
-        | ThreadItem::AgentMessage { .. }
-        | ThreadItem::Plan { .. }
-        | ThreadItem::Reasoning { .. }
-        | ThreadItem::SubAgentActivity { .. }
-        | ThreadItem::ImageView { .. }
-        | ThreadItem::Sleep { .. }
-        | ThreadItem::EnteredReviewMode { .. }
-        | ThreadItem::ExitedReviewMode { .. }
-        | ThreadItem::ContextCompaction { .. } => return None,
-    })
+pub(crate) struct AnalyticsToolItem {
+    id: String,
+    outcome: Option<(ToolItemTerminalStatus, Option<ToolItemFailureKind>)>,
+    execution_duration_ms: Option<u64>,
+    kind: ToolAnalyticsKind,
+}
+
+enum ToolAnalyticsKind {
+    Command { source: CommandExecutionSource, exit_code: Option<i32>, actions: CommandActionCounts },
+    FileChange { total: u64, counts: FileChangeCounts },
+    Mcp { server: String, tool: String, error_present: bool, plugin_id: Option<String> },
+    Dynamic { tool: String, success: Option<bool>, counts: Option<DynamicContentCounts> },
+    Collab {
+        tool: CollabAgentTool,
+        sender_thread_id: String,
+        receiver_thread_ids: Vec<String>,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+        agent_state_count: u64,
+        completed_agent_count: u64,
+        failed_agent_count: u64,
+    },
+    WebSearch { action: Option<WebSearchActionKind>, query_present: bool, query_count: Option<u64> },
+    ImageGeneration { revised_prompt_present: bool, saved_path_present: bool },
+}
+
+pub(crate) fn analytics_tool_item(item: &ThreadItem) -> Option<AnalyticsToolItem> {
+    let id = tracked_tool_item_id(item)?.to_string();
+    let (outcome, duration_ms, kind) = match item {
+        ThreadItem::CommandExecution { source, status, command_actions, exit_code, duration_ms, .. } => (
+            command_execution_outcome(status), *duration_ms,
+            ToolAnalyticsKind::Command { source: *source, exit_code: *exit_code, actions: command_action_counts(command_actions) },
+        ),
+        ThreadItem::FileChange { changes, status, .. } => (
+            patch_apply_outcome(status), None,
+            ToolAnalyticsKind::FileChange { total: usize_to_u64(changes.len()), counts: file_change_counts(changes) },
+        ),
+        ThreadItem::McpToolCall { server, tool, status, plugin_id, error, duration_ms, .. } => (
+            mcp_tool_call_outcome(status), *duration_ms,
+            ToolAnalyticsKind::Mcp { server: server.clone(), tool: tool.clone(), error_present: error.is_some(), plugin_id: plugin_id.clone() },
+        ),
+        ThreadItem::DynamicToolCall { tool, status, content_items, success, duration_ms, .. } => (
+            dynamic_tool_call_outcome(status), *duration_ms,
+            ToolAnalyticsKind::Dynamic { tool: tool.clone(), success: *success, counts: content_items.as_deref().map(dynamic_content_counts) },
+        ),
+        ThreadItem::CollabAgentToolCall { tool, status, sender_thread_id, receiver_thread_ids, model, reasoning_effort, agents_states, .. } => {
+            let mut completed_agent_count = 0;
+            let mut failed_agent_count = 0;
+            for state in agents_states.values() {
+                match state.status {
+                    CollabAgentStatus::Completed => completed_agent_count += 1,
+                    CollabAgentStatus::Errored | CollabAgentStatus::Shutdown | CollabAgentStatus::NotFound => failed_agent_count += 1,
+                    _ => {}
+                }
+            }
+            (collab_tool_call_outcome(status), None, ToolAnalyticsKind::Collab {
+                tool: tool.clone(),
+                sender_thread_id: sender_thread_id.clone(),
+                receiver_thread_ids: receiver_thread_ids.clone(),
+                model: model.clone(),
+                reasoning_effort: reasoning_effort.as_ref().and_then(serialize_enum_as_string),
+                agent_state_count: usize_to_u64(agents_states.len()),
+                completed_agent_count,
+                failed_agent_count,
+            })
+        }
+        ThreadItem::WebSearch(item) => (
+            Some(match item.status.as_deref() {
+                Some("failed") => (ToolItemTerminalStatus::Failed, Some(ToolItemFailureKind::ToolError)),
+                Some("cancelled") => (ToolItemTerminalStatus::Interrupted, None),
+                _ => (ToolItemTerminalStatus::Completed, None),
+            }), None,
+            ToolAnalyticsKind::WebSearch {
+                action: item.action.as_ref().map(web_search_action_kind),
+                query_present: !item.query.trim().is_empty(),
+                query_count: web_search_query_count(&item.query, item.action.as_ref()),
+            },
+        ),
+        ThreadItem::ImageGeneration(item) => (
+            Some(image_generation_outcome(item.status.as_str())), None,
+            ToolAnalyticsKind::ImageGeneration {
+                revised_prompt_present: item.revised_prompt.is_some(),
+                saved_path_present: item.saved_path.is_some(),
+            },
+        ),
+        _ => return None,
+    };
+    Some(AnalyticsToolItem { id, outcome, execution_duration_ms: option_i64_to_u64(duration_ms), kind })
 }
 
 fn item_review_summary_key(pending_review: &PendingReviewState) -> Option<ToolItemKey> {
     match pending_review.subject_kind {
-        ReviewSubjectKind::CommandExecution | ReviewSubjectKind::FileChange => Some(ToolItemKey {
+        ReviewSubjectKind::CommandExecution
+        | ReviewSubjectKind::FileChange
+        | ReviewSubjectKind::NetworkAccess => Some(ToolItemKey {
             thread_id: pending_review.thread_id.clone(),
             turn_id: pending_review.turn_id.clone(),
             item_id: pending_review.item_id.clone()?,
         }),
-        ReviewSubjectKind::Permissions | ReviewSubjectKind::NetworkAccess => None,
+        ReviewSubjectKind::Permissions => None,
     }
 }
 
 struct ToolItemEventInput<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
-    item: &'a ThreadItem,
+    item: &'a AnalyticsToolItem,
     started_at_ms: u64,
     completed_at_ms: u64,
     terminal_status_override: Option<ToolItemTerminalStatus>,
@@ -2308,21 +2320,10 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
         review_history_complete,
         approval_policy,
     };
-    match item {
-        ThreadItem::CommandExecution {
-            id,
-            source,
-            status,
-            command_actions,
-            exit_code,
-            duration_ms,
-            ..
-        } => {
-            let (terminal_status, failure_kind) = override_tool_item_outcome(
-                command_execution_outcome(status),
-                terminal_status_override,
-            )?;
-            let action_counts = command_action_counts(command_actions);
+    let (terminal_status, failure_kind) = override_tool_item_outcome(item.outcome, terminal_status_override)?;
+    let id = &item.id;
+    match &item.kind {
+        ToolAnalyticsKind::Command { source, exit_code, actions: action_counts } => {
             let base = tool_item_base(
                 thread_id,
                 turn_id,
@@ -2331,7 +2332,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 ToolItemOutcome {
                     terminal_status,
                     failure_kind,
-                    execution_duration_ms: option_i64_to_u64(*duration_ms),
+                    execution_duration_ms: item.execution_duration_ms,
                 },
                 context,
             );
@@ -2351,15 +2352,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 },
             ))
         }
-        ThreadItem::FileChange {
-            id,
-            changes,
-            status,
-            ..
-        } => {
-            let (terminal_status, failure_kind) =
-                override_tool_item_outcome(patch_apply_outcome(status), terminal_status_override)?;
-            let counts = file_change_counts(changes);
+        ToolAnalyticsKind::FileChange { total, counts } => {
             let base = tool_item_base(
                 thread_id,
                 turn_id,
@@ -2368,7 +2361,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 ToolItemOutcome {
                     terminal_status,
                     failure_kind,
-                    execution_duration_ms: None,
+                    execution_duration_ms: item.execution_duration_ms,
                 },
                 context,
             );
@@ -2376,7 +2369,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 event_type: "codex_file_change_event",
                 event_params: CodexFileChangeEventParams {
                     base,
-                    file_change_count: usize_to_u64(changes.len()),
+                    file_change_count: *total,
                     file_add_count: counts.add,
                     file_update_count: counts.update,
                     file_delete_count: counts.delete,
@@ -2384,20 +2377,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 },
             }))
         }
-        ThreadItem::McpToolCall {
-            id,
-            server,
-            tool,
-            status,
-            error,
-            duration_ms,
-            plugin_id,
-            ..
-        } => {
-            let (terminal_status, failure_kind) = override_tool_item_outcome(
-                mcp_tool_call_outcome(status),
-                terminal_status_override,
-            )?;
+        ToolAnalyticsKind::Mcp { server, tool, error_present, plugin_id } => {
             let base = tool_item_base(
                 thread_id,
                 turn_id,
@@ -2406,7 +2386,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 ToolItemOutcome {
                     terminal_status,
                     failure_kind,
-                    execution_duration_ms: option_i64_to_u64(*duration_ms),
+                    execution_duration_ms: item.execution_duration_ms,
                 },
                 context,
             );
@@ -2417,28 +2397,13 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                         base,
                         mcp_server_name: server.clone(),
                         mcp_tool_name: tool.clone(),
-                        mcp_error_present: error.is_some(),
+                        mcp_error_present: *error_present,
                         plugin_id: plugin_id.clone(),
                     },
                 },
             ))
         }
-        ThreadItem::DynamicToolCall {
-            id,
-            tool,
-            status,
-            content_items,
-            success,
-            duration_ms,
-            ..
-        } => {
-            let (terminal_status, failure_kind) = override_tool_item_outcome(
-                dynamic_tool_call_outcome(status),
-                terminal_status_override,
-            )?;
-            let counts = content_items
-                .as_ref()
-                .map(|items| dynamic_content_counts(items));
+        ToolAnalyticsKind::Dynamic { tool, success, counts } => {
             let base = tool_item_base(
                 thread_id,
                 turn_id,
@@ -2447,7 +2412,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 ToolItemOutcome {
                     terminal_status,
                     failure_kind,
-                    execution_duration_ms: option_i64_to_u64(*duration_ms),
+                    execution_duration_ms: item.execution_duration_ms,
                 },
                 context,
             );
@@ -2465,21 +2430,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 },
             ))
         }
-        ThreadItem::CollabAgentToolCall {
-            id,
-            tool,
-            status,
-            sender_thread_id,
-            receiver_thread_ids,
-            model,
-            reasoning_effort,
-            agents_states,
-            ..
-        } => {
-            let (terminal_status, failure_kind) = override_tool_item_outcome(
-                collab_tool_call_outcome(status),
-                terminal_status_override,
-            )?;
+        ToolAnalyticsKind::Collab { tool, sender_thread_id, receiver_thread_ids, model, reasoning_effort, agent_state_count, completed_agent_count, failed_agent_count } => {
             let base = tool_item_base(
                 thread_id,
                 turn_id,
@@ -2488,7 +2439,7 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 ToolItemOutcome {
                     terminal_status,
                     failure_kind,
-                    execution_duration_ms: None,
+                    execution_duration_ms: item.execution_duration_ms,
                 },
                 context,
             );
@@ -2501,51 +2452,24 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                         receiver_thread_count: usize_to_u64(receiver_thread_ids.len()),
                         receiver_thread_ids: Some(receiver_thread_ids.clone()),
                         requested_model: model.clone(),
-                        requested_reasoning_effort: reasoning_effort
-                            .as_ref()
-                            .and_then(serialize_enum_as_string),
-                        agent_state_count: Some(usize_to_u64(agents_states.len())),
-                        completed_agent_count: Some(usize_to_u64(
-                            agents_states
-                                .values()
-                                .filter(|state| state.status == CollabAgentStatus::Completed)
-                                .count(),
-                        )),
-                        failed_agent_count: Some(usize_to_u64(
-                            agents_states
-                                .values()
-                                .filter(|state| {
-                                    matches!(
-                                        state.status,
-                                        CollabAgentStatus::Errored
-                                            | CollabAgentStatus::Shutdown
-                                            | CollabAgentStatus::NotFound
-                                    )
-                                })
-                                .count(),
-                        )),
+                        requested_reasoning_effort: reasoning_effort.clone(),
+                        agent_state_count: Some(*agent_state_count),
+                        completed_agent_count: Some(*completed_agent_count),
+                        failed_agent_count: Some(*failed_agent_count),
                     },
                 },
             ))
         }
-        ThreadItem::WebSearch(item) => {
-            let (terminal_status, failure_kind) = override_tool_item_outcome(
-                Some(match item.status.as_deref() {
-                    Some("failed") => (ToolItemTerminalStatus::Failed, Some(ToolItemFailureKind::ToolError)),
-                    Some("cancelled") => (ToolItemTerminalStatus::Interrupted, None),
-                    _ => (ToolItemTerminalStatus::Completed, None),
-                }),
-                terminal_status_override,
-            )?;
+        ToolAnalyticsKind::WebSearch { action, query_present, query_count } => {
             let base = tool_item_base(
                 thread_id,
                 turn_id,
-                item.id.clone(),
+                id.clone(),
                 "web_search".to_string(),
                 ToolItemOutcome {
                     terminal_status,
                     failure_kind,
-                    execution_duration_ms: None,
+                    execution_duration_ms: item.execution_duration_ms,
                 },
                 context,
             );
@@ -2553,26 +2477,22 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                 event_type: "codex_web_search_event",
                 event_params: CodexWebSearchEventParams {
                     base,
-                    web_search_action: item.action.as_ref().map(web_search_action_kind),
-                    query_present: !item.query.trim().is_empty(),
-                    query_count: web_search_query_count(&item.query, item.action.as_ref()),
+                    web_search_action: action.clone(),
+                    query_present: *query_present,
+                    query_count: *query_count,
                 },
             }))
         }
-        ThreadItem::ImageGeneration(item) => {
-            let (terminal_status, failure_kind) = override_tool_item_outcome(
-                Some(image_generation_outcome(item.status.as_str())),
-                terminal_status_override,
-            )?;
+        ToolAnalyticsKind::ImageGeneration { revised_prompt_present, saved_path_present } => {
             let base = tool_item_base(
                 thread_id,
                 turn_id,
-                item.id.clone(),
+                id.clone(),
                 "image_generation".to_string(),
                 ToolItemOutcome {
                     terminal_status,
                     failure_kind,
-                    execution_duration_ms: None,
+                    execution_duration_ms: item.execution_duration_ms,
                 },
                 context,
             );
@@ -2581,13 +2501,12 @@ fn tool_item_event(input: ToolItemEventInput<'_>) -> Option<TrackEventRequest> {
                     event_type: "codex_image_generation_event",
                     event_params: CodexImageGenerationEventParams {
                         base,
-                        revised_prompt_present: item.revised_prompt.is_some(),
-                        saved_path_present: item.saved_path.is_some(),
+                        revised_prompt_present: *revised_prompt_present,
+                        saved_path_present: *saved_path_present,
                     },
                 },
             ))
         }
-        _ => None,
     }
 }
 
@@ -3009,8 +2928,7 @@ fn accepted_line_event_input(
     turn_id: &str,
     turn_state: &TurnState,
 ) -> Option<(AcceptedLineFingerprintEventInput, PathBuf)> {
-    let latest_diff = turn_state.latest_diff.as_deref()?;
-    let summary = accepted_line_counts_from_unified_diff(latest_diff);
+    let summary = turn_state.accepted_line_counts?;
     if summary.accepted_added_lines == 0 && summary.accepted_deleted_lines == 0 {
         return None;
     }
@@ -3025,17 +2943,22 @@ fn accepted_line_event_input(
             thread_id,
             product_surface: Some("codex".to_string()),
             model_slug: Some(resolved_config.model.clone()),
-            completed_at: turn_state
-                .completed
-                .as_ref()
-                .and_then(|completed| completed.completed_at)
-                .unwrap_or_else(now_unix_seconds),
+            // The receiving field is required; without an authoritative
+            // completion timestamp don't substitute the reducer wall clock.
+            completed_at: turn_completed_at(turn_state, turn_state.completed.as_ref()?)?,
             repo_hash: None,
             accepted_added_lines: summary.accepted_added_lines,
             accepted_deleted_lines: summary.accepted_deleted_lines,
         },
         resolved_config.permission_profile_cwd.clone(),
     ))
+}
+
+fn turn_completed_at(turn_state: &TurnState, completed: &CompletedTurnState) -> Option<u64> {
+    completed.completed_at.or_else(|| {
+        let ms = turn_state.timing.as_ref()?.completed_at_unix_ms;
+        option_i64_to_u64(ms).map(|ms| ms / 1000)
+    })
 }
 
 fn codex_turn_event_params(
@@ -3132,7 +3055,7 @@ fn codex_turn_event_params(
         timing: turn_state.timing.clone(),
         duration_ms: completed.duration_ms,
         started_at: turn_state.started_at,
-        completed_at: completed.completed_at,
+        completed_at: turn_completed_at(turn_state, completed),
         missing_facts,
     }
 }
@@ -3214,15 +3137,22 @@ pub(crate) fn skill_id_for_local_skill(
     skill_name: &str,
 ) -> String {
     let path = normalize_path_for_skill_id(repo_url, repo_root, skill_path);
-    let prefix = if let Some(url) = repo_url {
-        format!("repo_{url}")
-    } else {
-        "personal".to_string()
-    };
-    let raw_id = format!("{prefix}_{path}_{skill_name}");
     let mut hasher = sha1::Sha1::new();
-    sha1::Digest::update(&mut hasher, raw_id.as_bytes());
+    hasher.update(b"skill-identity-v2\0");
+    if let Some(url) = repo_url {
+        hasher.update(b"repo\0");
+        hash_skill_identity_component(&mut hasher, url);
+    } else {
+        hasher.update(b"personal\0");
+    }
+    hash_skill_identity_component(&mut hasher, &path);
+    hash_skill_identity_component(&mut hasher, skill_name);
     hex::encode(sha1::Digest::finalize(hasher))
+}
+
+fn hash_skill_identity_component(hasher: &mut sha1::Sha1, component: &str) {
+    hasher.update((component.len() as u64).to_be_bytes());
+    hasher.update(component.as_bytes());
 }
 
 /// Returns a normalized path for skill ID construction.

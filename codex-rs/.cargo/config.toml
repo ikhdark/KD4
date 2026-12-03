@@ -1,3 +1,7 @@
+# This checkout's mirror is used automatically when present. Other checkouts
+# keep their normal source configuration.
+include = [{ path = "cargo-vendor.local.toml", optional = true }]
+
 # Use Cargo's profile defaults for incremental compilation: dev/test enable it,
 # release disables it. CARGO_INCREMENTAL remains an explicit per-run override.
 

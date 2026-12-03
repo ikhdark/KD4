@@ -234,6 +234,23 @@ pub(crate) fn build_router() -> RpcRouter<ExecServerHandler> {
             handler.fs_create_directory(params).await
         },
     );
+    #[cfg(windows)]
+    {
+        router.request(
+            crate::protocol::FS_CREATE_PATCH_PARENTS_METHOD,
+            |handler: Arc<ExecServerHandler>,
+             params: crate::protocol::FsCreatePatchParentsParams| async move {
+                handler.fs_create_patch_parents(params).await
+            },
+        );
+        router.request(
+            crate::protocol::FS_SETTLE_PATCH_PARENTS_METHOD,
+            |handler: Arc<ExecServerHandler>,
+             params: crate::protocol::FsSettlePatchParentsParams| async move {
+                handler.fs_settle_patch_parents(params).await
+            },
+        );
+    }
     router.request(
         FS_GET_METADATA_METHOD,
         |handler: Arc<ExecServerHandler>, params: FsGetMetadataParams| async move {

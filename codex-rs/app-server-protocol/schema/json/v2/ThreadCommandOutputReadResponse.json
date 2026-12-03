@@ -10,6 +10,18 @@
       "type": "string"
     }
   },
+  "if": {
+    "properties": {
+      "status": {
+        "not": {
+          "const": "available"
+        }
+      }
+    },
+    "required": [
+      "status"
+    ]
+  },
   "properties": {
     "captureComplete": {
       "description": "Whether the retained bytes cover the whole command capture.",
@@ -20,6 +32,11 @@
     },
     "dataBase64": {
       "description": "Exact capture bytes, present only for available pages. Decode UTF-8 across page boundaries without replacement or newline normalization.",
+      "not": {
+        "pattern": "[^A-Za-z0-9+/=]",
+        "type": "string"
+      },
+      "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
       "type": [
         "string",
         "null"
@@ -39,6 +56,13 @@
   "required": [
     "status"
   ],
+  "then": {
+    "properties": {
+      "dataBase64": {
+        "type": "null"
+      }
+    }
+  },
   "title": "ThreadCommandOutputReadResponse",
   "type": "object"
 }

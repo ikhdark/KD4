@@ -11,8 +11,13 @@ use std::sync::atomic::Ordering;
 use codex_code_mode_protocol::CellId;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
 use codex_code_mode_protocol::host::EncodedFrame;
+use codex_code_mode_protocol::host::MAX_CONTROL_REQUESTS;
+use codex_code_mode_protocol::host::MAX_IN_FLIGHT_REQUESTS;
+use codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_REQUESTS;
 use codex_code_mode_protocol::host::RequestId;
 use tokio::sync::Notify;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +38,12 @@ mod request_tracker;
 mod responses;
 mod session_registry;
 mod types;
+
+struct ClientToolCatalog {
+    revision: u64,
+    tools: Arc<[codex_code_mode_protocol::ToolDefinition]>,
+    confirmed: bool,
+}
 
 pub(super) struct DriverLifecycle {
     pub(super) alive: Arc<AtomicBool>,
@@ -94,6 +105,18 @@ impl ExecuteClaims {
         }
     }
 
+    fn retire_many(&self, ids: impl IntoIterator<Item = RequestId>) {
+        let mut state = self.state();
+        let mut queued_removed = false;
+        for id in ids {
+            queued_removed |= state.live.remove(&id) == Some(true);
+        }
+        if queued_removed {
+            let ExecuteClaimState { queued, live, .. } = &mut *state;
+            queued.retain(|id| live.contains_key(id));
+        }
+    }
+
     async fn recv(&self) -> RequestId {
         loop {
             {
@@ -117,6 +140,29 @@ impl ExecuteClaims {
     }
 }
 
+/// Pause notifications share wire order with results, but cannot spend
+/// request or result capacity. The writer holds this credit through delivery.
+pub(super) struct DriverOutgoingFrame {
+    pub(super) frame: EncodedFrame,
+    _pause_credit: Option<OwnedSemaphorePermit>,
+}
+
+impl DriverOutgoingFrame {
+    fn plain(frame: EncodedFrame) -> Self {
+        Self {
+            frame,
+            _pause_credit: None,
+        }
+    }
+
+    fn pause(frame: EncodedFrame, credit: OwnedSemaphorePermit) -> Self {
+        Self {
+            frame,
+            _pause_credit: Some(credit),
+        }
+    }
+}
+
 pub(super) struct ConnectionDriver {
     pub(super) tool_catalog_references: bool,
     pub(super) named_state_snapshots: bool,
@@ -125,13 +171,14 @@ pub(super) struct ConnectionDriver {
     pub(super) nested_parent_join: bool,
     catalogs: std::collections::HashMap<
         codex_code_mode_protocol::host::SessionId,
-        (u64, Arc<[codex_code_mode_protocol::ToolDefinition]>),
+        ClientToolCatalog,
     >,
     command_rx: mpsc::Receiver<DriverCommand>,
     event_rx: mpsc::Receiver<DriverEvent>,
     event_tx: mpsc::Sender<DriverEvent>,
     execute_claims: Arc<ExecuteClaims>,
-    outgoing_tx: mpsc::Sender<EncodedFrame>,
+    outgoing_tx: mpsc::Sender<DriverOutgoingFrame>,
+    pause_credit: Arc<Semaphore>,
     requests: RequestTracker,
     sessions: SessionRegistry,
     delegates: DelegateRuntime,
@@ -167,7 +214,7 @@ impl ConnectionDriver {
         command_rx: mpsc::Receiver<DriverCommand>,
         event_rx: mpsc::Receiver<DriverEvent>,
         event_tx: mpsc::Sender<DriverEvent>,
-        outgoing_tx: mpsc::Sender<EncodedFrame>,
+        outgoing_tx: mpsc::Sender<DriverOutgoingFrame>,
         lifecycle: DriverLifecycle,
     ) -> (Self, Arc<ExecuteClaims>) {
         let execute_claims = Arc::new(ExecuteClaims::default());
@@ -184,6 +231,7 @@ impl ConnectionDriver {
                 event_tx: event_tx.clone(),
                 execute_claims: Arc::clone(&execute_claims),
                 outgoing_tx,
+                pause_credit: Arc::new(Semaphore::new(1)),
                 requests: RequestTracker::new(Arc::clone(&execute_claims)),
                 sessions: SessionRegistry::new(),
                 delegates: DelegateRuntime::new(event_tx),
@@ -204,7 +252,8 @@ impl ConnectionDriver {
             StallTick,
             Event(Option<DriverEvent>),
             Claim(RequestId),
-            AbandonedShutdownRetry(mpsc::OwnedPermit<EncodedFrame>),
+            Pause(OwnedSemaphorePermit, mpsc::OwnedPermit<DriverOutgoingFrame>),
+            AbandonedControl(mpsc::OwnedPermit<DriverOutgoingFrame>),
             Command(Option<DriverCommand>),
         }
         let mut ticks = tokio::time::interval(super::BACKEND_STALL_TICK);
@@ -215,8 +264,10 @@ impl ConnectionDriver {
         loop {
             let deadline = self.requests.next_control_deadline();
             let probing = stall_probe.is_some();
-            let close_retry_at = if self.alive.load(Ordering::Acquire) {
-                self.requests.next_abandoned_shutdown_retry()
+            let abandoned_control_at = if self.alive.load(Ordering::Acquire)
+                && self.requests.control_count() < MAX_CONTROL_REQUESTS
+            {
+                self.requests.next_abandoned_control()
             } else {
                 None
             };
@@ -246,8 +297,17 @@ impl ConnectionDriver {
                         event = self.event_rx.recv() => Ready::Event(event),
                         claim = tokio::task::coop::cooperative(self.execute_claims.recv()) => Ready::Claim(claim),
                         command = self.command_rx.recv() => Ready::Command(command),
+                        (credit, slot) = async {
+                            if let Ok(credit) = self.pause_credit.clone().acquire_owned().await
+                                && let Ok(slot) = self.outgoing_tx.clone().reserve_owned().await
+                            {
+                                return (credit, slot);
+                            }
+                            // Retire writer loss through the existing supervisor.
+                            std::future::pending().await
+                        }, if self.delegates.has_pending_pause() => Ready::Pause(credit, slot),
                         permit = async {
-                            if let Some(at) = close_retry_at {
+                            if let Some(at) = abandoned_control_at {
                                 tokio::time::sleep_until(at).await;
                                 if let Ok(permit) = self.outgoing_tx.clone().reserve_owned().await {
                                     return permit;
@@ -256,7 +316,7 @@ impl ConnectionDriver {
                             // Writer loss is retired by the supervisor after
                             // the reader drains, not by a newly due retry.
                             std::future::pending().await
-                        } => Ready::AbandonedShutdownRetry(permit),
+                        } => Ready::AbandonedControl(permit),
                     }
                 } => ready,
             };
@@ -281,7 +341,7 @@ impl ConnectionDriver {
                         let Ok(event) = self.event_rx.try_recv() else {
                             break;
                         };
-                        if !self.cancel_dropped_callers() || !self.handle_event(event) {
+                        if !self.handle_event(event) {
                             return;
                         }
                     }
@@ -295,13 +355,18 @@ impl ConnectionDriver {
                         self.fail("code-mode host event stream closed".to_string());
                         return;
                     };
-                    if !self.cancel_dropped_callers() || !self.handle_event(event) {
+                    if !self.handle_event(event) {
                         return;
                     }
                 }
                 Ready::Claim(request_id) => self.requests.claim_execute(request_id),
-                Ready::AbandonedShutdownRetry(permit) => {
-                    if self.alive.load(Ordering::Acquire) && !self.retry_abandoned_shutdown(permit) {
+                Ready::Pause(credit, slot) => {
+                    if !self.flush_delegate_pause(credit, slot) {
+                        return;
+                    }
+                }
+                Ready::AbandonedControl(permit) => {
+                    if self.alive.load(Ordering::Acquire) && !self.send_abandoned_control(permit) {
                         return;
                     }
                 }
@@ -310,7 +375,7 @@ impl ConnectionDriver {
                         self.fail("code-mode host command stream closed".to_string());
                         return;
                     };
-                    if !self.cancel_dropped_callers() || !self.handle_command(command) {
+                    if !self.handle_command(command) {
                         return;
                     }
                 }
@@ -342,7 +407,7 @@ impl ConnectionDriver {
     }
 
     fn handle_event(&mut self, event: DriverEvent) -> bool {
-        let keep_running = match event {
+        match event {
             DriverEvent::HostMessage(message) => self.handle_host_message(message),
             DriverEvent::DelegateCompleted { id, result } => self.complete_delegate(id, result),
             DriverEvent::DelegateTimeoutPause { id, paused } => self.pause_delegate_timeout(id, paused),
@@ -351,27 +416,31 @@ impl ConnectionDriver {
                 self.fail(reason);
                 false
             }
-        };
-        if keep_running {
-            self.flush_deferred_waits()
-        } else {
-            false
         }
     }
 
-    fn admission_error(&self) -> Option<String> {
+    fn admission_error(&self, control: bool) -> Option<String> {
         if !self.alive.load(Ordering::Acquire) {
             return Some("code-mode host connection is retiring".into());
         }
-        let reserved = codex_code_mode_protocol::host::MAX_IN_FLIGHT_REQUESTS
-            + codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_REQUESTS;
-        (self.requests.operation_count() >= codex_code_mode_protocol::host::MAX_IN_FLIGHT_REQUESTS
-            || self.outgoing_tx.capacity() <= reserved)
+        // Even if a V1 host uses a single shared operation limit, ordinary
+        // work leaves room for control. One control slot remains available
+        // for driver-owned cleanup when all caller control slots are occupied.
+        let cleanup_frames = MAX_IN_FLIGHT_REQUESTS + MAX_PENDING_DELEGATE_REQUESTS + 1;
+        let (full, frame_reserve) = if control {
+            (self.requests.control_count() >= MAX_CONTROL_REQUESTS - 1, cleanup_frames)
+        } else {
+            (
+                self.requests.work_count() >= MAX_IN_FLIGHT_REQUESTS - MAX_CONTROL_REQUESTS,
+                cleanup_frames + MAX_CONTROL_REQUESTS,
+            )
+        };
+        (full || self.outgoing_tx.capacity() <= frame_reserve)
             .then(|| "code-mode host request capacity reached; retry after existing work progresses; no request was sent".into())
     }
 
     fn queue_frame(&mut self, frame: EncodedFrame) -> bool {
-        match self.outgoing_tx.try_send(frame) {
+        match self.outgoing_tx.try_send(DriverOutgoingFrame::plain(frame)) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.fail("code-mode host outgoing queue is full".to_string());
@@ -389,14 +458,7 @@ impl ConnectionDriver {
             return;
         }
         self.failed = true;
-        self.alive.store(false, Ordering::Release);
-        let reason = {
-            let mut failure = self
-                .failure
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            failure.get_or_insert(reason).clone()
-        };
+        let reason = super::mark_connection_dead(&self.alive, &self.failure, reason);
         self.requests.fail_all(&reason);
         let failed_sessions = self.sessions.drain();
         self.delegates.fail_all(failed_sessions);

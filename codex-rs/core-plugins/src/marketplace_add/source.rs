@@ -33,6 +33,11 @@ pub(crate) fn parse_marketplace_source(
             ));
         }
         let path = resolve_local_source_path(source)?;
+        if path.to_str().is_none() {
+            return Err(MarketplaceAddError::InvalidRequest(
+                "resolved marketplace path cannot be represented in configuration".to_string(),
+            ));
+        }
         if path.is_file() {
             return Err(MarketplaceAddError::InvalidRequest(
                 "local marketplace source must be a directory, not a file".to_string(),
@@ -197,7 +202,18 @@ fn expand_tilde_path(source: &str) -> PathBuf {
 }
 
 fn is_ssh_git_url(source: &str) -> bool {
-    source.starts_with("ssh://") || source.starts_with("git@") && source.contains(':')
+    if source.starts_with("ssh://") {
+        return true;
+    }
+    let Some((user, endpoint)) = source.split_once('@') else {
+        return false;
+    };
+    !user.is_empty()
+        && !user.contains(['/', '\\', ':', '@'])
+        && endpoint.split_once(':').is_some_and(|(host, path)| {
+            !host.is_empty() && (!path.is_empty() || host.starts_with('['))
+                && !host.contains(['/', '\\', '@'])
+        })
 }
 
 fn is_git_url(source: &str) -> bool {

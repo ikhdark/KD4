@@ -30,10 +30,13 @@ use rustc_lint::LateLintPass;
 use rustc_parse::lexer::nfc_normalize;
 use rustc_span::BytePos;
 use rustc_span::Span;
+use rustc_span::Symbol;
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 use crate::comment_parser::parse_argument_comment;
 use crate::comment_parser::parse_argument_comment_prefix;
-use crate::comment_parser::parse_argument_comment_within;
+use crate::comment_parser::argument_comment_ranges;
 
 dylint_linting::dylint_library!();
 
@@ -43,7 +46,7 @@ pub fn register_lints(_sess: &rustc_session::Session, lint_store: &mut rustc_lin
         ARGUMENT_COMMENT_MISMATCH,
         UNCOMMENTED_ANONYMOUS_LITERAL_ARGUMENT,
     ]);
-    lint_store.register_late_pass(|_| Box::new(ArgumentCommentLint));
+    lint_store.register_late_pass(|_| Box::<ArgumentCommentLint>::default());
 }
 
 rustc_session::declare_lint! {
@@ -128,11 +131,13 @@ rustc_session::declare_lint! {
 }
 
 #[derive(Default)]
-pub struct ArgumentCommentLint;
+pub struct ArgumentCommentLint {
+    comments: RefCell<HashMap<BytePos, Vec<(usize, usize)>>>,
+}
 
 enum CallKind {
     Function,
-    Method { name: String },
+    Method { name: Symbol },
 }
 
 rustc_session::impl_lint_pass!(
@@ -156,7 +161,7 @@ impl<'tcx> LateLintPass<'tcx> for ArgumentCommentLint {
                     receiver.span,
                     args,
                     CallKind::Method {
-                        name: method.ident.name.to_string(),
+                        name: method.ident.name,
                     },
                 );
             }
@@ -190,7 +195,7 @@ impl ArgumentCommentLint {
             CallKind::Function => (0, None),
             CallKind::Method { name } => (1, Some(name.as_str())),
         };
-        let parameter_names: Vec<_> = cx.tcx.fn_arg_idents(def_id).iter().copied().collect();
+        let parameter_names = cx.tcx.fn_arg_idents(def_id);
         for (index, arg) in args.iter().enumerate() {
             let Some(expected_name) = parameter_names.get(index + parameter_offset) else {
                 continue;
@@ -198,8 +203,8 @@ impl ArgumentCommentLint {
             let Some(expected_name) = expected_name else {
                 continue;
             };
-            let expected_name = expected_name.name.to_string();
-            if !is_meaningful_parameter_name(&expected_name) {
+            let expected_name = expected_name.name.as_str();
+            if !is_meaningful_parameter_name(expected_name) {
                 continue;
             }
 
@@ -213,36 +218,49 @@ impl ArgumentCommentLint {
             }
             .source_callsite();
             let gap_span = boundary_span.between(arg_span);
-            let gap_text = snippet(cx, gap_span, "");
-            let arg_text = std::cell::OnceCell::new();
-            let lookbehind_text = std::cell::OnceCell::new();
-            let argument_comment = parse_argument_comment(gap_text.as_ref())
+            let source_map = cx.tcx.sess.source_map();
+            let argument_comment = source_map
+                .span_to_source(gap_span, |source, lo, hi| {
+                    Ok(source.get(lo..hi).and_then(parse_argument_comment).map(str::to_owned))
+                })
+                .ok()
+                .flatten()
                 .or_else(|| {
-                    let text = lookbehind_text.get_or_init(|| {
-                        let file_start = cx.tcx.sess.source_map().lookup_source_file(arg_span.lo()).start_pos;
-                        let arg_start = arg_span.shrink_to_lo();
-                        let start = BytePos(arg_span.lo().0.saturating_sub(64).max(file_start.0));
-                        let lookbehind = snippet(cx, arg_start.with_lo(start), "");
-                        if lookbehind.contains("/*") && lookbehind.trim_end().ends_with("*/") {
-                            // The short window can start inside a comment or a string.
-                            // Lex from a source boundary, but retain the old candidate window.
-                            snippet(cx, arg_start.with_lo(file_start), "")
-                        } else {
-                            "".into()
+                    let arg_start = arg_span.shrink_to_lo();
+                    source_map.span_to_source(arg_start, |source, end, _| {
+                        let Some(prefix) = source.get(..end) else { return Ok(None) };
+                        let first = end.saturating_sub(64);
+                        let first = (first..=end)
+                            .find(|&offset| source.is_char_boundary(offset))
+                            .unwrap_or(end);
+                        let window = &prefix[first..];
+                        if !window.contains("/*") || !window.trim_end().ends_with("*/") {
+                            return Ok(None);
                         }
-                    });
-                    parse_argument_comment_within(text.as_ref(), text.len().saturating_sub(64))
+                        let file = source_map.lookup_source_file(arg_start.lo()).start_pos;
+                        let trimmed_end = first + window.trim_end().len();
+                        let mut comments = self.comments.borrow_mut();
+                        let comments = comments.entry(file).or_insert_with(|| argument_comment_ranges(source));
+                        let comment = comments.binary_search_by_key(&trimmed_end, |&(_, end)| end)
+                            .ok()
+                            .and_then(|index| {
+                                let (start, end) = comments[index];
+                                (start >= first).then(|| source[start + 2..end - 2].to_owned())
+                            });
+                        Ok(comment)
+                    }).ok().flatten()
                 })
                 .or_else(|| {
-                    let text = arg_text.get_or_init(|| snippet(cx, arg_span, ".."));
-                    parse_argument_comment_prefix(text.as_ref())
+                    source_map.span_to_source(arg_span, |source, lo, hi| {
+                        Ok(source.get(lo..hi).and_then(parse_argument_comment_prefix).map(str::to_owned))
+                    }).ok().flatten()
                 });
 
             if let Some(actual_name) = argument_comment {
                 // Rust normalizes identifiers to NFC; comment snippets retain their spelling.
                 if actual_name != expected_name
                     && (actual_name.is_ascii()
-                        || nfc_normalize(actual_name).as_str() != expected_name)
+                        || nfc_normalize(&actual_name).as_str() != expected_name)
                 {
                     span_lint_and_help(
                         cx,
@@ -260,7 +278,7 @@ impl ArgumentCommentLint {
 
             // Don't require a clarifying comment for self-documenting arguments whose names
             // match the method.
-            if args.len() == 1 && method_name == Some(expected_name.as_str()) {
+            if args.len() == 1 && method_name == Some(expected_name) {
                 continue;
             }
 
@@ -269,7 +287,7 @@ impl ArgumentCommentLint {
                 continue;
             }
 
-            let arg_text = arg_text.get_or_init(|| snippet(cx, arg_span, ".."));
+            let arg_text = snippet(cx, arg_span, "..");
             span_lint_and_sugg(
                 cx,
                 UNCOMMENTED_ANONYMOUS_LITERAL_ARGUMENT,

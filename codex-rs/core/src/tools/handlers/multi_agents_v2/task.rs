@@ -162,20 +162,21 @@ async fn handle_get_agent_task(
 
     let coordinator = session.services.agent_control.task_coordinator();
     let caller_binding = coordinator.binding_for_turn(&turn);
-    let task = load_authorized_task(
-        coordinator, &turn, assignment_id, observation_limit, GET_AGENT_TASK_TOOL,
-    ).await?;
-    // A compact view without an attempt means the task's current attempt. The
-    // loaded task already names it, so refusing would only cost a second call.
     let exact_attempt = match args.attempt_id {
         Some(attempt_id) => Some(
             AttemptId::parse(&attempt_id)
                 .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?,
         ),
-        None if args.compact_handoff == Some(true) => Some(task.current_attempt.attempt_id),
+        None if args.compact_handoff == Some(true) => Some(
+            coordinator.get_agent_task_authorization(assignment_id).await
+                .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?
+                .current_attempt.attempt_id
+        ),
         None => None,
     };
     if let Some(attempt_id) = exact_attempt {
+        let authorization = coordinator.get_agent_task_authorization(assignment_id).await
+            .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
         let store = coordinator.store().ok_or_else(|| FunctionCallError::RespondToModel(
             "get_agent_task: task store is unavailable".into()))?;
         let (attempt, receipt) = store.get_agent_attempt(assignment_id, attempt_id).await
@@ -190,7 +191,7 @@ async fn handle_get_agent_task(
                 error => task_store_error(GET_AGENT_TASK_TOOL, error),
             })?;
         if args.compact_handoff != Some(false)
-            && let Some(contract) = task.assignment.admission_origin.compact_handoff_for(&attempt)
+            && let Some(contract) = authorization.admission_origin.compact_handoff_for(&attempt)
             && let Some(receipt) = &receipt
             && receipt.status == AgentStatusClaim::Completed
             && receipt.blockers.is_empty()
@@ -214,6 +215,9 @@ async fn handle_get_agent_task(
         }
         return Ok(boxed_tool_output(AgentAttemptResult { attempt, receipt, acceptance: "not_evaluated" }));
     }
+    let task = load_authorized_task(
+        coordinator, &turn, assignment_id, observation_limit, GET_AGENT_TASK_TOOL,
+    ).await?;
     let (cold_review_context, receipt_handoffs) = if caller_binding
         .as_ref()
         .is_some_and(|binding| binding.assignment_id == assignment_id)
@@ -688,8 +692,9 @@ fn build_receipt_handoff(
             "{GET_AGENT_TASK_TOOL}: receipt evidence belongs to another target attempt"
         )));
     }
+    let available_ids: BTreeSet<_> = validation_calls.iter().map(|call| &call.call_id).collect();
     let unavailable_evidence_call_ids = evidence_call_ids.into_iter()
-        .filter(|id| !validation_calls.iter().any(|call| &call.call_id == id))
+        .filter(|id| !available_ids.contains(id))
         .collect();
     let admitted_dependency = task.dependency_admissions.iter()
         .find(|admission| admission.assignment_id == target.assignment.assignment_id)
@@ -1064,29 +1069,17 @@ impl SubmitAgentReceiptArgs {
                     _ => continue,
                 };
                 let Some(requirement) = policy.required_evidence.as_deref() else { continue; };
-                let candidates = || task.validation_calls.iter().filter(|call| {
-                    call.attempt_id == attempt.attempt_id
-                        && call.command_summary == requirement
-                        && call.verified_evidence_kind() == Some(kind)
+                let matching = || task.validation_calls.iter().filter(|call| {
+                    call.attempt_id == attempt.attempt_id && call.command_summary == requirement
                 });
-                let mut all = candidates();
-                let candidate = match (all.next(), all.next()) {
+                let mut selected = matching()
+                    .filter(|call| call.verified_evidence_kind() == Some(kind)
+                        && validation_call_ids.contains(&call.call_id));
+                let candidate = match (selected.next(), selected.next()) {
                     (Some(call), None) => Some(call),
-                    _ => {
-                        let mut selected = candidates()
-                            .filter(|call| validation_call_ids.contains(&call.call_id));
-                        match (selected.next(), selected.next()) {
-                            (Some(call), None) => Some(call),
-                            // Repeated reads or runs of one requirement: only the
-                            // newest recorded call can describe the current source.
-                            // A newer unverified call leaves the criterion uncited.
-                            (None, _) => task.validation_calls.iter().rev()
-                                .find(|call| call.attempt_id == attempt.attempt_id
-                                    && call.command_summary == requirement)
-                                .filter(|call| call.verified_evidence_kind() == Some(kind)),
-                            _ => None,
-                        }
-                    }
+                    (None, _) => matching().next_back()
+                        .filter(|call| call.verified_evidence_kind() == Some(kind)),
+                    _ => None,
                 };
                 if let Some(call) = candidate
                     && let Some(evidence_epoch) = call.evidence.end_epoch
@@ -1435,7 +1428,7 @@ fn bounded_receipt_projection_with_proof_limit(
             .map(|change| change.path.as_str()),
         MAX_PROJECTED_CHANGED_PATHS,
     );
-    let (_, omitted_proof_references) = bounded_exact_strings(
+    let (validation_call_ids, omitted_proof_references) = bounded_exact_strings(
         receipt.validation_call_ids.iter().map(String::as_str),
         proof_limit,
     );
@@ -1456,6 +1449,7 @@ fn bounded_receipt_projection_with_proof_limit(
         "evidence_epoch": receipt.evidence_epoch,
         "sealed_at": receipt.sealed_at,
         "changed_paths": changed_paths,
+        "validation_call_ids": validation_call_ids,
         "criterion_counts": {
             "total": receipt.criterion_results.len(),
             "passed": passed,
@@ -1491,15 +1485,15 @@ fn bounded_exact_strings<'a>(
     values: impl IntoIterator<Item = &'a str>,
     limit: usize,
 ) -> (Vec<String>, usize) {
-    let values = values.into_iter().collect::<Vec<_>>();
-    let retained = values
-        .iter()
-        .copied()
-        .filter(|value| value.len() <= MAX_PROJECTED_EXACT_STRING_BYTES)
-        .take(limit)
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
-    let omitted = values.len().saturating_sub(retained.len());
+    let mut retained = Vec::new();
+    let mut omitted = 0;
+    for value in values {
+        if retained.len() < limit && value.len() <= MAX_PROJECTED_EXACT_STRING_BYTES {
+            retained.push(value.to_owned());
+        } else {
+            omitted += 1;
+        }
+    }
     (retained, omitted)
 }
 
@@ -1731,6 +1725,9 @@ fn append_receipt_projection_json_pointers(
     proof_limit: usize,
 ) {
     for (index, _) in receipt.blockers.iter().enumerate() {
+        if selectors.len() == MAX_PREDETERMINED_JSON_POINTERS {
+            return;
+        }
         push_predetermined_json_pointer(
             selectors,
             format!("{id_prefix}:blocker:{index}"),
@@ -1738,6 +1735,9 @@ fn append_receipt_projection_json_pointers(
         );
     }
     for (index, _) in receipt.risks.iter().enumerate() {
+        if selectors.len() == MAX_PREDETERMINED_JSON_POINTERS {
+            return;
+        }
         push_predetermined_json_pointer(
             selectors,
             format!("{id_prefix}:risk:{index}"),
@@ -1745,6 +1745,9 @@ fn append_receipt_projection_json_pointers(
         );
     }
     for (index, result) in receipt.criterion_results.iter().enumerate() {
+        if selectors.len() == MAX_PREDETERMINED_JSON_POINTERS {
+            return;
+        }
         if result.status == CriterionStatus::Passed {
             continue;
         }
@@ -1754,6 +1757,9 @@ fn append_receipt_projection_json_pointers(
             format!("{pointer_prefix}/criterion_results/{index}"),
         );
     }
+    if selectors.len() == MAX_PREDETERMINED_JSON_POINTERS {
+        return;
+    }
     if receipt.next_action.is_some() {
         push_predetermined_json_pointer(
             selectors,
@@ -1761,12 +1767,18 @@ fn append_receipt_projection_json_pointers(
             format!("{pointer_prefix}/next_action"),
         );
     }
+    if selectors.len() == MAX_PREDETERMINED_JSON_POINTERS {
+        return;
+    }
     push_predetermined_json_pointer(
         selectors,
         format!("{id_prefix}:summary"),
         format!("{pointer_prefix}/summary"),
     );
     for (index, _) in receipt.declared_changes.iter().enumerate() {
+        if selectors.len() == MAX_PREDETERMINED_JSON_POINTERS {
+            return;
+        }
         push_predetermined_json_pointer(
             selectors,
             format!("{id_prefix}:declared-change:{index}"),
@@ -1775,6 +1787,9 @@ fn append_receipt_projection_json_pointers(
     }
     let mut retained_proofs = 0_usize;
     for (index, call_id) in receipt.validation_call_ids.iter().enumerate() {
+        if selectors.len() == MAX_PREDETERMINED_JSON_POINTERS {
+            return;
+        }
         let inline_eligible = call_id.len() <= MAX_PROJECTED_EXACT_STRING_BYTES;
         let retained_inline = inline_eligible && retained_proofs < proof_limit;
         if retained_inline {
@@ -1787,7 +1802,7 @@ fn append_receipt_projection_json_pointers(
             );
         }
     }
-    if receipt.architecture_contract.is_some() {
+    if selectors.len() < MAX_PREDETERMINED_JSON_POINTERS && receipt.architecture_contract.is_some() {
         push_predetermined_json_pointer(
             selectors,
             format!("{id_prefix}:architecture-contract"),
@@ -1998,8 +2013,12 @@ fn task_projection_json_pointers(
         );
     }
     if let Some(receipt) = task.receipt.as_ref() {
+        let validation_ids: BTreeSet<_> = receipt.validation_call_ids.iter().collect();
         for (index, call) in task.validation_calls.iter().enumerate() {
-            if receipt.validation_call_ids.contains(&call.call_id) {
+            if selectors.len() == MAX_PREDETERMINED_JSON_POINTERS {
+                break;
+            }
+            if validation_ids.contains(&call.call_id) {
                 push_predetermined_json_pointer(
                     &mut selectors,
                     format!("task:validation-call:{}", call.call_id),
@@ -2043,7 +2062,7 @@ fn bounded_task_projection_metadata<T: Serialize>(
         outcome: codex_tools::ToolOutputOutcome::Success,
         diagnostic_class: codex_tools::ToolOutputDiagnosticClass::Normal,
         fragments: Vec::new(),
-        spillable_text: vec![spillable],
+        spillable_text: vec![spillable.into()],
         essential_inline,
         requested_limit: Some(TASK_OUTPUT_INLINE_LIMIT_BYTES),
         predetermined_ranges: Vec::new(),

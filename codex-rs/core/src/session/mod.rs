@@ -251,6 +251,7 @@ use self::code_mode_warning::unsupported_code_mode_warning;
 use self::config_lock::export_config_lock_if_configured;
 use self::config_lock::validate_config_lock_if_configured;
 use self::handlers::submission_loop;
+pub(crate) use self::input_queue::InFlightTurnInput;
 pub(crate) use self::input_queue::InputQueue;
 pub(crate) use self::input_queue::InputQueueActivity;
 pub(crate) use self::input_queue::TurnInput;
@@ -362,6 +363,21 @@ pub(crate) fn active_turn_has_other_id(active: &crate::state::ActiveTurn, turn_i
                 .map(|task| task.turn_context.sub_id.as_str())
         })
         .is_some_and(|active_id| active_id != turn_id)
+}
+
+fn interactive_approval_owner(
+    active: Option<&crate::state::ActiveTurn>,
+    turn_id: &str,
+) -> Option<CancellationToken> {
+    let active = active?;
+    let task = active.task.as_ref()?;
+    let terminal = active.terminal.as_ref()?;
+    (task.turn_context.sub_id == turn_id
+        && terminal.turn_id() == turn_id
+        && !terminal.interrupt_pending()
+        && !terminal.interaction_released()
+        && !task.cancellation_token.is_cancelled())
+    .then(|| task.cancellation_token.clone())
 }
 
 fn context_snapshot_matches(
@@ -503,6 +519,7 @@ use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::LocalImagePreparation;
 use codex_protocol::models::ResponseInputItem;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::persisted_thread_settings::PersistedThreadSettings;
@@ -518,8 +535,6 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecApprovalRequestEvent;
 use codex_protocol::protocol::InitialHistory;
 use codex_protocol::protocol::McpServerRefreshConfig;
-use codex_protocol::protocol::ModelRerouteEvent;
-use codex_protocol::protocol::ModelRerouteReason;
 use codex_protocol::protocol::ModelVerification;
 use codex_protocol::protocol::ModelVerificationEvent;
 use codex_protocol::protocol::NetworkApprovalContext;
@@ -656,8 +671,6 @@ pub(crate) fn resolve_multi_agent_version(
 
 pub(crate) const INITIAL_SUBMIT_ID: &str = "";
 pub(crate) const SUBMISSION_CHANNEL_CAPACITY: usize = 512;
-const CYBER_VERIFY_URL: &str = "https://chatgpt.com/cyber";
-const CYBER_SAFETY_URL: &str = "https://developers.openai.com/codex/concepts/cyber-safety";
 
 fn event_channel() -> (async_channel::Sender<Event>, async_channel::Receiver<Event>) {
     // The queue bounds the event count. Only live-only offers are also capped
@@ -1804,7 +1817,7 @@ fn unfinished_turn_boundary_items(
             reason: TurnAbortReason::ProcessLost,
             completed_at: None,
             duration_ms: None,
-            timing: Some(timing),
+            timing: Some(Box::new(timing)),
         },
     )));
     items
@@ -2590,8 +2603,10 @@ impl Session {
         serialize_turn: bool,
         persist: bool,
     ) -> Result<SessionConfiguration, ThreadSettingsUpdateError> {
-        // Serialize accepted permission, environment and durable settings updates.
-        let _refresh_guard = if serialize_turn
+        // Keep contributor notifications in their accepted settings order, including
+        // updates that require neither durable persistence nor environment changes.
+        let notify_config_contributors = !self.services.extensions.config_contributors().is_empty();
+        let _refresh_guard = if notify_config_contributors || serialize_turn
             || updates.permission_profile.is_some()
             || updates.sandbox_policy.is_some()
             || updates.environments.is_some()
@@ -2604,7 +2619,6 @@ impl Session {
         } else {
             None
         };
-        let notify_config_contributors = !self.services.extensions.config_contributors().is_empty();
         let (previous_config, new_config, updated) = {
             let mut state = self.state.lock().await;
             let updated = match state.session_configuration.apply_async(updates).await {
@@ -2721,6 +2735,18 @@ impl Session {
         let mut config = configuration.original_config_do_not_use.as_ref().clone();
         config.cwd = configuration.cwd().clone();
         std::sync::Arc::new(config)
+    }
+
+    pub(crate) async fn snapshot_with_runtime_config(
+        &self,
+    ) -> (ThreadConfigSnapshot, Arc<Config>, Arc<AuthManager>) {
+        let state = self.state.lock().await;
+        let config = &state.session_configuration;
+        (
+            config.thread_config_snapshot(),
+            Arc::clone(&config.original_config_do_not_use),
+            Arc::clone(&self.services.auth_manager),
+        )
     }
 
     pub(crate) async fn thread_config_snapshot(&self) -> ThreadConfigSnapshot {
@@ -3746,6 +3772,13 @@ impl Session {
         event: Event,
         publication_receipt: Option<&mut Option<EventMsg>>,
     ) {
+        if matches!(&event.msg, EventMsg::UserMessage(_) | EventMsg::TurnStarted(_)
+            | EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_))
+        {
+            self.fallback_activity_at.fetch_max(
+                chrono::Utc::now().timestamp(), std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         // Record the last known agent status.
         if let Some(status) = agent_status_from_event(&event.msg) {
             self.update_agent_status(&event.id, &event.msg, status);
@@ -3895,26 +3928,36 @@ impl Session {
         }
     }
 
-    /// Offer the already-prepared start to both protocol consumers, recording
-    /// each acceptance before a later await can be interrupted.
-    pub(crate) async fn dispatch_dynamic_tool_start(
+        /// Offer the prepared start to the canonical consumer first. Once this
+    /// returns, the caller can observe a response while the separate legacy
+    /// publication remains owned.
+    pub(crate) async fn dispatch_dynamic_tool_canonical_start(
         &self,
         turn_context: &TurnContext,
         event: EventMsg,
-        canonical: &mut Option<EventMsg>,
-        legacy: &mut Option<EventMsg>,
-    ) {
+    ) -> (bool, Vec<EventMsg>) {
+        let mut accepted = None;
         let dispatch = self
-            .send_event_before_post_dispatch(turn_context, event, false, Some(canonical))
+            .send_event_before_post_dispatch(turn_context, event, false, Some(&mut accepted))
             .await;
         debug_assert!(dispatch.terminal_source.is_none());
-        for msg in dispatch.legacy_events {
+        (accepted.is_some(), dispatch.legacy_events)
+    }
+
+    pub(crate) async fn dispatch_dynamic_tool_legacy_start(
+        &self,
+        turn_context: &TurnContext,
+        legacy_events: Vec<EventMsg>,
+    ) -> bool {
+        let mut accepted = None;
+        for msg in legacy_events {
             let event = Event {
                 id: turn_context.sub_id.clone(),
                 msg,
             };
-            self.deliver_event_raw_with_receipt(event, Some(&mut *legacy)).await;
+            self.deliver_event_raw_with_receipt(event, Some(&mut accepted)).await;
         }
+        accepted.is_some()
     }
 
     /// Close a recorded-only Begin in history without publishing an unmatched live End.
@@ -3925,6 +3968,26 @@ impl Session {
     ) {
         let event = self.turn_item_completed_event(turn_context, item);
         self.record_dynamic_tool_event(event).await;
+    }
+
+    /// Record the terminal item before any unfinished compatibility send can
+    /// delay it. Resume the existing start before its live terminal events.
+    pub(crate) async fn emit_dynamic_completion_after_legacy_start(
+        &self,
+        turn_context: &TurnContext,
+        item: TurnItem,
+        legacy_start: impl std::future::Future<Output = bool>,
+    ) {
+        let event = self.turn_item_completed_event(turn_context, item);
+        self.record_dynamic_tool_event(event.clone()).await;
+        let legacy_accepted = legacy_start.await;
+        let mut dispatch = self
+            .send_event_before_post_dispatch(turn_context, event, false, None)
+            .await;
+        if !legacy_accepted {
+            dispatch.legacy_events.clear();
+        }
+        self.finish_prepared_event_dispatch(turn_context, dispatch).await;
     }
 
     /// Start the ordered append independently of the command caller. The caller
@@ -4153,29 +4216,22 @@ impl Session {
         let cleanup = CancellationToken::new();
         let _cleanup_on_drop = cleanup.clone().drop_guard();
         let (tx_approve, rx_approve) = oneshot::channel();
-        let (originating_turn_state, prev_entry) = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    if active_turn_has_other_id(at, &turn_context.sub_id) {
-                        return ReviewDecision::Abort;
-                    }
-                    let mut ts = at.turn_state.lock().await;
-                    let previous =
-                        ts.insert_pending_approval(effective_approval_id.clone(), tx_approve);
-                    (Some(Arc::clone(&at.turn_state)), previous)
-                }
-                None => (None, None),
-            }
+        let (owner, turn_state, prev_entry) = {
+            let active = self.active_turn.lock().await;
+            let Some(owner) = interactive_approval_owner(active.as_ref(), &turn_context.sub_id) else {
+                return ReviewDecision::Abort;
+            };
+            let at = active.as_ref().expect("approval owner requires an active turn");
+            let mut ts = at.turn_state.lock().await;
+            let previous = ts.insert_pending_approval(effective_approval_id.clone(), tx_approve);
+            (owner, Arc::clone(&at.turn_state), previous)
         };
-        if let Some(turn_state) = originating_turn_state {
-            let key = effective_approval_id.clone();
-            self.terminal_tasks.spawn(async move {
-                cleanup.cancelled().await;
-                // A stale requester must preserve a replacement with a live receiver.
-                turn_state.lock().await.remove_closed_pending_approval(&key);
-            });
-        }
+        let key = effective_approval_id.clone();
+        self.terminal_tasks.spawn(async move {
+            cleanup.cancelled().await;
+            // A stale requester must preserve a replacement with a live receiver.
+            turn_state.lock().await.remove_closed_pending_approval(&key);
+        });
         if prev_entry.is_some() {
             warn!("Overwriting existing pending approval for call_id: {effective_approval_id}");
         }
@@ -4223,11 +4279,19 @@ impl Session {
             available_decisions: Some(available_decisions),
             parsed_cmd,
         });
-        self.send_event(turn_context, event).await;
+        tokio::select! {
+            biased;
+            _ = owner.cancelled() => return ReviewDecision::Abort,
+            () = self.send_event(turn_context, event) => {}
+        }
         let _interactive_wait_guard = turn_context
             .turn_timing_state
             .begin_interactive_wait(InteractiveWaitKind::Approval);
-        rx_approve.await.unwrap_or(ReviewDecision::Abort)
+        tokio::select! {
+            biased;
+            _ = owner.cancelled() => ReviewDecision::Abort,
+            response = rx_approve => response.unwrap_or(ReviewDecision::Abort),
+        }
     }
 
     #[expect(
@@ -4248,28 +4312,22 @@ impl Session {
         let cleanup = CancellationToken::new();
         let _cleanup_on_drop = cleanup.clone().drop_guard();
         let (tx_approve, rx_approve) = oneshot::channel();
-        let (originating_turn_state, prev_entry) = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    if active_turn_has_other_id(at, &turn_context.sub_id) {
-                        return ReviewDecision::Abort;
-                    }
-                    let mut ts = at.turn_state.lock().await;
-                    let previous = ts.insert_pending_approval(approval_id.clone(), tx_approve);
-                    (Some(Arc::clone(&at.turn_state)), previous)
-                }
-                None => (None, None),
-            }
+        let (owner, turn_state, prev_entry) = {
+            let active = self.active_turn.lock().await;
+            let Some(owner) = interactive_approval_owner(active.as_ref(), &turn_context.sub_id) else {
+                return ReviewDecision::Abort;
+            };
+            let at = active.as_ref().expect("approval owner requires an active turn");
+            let mut ts = at.turn_state.lock().await;
+            let previous = ts.insert_pending_approval(approval_id.clone(), tx_approve);
+            (owner, Arc::clone(&at.turn_state), previous)
         };
-        if let Some(turn_state) = originating_turn_state {
-            let key = approval_id.clone();
-            self.terminal_tasks.spawn(async move {
-                cleanup.cancelled().await;
-                // A stale requester must preserve a replacement with a live receiver.
-                turn_state.lock().await.remove_closed_pending_approval(&key);
-            });
-        }
+        let key = approval_id.clone();
+        self.terminal_tasks.spawn(async move {
+            cleanup.cancelled().await;
+            // A stale requester must preserve a replacement with a live receiver.
+            turn_state.lock().await.remove_closed_pending_approval(&key);
+        });
         if prev_entry.is_some() {
             warn!("Overwriting existing pending approval for call_id: {approval_id}");
         }
@@ -4283,11 +4341,19 @@ impl Session {
             reason,
             grant_root,
         });
-        self.send_event(turn_context, event).await;
+        tokio::select! {
+            biased;
+            _ = owner.cancelled() => return ReviewDecision::Abort,
+            () = self.send_event(turn_context, event) => {}
+        }
         let _interactive_wait_guard = turn_context
             .turn_timing_state
             .begin_interactive_wait(InteractiveWaitKind::Approval);
-        rx_approve.await.unwrap_or(ReviewDecision::Abort)
+        tokio::select! {
+            biased;
+            _ = owner.cancelled() => ReviewDecision::Abort,
+            response = rx_approve => response.unwrap_or(ReviewDecision::Abort),
+        }
     }
 
     #[expect(
@@ -4368,43 +4434,38 @@ impl Session {
 
         let _elicitation = self.services.elicitations.register();
         let (tx_response, rx_response) = oneshot::channel();
-        let (originating_turn_state, prev_entry) = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    if active_turn_has_other_id(at, &turn_context.sub_id) {
-                        return None;
-                    }
-                    let mut ts = at.turn_state.lock().await;
-                    let previous = ts.insert_pending_request_permissions(
-                        call_id.clone(),
-                        PendingRequestPermissions {
-                            tx_response,
-                            cancellation_token: cancellation_token.clone(),
-                            requested_permissions: requested_permissions.clone(),
-                            environment: environment.clone(),
-                            approval_scope_id: approval_scope_id.clone(),
-                        },
-                    );
-                    (Some(Arc::clone(&at.turn_state)), previous)
-                }
-                None => (None, None),
+        let (owner, originating_turn_state, prev_entry) = {
+            let active = self.active_turn.lock().await;
+            let owner = interactive_approval_owner(active.as_ref(), &turn_context.sub_id)?;
+            if cancellation_token.is_cancelled() {
+                return None;
             }
+            let at = active.as_ref()?;
+            let mut ts = at.turn_state.lock().await;
+            let previous = ts.insert_pending_request_permissions(
+                call_id.clone(),
+                PendingRequestPermissions {
+                    tx_response,
+                    cancellation_token: cancellation_token.clone(),
+                    requested_permissions: requested_permissions.clone(),
+                    environment: environment.clone(),
+                    approval_scope_id: approval_scope_id.clone(),
+                },
+            );
+            (owner, Arc::clone(&at.turn_state), previous)
         };
         if prev_entry.is_some() {
             warn!("Overwriting existing pending request_permissions for call_id: {call_id}");
         }
         drop(prev_entry);
-        if let Some(turn_state) = originating_turn_state.as_ref() {
-            let turn_state = Arc::clone(turn_state);
+        {
             let call_id = call_id.clone();
             let cancellation_token = Arc::clone(&cancellation_token);
-            // The existing requester DropGuard cancels this token even while
-            // event delivery is blocked, before the local cancellation select.
-            // Retain only this registration's identity in an existing owner.
+            // The DropGuard cancels this exact registration even if delivery
+            // or the response wait is interrupted.
             self.terminal_tasks.spawn(async move {
                 cancellation_token.cancelled().await;
-                turn_state
+                originating_turn_state
                     .lock()
                     .await
                     .remove_pending_request_permissions_if_same(&call_id, &cancellation_token);
@@ -4421,21 +4482,19 @@ impl Session {
             cwd: native_environment_cwd,
             cwd_uri: Some(environment.cwd.clone()),
         });
-        self.send_event(turn_context.as_ref(), event).await;
+        tokio::select! {
+            biased;
+            _ = owner.cancelled() => return None,
+            _ = cancellation_token.cancelled() => return None,
+            () = self.send_event(turn_context.as_ref(), event) => {}
+        }
         let _interactive_wait_guard = turn_context
             .turn_timing_state
             .begin_interactive_wait(InteractiveWaitKind::Permission);
         tokio::select! {
             biased;
-            _ = cancellation_token.cancelled() => {
-                if let Some(turn_state) = originating_turn_state {
-                    turn_state.lock().await.remove_pending_request_permissions_if_same(
-                        &call_id,
-                        &cancellation_token,
-                    );
-                }
-                None
-            }
+            _ = owner.cancelled() => None,
+            _ = cancellation_token.cancelled() => None,
             response = rx_response => response.ok(),
         }
     }
@@ -5205,9 +5264,19 @@ impl Session {
         turn_context: &TurnContext,
         items: &[ResponseItem],
     ) -> std::io::Result<()> {
-        self.record_conversation_items_if_current(turn_context, items, None)
+        self.record_conversation_items_if_current(turn_context, items, None, None)
             .await
             .map(|_| ())
+    }
+
+    async fn record_conversation_items_unless_cancelled(
+        &self,
+        turn_context: &TurnContext,
+        items: &[ResponseItem],
+        cancellation_token: &CancellationToken,
+    ) -> std::io::Result<bool> {
+        self.record_conversation_items_if_current(turn_context, items, None, Some(cancellation_token))
+            .await
     }
 
     async fn record_conversation_items_if_current(
@@ -5215,10 +5284,20 @@ impl Session {
         turn_context: &TurnContext,
         items: &[ResponseItem],
         reconciled_final_epoch: Option<u64>,
+        cancellation_token: Option<&CancellationToken>,
     ) -> std::io::Result<bool> {
         let items = self.prepare_conversation_items_for_history(turn_context, items);
-        let items = items.as_ref();
-        let commit_permit = match self.durable_history_commit_gate.acquire().await {
+        let gate = Arc::clone(&self.durable_history_commit_gate).acquire_owned();
+        let admitted = if let Some(token) = cancellation_token {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return Ok(false),
+                permit = gate => permit,
+            }
+        } else {
+            gate.await
+        };
+        let commit_permit = match admitted {
             Ok(permit) => permit,
             Err(_) => {
                 return Err(std::io::Error::other("history commit gate is closed"));
@@ -5235,30 +5314,30 @@ impl Session {
         } else {
             None
         };
-        // Ordinary and durability-sensitive commits share one serialization
-        // point and both append before mutating live history. That keeps rollout
-        // and in-memory order identical under concurrency.
-        let rollout_items = items
-            .iter()
-            .cloned()
-            .map(RolloutItem::ResponseItem)
-            .collect::<Vec<_>>();
-        self.persist_rollout_items_ordered(&rollout_items).await?;
-        {
-            let mut state = self.state.lock().await;
-            state.workflow_checkpoint.note_recorded_items(items);
-            state.record_items(
-                items.iter(),
-                turn_context.model_info.truncation_policy.into(),
-            );
+        if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(false);
         }
-        // The canonical history append is the publication boundary. Live
-        // notifications follow it without holding the steering admission lock.
-        drop(publication_guard);
-        drop(commit_permit);
-        Self::record_model_visible_tool_outputs(turn_context, items).await;
+        let session = self.self_weak.upgrade()
+            .ok_or_else(|| std::io::Error::other("history commit session is unavailable"))?;
+        let in_flight = DurableHistoryCommitInFlight::begin(&session);
+        let truncation = turn_context.model_info.truncation_policy.into();
+        let items = items.into_owned();
+        // Admission is complete. The retained owner keeps both gates until
+        // it publishes both the durable append and its live state update.
+        let items = tokio::spawn(async move {
+            let _in_flight = in_flight;
+            let _permit = commit_permit;
+            let _publication = publication_guard;
+            let rollout_items = items.iter().cloned().map(RolloutItem::ResponseItem).collect::<Vec<_>>();
+            session.persist_rollout_items_ordered(&rollout_items).await?;
+            let mut state = session.state.lock().await;
+            state.workflow_checkpoint.note_recorded_items(&items);
+            state.record_items(items.iter(), truncation);
+            Ok::<_, std::io::Error>(items)
+        }).await.map_err(std::io::Error::other)??;
+        Self::record_model_visible_tool_outputs(turn_context, &items).await;
         drop(persistence_timing_guard);
-        self.send_raw_response_items(turn_context, items).await;
+        self.send_raw_response_items(turn_context, &items).await;
         Ok(true)
     }
 
@@ -5425,16 +5504,22 @@ impl Session {
                     .await
                     .map_err(|_| std::io::Error::other("durable history commit gate is closed"))?;
                 let turn_id = turn_context.sub_id.clone();
-                let (commit_key, recovered_items) =
+                let no_deferred_context = post_tool_context_call_id.is_none();
+                let (commit_key, recovered_items, prepared) =
                     if conversation_items_need_blocking_history_identity(&raw_items) {
                         tokio::task::spawn_blocking(move || {
-                            durable_history_commit_key(&turn_id, &raw_items)
-                                .map(|key| (key, raw_items))
+                            let key = durable_history_commit_key(&turn_id, &raw_items)?;
+                            let items = if no_deferred_context {
+                                Self::prepare_owned_conversation_items_for_history(&turn_id, raw_items)
+                            } else {
+                                raw_items
+                            };
+                            Ok::<_, std::io::Error>((key, items, no_deferred_context))
                         })
                         .await
                         .map_err(std::io::Error::other)??
                     } else {
-                        (durable_history_commit_key(&turn_id, &raw_items)?, raw_items)
+                        (durable_history_commit_key(&turn_id, &raw_items)?, raw_items, false)
                     };
                 raw_items = recovered_items;
                 if turn_context
@@ -5481,7 +5566,9 @@ impl Session {
                 if session.live_thread().is_some() && post_tool_context_call_id.is_some() {
                     codex_rollout::RolloutRecorder::validate_response_items(&raw_items)?;
                 }
-                let items = if conversation_items_need_blocking_history_identity(&raw_items) {
+                let items = if prepared {
+                    raw_items
+                } else if conversation_items_need_blocking_history_identity(&raw_items) {
                     tokio::task::spawn_blocking(move || {
                         Self::prepare_owned_conversation_items_for_history(&turn_id, raw_items)
                     })
@@ -5560,7 +5647,9 @@ impl Session {
                 };
                 drop(commit_permit);
                 drop(plan_publication);
-                Self::record_model_visible_tool_outputs(&turn_context, &items).await;
+                turn_context
+                    .turn_timing_state
+                    .record_tool_result_executions_model_visible(&executions);
                 if wait_for_durability && durability_result.is_ok() {
                     turn_context
                         .turn_timing_state
@@ -6016,34 +6105,21 @@ impl Session {
         turn_context: &Arc<TurnContext>,
         server_model: String,
     ) -> bool {
-        let requested_model = turn_context.model_info.slug.clone();
-        let server_model_normalized = server_model.to_ascii_lowercase();
-        let requested_model_normalized = requested_model.to_ascii_lowercase();
-        if server_model_normalized == requested_model_normalized {
+        let requested_model = &turn_context.model_info.slug;
+        if server_model.eq_ignore_ascii_case(requested_model) {
             info!("server reported model {server_model} (matches requested model)");
             return false;
         }
 
+        // A model name alone does not establish a reroute or its cause: the
+        // provider may be reporting a canonical name for the requested alias.
         warn!("server reported model {server_model} while requested model was {requested_model}");
-
-        let warning_message = format!(
-            "Your account was flagged for potentially high-risk cyber activity and this request for {requested_model} was routed to {server_model} as a fallback. To regain access to {requested_model}, apply for trusted access: {CYBER_VERIFY_URL} or learn more: {CYBER_SAFETY_URL}"
-        );
-
-        self.send_event(
-            turn_context,
-            EventMsg::ModelReroute(ModelRerouteEvent {
-                from_model: requested_model.clone(),
-                to_model: server_model.clone(),
-                reason: ModelRerouteReason::HighRiskCyberActivity,
-            }),
-        )
-        .await;
-
         self.send_event(
             turn_context,
             EventMsg::Warning(WarningEvent {
-                message: warning_message.clone(),
+                message: format!(
+                    "The server reported model {server_model} for a request for {requested_model}."
+                ),
             }),
         )
         .await;
@@ -6202,6 +6278,18 @@ impl Session {
             };
             // acquire_tool_history_io_permit drained the queue while excluding
             // producers, so writer admission cannot block behind this I/O lease.
+            let snapshot = if let Some(snapshot) = snapshot {
+                let rollout_barrier = session.live_thread().cloned();
+                Some(tokio::task::spawn_blocking(move || {
+                    let command = session::ToolHistoryPersistenceCommand::ReplaceSnapshot {
+                        snapshot: Box::new(snapshot), rollout_barrier,
+                    };
+                    let retained_bytes = command.retained_bytes();
+                    (command, retained_bytes)
+                }).await.map_err(|error| CodexErr::Fatal(error.to_string()))?)
+            } else {
+                None
+            };
             let mut persistence_writer = if snapshot.is_some() {
                 Some(session.tool_history_persistence.writer().await)
             } else {
@@ -6211,9 +6299,9 @@ impl Session {
             // commits. Keep the worker behind this writer; rollback the reserved
             // prune if append fails, including unwinding before publication.
             let snapshot_reservation = match (persistence_writer.as_mut(), snapshot) {
-                (Some(writer), Some(snapshot)) => Some(
+                (Some(writer), Some((command, retained_bytes))) => Some(
                     writer
-                        .reserve_snapshot(snapshot, session.live_thread().cloned())
+                        .reserve_snapshot(command, retained_bytes)
                         .map_err(|error| {
                             CodexErr::Fatal(format!(
                                 "failed to reserve compacted tool history: {error}"
@@ -7298,34 +7386,40 @@ impl Session {
         let thread_id = self.thread_id.to_string();
         let item = tokio::task::spawn_blocking(move || -> Result<RolloutItem, serde_json::Error> {
             let logical = serde_json::to_string(&capture.logical_request)?;
-            let transport = capture.transport_request.as_ref().map(serde_json::to_string).transpose()?;
+            drop(capture.logical_request);
+            let transport = capture.transport_request
+                .map(|request| serde_json::to_string(&request)).transpose()?;
             let digest = |text: &str| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()));
-            let decisions = [3usize, 1].into_iter().map(|keep| {
-                let (_, _, decision) = snapshot.tool_history_state.pressure_retirement_decision(
-                    &snapshot.canonical_history, keep, u64::MAX, true,
-                );
-                (keep.to_string(), decision)
-            }).collect::<serde_json::Map<_, _>>();
-            Ok(RolloutItem::ContextReplay {
-                version: 1,
-                turn_id: capture.identity.turn_id,
-                sampling_request_id: capture.identity.attempt.sampling_request_id,
-                physical_attempt_id: capture.identity.attempt.physical_attempt_id,
-                capture: serde_json::json!({
+            let decisions = snapshot.tool_history_state.capture_pressure_retirement_alternatives(
+                &snapshot.canonical_history, [3, 1],
+            );
+            let logical_sha = digest(&logical);
+            let wire_sha = transport.as_deref().map_or_else(|| logical_sha.clone(), digest);
+            let mut retained = serde_json::json!({
                     "schema_version":1,
                     "thread_id":thread_id,
                     "transport":capture.identity.transport,
                     "selected_representation":capture.identity.selected_representation,
                     "has_sampling_boundary":capture.identity.has_sampling_boundary,
                     "snapshot_basis":if prepared { "immutable_prompt_preparation" } else { "live_session_at_auxiliary_dispatch" },
-                    "native_snapshot":snapshot,
-                    "retirement_decisions":decisions,
-                    "logical_request_sha256":digest(&logical),
-                    "transport_request_sha256":digest(transport.as_deref().unwrap_or(&logical)),
-                    "logical_request_json":logical,
-                    "transport_request_json":transport,
+                    "logical_request_sha256":logical_sha,
+                    "transport_request_sha256":wire_sha,
                     "stage":stage
-                }).into(),
+            });
+            // Move the complete fields into the envelope rather than
+            // reserializing an already built Value through json!.
+            retained["native_snapshot"] = serde_json::to_value(snapshot)?;
+            retained["retirement_decisions"] = serde_json::Value::Object(decisions);
+            retained["logical_request_json"] = serde_json::Value::String(logical);
+            retained["transport_request_json"] = transport.map_or(
+                serde_json::Value::Null, serde_json::Value::String,
+            );
+            Ok(RolloutItem::ContextReplay {
+                version: 1,
+                turn_id: capture.identity.turn_id,
+                sampling_request_id: capture.identity.attempt.sampling_request_id,
+                physical_attempt_id: capture.identity.attempt.physical_attempt_id,
+                capture: retained.into(),
             })
         }).await.map_err(|error| CodexErr::Fatal(format!("context replay capture task failed: {error}")))?
             .map_err(|error| CodexErr::Fatal(format!("context replay capture serialization failed: {error}")))?;
@@ -7425,6 +7519,12 @@ impl Session {
 
     pub(crate) async fn clone_history(&self) -> ContextManager {
         self.state.lock().await.clone_history()
+    }
+
+        /// Snapshot retained advice from the accepted-history index.
+    pub(crate) async fn retained_evidence_advisories(&self) -> Vec<String> {
+        let state = self.state.lock().await;
+        state.history.retained_evidence_advisories().map(str::to_owned).collect()
     }
 
     pub(crate) async fn tool_history_recovery_context(&self, artifact_id: &str) -> serde_json::Value {
@@ -7829,7 +7929,8 @@ impl Session {
                     &self.thread_id.to_string(),
                     snapshot,
                 )
-                .await;
+                .await
+                .map_err(CodexErr::Fatal)?;
             snapshot = reminted;
             if dropped_candidates != 0 {
                 tracing::warn!(
@@ -8004,9 +8105,10 @@ impl Session {
             bytes,
             sha256,
         };
+        let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation.clone());
         let mut writer = self.tool_history_persistence.writer().await;
         writer
-            .enqueue_mutation(mutation.clone(), "internal artifact provenance")
+            .enqueue_prepared_mutation(command, retained_bytes, "internal artifact provenance")
             .map_err(|error| {
                 CodexErr::Fatal(format!(
                     "failed to enqueue internal artifact provenance: {error}"
@@ -8039,7 +8141,7 @@ impl Session {
             "instruction": "Exact historical source. Preserve each entry's original role/authority; recovery is not current verification."
         }));
         let artifact_id = if let Some(id) = self
-            .reusable_tool_artifact(
+            .reusable_protected_tool_artifact(
                 &format!("context:{source}"),
                 canonical.exact_bytes,
                 &canonical.sha256,
@@ -8186,6 +8288,7 @@ impl Session {
                 artifact_id,
                 members,
             };
+            let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation.clone());
             let _permit = self
                 .tool_history_reconciliation_gate
                 .acquire()
@@ -8193,7 +8296,7 @@ impl Session {
                 .map_err(|error| CodexErr::Fatal(error.to_string()))?;
             let mut writer = self.tool_history_persistence.writer().await;
             writer
-                .enqueue_mutation(mutation.clone(), "artifact directory membership")
+                .enqueue_prepared_mutation(command, retained_bytes, "artifact directory membership")
                 .map_err(|error| CodexErr::Fatal(error.to_string()))?;
             self.state
                 .lock()
@@ -8357,9 +8460,10 @@ impl Session {
             sha256,
             source,
         };
+        let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation.clone());
         let mut writer = self.tool_history_persistence.writer().await;
         writer
-            .enqueue_mutation(mutation.clone(), "source inspection origin")
+            .enqueue_prepared_mutation(command, retained_bytes, "source inspection origin")
             .map_err(|error| {
                 CodexErr::Fatal(format!(
                     "failed to enqueue source inspection origin: {error}"
@@ -8393,7 +8497,7 @@ impl Session {
     pub(crate) async fn operation_attempt_advisory(
         &self,
         attempt: &crate::tools::operation_history::OperationAttempt,
-    ) -> serde_json::Value {
+    ) -> crate::tools::operation_history::OperationAttemptAdvisory {
         self.state.lock().await.tool_history_state_ref().operation_attempt_advisory(attempt)
     }
 
@@ -8401,18 +8505,29 @@ impl Session {
         &self,
         attempt: crate::tools::operation_history::OperationAttempt,
     ) -> serde_json::Value {
+        let codex_home = self.codex_home().await;
+        let owner = self._storage_ownership.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref().map(|owner| Arc::clone(owner) as Arc<dyn Send + Sync>);
+        let attempt = crate::tool_history::archive_operation_attempt(
+            codex_home.as_path(), &self.thread_id.to_string(), attempt, owner,
+        ).await;
+        let mutation = crate::tool_history::ToolHistoryMutation::RecordOperationAttempt {
+            attempt: Box::new(attempt),
+        };
+        let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation.clone());
         let Ok(_permit) = self.tool_history_reconciliation_gate.acquire().await else {
             unreachable!("session-owned tool-history reconciliation semaphore is never closed");
         };
         let mut writer = self.tool_history_persistence.writer().await;
         let mut state = self.state.lock().await;
-        let mut advisory = state.tool_history_state_ref().operation_attempt_advisory(&attempt);
-        let mutation = crate::tool_history::ToolHistoryMutation::RecordOperationAttempt {
-            attempt: Box::new(attempt),
+        let crate::tool_history::ToolHistoryMutation::RecordOperationAttempt { attempt } = &mutation else {
+            unreachable!("prepared an operation attempt");
         };
+        let mut advisory = state.tool_history_state_ref().operation_attempt_advisory(attempt).delivery;
         // Match the existing journal owner: enqueue before applying in memory.
         // This receipt says queued, not that asynchronous disk I/O has finished.
-        match writer.enqueue_mutation(mutation.clone(), "operation retry memory") {
+        match writer.enqueue_prepared_mutation(command, retained_bytes, "operation retry memory") {
             Ok(_) => {
                 state.apply_tool_history_mutation(&mutation);
                 advisory["persistence"] = serde_json::json!("queued");
@@ -8438,10 +8553,12 @@ impl Session {
             current_workspace_identity: None,
             excluded_call_ids: call_id.into_iter().map(str::to_owned).collect(),
         };
+        let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation);
+        let mutation = command.as_mutation();
         let mut writer = self.tool_history_persistence.writer().await;
         let mut state = self.state.lock().await;
-        if state.apply_tool_history_mutation(&mutation) {
-            if let Err(err) = writer.enqueue_mutation(mutation, "workspace source invalidation") {
+        if state.apply_tool_history_mutation(mutation) {
+            if let Err(err) = writer.enqueue_prepared_mutation(command, retained_bytes, "workspace source invalidation") {
                 tracing::warn!("failed to enqueue workspace source invalidation: {err}");
             }
         }
@@ -8451,18 +8568,32 @@ impl Session {
         &self,
         candidate: crate::tool_history::ToolHistoryCandidate,
     ) {
+        let mutation = crate::tool_history::ToolHistoryMutation::RegisterCandidate {
+            candidate: Box::new(candidate),
+        };
+        let (command, retained_bytes) = match tokio::task::spawn_blocking(move || {
+            let command = session::ToolHistoryPersistenceCommand::Mutation(Box::new(mutation));
+            let retained_bytes = command.retained_bytes();
+            (command, retained_bytes)
+        }).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::warn!(%error, "could not prepare tool-history evidence for admission");
+                return;
+            }
+        };
         let Ok(_reconciliation_permit) = self.tool_history_reconciliation_gate.acquire().await
         else {
             unreachable!("session-owned tool-history reconciliation semaphore is never closed");
         };
-        let mutation = crate::tool_history::ToolHistoryMutation::RegisterCandidate {
-            candidate: Box::new(candidate),
-        };
         let mut persistence_writer = self.tool_history_persistence.writer().await;
+        let session::ToolHistoryPersistenceCommand::Mutation(mutation) = &command else {
+            unreachable!("only a mutation was prepared");
+        };
         let mut state = self.state.lock().await;
-        state.apply_tool_history_mutation(&mutation);
+        state.apply_tool_history_mutation(mutation);
         if let Err(err) =
-            persistence_writer.enqueue_mutation(mutation, "completed-tool history metadata")
+            persistence_writer.enqueue_prepared_mutation(command, retained_bytes, "completed-tool history metadata")
         {
             tracing::warn!(
                 "failed to enqueue completed-tool history metadata; in-memory state is not durable: {err}"
@@ -8484,12 +8615,14 @@ impl Session {
             recovery_call_id,
             selectors,
         };
+        let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation);
+        let mutation = command.as_mutation();
         let mut writer = self.tool_history_persistence.writer().await;
         let mut state = self.state.lock().await;
-        if !state.apply_tool_history_mutation(&mutation) {
+        if !state.apply_tool_history_mutation(mutation) {
             return;
         }
-        if let Err(err) = writer.enqueue_mutation(mutation, "artifact reuse priority") {
+        if let Err(err) = writer.enqueue_prepared_mutation(command, retained_bytes, "artifact reuse priority") {
             tracing::warn!("failed to enqueue artifact reuse priority: {err}");
         }
     }
@@ -8521,10 +8654,12 @@ impl Session {
         };
         for observation in observations {
             let mutation = crate::tool_history::ToolHistoryMutation::RegisterWorkspaceEvidence { observation };
+            let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation);
+            let mutation = command.as_mutation();
             let mut writer = self.tool_history_persistence.writer().await;
             let mut state = self.state.lock().await;
-            state.apply_tool_history_mutation(&mutation);
-            if let Err(err) = writer.enqueue_mutation(mutation, "native source acquisition metadata") {
+            state.apply_tool_history_mutation(mutation);
+            if let Err(err) = writer.enqueue_prepared_mutation(command, retained_bytes, "native source acquisition metadata") {
                 tracing::warn!("failed to enqueue native source acquisition metadata: {err}");
             }
         }
@@ -8536,20 +8671,34 @@ impl Session {
         call_id: String,
         output: String,
     ) {
-        let Ok(_permit) = self.tool_history_reconciliation_gate.acquire().await else {
-            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
-        };
         let mutation = crate::tool_history::ToolHistoryMutation::RegisterCodeModeNestedEvidence {
             parent_call_id,
             call_id,
             output,
         };
+        let (command, retained_bytes) = match tokio::task::spawn_blocking(move || {
+            let command = session::ToolHistoryPersistenceCommand::Mutation(Box::new(mutation));
+            let retained_bytes = command.retained_bytes();
+            (command, retained_bytes)
+        }).await {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                tracing::warn!(%error, "could not prepare tool-history evidence for admission");
+                return;
+            }
+        };
+        let Ok(_permit) = self.tool_history_reconciliation_gate.acquire().await else {
+            unreachable!("session-owned tool-history reconciliation semaphore is never closed");
+        };
         let mut persistence_writer = self.tool_history_persistence.writer().await;
+        let session::ToolHistoryPersistenceCommand::Mutation(mutation) = &command else {
+            unreachable!("only a mutation was prepared");
+        };
         let mut state = self.state.lock().await;
-        if !state.apply_tool_history_mutation(&mutation) {
+        if !state.apply_tool_history_mutation(mutation) {
             return;
         }
-        if let Err(err) = persistence_writer.enqueue_mutation(mutation, "nested workspace evidence")
+        if let Err(err) = persistence_writer.enqueue_prepared_mutation(command, retained_bytes, "nested workspace evidence")
         {
             tracing::warn!("failed to enqueue nested workspace evidence: {err}");
         }
@@ -8562,11 +8711,13 @@ impl Session {
         };
         let mutation =
             crate::tool_history::ToolHistoryMutation::RegisterNonWorkspaceCodeModeCall { call_id };
+        let (command, retained_bytes) = session::ToolHistoryPersistenceCommand::charge_mutation(mutation);
+        let mutation = command.as_mutation();
         let mut persistence_writer = self.tool_history_persistence.writer().await;
         let mut state = self.state.lock().await;
-        state.apply_tool_history_mutation(&mutation);
+        state.apply_tool_history_mutation(mutation);
         if let Err(err) = persistence_writer
-            .enqueue_mutation(mutation, "code-mode workspace classification metadata")
+            .enqueue_prepared_mutation(command, retained_bytes, "code-mode workspace classification metadata")
         {
             tracing::warn!(
                 "failed to enqueue code-mode workspace classification metadata; in-memory state is not durable: {err}"
@@ -8593,33 +8744,53 @@ impl Session {
         if !turn_context.config.completed_tool_history_projection {
             return;
         }
-        let Ok(reconciliation_permit) = self.tool_history_reconciliation_gate.acquire().await
+        let Ok(reconciliation_permit) = Arc::clone(&self.tool_history_reconciliation_gate)
+            .acquire_owned().await
         else {
             unreachable!("session-owned tool-history reconciliation semaphore is never closed");
         };
-        {
-            let mut persistence_writer = self.tool_history_persistence.writer().await;
+        let Some(session) = self.self_weak.upgrade() else { return };
+        let (call_ids, retired_failure_pins) = {
             let mut state = self.state.lock().await;
-            let (call_ids, retired_failure_pins) =
-                state.mark_tool_history_consumed_with_delta(input, provider_history, generation.clone());
-            if call_ids.is_empty() && retired_failure_pins.is_empty() {
-                return;
-            }
-            if let Err(err) = persistence_writer.enqueue_mutation(
-                crate::tool_history::ToolHistoryMutation::MarkConsumed {
-                    call_ids,
-                    generation,
-                    exposed_representations: std::collections::BTreeMap::new(),
-                    retired_failure_pins,
-                },
+            state.mark_tool_history_consumed_with_delta(input, provider_history, generation.clone())
+        };
+        if call_ids.is_empty() && retired_failure_pins.is_empty() {
+            return;
+        }
+        let mutation = crate::tool_history::ToolHistoryMutation::MarkConsumed {
+            call_ids,
+            generation,
+            exposed_representations: std::collections::BTreeMap::new(),
+            retired_failure_pins,
+        };
+        // A live delta now exists. Its retained owner keeps the reconciliation
+        // order through charging and enqueue, even if the caller is cancelled.
+        let admission = self.terminal_tasks.spawn(async move {
+            let _reconciliation_permit = reconciliation_permit;
+            let (command, retained_bytes) =
+                match tokio::task::spawn_blocking(move || {
+                    session::ToolHistoryPersistenceCommand::charge_mutation(mutation)
+                }).await {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to prepare completed-tool consumption state");
+                        return;
+                    }
+                };
+            let mut writer = session.tool_history_persistence.writer().await;
+            if let Err(err) = writer.enqueue_prepared_mutation(
+                command,
+                retained_bytes,
                 "completed-tool consumption state",
             ) {
                 tracing::warn!(
                     "failed to enqueue completed-tool consumption state; in-memory state is not durable: {err}"
                 );
             }
+        });
+        if let Err(error) = admission.await {
+            tracing::warn!(%error, "completed-tool consumption admission did not finish");
         }
-        drop(reconciliation_permit);
     }
 
     pub(crate) async fn current_window_id(&self) -> String {
@@ -8991,7 +9162,7 @@ impl Session {
         reconciled_final_epoch: Option<u64>,
     ) -> std::io::Result<bool> {
         if !self.record_conversation_items_if_current(
-            turn_context, std::slice::from_ref(&response_item), reconciled_final_epoch,
+            turn_context, std::slice::from_ref(&response_item), reconciled_final_epoch, None,
         ).await? {
             return Ok(false);
         }
@@ -9385,13 +9556,35 @@ fn durable_history_commit_key(turn_id: &str, items: &[ResponseItem]) -> std::io:
 const HISTORY_IDENTITY_OFFLOAD_MIN_TEXT_BYTES: usize = 48 * 1024;
 
 fn conversation_items_need_blocking_history_identity(items: &[ResponseItem]) -> bool {
-    items.iter().any(|item| match item {
-        ResponseItem::FunctionCallOutput { output, .. }
-        | ResponseItem::CustomToolCallOutput { output, .. } => output
-            .text_content()
-            .is_none_or(|text| text.len() >= HISTORY_IDENTITY_OFFLOAD_MIN_TEXT_BYTES),
-        _ => true,
-    })
+    let mut bytes = 0usize;
+    for item in items {
+        // Charge fixed fields and structure too, so a large batch of empty
+        // or short messages still stays off the async worker.
+        bytes = bytes.saturating_add(256);
+        match item {
+            ResponseItem::FunctionCallOutput { output, .. }
+            | ResponseItem::CustomToolCallOutput { output, .. } => {
+                let Some(text) = output.text_content() else { return true };
+                bytes = bytes.saturating_add(text.len());
+            }
+            ResponseItem::Message { content, role, .. } => {
+                bytes = bytes.saturating_add(role.len());
+                for part in content {
+                    match part {
+                        ContentItem::InputText { text } | ContentItem::OutputText { text } => {
+                            bytes = bytes.saturating_add(32).saturating_add(text.len());
+                        }
+                        _ => return true,
+                    }
+                }
+            }
+            _ => return true,
+        }
+        if bytes >= HISTORY_IDENTITY_OFFLOAD_MIN_TEXT_BYTES {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn emit_subagent_session_started(

@@ -6,6 +6,7 @@ use super::Thread;
 use super::ThreadItem;
 use super::Turn;
 use super::TurnItemsView;
+use super::command_exec::ExactOutputBase64;
 use codex_experimental_api_macros::ExperimentalApi;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -255,6 +256,7 @@ pub struct ThreadCommandOutputReadResponse {
     pub status: ThreadCommandOutputReadStatus,
     /// Exact capture bytes, present only for available pages. Decode UTF-8 across
     /// page boundaries without replacement or newline normalization.
+    #[schemars(with = "Option<ExactOutputBase64>")]
     pub data_base64: Option<String>,
     /// An available page with no next cursor ends the retained bytes.
     pub next_cursor: Option<String>,

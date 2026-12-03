@@ -132,6 +132,11 @@ fn is_plain_powershell_command_line(script: &str) -> bool {
     }
     let mut in_single_quote = false;
     for ch in script.chars() {
+        // PowerShell treats smart quotes as delimiters, even when mixed with ASCII quotes.
+        // Leave such scripts unchanged rather than treating the enclosed syntax as literal.
+        if matches!(ch, '\u{2018}'..='\u{201f}') {
+            return false;
+        }
         if in_single_quote {
             match ch {
                 '\'' => in_single_quote = false,
@@ -600,9 +605,9 @@ fn canonical_exe(path: &Path) -> Option<PathBuf> {
 }
 
 fn same_windows_path(left: &Path, right: &Path) -> bool {
-    left.as_os_str()
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+    // Callers supply canonical paths. Do not fold case (Windows directories can
+    // be case-sensitive) or use a lossy Unicode conversion in an identity proof.
+    left.as_os_str() == right.as_os_str()
 }
 
 fn uses_legacy_windows_native_arguments(path: &Path) -> bool {

@@ -83,12 +83,13 @@ pub fn render_review_output_text(output: &ReviewOutputEvent) -> String {
 
 /// Numeric priority is authoritative; never display a contradictory model marker.
 pub fn canonical_review_title(title: &str, priority: i32) -> String {
-    let title = title.trim();
-    let substance = ["[P0]", "[P1]", "[P2]", "[P3]"]
+    let mut substance = title.trim();
+    while let Some(remainder) = ["[P0]", "[P1]", "[P2]", "[P3]"]
         .into_iter()
-        .find_map(|prefix| title.strip_prefix(prefix))
-        .unwrap_or(title)
-        .trim_start();
+        .find_map(|prefix| substance.strip_prefix(prefix))
+    {
+        substance = remainder.trim_start();
+    }
     if (0..=3).contains(&priority) {
         format!("[P{priority}] {substance}")
     } else {

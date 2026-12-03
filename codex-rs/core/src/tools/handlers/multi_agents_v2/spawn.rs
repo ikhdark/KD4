@@ -1402,18 +1402,31 @@ async fn construct_and_attach_task_capsule(
         .collect::<Vec<_>>();
     let normalized_handles = normalize_relevant_handles(repo_root, &scopes, handles).await?;
 
-    // Source identities are diagnostic evidence, never an extra spawn gate.
-    // Do not inventory a legacy message's synthetic repository-wide claim.
+    // Writable assignments need an immutable host baseline for write
+    // authorization and later reconciliation. For read-only assignments,
+    // capture is diagnostic; never inventory a legacy synthetic repo claim.
     let manifest_scopes = if assignment.write_scope.is_empty() {
         normalized_handles.iter().map(|handle| RepoScope { path: match handle {
             TaskCapsuleHandle::File { path, .. } | TaskCapsuleHandle::Symbol { path, .. } => path.clone(),
         }, recursive: false }).collect::<Vec<_>>()
     } else { assignment.write_scope.clone() };
     let manifest_root = repo_root.to_path_buf();
-    let source_manifest = Some(tokio::task::spawn_blocking(move ||
+    let capture = tokio::task::spawn_blocking(move ||
         codex_agent_task_store::capture_source_manifest(&manifest_root, &manifest_scopes))
-        .await.map_err(|error| StoreError::CorruptData(error.to_string()))??);
-    let source_manifest_error = None;
+        .await;
+    let (source_manifest, source_manifest_error) = match capture {
+        Ok(Ok(manifest)) => (Some(manifest), None),
+        Ok(Err(StoreError::Io(error))) if assignment.write_scope.is_empty() => (
+            None,
+            Some(format!("diagnostic source manifest unavailable: {}", error.kind())),
+        ),
+        Err(error) if assignment.write_scope.is_empty() => (
+            None,
+            Some(format!("diagnostic source manifest task did not complete: {error}")),
+        ),
+        Ok(Err(error)) => return Err(error),
+        Err(error) => return Err(StoreError::CorruptData(error.to_string())),
+    };
     let capsule = TaskCapsuleV1 {
         schema_version: 1,
         assignment_id: assignment.assignment_id,
@@ -1697,6 +1710,7 @@ fn typed_assignment_message(assignment: &Assignment, attempt: &Attempt) -> Strin
         "integration_plan": assignment.integration_plan,
         "relevant_handles": relevant_handles,
         "source_manifest": source_manifest,
+        "source_manifest_error": capsule.as_ref().and_then(|capsule| capsule.source_manifest_error.as_deref()),
     });
     let contract = model_capsule_payload(contract.to_string());
     format!(

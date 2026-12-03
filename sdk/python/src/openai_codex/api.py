@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import AsyncIterator, Iterator
@@ -43,11 +44,13 @@ from ._run import (
 from ._sandbox import Sandbox as Sandbox, _sandbox_mode, _sandbox_policy
 from .async_client import AsyncCodexClient
 from .client import CodexClient, CodexConfig, _Operation, _params_dict
-from .errors import TransportClosedError
+from .errors import InvalidRequestError, MethodNotFoundError, TransportClosedError
 from .generated.v2_all import (
     AbsolutePathBuf,
+    AdditionalContextEntry,
     AgentMessageThreadItem,
     ApiKeyLoginAccountParams,
+    CollaborationMode,
     FsReadFileRangeParams,
     FsReadFileRangeResponse,
     GetAccountParams,
@@ -55,17 +58,22 @@ from .generated.v2_all import (
     LoginAccountParams,
     MessagePhase,
     ModelListResponse,
+    InputPermissionProfile,
     Personality,
     ReasoningEffort,
     ReasoningSummary,
+    ResponseItem,
+    SelectedCapabilityRoot,
     SortDirection,
     ThreadArchiveResponse,
     ThreadCompactStartResponse,
     ThreadForkParams,
+    ThreadHistoryMode,
     ThreadListCwdFilter,
     ThreadListParams,
     ThreadListResponse,
     ThreadReadResponse,
+    ThreadResumeInitialTurnsPageParams,
     ThreadResumeParams,
     ThreadSetNameResponse,
     ThreadSortKey,
@@ -73,7 +81,11 @@ from .generated.v2_all import (
     ThreadSourceKind,
     ThreadStartParams,
     ThreadStartSource,
+    ThreadTurnsListParams,
+    ThreadTurnsListResponse,
+    Turn,
     TurnCompletedNotification,
+    TurnEnvironmentParams,
     TurnInterruptResponse,
     TurnItemsView,
     TurnStartParams,
@@ -102,7 +114,10 @@ def _exact_recorded_answer(
     matches = [turn for turn in response.thread.turns if turn.id == turn_id]
     if len(matches) != 1:
         return None
-    turn = matches[0]
+    return _recorded_turn_answer(matches[0])
+
+
+def _recorded_turn_answer(turn: Turn) -> str | None:
     if turn.status != TurnStatus.completed or turn.items_view != TurnItemsView.full:
         return None
     if turn.surfaced_result is not None:
@@ -121,6 +136,70 @@ def _exact_recorded_answer(
             return None
         text = answers[0].text
     return text if text and text.strip() else None
+
+
+def _read_recorded_answer(client: CodexClient, thread_id: str, turn_id: str) -> str | None:
+    def page(cursor: str | None, limit: int, view: TurnItemsView) -> ThreadTurnsListResponse:
+        params = ThreadTurnsListParams(
+            thread_id=thread_id,
+            cursor=cursor,
+            limit=limit,
+            sort_direction=SortDirection.desc,
+            items_view=view,
+        )
+        return client.request(
+            "thread/turns/list",
+            _params_dict(params),
+            response_model=ThreadTurnsListResponse,
+        )
+
+    # Share one operation budget across pagination and the compatibility path.
+    # Re-read on every call rather than caching across a history change.
+    with client._operation():
+        try:
+            cursor = None
+            seen_cursors: set[str] = set()
+            while True:
+                metadata = page(cursor, 64, TurnItemsView.not_loaded)
+                matches = [i for i, turn in enumerate(metadata.data) if turn.id == turn_id]
+                if len(matches) > 1:
+                    return None
+                if matches:
+                    index = matches[0]
+                    if metadata.data[index].status != TurnStatus.completed:
+                        return None
+                    if index:
+                        # Get an exclusive cursor immediately before the
+                        # match. A turn ID is not an opaque protocol cursor.
+                        prefix = page(cursor, index, TurnItemsView.not_loaded)
+                        if (
+                            prefix.next_cursor is None
+                            or len(prefix.data) != index
+                            or prefix.data[-1].id != metadata.data[index - 1].id
+                        ):
+                            break
+                        cursor = prefix.next_cursor
+                    data = page(cursor, 1, TurnItemsView.full).data
+                    if (
+                        len(data) == 1
+                        and data[0].id == turn_id
+                        and data[0].items_view == TurnItemsView.full
+                    ):
+                        return _recorded_turn_answer(data[0])
+                    # History or the view changed between requests.
+                    break
+                cursor = metadata.next_cursor
+                if cursor is None or cursor in seen_cursors:
+                    # Verify a miss in one snapshot before allowing explicit
+                    # fallback work; the history may have changed between pages.
+                    break
+                seen_cursors.add(cursor)
+        except (MethodNotFoundError, InvalidRequestError):
+            # Legacy runtimes lack pagination; rollback can invalidate a cursor.
+            pass
+        return _exact_recorded_answer(
+            client.thread_read(thread_id, include_turns=True), thread_id, turn_id
+        )
 
 
 def _scoped_directory(cwd: str | Path) -> str:
@@ -230,7 +309,7 @@ class Codex:
         history_mode: ThreadHistoryMode | None = None,
         model: str | None = None,
         model_provider: str | None = None,
-        permission_profile: PermissionProfileForAbsolutePathBuf | None = None,
+        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
@@ -318,7 +397,7 @@ class Codex:
         model: str | None = None,
         model_provider: str | None = None,
         path: str | None = None,
-        permission_profile: PermissionProfileForAbsolutePathBuf | None = None,
+        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
@@ -348,12 +427,9 @@ class Codex:
             **({"service_tier": service_tier} if service_tier is not UNSET else {}),
         )
         # This facade returns a handle, not history. Keep the low-level API's
-        # full response unchanged. A requested page does not need overlapping
-        # full history unless the caller explicitly asks for it.
+        # full response and the nonexperimental wire contract unchanged.
         resume_params: ThreadResumeParams | JsonObject = params
-        if exclude_turns is None and (
-            self._client.config.experimental_api or initial_turns_page is not None
-        ):
+        if self._client.config.experimental_api:
             resume_params = {**_params_dict(params), "excludeTurns": True}
         resumed = self._client.thread_resume(thread_id, resume_params)
         return Thread(self._client, resumed.thread.id)
@@ -373,7 +449,7 @@ class Codex:
         model: str | None = None,
         model_provider: str | None = None,
         path: str | None = None,
-        permission_profile: PermissionProfileForAbsolutePathBuf | None = None,
+        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
         sandbox: Sandbox | None = None,
@@ -548,7 +624,7 @@ class AsyncCodex:
         history_mode: ThreadHistoryMode | None = None,
         model: str | None = None,
         model_provider: str | None = None,
-        permission_profile: PermissionProfileForAbsolutePathBuf | None = None,
+        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
@@ -638,7 +714,7 @@ class AsyncCodex:
         model: str | None = None,
         model_provider: str | None = None,
         path: str | None = None,
-        permission_profile: PermissionProfileForAbsolutePathBuf | None = None,
+        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
@@ -670,9 +746,7 @@ class AsyncCodex:
         )
         # Match the sync facade without changing the low-level response API.
         resume_params: ThreadResumeParams | JsonObject = params
-        if exclude_turns is None and (
-            self._client._sync.config.experimental_api or initial_turns_page is not None
-        ):
+        if self._client._sync.config.experimental_api:
             resume_params = {**_params_dict(params), "excludeTurns": True}
         resumed = await self._client.thread_resume(thread_id, resume_params)
         return AsyncThread(self, resumed.thread.id)
@@ -692,7 +766,7 @@ class AsyncCodex:
         model: str | None = None,
         model_provider: str | None = None,
         path: str | None = None,
-        permission_profile: PermissionProfileForAbsolutePathBuf | None = None,
+        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         runtime_workspace_roots: list[AbsolutePathBuf] | None = None,
         sandbox: Sandbox | None = None,
@@ -772,8 +846,9 @@ class Thread:
         sandbox: Sandbox | None = None,
         service_tier: str | None | Unset = UNSET,
         summary: ReasoningSummary | None = None,
+        cancel_on_close: bool = True,
     ) -> TurnResult:
-        """Run a complete turn and collect its final result."""
+        """Collect a turn, interrupting on premature exit unless detaching was requested."""
         turn = self.turn(
             input,
             approval_mode=approval_mode,
@@ -787,11 +862,7 @@ class Thread:
             service_tier=service_tier,
             summary=summary,
         )
-        stream = turn.stream()
-        try:
-            return _collect_turn_result(stream, turn_id=turn.id, thread_id=turn.thread_id)
-        finally:
-            stream.close()
+        return turn.run(cancel_on_close=cancel_on_close)
 
     # BEGIN GENERATED: Thread.flat_methods
     def turn(
@@ -807,7 +878,7 @@ class Thread:
         environments: list[TurnEnvironmentParams] | None = None,
         model: str | None = None,
         output_schema: JsonObject | None = None,
-        permission_profile: PermissionProfileForAbsolutePathBuf | None = None,
+        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
         responsesapi_client_metadata: dict[str, str] | None = None,
@@ -851,7 +922,7 @@ class Thread:
 
     def recorded_answer(self, turn_id: str, *, fallback: RunInput | None = None) -> str | None:
         """Read one completed final answer by ID; start a new turn only on an explicit fallback."""
-        answer = _exact_recorded_answer(self.read(include_turns=True), self.id, turn_id)
+        answer = _read_recorded_answer(self._client, self.id, turn_id)
         if answer is not None or fallback is None:
             return answer
         return self.run(fallback).final_response
@@ -892,8 +963,9 @@ class AsyncThread:
         sandbox: Sandbox | None = None,
         service_tier: str | None | Unset = UNSET,
         summary: ReasoningSummary | None = None,
+        cancel_on_close: bool = True,
     ) -> TurnResult:
-        """Run a complete turn asynchronously and collect its final result."""
+        """Collect a turn, interrupting on premature exit unless detaching was requested."""
         turn = await self.turn(
             input,
             approval_mode=approval_mode,
@@ -907,13 +979,7 @@ class AsyncThread:
             service_tier=service_tier,
             summary=summary,
         )
-        stream = turn.stream()
-        try:
-            return await _collect_async_turn_result(
-                stream, turn_id=turn.id, thread_id=turn.thread_id
-            )
-        finally:
-            await stream.aclose()
+        return await turn.run(cancel_on_close=cancel_on_close)
 
     # BEGIN GENERATED: AsyncThread.flat_methods
     async def turn(
@@ -929,7 +995,7 @@ class AsyncThread:
         environments: list[TurnEnvironmentParams] | None = None,
         model: str | None = None,
         output_schema: JsonObject | None = None,
-        permission_profile: PermissionProfileForAbsolutePathBuf | None = None,
+        permission_profile: InputPermissionProfile | None = None,
         permissions: str | None = None,
         personality: Personality | None = None,
         responsesapi_client_metadata: dict[str, str] | None = None,
@@ -981,7 +1047,10 @@ class AsyncThread:
         self, turn_id: str, *, fallback: RunInput | None = None
     ) -> str | None:
         """Read one completed final answer by ID; start a new turn only on an explicit fallback."""
-        answer = _exact_recorded_answer(await self.read(include_turns=True), self.id, turn_id)
+        await self._codex._ensure_initialized()
+        answer = await self._codex._client._run_sync(
+            lambda: _read_recorded_answer(self._codex._client._sync, self.id, turn_id)
+        )
         if answer is not None or fallback is None:
             return answer
         return (await self.run(fallback)).final_response
@@ -1030,8 +1099,9 @@ class TurnHandle:
             if cancel:
                 self.interrupt()
         finally:
-            self._closed = True
-            self._router.unregister_turn(self.id)
+            if not self._closed:
+                self._closed = True
+                self._router.unregister_turn(self.id)
 
     abandon = close
 
@@ -1070,16 +1140,28 @@ class TurnHandle:
                 yield event
                 if completed:
                     break
+        except GeneratorExit:
+            raise
+        except BaseException:
+            # An interrupt failure must not replace the original exception.
+            with suppress(BaseException):
+                self.close(cancel=cancel_on_close and not completed)
+            raise
         finally:
             self.close(cancel=cancel_on_close and not completed)
 
-    def run(self) -> TurnResult:
-        """Consume the turn stream and return its completed result."""
-        stream = self.stream()
+    def run(self, *, cancel_on_close: bool = True) -> TurnResult:
+        """Collect a turn, interrupting on premature exit unless detaching was requested."""
+        stream = self.stream(cancel_on_close=cancel_on_close)
         try:
-            return _collect_turn_result(stream, turn_id=self.id, thread_id=self.thread_id)
-        finally:
+            result = _collect_turn_result(stream, turn_id=self.id, thread_id=self.thread_id)
+        except BaseException:
+            with suppress(BaseException):
+                stream.close()
+            raise
+        else:
             stream.close()
+            return result
 
 
 @dataclass(slots=True)
@@ -1117,8 +1199,9 @@ class AsyncTurnHandle:
             if cancel:
                 await self.interrupt()
         finally:
-            self._closed = True
-            self._router.unregister_turn(self.id)
+            if not self._closed:
+                self._closed = True
+                self._router.unregister_turn(self.id)
 
     abandon = close
 
@@ -1167,15 +1250,27 @@ class AsyncTurnHandle:
                 yield event
                 if completed:
                     break
+        except GeneratorExit:
+            raise
+        except BaseException:
+            # An interrupt failure must not replace the original exception.
+            with suppress(BaseException):
+                await self.close(cancel=cancel_on_close and not completed)
+            raise
         finally:
             await self.close(cancel=cancel_on_close and not completed)
 
-    async def run(self) -> TurnResult:
-        """Consume the turn stream and return its completed result."""
-        stream = self.stream()
+    async def run(self, *, cancel_on_close: bool = True) -> TurnResult:
+        """Collect a turn, interrupting on premature exit unless detaching was requested."""
+        stream = self.stream(cancel_on_close=cancel_on_close)
         try:
-            return await _collect_async_turn_result(
+            result = await _collect_async_turn_result(
                 stream, turn_id=self.id, thread_id=self.thread_id
             )
-        finally:
+        except BaseException:
+            with suppress(BaseException):
+                await stream.aclose()
+            raise
+        else:
             await stream.aclose()
+            return result

@@ -435,7 +435,7 @@ pub(crate) fn read_tool_output_output_schema(mut selector_schema: JsonSchema) ->
                 "properties": {
                     "query": {"type": "string"},
                     "regex": {"type": "boolean"},
-                    "match_count_complete": {"type": "boolean", "description": "For regex pages, false means total_matches and remaining_match_count are lower bounds from bounded lookahead, not full-source counts. Absent for fixed strings, whose counts remain exact. Independent of source coverage and page delivery."},
+                    "match_count_complete": {"type": "boolean", "description": "For regex and bounded literal pages, false means total_matches and remaining_match_count are lower bounds from bounded lookahead, not full-source counts. Literal searches count exactly by default; exact_match_count:false permits bounded counting. Independent of source coverage and page delivery."},
                     "start_byte": {"type": "integer", "minimum": 0},
                     "coverage_complete": {"type": "boolean", "description": "The original source is fully retained. False means zero matches cannot establish absence; counts describe only retained bytes from start_byte."},
                     "total_matches": {"type": "integer", "minimum": 0},

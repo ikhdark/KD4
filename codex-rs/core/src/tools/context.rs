@@ -615,8 +615,12 @@ impl McpToolOutput {
         thread_id: String,
         origin: Option<(Arc<Session>, String)>,
     ) -> Self {
-        let mut payload = self.provider_payload().clone();
+        self.provider_payload();
         let reduced = self.projections.provider_reduced.get() == Some(&true);
+        if !reduced {
+            return self;
+        }
+        let mut payload = self.provider_payload().clone();
         // This trace counts only the owned text cloned at this boundary; it is
         // disabled by default and collected by the dedicated MCP workload.
         if let (Some((_, call_id)), FunctionCallOutputBody::Text(text)) = (&origin, &payload.body) {
@@ -627,9 +631,6 @@ impl McpToolOutput {
                 copied_text_bytes = text.len(),
                 "MCP provider payload cloned"
             );
-        }
-        if !reduced {
-            return self;
         }
         let notice = match self
             .raw_json_projection()
@@ -883,7 +884,6 @@ impl ToolOutput for ToolSearchOutput {
             self.tools.clone(),
             Some(self.omitted_result_count),
         );
-        result["search_complete"] = serde_json::json!(self.search_complete);
         if !self.activated_omitted_tools.is_empty() {
             result["activated_omitted_tools"] = serde_json::json!(self.activated_omitted_tools);
             result["resolution"] = serde_json::json!({"helper":"resolve_tool", "argument":"exact activated_omitted_tools name"});
@@ -1070,7 +1070,7 @@ impl ToolOutput for FunctionToolOutput {
                 .unwrap_or(&self.body)
                 .iter()
                 .filter_map(|item| match item {
-                    FunctionCallOutputContentItem::InputText { text } => Some(text.clone()),
+                    FunctionCallOutputContentItem::InputText { text } => Some(text.as_str().into()),
                     FunctionCallOutputContentItem::InputImage { .. }
                     | FunctionCallOutputContentItem::EncryptedContent { .. } => None,
                 })
@@ -1166,6 +1166,29 @@ pub(crate) fn failed_patch_text(text: &str, retry: Option<&JsonValue>) -> String
     }
 }
 
+struct PatchDiffDisplay {
+    limit: usize,
+    bytes: usize,
+    prefix: String,
+}
+
+impl PatchDiffDisplay {
+    fn new(limit: usize) -> Self {
+        Self { limit, bytes: 0, prefix: String::new() }
+    }
+}
+
+impl std::fmt::Write for PatchDiffDisplay {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if self.prefix.len() == self.bytes && self.bytes < self.limit {
+            let end = text.floor_char_boundary(text.len().min(self.limit - self.bytes));
+            self.prefix.push_str(&text[..end]);
+        }
+        self.bytes = self.bytes.saturating_add(text.len());
+        Ok(())
+    }
+}
+
 impl ApplyPatchToolOutput {
     pub fn from_text(text: String, operation_id: String) -> Self {
         Self::from_delta(text, true, &Default::default(), operation_id, None)
@@ -1219,37 +1242,6 @@ impl ApplyPatchToolOutput {
                     syntax_changes.insert(diagnostic_path.to_path_buf(), (before_path, before, new));
                 }
                 let diff = similar::TextDiff::from_lines(old, new);
-                for change in diff.iter_all_changes() {
-                    if change.tag() != similar::ChangeTag::Insert {
-                        continue;
-                    }
-                    let text = change.value().trim_end_matches(['\r', '\n']);
-                    let mut kinds = Vec::new();
-                    if text.ends_with([' ', '\t']) {
-                        kinds.push("trailing_whitespace");
-                    }
-                    let indentation =
-                        &text[..text.len() - text.trim_start_matches([' ', '\t']).len()];
-                    if indentation.contains(" \t") {
-                        kinds.push("space_before_tab");
-                    }
-                    if ["<<<<<<<", "=======", ">>>>>>>", "|||||||"]
-                        .iter()
-                        .any(|marker| {
-                            text.strip_prefix(marker).is_some_and(|rest| {
-                                rest.is_empty() || rest.starts_with(char::is_whitespace)
-                            })
-                        })
-                    {
-                        kinds.push("conflict_marker");
-                    }
-                    for kind in kinds {
-                        diagnostics.push(serde_json::json!({
-                            "path": diagnostic_path, "line": change.new_index().unwrap_or(0) + 1,
-                            "kind": kind,
-                        }));
-                    }
-                }
                 let (kind, move_path) = match &applied.change {
                     AppliedPatchFileChange::Add { .. } => ("add", None),
                     AppliedPatchFileChange::Delete { .. } => ("delete", None),
@@ -1280,27 +1272,26 @@ impl ApplyPatchToolOutput {
                 let headers_only = success && delta.is_exact() && kind == "update";
                 let mut unified = diff.unified_diff();
                 unified.context_radius(3);
-                let unified_diff = if headers_only {
-                    // The receipt never includes the body on this path.
-                    use std::fmt::Write as _;
-                    let mut headers = String::new();
-                    for hunk in unified.iter_hunks() {
-                        let _ = writeln!(headers, "{}", hunk.header());
-                    }
-                    headers
-                } else {
-                    unified.to_string()
-                };
                 let limit = remaining_diff_bytes.min(8 * 1024);
-                let end = unified_diff.floor_char_boundary(limit.min(unified_diff.len()));
-                remaining_diff_bytes -= end;
+                let mut rendered = PatchDiffDisplay::new(limit);
+                use std::fmt::Write as _;
+                if headers_only {
+                    for hunk in unified.iter_hunks() {
+                        let _ = writeln!(rendered, "{}", hunk.header());
+                    }
+                } else {
+                    // Count the canonical text even beyond the display budget,
+                    // without allocating an unbounded discarded string.
+                    let _ = write!(rendered, "{unified}");
+                }
+                remaining_diff_bytes -= rendered.prefix.len();
                 let mut change = serde_json::json!({
                     "path": applied.path, "kind": kind, "move_path": move_path,
                     "outcome": "committed",
                     "write_receipt": applied.write_receipt,
-                    "unified_diff": &unified_diff[..end],
-                    "diff_complete": end == unified_diff.len(),
-                    "diff_bytes": unified_diff.len(),
+                    "diff_complete": rendered.prefix.len() == rendered.bytes,
+                    "diff_bytes": rendered.bytes,
+                    "unified_diff": rendered.prefix,
                 });
                 if headers_only {
                     change["diff_format"] = "hunk_headers".into();
@@ -1330,6 +1321,38 @@ impl ApplyPatchToolOutput {
         let syntax_deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
         let mut syntax_budget_reported = false;
         for (path, (before_path, before, after)) in syntax_changes {
+            let diff = similar::TextDiff::from_lines(before, after);
+        for change in diff.iter_all_changes() {
+            if change.tag() != similar::ChangeTag::Insert {
+                continue;
+            }
+            let text = change.value().trim_end_matches(['\r', '\n']);
+            let mut kinds = Vec::new();
+            if text.ends_with([' ', '\t']) {
+                kinds.push("trailing_whitespace");
+            }
+            let indentation =
+                &text[..text.len() - text.trim_start_matches([' ', '\t']).len()];
+            if indentation.contains(" \t") {
+                kinds.push("space_before_tab");
+            }
+            if ["<<<<<<<", "=======", ">>>>>>>", "|||||||"]
+                .iter()
+                .any(|marker| {
+                    text.strip_prefix(marker).is_some_and(|rest| {
+                        rest.is_empty() || rest.starts_with(char::is_whitespace)
+                    })
+                })
+            {
+                kinds.push("conflict_marker");
+            }
+            for kind in kinds {
+                diagnostics.push(serde_json::json!({
+                    "path": path, "line": change.new_index().unwrap_or(0) + 1,
+                    "kind": kind,
+                }));
+            }
+        }
             if let Some(warning) = crate::tools::handlers::syntax_regression(
                 &before_path.to_string_lossy(),
                 &path.to_string_lossy(),
@@ -1429,10 +1452,12 @@ impl ApplyPatchToolOutput {
                     | "historical_reversal" | "historical_reversal_check_skipped"),
                 ) => {
                     *counts.entry(kind).or_default() += 1;
-                    let bytes = diagnostic.to_string().len();
-                    if sample.len() < 8 && sample_bytes + bytes <= 2048 {
-                        sample.push(diagnostic.clone());
-                        sample_bytes += bytes;
+                    if sample.len() < 8 && sample_bytes < 2048 {
+                        let bytes = diagnostic.to_string().len();
+                        if bytes <= 2048 - sample_bytes {
+                            sample.push(diagnostic.clone());
+                            sample_bytes += bytes;
+                        }
                     }
                 }
                 // Current-source conflict evidence is not an advisory sample.
@@ -1608,7 +1633,7 @@ impl ToolOutput for ApplyPatchToolOutput {
             fragments: Vec::new(),
             // The projection's essential fields already retain the complete
             // diagnostic display. Do not repeat that JSON inside selected text.
-            spillable_text: vec![self.model_text_with_diagnostics(false)],
+            spillable_text: vec![self.model_text_with_diagnostics(false).into()],
             essential_inline: serde_json::json!({
                 "success": self.success,
                 "operation_id": self.operation_id,
@@ -1727,7 +1752,7 @@ impl ToolOutput for AbortedToolOutput {
                 // canonical spillable body, not duplicated in the text fragment.
                 self.message.clone(),
             )],
-            spillable_text: vec![self.rendered()],
+            spillable_text: vec![self.rendered().into()],
             // tool_failure.details carries the recovery; do not repeat it.
             essential_inline: serde_json::json!({ "state": "aborted", "tool_failure": self.failure() }),
             requested_limit: None,
@@ -1969,22 +1994,20 @@ impl ToolOutput for ExecCommandToolOutput {
         let outcome = self.outcome_for_logging();
         // Successful observations may be source text, diffs, or external data.
         // Diagnostic normalization must not erase their whitespace, values, or metadata.
-        let semantic_evidence = if outcome == ToolOutputOutcome::Failure {
-            failed_command_evidence(&self.raw_output, self.hook_command.as_deref())
-        } else {
-            successful_command_evidence(&self.raw_output, self.hook_command.as_deref())
-        };
         let mut signal = match outcome {
             ToolOutputOutcome::Success => Some(serde_json::json!({
                 "kind": "semantic_evidence",
-                "semantic_evidence": semantic_evidence,
+                "semantic_evidence": successful_command_evidence(&self.raw_output, self.hook_command.as_deref()),
             })),
-            ToolOutputOutcome::Failure => Some(serde_json::json!({
-                "kind": "semantic_evidence",
-                "outcome": "failure",
-                "failure_signature": command_failure_signature(&semantic_evidence, self.exit_code),
-                "semantic_evidence": semantic_evidence,
-            })),
+            ToolOutputOutcome::Failure => {
+                let semantic_evidence = failed_command_evidence(&self.raw_output, self.hook_command.as_deref());
+                Some(serde_json::json!({
+                    "kind": "semantic_evidence",
+                    "outcome": "failure",
+                    "failure_signature": command_failure_signature(&semantic_evidence, self.exit_code),
+                    "semantic_evidence": semantic_evidence,
+                }))
+            }
             ToolOutputOutcome::Yielded => Some(serde_json::json!({})),
             ToolOutputOutcome::TimedOut | ToolOutputOutcome::Skipped => None,
         }?;
@@ -2509,6 +2532,7 @@ fn declared_lineage_evidence_with_integrity(
         // found in quoted source or examples elsewhere in the document.
         let (header, contents) = std::str::from_utf8(raw_output).ok()?.split_once('\n')?;
         body = Some(contents.as_bytes());
+        let header = header.strip_suffix('\r').unwrap_or(header);
         serde_json::from_str(
             header
                 .strip_prefix("<!-- codex-evidence: ")?
@@ -2798,8 +2822,16 @@ pub(crate) fn normalize_tool_failure_text(text: &str) -> String {
         // Preserve diagnostic ownership, replacing only numeric coordinates.
         // A linear scan avoids the greedy multiline regex's backtracking on
         // long source/log lines, and never collapses ordinary numeric facts.
-        let location = body.rmatch_indices(':').find_map(|(start, _)| {
+        // Compiler locations are carried by an arrow-prefixed field. A
+        // path-looking substring in an assertion or application value is data.
+        let location_field = body.trim_start().strip_prefix("--> ")
+            .or_else(|| body.trim_start().strip_prefix("::: "));
+        let location = location_field.and_then(|field| {
+            let base = body.len() - field.len();
+            field.rmatch_indices(':').find_map(|(at, _)| {
+            let start = base + at;
             let owner = &body[..start];
+            if field[..at].contains(['"', '\'']) { return None; }
             if ![
                 ".rs", ".py", ".js", ".ts", ".tsx", ".jsx", ".c", ".cpp", ".h", ".java",
             ]
@@ -2822,7 +2854,8 @@ pub(crate) fn normalize_tool_failure_text(text: &str) -> String {
                     end += 1;
                 }
             }
-            Some(start..end)
+            body[end..].trim().is_empty().then_some(start..end)
+            })
         });
         if let Some(location) = location {
             normalized.push_str(&body[..location.start]);
@@ -3003,11 +3036,23 @@ impl ExecCommandToolOutput {
     fn recovery_scope(&self, selectors: &[JsonValue]) -> Option<&'static str> {
         let artifact = self.raw_output_artifact.as_ref()?;
         let [selector] = selectors else { return None; };
-        (artifact.is_plain_command_log()
-            && selector["kind"] == "bytes"
+        if selector["kind"] == "bytes"
             && selector["start"].as_u64() == Some(0)
-            && selector["end"].as_u64() == artifact.retained_bytes())
-            .then_some("retained_command_log")
+            && selector["end"].as_u64() == artifact.retained_bytes()
+        {
+            return Some(if artifact.is_plain_command_log() {
+                "retained_command_log"
+            } else {
+                "retained_artifact_may_overlap_display"
+            });
+        }
+        if !artifact.is_plain_command_log()
+            && self.output_ranges.as_ref().is_some_and(|ranges| ranges.gap.is_some())
+            && selector["kind"] == "bytes"
+        {
+            return Some("collector_scope_may_overlap_display");
+        }
+        None
     }
 
     fn missing_output_selector(
@@ -3070,7 +3115,13 @@ impl ExecCommandToolOutput {
         };
         if let Some(ranges) = &self.output_ranges {
             if let Some(gap) = &ranges.gap {
-                return bytes_selector(gap.start, gap.end);
+                // After display reduction the formatted lines no longer map
+                // exactly onto producer offsets across the collector seam.
+                return if omitted_lines.is_some() {
+                    bytes_selector(ranges.range.start.min(gap.start), ranges.range.end.max(gap.end))
+                } else {
+                    bytes_selector(gap.start, gap.end)
+                };
             }
             // A byte map is valid only for the exact chunk, excluding harness
             // notices and lossy UTF-8 decoding. Never guess from artifact length.
@@ -3348,7 +3399,7 @@ impl ExecCommandToolOutput {
             // it applies the model budget exactly once. The process status is
             // already preserved below as essential inline metadata, and the
             // existing artifact ID lets the boundary reuse the raw artifact.
-            spillable_text: vec![displayed_output.replace("\r\n", "\n")],
+            spillable_text: vec![displayed_output.replace("\r\n", "\n").into()],
             essential_inline: {
                 let mut metadata = serde_json::json!({
                 "chunk_id": &self.chunk_id,
@@ -3662,7 +3713,7 @@ impl ExecCommandToolOutput {
         if !self.process_exited
             || self.process_id.is_some()
             || !self.raw_output.is_empty()
-            || (self.quiet_on_success && !self.sandbox_denied)
+            || self.quiet_success_applied()
             || self.output_ranges.is_none()
         {
             return None;
@@ -3842,11 +3893,20 @@ fn function_tool_response(
     body: Vec<FunctionCallOutputContentItem>,
     success: Option<bool>,
 ) -> ResponseInputItem {
-    let body = match body.as_slice() {
-        [FunctionCallOutputContentItem::InputText { text }] => {
-            FunctionCallOutputBody::Text(text.clone())
+    let mut body = body;
+    let body = if body.len() == 1 {
+        match body.pop() {
+            Some(FunctionCallOutputContentItem::InputText { text }) => {
+                FunctionCallOutputBody::Text(text)
+            }
+            Some(item) => {
+                body.push(item);
+                FunctionCallOutputBody::ContentItems(body)
+            }
+            None => FunctionCallOutputBody::ContentItems(body),
         }
-        _ => FunctionCallOutputBody::ContentItems(body),
+    } else {
+        FunctionCallOutputBody::ContentItems(body)
     };
 
     if matches!(payload, ToolPayload::Custom { .. }) {

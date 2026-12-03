@@ -129,7 +129,7 @@ impl HookOutputSpiller {
             .await;
             *text = match path {
                 Ok(path) => format!(
-                    "{OMITTED_HOOK_INSTRUCTIONS}\n\nFull hook output saved to: {}",
+                    "{OMITTED_HOOK_INSTRUCTIONS}\n\nFull hook output saved to: {}\n                     Temporary recovery: quota cleanup may remove this file after one hour, and                      age cleanup may remove it after seven days. If it is gone, ask the hook                      owner for the full instructions instead of acting on the omission.",
                     path.display()
                 ),
                 Err(_) => Arc::unwrap_or_clone(original),
@@ -355,7 +355,9 @@ fn prune_crash_leftovers_at(
     policy: SpillRetentionPolicy,
     now: SystemTime,
 ) -> io::Result<()> {
-    let mut retained = Vec::new();
+    let mut eligible = Vec::new();
+    let mut retained_count = 0;
+    let mut retained_bytes = 0_u128;
 
     for entry in fs::read_dir(root)? {
         let Some(entry) = spool_entry("read spool entry", root, entry) else {
@@ -416,27 +418,27 @@ fn prune_crash_leftovers_at(
             else {
                 continue;
             };
-            if age_at(now, modified) <= policy.max_age || !remove_spill_file(&path) {
-                retained.push(SpillFile {
-                    path,
-                    modified,
-                    len: metadata.len(),
-                });
+            let age = age_at(now, modified);
+            if age <= policy.max_age || !remove_spill_file(&path) {
+                let len = metadata.len();
+                retained_count += 1;
+                retained_bytes += u128::from(len);
+                if age >= policy.active_grace {
+                    eligible.push(SpillFile { path, modified, len });
+                }
             }
         }
     }
 
-    retained.sort_unstable_by_key(|file| file.modified);
-    let mut retained_count = retained.len();
-    let mut retained_bytes = retained
-        .iter()
-        .map(|file| u128::from(file.len))
-        .sum::<u128>();
-    for file in &retained {
+    if retained_count <= policy.max_files && retained_bytes <= u128::from(policy.max_bytes) {
+        return Ok(());
+    }
+    eligible.sort_unstable_by_key(|file| file.modified);
+    for file in &eligible {
         if retained_count <= policy.max_files && retained_bytes <= u128::from(policy.max_bytes) {
             break;
         }
-        if age_at(now, file.modified) >= policy.active_grace && remove_spill_file(&file.path) {
+        if remove_spill_file(&file.path) {
             retained_count -= 1;
             retained_bytes -= u128::from(file.len);
         }

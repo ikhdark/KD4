@@ -422,7 +422,6 @@ struct PendingStartupCompletion {
     call_id: String,
     command: Vec<String>,
     cwd: PathUri,
-    transcript: Arc<tokio::sync::Mutex<HeadTailBuffer>>,
     started_at: Instant,
     tty: bool,
     source: ToolCallSource,
@@ -512,9 +511,7 @@ impl PendingStartupCompletion {
             self.command,
             self.cwd,
             Some(append.process_id.to_string()),
-            self.transcript,
-            String::new(),
-            Some(process.as_ref()),
+            process.as_ref(),
             self.tty,
             false,
             Some("unified exec startup was abandoned before registration".to_string()),
@@ -1202,8 +1199,6 @@ fn start_direct_completion(
     context: &UnifiedExecContext,
     request: &ExecCommandRequest,
     cwd: PathUri,
-    transcript: Arc<tokio::sync::Mutex<HeadTailBuffer>>,
-    fallback_output: String,
     classified_search: bool,
     failure: Option<String>,
     wall_time: Duration,
@@ -1216,6 +1211,17 @@ fn start_direct_completion(
         .clone();
     let cleanup = registration.retain_cleanup(failure.is_some());
     registration.committed = true;
+    let cleanup = if failure.is_some() && !drain_relay {
+        for pending in &cleanup.processes {
+            if pending.requires_confirmed_termination {
+                pending.process.request_cancellation();
+            }
+        }
+        context.session.terminal_tasks.spawn(run_pending_process_cleanup(cleanup));
+        None
+    } else {
+        Some(cleanup)
+    };
     let session = Arc::clone(&context.session);
     let turn = Arc::clone(&context.turn);
     let call_id = context.call_id.clone();
@@ -1248,9 +1254,7 @@ fn start_direct_completion(
             command,
             cwd,
             Some(process_id),
-            transcript,
-            fallback_output,
-            Some(process.as_ref()),
+            process.as_ref(),
             tty,
             classified_search,
             failure,
@@ -1283,7 +1287,9 @@ fn start_direct_completion(
                 )
                 .await;
         }
-        run_pending_process_cleanup(cleanup).await;
+        if let Some(cleanup) = cleanup {
+            run_pending_process_cleanup(cleanup).await;
+        }
     });
     completion
 }
@@ -1589,9 +1595,8 @@ impl UnifiedExecProcessManager {
         if reservation.capacity_reserved {
             return Ok(());
         }
-        let pruned_entry = {
+        {
             let mut store = self.process_store.lock().await;
-            let pruned_entry = Self::prune_processes_if_needed(&mut store);
             if store.occupied_slots() >= MAX_UNIFIED_EXEC_PROCESSES {
                 return Err(UnifiedExecError::process_failed(format!(
                     "unified exec process limit ({MAX_UNIFIED_EXEC_PROCESSES}) reached; all slots are active, reserved, or awaiting output recovery; command was not started"
@@ -1603,22 +1608,6 @@ impl UnifiedExecProcessManager {
                 .reserved_process_slots
                 .insert(reservation.process_id());
             reservation.capacity_reserved = true;
-            pruned_entry
-        };
-        // Never await a process/output owner while holding the global store.
-        if let Some(entry) = pruned_entry
-            && let Some(session) = entry.session.upgrade()
-        {
-            session
-                .services
-                .command_execution
-                .finish_running_process_with_execution_id(
-                    entry.process_id,
-                    entry.command_execution_id,
-                    &entry.parent_tool_execution_id,
-                    entry.process.exit_code(),
-                )
-                .await;
         }
         Ok(())
     }
@@ -1631,25 +1620,6 @@ impl UnifiedExecProcessManager {
             store.remove(process_id)
         };
         // The entry may own the last process handle; drop it outside the store lock.
-        drop(removed);
-    }
-
-    pub(super) async fn release_failed_completion(
-        &self,
-        process_id: u32,
-        process: &Arc<UnifiedExecProcess>,
-    ) {
-        let removed = {
-            let mut store = self.process_store.lock().await;
-            let matches = store
-                .processes
-                .get(&process_id)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.process, process));
-            // Persistence failure cannot retire unconfirmed cancellation custody.
-            (matches && process.has_exited() && !process.shutdown_is_pending())
-                .then(|| store.remove(process_id))
-                .flatten()
-        };
         drop(removed);
     }
 
@@ -1720,8 +1690,6 @@ impl UnifiedExecProcessManager {
                 context,
                 &request,
                 startup.cwd,
-                startup.transcript,
-                String::new(),
                 false,
                 Some(error.to_string()),
                 startup.started_at.elapsed(),
@@ -1834,7 +1802,6 @@ impl UnifiedExecProcessManager {
         registration.attach_process(Arc::clone(&process));
         let executor_was_ready = self.mark_executor_ready(&request.turn_environment.environment_id);
 
-        let transcript = Arc::new(tokio::sync::Mutex::new(HeadTailBuffer::default()));
         let event_ctx = ToolEventCtx::new(
             context.session.as_ref(),
             context.turn.as_ref(),
@@ -1862,7 +1829,6 @@ impl UnifiedExecProcessManager {
             call_id: context.call_id.clone(),
             command: request.command_for_safety.clone(),
             cwd: cwd.clone(),
-            transcript: Arc::clone(&transcript),
             started_at: Instant::now(),
             tty: request.tty,
             source: context.source.clone(),
@@ -1886,7 +1852,7 @@ impl UnifiedExecProcessManager {
         }
         let start = Instant::now();
         startup.started_at = start;
-        start_streaming_output(&process, context, Arc::clone(&transcript))?;
+        start_streaming_output(&process, context)?;
         // Persist live sessions before the initial yield wait so handler cancellation cannot
         // orphan the process. Mutating sessions are explicitly terminated when their owning turn
         // reaches a terminal state; non-mutating sessions remain resumable across turns.
@@ -1900,6 +1866,13 @@ impl UnifiedExecProcessManager {
         let process_started_alive = (!process.has_exited() && process.exit_code().is_none())
             || !process.output_is_closed()
             || (finalization_bound.is_some() && nested_direct_output.is_none());
+        // Reserve output custody before publishing the handle. Writers
+        // queued behind this guard still wake the collector through handoff.
+        let _initial_interaction = if process_started_alive {
+            Some(process.interaction_lock().lock_owned().await)
+        } else {
+            None
+        };
         let _initial_exec_command_guard = if process_started_alive {
             let initial_exec_command_active = Arc::new(AtomicBool::new(true));
             registration.set_initial_exec_command_active(Arc::clone(&initial_exec_command_active));
@@ -1921,7 +1894,6 @@ impl UnifiedExecProcessManager {
                     request.attempt_key.clone(),
                     request.managed_build_wait_key.take(),
                     request.raw_output_artifact.clone(),
-                    Arc::clone(&transcript),
                     Arc::clone(&initial_exec_command_active),
                     registration,
                     !request.tty && request.validation_launch,
@@ -2040,8 +2012,6 @@ impl UnifiedExecProcessManager {
                 context,
                 request,
                 startup.cwd,
-                startup.transcript,
-                text.clone(),
                 failure.is_none() && classified_search,
                 failure.clone(),
                 wall_time,
@@ -2136,7 +2106,7 @@ impl UnifiedExecProcessManager {
                 .session
                 .services
                 .command_execution
-                .update_running_artifact(process_id, finalized_artifact);
+                .update_running_artifact(process_id, process.incarnation(), finalized_artifact);
             let _ = tokio::time::timeout_at(deadline - OUTPUT_FINALIZATION_RESERVE / 2, update).await;
         }
 
@@ -2160,21 +2130,9 @@ impl UnifiedExecProcessManager {
                 None => Ok(response),
             };
         }
-        let mut response =
-            finish_exited_process_result(Some(&process), Ok(response), start.elapsed(), Some(deadline))
-                .await?;
-        if !observed
-            || (response.process_exited && !process.terminal_completion_is_ready())
-            || tokio::time::timeout_at(
-                deadline,
-                self.acknowledge_output(&process, &output_buffer, request.tty, &mut response),
-            )
-            .await
-            .is_err()
-        {
-            response.withhold_unacknowledged_output();
-        }
-        Ok(response)
+        self.finish_and_acknowledge(
+            &process, &output_buffer, request.tty, response, observed, start.elapsed(), deadline,
+        ).await
     }
 
     pub(crate) async fn write_stdin(
@@ -2707,21 +2665,39 @@ impl UnifiedExecProcessManager {
             pending_deferred_completions: Vec::new(),
         };
 
-        let mut response =
-            finish_exited_process_result(Some(&process), Ok(response), start.elapsed(), Some(deadline))
-                .await?;
+        self.finish_and_acknowledge(
+            &process, &output_buffer, tty, response, observed, start.elapsed(), deadline,
+        ).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_and_acknowledge(
+        &self,
+        process: &Arc<UnifiedExecProcess>,
+        output_buffer: &OutputBuffer,
+        tty: bool,
+        response: ExecCommandToolOutput,
+        observed: bool,
+        duration: Duration,
+        deadline: Instant,
+    ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
+        let mut result = finish_exited_process_result(Some(process), Ok(response), duration, Some(deadline)).await;
+        let response = match &mut result {
+            Ok(response) => response,
+            Err(UnifiedExecError::ToolHistoryPersistence { message, output: Some(output), .. }) => {
+                output.error = Some(message.clone());
+                output.as_mut()
+            }
+            Err(_) => return result,
+        };
         if !observed
             || (response.process_exited && !process.terminal_completion_is_ready())
-            || tokio::time::timeout_at(
-                deadline,
-                self.acknowledge_output(&process, &output_buffer, tty, &mut response),
-            )
-            .await
-            .is_err()
+            || tokio::time::timeout_at(deadline, self.acknowledge_output(process, output_buffer, tty, response))
+                .await.is_err()
         {
             response.withhold_unacknowledged_output();
         }
-        Ok(response)
+        result
     }
 
     #[expect(
@@ -3040,7 +3016,6 @@ impl UnifiedExecProcessManager {
         attempt_key: crate::tools::command_execution::CommandAttemptKey,
         managed_build_wait_key: Option<super::ManagedBuildWaitKey>,
         raw_output_artifact: crate::tools::command_output_artifact::RawOutputArtifact,
-            transcript: Arc<tokio::sync::Mutex<HeadTailBuffer>>,
         initial_exec_command_active: Arc<AtomicBool>,
         registration: &mut PendingProcessRegistration,
         validation_launch: bool,
@@ -3124,7 +3099,6 @@ impl UnifiedExecProcessManager {
                 process_id,
                 command_execution_id,
                 parent_tool_execution_id,
-                transcript,
                 started_at,
                 context.source.clone(),
                 context.tracker.clone(),
@@ -3218,8 +3192,6 @@ impl UnifiedExecProcessManager {
         exec_backend: Option<Arc<dyn codex_exec_server::ExecBackend>>,
         pending_spawns: &PendingSpawnRegistration,
     ) -> Result<Arc<UnifiedExecProcess>, UnifiedExecError> {
-        // Every local spawn, remote start and prepared-host hand-off is below.
-        pending_spawns.mark_launch_attempted();
         let spawn_phase = crate::tools::tool_dispatch_trace::begin_tool_phase("process_spawn");
         if let Some(dispatch) = active_tool_dispatch_timing()
             && let Some(timing) = dispatch.turn_timing_state()
@@ -3254,6 +3226,7 @@ impl UnifiedExecProcessManager {
             }
 
             let params = exec_server_params_for_request(process_id, request, tty, pipe_stdin).await?;
+            pending_spawns.mark_launch_attempted();
             let started = exec_backend
                 .unwrap_or_else(|| environment.get_exec_backend())
                 .start(params)
@@ -3312,6 +3285,8 @@ impl UnifiedExecProcessManager {
         } else {
             None
         };
+        // Only the hand-off and the native spawn below can launch the command.
+        pending_spawns.mark_launch_attempted();
         let handed_off = match speculative.as_ref() {
             Some(launch) => self
                 .speculative_shell
@@ -3992,45 +3967,6 @@ impl UnifiedExecProcessManager {
             && process.output_is_closed()
             && process.terminal_completion_is_ready()
             && !buffer.has_unreported_output()
-    }
-
-    fn prune_processes_if_needed(store: &mut ProcessStore) -> Option<ProcessEntry> {
-        if store.occupied_slots() < MAX_UNIFIED_EXEC_PROCESSES {
-            return None;
-        }
-
-        let mut candidates: Vec<(u32, Instant)> = store
-            .processes
-            .iter()
-            .filter(|(_, entry)| {
-                !entry.initial_exec_command_active.load(Ordering::Acquire)
-                    && entry.process.has_exited()
-            })
-            .map(|(id, entry)| (*id, entry.last_used))
-            .collect();
-        candidates.sort_by_key(|(_, last_used)| *last_used);
-
-        for (process_id, _) in candidates {
-            // Do not prune a process while write_stdin owns its interaction lock.
-            if let Some(interaction_lock) = store
-                .processes
-                .get(&process_id)
-                .map(|entry| entry.process.interaction_lock())
-                && let Ok(_interaction_guard) = interaction_lock.try_lock_owned()
-            {
-                let process = Arc::clone(&store.processes[&process_id].process);
-                let handles = process.output_handles();
-                // Admission must not block on output collection. In particular,
-                // exit alone does not mean the final response is recoverable.
-                if let Ok(buffer) = handles.output_buffer.try_lock()
-                    && Self::process_can_retire(&process, &buffer)
-                {
-                    return store.remove(process_id);
-                }
-            }
-        }
-
-        None
     }
 
     pub(crate) async fn terminate_all_processes(&self) -> Result<(), String> {

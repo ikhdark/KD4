@@ -7,7 +7,12 @@
       "type": "boolean"
     },
     "deltaBase64": {
-      "description": "Optional base64-encoded stdin bytes to write.",
+      "description": "Optional stdin bytes encoded as standard padded base64.",
+      "not": {
+        "pattern": "[^A-Za-z0-9+/=]",
+        "type": "string"
+      },
+      "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
       "type": [
         "string",
         "null"

@@ -8,10 +8,10 @@ import type { AbsolutePathBuf } from "../AbsolutePathBuf";
  */
 export type FsWriteFileParams = {
 /**
- * Absolute path to write.
+ * Absolute path to write. Accepts a native path or a `file:` URI.
  */
 path: AbsolutePathBuf,
 /**
- * File contents encoded as base64. Decoded contents must not exceed 10 MiB.
+ * File contents encoded as standard padded base64. Decoded contents must not exceed 10 MiB.
  */
 dataBase64: string, };

@@ -190,13 +190,24 @@ struct OrderedResponseItemRecorderState {
     required_tail: Option<ResponseItemPersistenceBarrier>,
     auxiliary_tail: Option<ResponseItemPersistenceBarrier>,
     accepted_tool_calls: BTreeMap<String, ToolCall>,
+    rejected_search_arguments: BTreeMap<String, serde_json::Value>,
     prior_call_ids: Option<std::collections::HashSet<String>>,
     call_id_remaps: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct OrderedResponseItemRecorder {
     state: Arc<Mutex<OrderedResponseItemRecorderState>>,
+    capacity: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for OrderedResponseItemRecorder {
+    fn default() -> Self {
+        Self {
+            state: Arc::default(),
+            capacity: Arc::new(tokio::sync::Semaphore::new(32)),
+        }
+    }
 }
 
 impl OrderedResponseItemRecorder {
@@ -257,6 +268,8 @@ impl OrderedResponseItemRecorder {
         following_items: Vec<ResponseItem>,
         finalized_facts: Option<FinalizedTurnItemFacts>,
     ) -> ResponseItemPersistenceBarrier {
+        let permit = Arc::clone(&self.capacity).acquire_owned().await
+            .unwrap_or_else(|_| unreachable!("response recorder capacity is never closed"));
         let mut state = self.state.lock().await;
         let preceding_required = state.required_tail.clone();
         let preceding_auxiliary = state.auxiliary_tail.clone();
@@ -287,10 +300,18 @@ impl OrderedResponseItemRecorder {
         .shared();
         let required_for_auxiliary = required_barrier.clone();
         let auxiliary_barrier = async move {
-            if let Some(preceding) = preceding_auxiliary {
-                preceding.await?;
-            }
-            required_for_auxiliary.await?;
+            let _permit = permit;
+            let (preceding, required) = tokio::join!(
+                async {
+                    match preceding_auxiliary {
+                        Some(preceding) => preceding.await,
+                        None => Ok(()),
+                    }
+                },
+                required_for_auxiliary,
+            );
+            preceding?;
+            required?;
             if defers_mailbox_delivery {
                 sess.input_queue
                     .defer_mailbox_delivery_to_next_turn(&sess.active_turn, &turn_context.sub_id)
@@ -302,7 +323,6 @@ impl OrderedResponseItemRecorder {
         .shared();
         state.required_tail = Some(required_barrier.clone());
         state.auxiliary_tail = Some(auxiliary_barrier.clone());
-        drop(tokio::spawn(required_barrier.clone()));
         drop(tokio::spawn(auxiliary_barrier));
         required_barrier
     }
@@ -452,6 +472,9 @@ pub(crate) async fn handle_output_item_done(
             }
 
             let call_id = call.call_id.clone();
+            if ctx.response_item_recorder.state.lock().await.rejected_search_arguments.contains_key(&call_id) {
+                return Err(CodexErr::Fatal(format!("tool call `{call_id}` conflicts with a previously recorded search rejection")));
+            }
             if ctx
                 .turn_context
                 .turn_timing_state
@@ -678,6 +701,20 @@ pub(crate) async fn handle_output_item_done(
         // Preserve the tool-search response shape and call ID when argument parsing fails.
         Err(ToolCallBuildError::ToolSearchArguments { call_id, message }) => {
             if let ResponseItem::ToolSearchCall { arguments, .. } = &item {
+                {
+                    let mut state = ctx.response_item_recorder.state.lock().await;
+                    if state.accepted_tool_calls.contains_key(&call_id) {
+                        return Err(CodexErr::Fatal(format!("malformed search conflicts with accepted call `{call_id}`")));
+                    }
+                    if let Some(previous) = state.rejected_search_arguments.get(&call_id) {
+                        if previous == arguments {
+                            *earlier_tool_calls_eligible = false;
+                            return Ok(output);
+                        }
+                        return Err(CodexErr::Fatal(format!("conflicting malformed search reuses call ID `{call_id}`")));
+                    }
+                    state.rejected_search_arguments.insert(call_id.clone(), arguments.clone());
+                }
                 ctx.tool_runtime.record_rejected_tool_call(
                     &codex_tools::ToolName::plain("tool_search"),
                     &codex_tools::ToolPayload::Function {

@@ -103,7 +103,7 @@ fn append_plugin_tree<W: Write>(
         }
         entries.push(entry);
     }
-    entries.sort_by_key(fs::DirEntry::file_name);
+    entries.sort_by_cached_key(fs::DirEntry::file_name);
     for entry in entries {
         *entry_count += 1;
         if *entry_count > MAX_PLUGIN_ARCHIVE_ENTRIES {
@@ -170,7 +170,14 @@ pub(crate) fn unpack_plugin_bundle_tar_gz(
     let max_stream_bytes = max_total_bytes.saturating_add(MAX_PLUGIN_ARCHIVE_ENTRIES as u64 * 4096);
     let mut archive = Archive::new(archive.take(max_stream_bytes));
     unpack_plugin_bundle_tar(&mut archive, destination, max_total_bytes)?;
-    if archive.into_inner().limit() == 0 {
+    let mut stream = archive.into_inner();
+    // Tar stops at its first zero header. Drain the same bounded member so
+    // flate2 reaches EOF and verifies the gzip CRC and length trailer. As
+    // before, bytes beyond the first gzip member are not part of the bundle.
+    io::copy(&mut stream, &mut io::sink()).map_err(|source| {
+        PluginBundleUnpackError::io("failed to verify plugin bundle gzip stream", source)
+    })?;
+    if stream.limit() == 0 {
         return Err(PluginBundleUnpackError::InvalidBundle(
             "plugin tar stream exceeds decompressed limit".to_string(),
         ));
@@ -204,6 +211,12 @@ fn unpack_plugin_bundle_tar<R: Read>(
                 PluginBundleUnpackError::io("failed to read plugin bundle tar entry path", source)
             })?
             .into_owned();
+        if entry_type.is_dir()
+            && !entry_path.as_os_str().is_empty()
+            && entry_path.components().all(|part| part == std::path::Component::CurDir)
+        {
+            continue;
+        }
         let output_path = checked_tar_output_path(destination, &entry_path)?;
 
         if entry_type.is_dir() {

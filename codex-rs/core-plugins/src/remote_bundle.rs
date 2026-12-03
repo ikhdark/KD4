@@ -16,6 +16,7 @@ use http::StatusCode;
 use serde_json::Value as JsonValue;
 use std::fmt;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -278,8 +279,55 @@ pub async fn download_and_install_remote_plugin_bundle(
     bundle: ValidatedRemotePluginBundle,
     http_clients: &RouteAwareClientPool,
 ) -> Result<PluginInstallResult, RemotePluginBundleInstallError> {
-    let mutation = crate::remote::mark_remote_plugin_cache_mutation_in_flight(
-        &codex_home,
+    let mutation = acquire_install_mutation(&codex_home, &bundle).await?;
+    download_and_install_remote_plugin_bundle_with_guard(codex_home, bundle, http_clients, mutation)
+        .await
+}
+
+/// Installs a bundle, returning `Ok(None)` if canceled before the blocking install is admitted.
+///
+/// Drive this future to completion rather than dropping it to cancel. Once the blocking install is
+/// admitted, this future waits for it to finish and returns its result, even after cancellation.
+pub async fn download_and_install_remote_plugin_bundle_until_cancelled(
+    codex_home: PathBuf,
+    bundle: ValidatedRemotePluginBundle,
+    http_clients: &RouteAwareClientPool,
+    cancellation: impl Future<Output = ()>,
+) -> Result<Option<PluginInstallResult>, RemotePluginBundleInstallError> {
+    tokio::pin!(cancellation);
+    let mutation = tokio::select! {
+        biased;
+        () = cancellation.as_mut() => return Ok(None),
+        result = acquire_install_mutation(&codex_home, &bundle) => result?,
+    };
+    let bundle_bytes = tokio::select! {
+        biased;
+        () = cancellation.as_mut() => return Ok(None),
+        result = download_remote_plugin_bundle_with_limit(
+            &bundle.bundle_download_url,
+            /*max_bytes*/ REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES,
+            http_clients,
+        ) => result?,
+    };
+
+    // The download's last poll may have made cancellation ready. Check once more before admitting
+    // the blocking task, then await it without racing cancellation.
+    tokio::select! {
+        biased;
+        () = cancellation.as_mut() => return Ok(None),
+        () = std::future::ready(()) => {}
+    }
+    install_downloaded_remote_plugin_bundle(codex_home, bundle, bundle_bytes, mutation)
+        .await
+        .map(Some)
+}
+
+async fn acquire_install_mutation(
+    codex_home: &Path,
+    bundle: &ValidatedRemotePluginBundle,
+) -> Result<crate::remote::RemotePluginCacheMutationGuard, RemotePluginBundleInstallError> {
+    crate::remote::mark_remote_plugin_cache_mutation_in_flight(
+        codex_home,
         bundle.plugin_id.marketplace_name(),
         bundle.plugin_id.plugin_name(),
     )
@@ -288,9 +336,7 @@ pub async fn download_and_install_remote_plugin_bundle(
         RemotePluginBundleInstallError::InvalidBundle(format!(
             "failed to acquire remote plugin cache mutation: {error}"
         ))
-    })?;
-    download_and_install_remote_plugin_bundle_with_guard(codex_home, bundle, http_clients, mutation)
-        .await
+    })
 }
 
 pub(crate) async fn download_and_install_remote_plugin_bundle_with_guard(
@@ -305,6 +351,15 @@ pub(crate) async fn download_and_install_remote_plugin_bundle_with_guard(
         http_clients,
     )
     .await?;
+    install_downloaded_remote_plugin_bundle(codex_home, bundle, bundle_bytes, mutation).await
+}
+
+async fn install_downloaded_remote_plugin_bundle(
+    codex_home: PathBuf,
+    bundle: ValidatedRemotePluginBundle,
+    bundle_bytes: Vec<u8>,
+    mutation: crate::remote::RemotePluginCacheMutationGuard,
+) -> Result<PluginInstallResult, RemotePluginBundleInstallError> {
     tokio::task::spawn_blocking(move || {
         let _mutation = mutation;
         install_remote_plugin_bundle(codex_home, bundle, bundle_bytes, &_mutation)
@@ -579,43 +634,13 @@ fn extract_remote_plugin_bundle_to_path(
     Ok(destination)
 }
 
-// Unix rename can silently replace an empty directory. Use the platform's
-// no-replace directory rename rather than a check-then-rename publication.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn publish_checkout_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let destination = CString::new(destination.as_os_str().as_bytes())?;
-    // SAFETY: both paths are live, NUL-terminated strings.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_vendor = "apple")]
-    let result = unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
 #[cfg(windows)]
 fn publish_checkout_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     // Windows directory rename cannot replace an existing destination directory or file.
     fs::rename(source, destination)
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "android", target_vendor = "apple")))]
+#[cfg(not(windows))]
 fn publish_checkout_noreplace(_source: &Path, _destination: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -647,7 +672,7 @@ fn overwrite_plugin_manifest_version(
             "remote plugin bundle did not contain a valid plugin.json".to_string(),
         )
     })?;
-    let contents = fs::read_to_string(&manifest_path).map_err(|source| {
+    let contents = crate::manifest::read_manifest_text(&manifest_path).map_err(|source| {
         RemotePluginBundleInstallError::io("failed to read remote plugin manifest", source)
     })?;
     let mut manifest: JsonValue = serde_json::from_str(&contents).map_err(|err| {

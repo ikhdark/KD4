@@ -3,8 +3,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use codex_agent_identity::AgentIdentityKey;
-use codex_agent_identity::authorization_header_for_agent_task;
 use codex_api::AgentIdentityTelemetry;
 use codex_api::AuthError;
 use codex_api::AuthProvider;
@@ -333,15 +331,10 @@ impl AuthProvider for AgentIdentityAuthProvider {
     }
 
     fn try_add_auth_headers(&self, headers: &mut HeaderMap) -> Result<(), AuthError> {
-        let record = self.auth.record();
-        let value = authorization_header_for_agent_task(
-            AgentIdentityKey {
-                agent_runtime_id: &record.agent_runtime_id,
-                private_key_pkcs8_base64: &record.agent_private_key,
-            },
-            self.auth.run_task_id(),
-        )
-        .map_err(|error| AuthError::Build(format!("failed to build agent assertion: {error}")))?;
+        let value = self
+            .auth
+            .authorization_header()
+            .map_err(|error| AuthError::Build(format!("failed to build agent assertion: {error}")))?;
         let mut authorization = HeaderValue::from_str(&value)
             .map_err(|_| AuthError::Build("invalid agent authorization header".into()))?;
         authorization.set_sensitive(true);
@@ -514,10 +507,21 @@ pub fn unauthenticated_auth_provider() -> SharedAuthProvider {
     Arc::new(UnauthenticatedAuthProvider)
 }
 
-/// Select the manager that actually owns request credentials. An explicit key
-/// or bearer token never falls back to Codex login, even if the key is missing.
+/// Whether requests use the shared Codex login rather than provider-owned auth.
+pub fn provider_uses_first_party_auth_path(provider: &ModelProviderInfo) -> bool {
+    provider.requires_openai_auth
+        && provider.env_key.is_none()
+        && provider.experimental_bearer_token.is_none()
+        && provider.auth.is_none()
+        && provider.aws.is_none()
+}
+
+/// Select the manager that owns this provider's request credentials. The
+/// supplied Codex login manager (including runtime external login) is not a
+/// provider-owned credential source. Explicit keys and bearer tokens never
+/// fall back to that manager, even when their credentials are unavailable.
 pub(crate) fn auth_manager_for_provider(
-    auth_manager: Option<Arc<AuthManager>>,
+    codex_auth_manager: Option<Arc<AuthManager>>,
     provider: &ModelProviderInfo,
 ) -> Option<Arc<AuthManager>> {
     if provider.env_key.is_some() || provider.experimental_bearer_token.is_some() {
@@ -525,7 +529,8 @@ pub(crate) fn auth_manager_for_provider(
     }
     match provider.auth.clone() {
         Some(config) => Some(AuthManager::external_bearer_only(config)),
-        None => auth_manager,
+        None if provider_uses_first_party_auth_path(provider) => codex_auth_manager,
+        None => None,
     }
 }
 

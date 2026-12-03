@@ -222,19 +222,20 @@ fn parse_completed(
                 }
             },
             Some(2) => {
+                status = HookRunStatus::Blocked;
+                should_stop = true;
                 if let Some(reason) = common::trimmed_non_empty(&run_result.stderr) {
-                    status = HookRunStatus::Blocked;
-                    should_stop = true;
                     stop_reason = Some(reason.clone());
                     entries.push(HookOutputEntry {
                         kind: HookOutputEntryKind::Feedback,
                         text: reason,
                     });
                 } else {
-                    status = HookRunStatus::Failed;
+                    let reason = "UserPromptSubmit hook exited with code 2 but did not write a blocking reason to stderr".to_string();
+                    stop_reason = Some(reason.clone());
                     entries.push(HookOutputEntry {
                         kind: HookOutputEntryKind::Error,
-                        text: "UserPromptSubmit hook exited with code 2 but did not write a blocking reason to stderr".to_string(),
+                        text: reason,
                     });
                 }
             }

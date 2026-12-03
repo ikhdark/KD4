@@ -9,6 +9,13 @@ use tree_sitter::Parser;
 use crate::AppliedPatchDelta;
 use crate::AppliedPatchFileChange;
 
+struct AdvisoryEndpoint<'a> {
+    before_path: &'a Path,
+    before: &'a str,
+    after: &'a str,
+    overwritten: Option<&'a str>,
+}
+
 /// Inspect the net committed change, not patch text. Failed and rolled-back
 /// hunks are not candidates. This advisory never affects the receipt.
 pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
@@ -17,35 +24,59 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
     }
     let mut endpoints = BTreeMap::new();
     for change in delta.changes() {
-        let (before, after) = match &change.change {
+        let (path, before, after, overwritten) = match &change.change {
             AppliedPatchFileChange::Update {
                 old_content,
                 new_content,
-                move_path: None,
-                ..
-            } => (old_content.as_str(), Some(new_content.as_str())),
+                move_path,
+                overwritten_move_content,
+            } => {
+                let path = if let Some(destination) = move_path {
+                    endpoints.remove(change.path.as_path());
+                    destination.as_path()
+                } else {
+                    change.path.as_path()
+                };
+                (
+                    path,
+                    old_content.as_str(),
+                    new_content.as_str(),
+                    overwritten_move_content.as_deref(),
+                )
+            }
             AppliedPatchFileChange::Add {
                 content,
                 overwritten_content,
             } => (
+                change.path.as_path(),
                 overwritten_content.as_deref().unwrap_or(""),
-                Some(content.as_str()),
+                content.as_str(),
+                None,
             ),
-            // A removed or renamed source no longer has eligible postimage bytes.
-            _ => ("", None),
+            AppliedPatchFileChange::Delete { .. } => {
+                endpoints.remove(change.path.as_path());
+                continue;
+            }
         };
-        if let Some(after) = after {
-            endpoints
-                .entry(change.path.as_path())
-                .and_modify(|entry: &mut (&str, &str)| entry.1 = after)
-                .or_insert((before, after));
-        } else {
-            endpoints.remove(change.path.as_path());
-        }
+        endpoints
+            .entry(path)
+            .and_modify(|entry: &mut AdvisoryEndpoint<'_>| entry.after = after)
+            .or_insert(AdvisoryEndpoint {
+                before_path: change.path.as_path(),
+                before,
+                after,
+                overwritten,
+            });
     }
 
     let (mut remaining_bytes, mut remaining_notices) = (256 * 1024usize, 8);
-    for (path, (before, after)) in endpoints {
+    for (path, endpoint) in endpoints {
+        let AdvisoryEndpoint {
+            before_path,
+            before,
+            after,
+            overwritten,
+        } = endpoint;
         if remaining_notices == 0 {
             break;
         }
@@ -54,7 +85,10 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
             Some("py") => false,
             _ => continue,
         };
-        let size = before.len().saturating_add(after.len());
+        let size = before
+            .len()
+            .saturating_add(after.len())
+            .saturating_add(overwritten.map_or(0, str::len));
         if size > 128 * 1024 || size > remaining_bytes {
             continue;
         }
@@ -78,21 +112,51 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
         if parser.set_language(&language).is_err() {
             continue;
         }
-        let Some(old) = stubs(&mut parser, before, rust) else {
-            continue;
+        let old = match stubs(&mut parser, before, rust) {
+            Some(old) => old,
+            // A move can replace a file written in another language. Try
+            // parsing the source first (e.g. Rust text moved from a .txt
+            // file), but don't suppress the destination if the source
+            // wasn't in the destination language.
+            None if before_path.extension() != path.extension() => BTreeMap::new(),
+            None => continue,
         };
         let Some(new) = stubs(&mut parser, after, rust) else {
             continue;
         };
-        let removed = unmatched_scope_counts(&old, &new);
-        let added = unmatched_scope_counts(&new, &old);
+        // A move can preserve a stub from its source or replace an equivalent
+        // destination stub. Compare against both independently; summing them
+        // would let two copies of the same baseline hide a genuine increase.
+        let destination = overwritten.and_then(|contents| {
+            stubs(&mut parser, contents, rust).map(|stubs| (contents, stubs))
+        });
+        let previous_count = |key: &(Vec<&str>, &'static str)| {
+            let from_source = old.get(key).map_or(0, Vec::len);
+            let from_destination = destination
+                .as_ref()
+                .and_then(|(_, stubs)| stubs.get(key))
+                .map_or(0, Vec::len);
+            from_source.max(from_destination)
+        };
         let mut removed_shapes = BTreeMap::<_, usize>::new();
-        let mut added_shapes = BTreeMap::<_, usize>::new();
-        for (&(marker, scope), &count) in &removed {
-            if let Some(shape) = scope.shape(before) {
-                *removed_shapes.entry((marker, shape)).or_default() += count;
+        let baselines = std::iter::once((before, &old))
+            .chain(destination.as_ref().map(|(contents, stubs)| (*contents, stubs)));
+        for (source, baseline) in baselines {
+            let mut shapes = BTreeMap::<_, usize>::new();
+            for ((marker, scope), count) in
+                unmatched_scope_counts(baseline, |key| new.contains_key(key))
+            {
+                if let Some(shape) = scope.shape(source) {
+                    *shapes.entry((marker, shape)).or_default() += count;
+                }
+            }
+            for (shape, count) in shapes {
+                let previous = removed_shapes.entry(shape).or_default();
+                *previous = (*previous).max(count);
             }
         }
+        let added = unmatched_scope_counts(&new, |key| previous_count(key) > 0);
+        let mut added_shapes = BTreeMap::<_, usize>::new();
         for (&(marker, scope), &count) in &added {
             if let Some(shape) = scope.shape(after) {
                 *added_shapes.entry((marker, shape)).or_default() += count;
@@ -111,8 +175,8 @@ pub(crate) fn advise(delta: &AppliedPatchDelta, out: &mut impl Write) {
                 ))
             })
             .collect();
-        for ((owner, marker), stubs) in new {
-            let previous = old.get(&(owner, marker)).map_or(0, Vec::len);
+        for (key @ (_, marker), stubs) in new {
+            let previous = previous_count(&key);
             if previous > 0 {
                 let added = stubs.len().saturating_sub(previous);
                 if added > 0 {
@@ -195,11 +259,11 @@ type Stubs<'a> = BTreeMap<(Vec<&'a str>, &'static str), Vec<Stub>>;
 
 fn unmatched_scope_counts(
     from: &Stubs<'_>,
-    to: &Stubs<'_>,
+    has_match: impl Fn(&(Vec<&str>, &'static str)) -> bool,
 ) -> BTreeMap<(&'static str, Scope), usize> {
     let mut counts = BTreeMap::new();
     for (key, stubs) in from {
-        if to.contains_key(key) {
+        if has_match(key) {
             continue;
         }
         for stub in stubs {
@@ -209,6 +273,32 @@ fn unmatched_scope_counts(
         }
     }
     counts
+}
+
+fn rust_placeholder_macro(target: Node<'_>, source: &str) -> Option<&'static str> {
+    let text = |node: Node<'_>| node.utf8_text(source.as_bytes()).ok();
+    let name = if target.kind() == "scoped_identifier" {
+        let path = target.child_by_field_name("path")?;
+        let root = if path.kind() == "scoped_identifier"
+            && path.child_by_field_name("path").is_none()
+        {
+            // Leading :: is part of the standard crate name's path node.
+            path.child_by_field_name("name")?
+        } else {
+            path
+        };
+        if !matches!(text(root), Some("std" | "core")) {
+            return None;
+        }
+        target.child_by_field_name("name")?
+    } else {
+        target
+    };
+    match text(name) {
+        Some("todo") => Some("todo!"),
+        Some("unimplemented") => Some("unimplemented!"),
+        _ => None,
+    }
 }
 
 fn stubs<'a>(
@@ -227,11 +317,8 @@ fn stubs<'a>(
     loop {
         let node = cursor.node();
         let marker = if rust && node.kind() == "macro_invocation" {
-            match node.child_by_field_name("macro").and_then(text) {
-                Some("todo") => Some("todo!"),
-                Some("unimplemented") => Some("unimplemented!"),
-                _ => None,
-            }
+            node.child_by_field_name("macro")
+                .and_then(|target| rust_placeholder_macro(target, source))
         } else if !rust && node.kind() == "raise_statement" {
             let expression = node.named_child(0);
             let target = expression.and_then(|child| {

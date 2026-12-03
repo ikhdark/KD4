@@ -42,6 +42,38 @@ impl StateRuntime {
         Ok(connected)
     }
 
+    /// Durable exact membership for historical mailbox acknowledgement,
+    /// separate from pending RPC input receipt selection and cancellation.
+    pub async fn mailbox_history_contains(
+        &self, thread: ThreadId, id: &str,
+    ) -> anyhow::Result<bool> {
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM mailbox_history_ids WHERE thread_id = ? AND message_id = ?)",
+        )
+        .bind(thread.to_string()).bind(id).fetch_one(self.pool.as_ref()).await?;
+        Ok(found)
+    }
+
+    pub async fn index_mailbox_history(
+        &self, thread: ThreadId, ids: &[String],
+    ) -> anyhow::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let thread = thread.to_string();
+        let pool = self.input_receipts_pool().await?;
+        for batch in ids.chunks(128) {
+            let mut query = sqlx::QueryBuilder::new(
+                "INSERT INTO mailbox_history_ids (thread_id, message_id) ",
+            );
+            query.push_values(batch, |mut row, id| {
+                row.push_bind(&thread).push_bind(id);
+            });
+            query.push(" ON CONFLICT DO NOTHING").build().execute(&pool).await?;
+        }
+        Ok(())
+    }
+
     pub async fn input_receipt(
         &self, thread_id: ThreadId, kind: &str, scope: &str, client_id: &str,
     ) -> anyhow::Result<Option<InputReceipt>> {
@@ -57,9 +89,24 @@ impl StateRuntime {
     pub async fn reserve_input_receipt(
         &self, thread_id: ThreadId, receipt: &InputReceipt,
     ) -> anyhow::Result<bool> {
-        let result = sqlx::query("INSERT INTO input_receipts (thread_id, kind, scope, client_id, fingerprint, turn_id, payload) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
+        self.insert_input_receipt(thread_id, receipt, /*consumed*/ false).await
+    }
+
+    /// A replay alias occupies the same identity key, but carries no execution or
+    /// cold-recovery obligation. Insert it already consumed in the same write.
+    pub async fn insert_input_replay_alias(
+        &self, thread_id: ThreadId, receipt: &InputReceipt,
+    ) -> anyhow::Result<bool> {
+        self.insert_input_receipt(thread_id, receipt, /*consumed*/ true).await
+    }
+
+    async fn insert_input_receipt(
+        &self, thread_id: ThreadId, receipt: &InputReceipt, consumed: bool,
+    ) -> anyhow::Result<bool> {
+        let result = sqlx::query("INSERT INTO input_receipts (thread_id, kind, scope, client_id, fingerprint, turn_id, payload, consumed) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
             .bind(thread_id.to_string()).bind(&receipt.kind).bind(&receipt.scope)
             .bind(&receipt.client_id).bind(&receipt.fingerprint).bind(&receipt.turn_id).bind(&receipt.payload)
+            .bind(consumed)
             .execute(&self.input_receipts_pool().await?).await?;
         Ok(result.rows_affected() == 1)
     }
@@ -85,8 +132,11 @@ impl StateRuntime {
     }
 
     pub async fn consume_input_receipt(&self, thread_id: ThreadId, receipt: &InputReceipt) -> anyhow::Result<()> {
-        sqlx::query("UPDATE input_receipts SET consumed = 1, payload = NULL WHERE thread_id = ? AND kind = ? AND scope = ? AND client_id = ?")
+        // An unaccepted start key can be reused after rejection. A delayed
+        // recovery consumer may only consume the original admission.
+        sqlx::query("UPDATE input_receipts SET consumed = 1, payload = NULL WHERE thread_id = ? AND kind = ? AND scope = ? AND client_id = ? AND turn_id = ? AND fingerprint = ?")
             .bind(thread_id.to_string()).bind(&receipt.kind).bind(&receipt.scope).bind(&receipt.client_id)
+            .bind(&receipt.turn_id).bind(&receipt.fingerprint)
             .execute(&self.input_receipts_pool().await?).await?;
         Ok(())
     }

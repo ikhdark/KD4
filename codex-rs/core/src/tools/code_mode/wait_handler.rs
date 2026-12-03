@@ -67,6 +67,7 @@ struct ExecWaitArgs {
 #[derive(Debug)]
 pub(super) enum OwnerHeldCodeModeExit {
     Runtime(codex_code_mode::WaitOutcome),
+    ObservationFailure(String),
     InputActivity(InputQueueActivity),
 }
 
@@ -157,13 +158,10 @@ impl CodeModeWaitHandler {
                     .services
                     .code_mode_service
                     .output_budget(cell_id.as_str());
-                let (wait_response, drained_observations) = if args.terminate {
-                    exec.session
-                        .services
-                        .code_mode_service
-                        .terminate(cell_id.clone())
+                let (observation, drained_observations) = if args.terminate {
+                    observe_cell_termination(&exec, &cell_id, None, Some(&cancellation_token))
                         .await
-                        .map(|response| (response, 0))
+                        .map(|response| (OwnerHeldCodeModeExit::Runtime(response), 0))
                 } else {
                     let turn_state = exec
                         .session
@@ -194,38 +192,39 @@ impl CodeModeWaitHandler {
                     let held = match held {
                         Ok(held) => held,
                         Err(error) if cancellation_token.is_cancelled() => OwnerHeldCodeModeWait {
-                            exit: OwnerHeldCodeModeExit::Runtime(
-                                terminate_interrupted_cell(&exec, &cell_id)
-                                    .await
-                                    .unwrap_or_else(|error| codex_code_mode::WaitOutcome::LiveCell(super::runtime_response::observation_error_response(&cell_id, error))),
-                            ),
+                            exit: terminate_interrupted_cell(&exec, &cell_id).await
+                                .map(OwnerHeldCodeModeExit::Runtime)
+                                .unwrap_or_else(OwnerHeldCodeModeExit::ObservationFailure),
                             drained_observations: error.drained_observations,
                         },
                         Err(error) => {
                             OwnerHeldCodeModeWait {
-                                exit: OwnerHeldCodeModeExit::Runtime(codex_code_mode::WaitOutcome::LiveCell(
-                                    super::runtime_response::observation_error_response(&cell_id, error.message))),
+                                exit: OwnerHeldCodeModeExit::ObservationFailure(error.message),
                                 drained_observations: error.drained_observations,
                             }
                         }
                     };
-                    let response = match held.exit {
-                        OwnerHeldCodeModeExit::Runtime(response) => response,
-                        OwnerHeldCodeModeExit::InputActivity(activity) => {
-                            codex_code_mode::WaitOutcome::LiveCell(input_activity_response(
-                                &cell_id, activity,
-                            ))
-                        }
-                    };
-                    Ok((response, held.drained_observations))
+                    Ok((held.exit, held.drained_observations))
                 }
-                .unwrap_or_else(|error| (codex_code_mode::WaitOutcome::LiveCell(super::runtime_response::observation_error_response(&cell_id, error)), 0));
-                let authoritative_wait_signal =
-                    terminal_wait_owner_signal(&wait_response, &cell_id);
+                .unwrap_or_else(|error| (OwnerHeldCodeModeExit::ObservationFailure(error), 0));
+                let (wait_response, observation_failed) = match observation {
+                    OwnerHeldCodeModeExit::Runtime(response) => (response, false),
+                    OwnerHeldCodeModeExit::InputActivity(activity) => (
+                        codex_code_mode::WaitOutcome::LiveCell(input_activity_response(&cell_id, activity)),
+                        false,
+                    ),
+                    OwnerHeldCodeModeExit::ObservationFailure(error) => (
+                        codex_code_mode::WaitOutcome::LiveCell(
+                            super::runtime_response::observation_error_response(&cell_id, error)),
+                        true,
+                    ),
+                };
+                let authoritative_wait_signal = (!observation_failed)
+                    .then(|| terminal_wait_owner_signal(&wait_response, &cell_id)).flatten();
                 let keep_dispatch_open = matches!(
                     &wait_response,
                     codex_code_mode::WaitOutcome::LiveCell(response)
-                        if !super::runtime_response::runtime_response_is_terminal(response)
+                        if observation_failed || !super::runtime_response::runtime_response_is_terminal(response)
                 );
                 // Observation errors do not prove that the cell stopped. Only
                 // retire a confirmed terminal response, after packet formatting.
@@ -236,6 +235,7 @@ impl CodeModeWaitHandler {
                 }
                 let mut terminal_parent_call_id = None;
                 if let codex_code_mode::WaitOutcome::LiveCell(response) = &wait_response
+                    && !observation_failed
                     && super::runtime_response::runtime_response_is_terminal(response)
                 {
                     // Only a live-cell wait can close a CodeCell. A missing
@@ -265,7 +265,7 @@ impl CodeModeWaitHandler {
                         owner.as_deref().or(terminal_parent_call_id.as_deref()),
                         &call_id,
                     );
-                    emit_failed_code_mode_cell_item(&exec, parent_call_id, response, started_at)
+                    emit_failed_code_mode_cell_item(&exec, parent_call_id, response, observation_failed, started_at)
                         .await;
                 }
                 let response = wait_response.into();
@@ -273,10 +273,10 @@ impl CodeModeWaitHandler {
                     .session
                     .services
                     .code_mode_service
-                    .observe_packet_retention(&cell_id, args.terminate || super::runtime_response::observation_failed(&response), &cancellation_token)
+                    .observe_packet_retention(&cell_id, args.terminate || observation_failed, &cancellation_token)
                     .await;
                 let (mut output, delivered_call_ids, delivery) =
-                    handle_runtime_response(&exec, response, effective_max_tokens, context_token_limit, started_at)
+                    handle_runtime_response(&exec, response, observation_failed, effective_max_tokens, context_token_limit, started_at)
                         .await
                         .map_err(FunctionCallError::RespondToModel)?;
                 if !retention_settled {
@@ -312,12 +312,6 @@ pub(super) async fn terminate_interrupted_cell(
     exec: &ExecContext,
     cell_id: &codex_code_mode::CellId,
 ) -> Result<codex_code_mode::WaitOutcome, String> {
-    // The grace bounds only how long this caller observes termination. The
-    // request runs detached: dropping an accepted remote terminate marks the
-    // shared host connection dead, so a termination finishing after the grace
-    // would otherwise replace the host and its stored values for every thread.
-    let session = Arc::clone(&exec.session);
-    let detached_cell_id = cell_id.clone();
     // A cancelled wait is not itself a user interrupt. The turn records its
     // abort reason before waking this handler; only that recorded origin can
     // request typed interruption of the cell.
@@ -334,6 +328,21 @@ pub(super) async fn terminate_interrupted_cell(
             )
         })
         .cloned();
+    observe_cell_termination(exec, cell_id, interrupt_cause, None).await
+}
+
+async fn observe_cell_termination(
+    exec: &ExecContext,
+    cell_id: &codex_code_mode::CellId,
+    interrupt_cause: Option<codex_code_mode::CancellationCause>,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<codex_code_mode::WaitOutcome, String> {
+    if cancellation.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err("termination cancelled before request admission; cell state is unknown".into());
+    }
+    // Bound the foreground observation, not the already-owned request.
+    let session = Arc::clone(&exec.session);
+    let detached_cell_id = cell_id.clone();
     let mut termination = tokio::spawn(async move {
         tokio::time::timeout(
             DETACHED_TERMINATION_OBSERVATION_LIMIT,
@@ -345,14 +354,26 @@ pub(super) async fn terminate_interrupted_cell(
         .await
         .unwrap_or_else(|_| Err("code-mode cell termination observation expired".to_string()))
     });
-    match tokio::time::timeout(INTERRUPTED_CELL_TERMINATION_GRACE, &mut termination).await {
+    let observation = tokio::select! {
+        biased;
+        result = tokio::time::timeout(INTERRUPTED_CELL_TERMINATION_GRACE, &mut termination) => result,
+        _ = async {
+            match cancellation {
+                Some(cancellation) => cancellation.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => return Err(format!(
+            "code-mode cell {cell_id} termination observation cancelled; the termination owner continues; effects and buffered output are unknown"
+        )),
+    };
+    match observation {
         Ok(Ok(Ok(response))) => Ok(response),
         Ok(Ok(Err(error))) => {
             warn!(
                 turn_id = %exec.turn.sub_id,
                 runtime_cell_id = %cell_id,
                 %error,
-                "failed to terminate interrupted code mode cell"
+                "failed to terminate code mode cell"
             );
             Err(error)
         }
@@ -361,10 +382,10 @@ pub(super) async fn terminate_interrupted_cell(
                 turn_id = %exec.turn.sub_id,
                 runtime_cell_id = %cell_id,
                 error = %join_error,
-                "interrupted code mode cell termination task failed"
+                "code mode cell termination task failed"
             );
             Err(format!(
-                "code-mode cell {cell_id} cancellation cleanup failed; effects and buffered output are unknown"
+                "code-mode cell {cell_id} termination observation failed; effects and buffered output are unknown"
             ))
         }
         Err(_) => {
@@ -372,10 +393,10 @@ pub(super) async fn terminate_interrupted_cell(
                 turn_id = %exec.turn.sub_id,
                 runtime_cell_id = %cell_id,
                 grace_ms = INTERRUPTED_CELL_TERMINATION_GRACE.as_millis(),
-                "timed out terminating interrupted code mode cell"
+                "timed out terminating code mode cell"
             );
             Err(format!(
-                "code-mode cell {cell_id} cancellation cleanup timed out; effects and buffered output are unknown"
+                "code-mode cell {cell_id} termination observation timed out; effects and buffered output are unknown"
             ))
         }
     }
@@ -392,7 +413,6 @@ fn terminal_wait_owner_signal(
         codex_code_mode::WaitOutcome::MissingCell(_) => return None,
     };
     let state = match response {
-        response if super::runtime_response::observation_failed(response) => return None,
         codex_code_mode::RuntimeResponse::Terminated { .. } => "terminated",
         codex_code_mode::RuntimeResponse::Result { error_text, .. } => {
             if error_text.is_some() {

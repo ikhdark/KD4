@@ -108,6 +108,7 @@ pub(super) async fn spawn_review_thread(
         trace_id: current_span_trace_id(),
         config: per_turn_config,
         effective_workspace_roots: Arc::clone(&parent_turn_context.effective_workspace_roots),
+        model_filesystem_context: Default::default(),
         base_instructions: Arc::clone(&parent_turn_context.base_instructions),
         auth_manager: auth_manager_for_context,
         model_info: model_info.clone(),

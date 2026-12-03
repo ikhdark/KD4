@@ -163,6 +163,17 @@ impl PersistedThreadSettingsReducer {
         self.settings
     }
 
+    /// Whether an incoming context can change settings in the current reducer
+    /// state. An old context committed after a snapshot must not re-emit fields.
+    pub fn accepts_turn_context(&self, turn: &TurnContextItem) -> bool {
+        turn.turn_id.is_none() || turn.turn_id != self.stale_turn_id
+    }
+
+    /// Legacy turn contexts no longer supply cwd after a full environment snapshot.
+    pub fn accepts_turn_context_environments(&self) -> bool {
+        !self.saw_authoritative_environments
+    }
+
     pub fn apply_item(&mut self, item: &RolloutItem) {
         match item {
             RolloutItem::SessionMeta(meta_line) if !self.saw_initial_session_meta => {
@@ -186,9 +197,7 @@ impl PersistedThreadSettingsReducer {
                 // A turn's context is frozen when it starts but committed lazily,
                 // so it can land after a settings snapshot acknowledged while the
                 // turn was running. That context predates the snapshot.
-                let predates_snapshot = turn_context.turn_id.is_some()
-                    && turn_context.turn_id == self.stale_turn_id;
-                if !predates_snapshot {
+                if self.accepts_turn_context(turn_context) {
                     self.apply_turn_context(turn_context);
                 }
             }

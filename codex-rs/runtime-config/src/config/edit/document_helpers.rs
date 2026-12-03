@@ -38,20 +38,6 @@ pub(super) fn ensure_table_for_read(item: &mut TomlItem) -> Option<&mut TomlTabl
     }
 }
 
-pub(super) fn merge_inline_table(existing: &mut InlineTable, replacement: InlineTable) {
-    existing.retain(|key, _| replacement.get(key).is_some());
-
-    for (key, value) in replacement.iter() {
-        if let Some(existing_value) = existing.get_mut(key) {
-            let mut updated_value = value.clone();
-            *updated_value.decor_mut() = existing_value.decor().clone();
-            *existing_value = updated_value;
-        } else {
-            existing.insert(key.to_string(), value.clone());
-        }
-    }
-}
-
 fn table_from_inline(inline: &InlineTable) -> TomlTable {
     let mut table = new_implicit_table();
     for (key, value) in inline.iter() {

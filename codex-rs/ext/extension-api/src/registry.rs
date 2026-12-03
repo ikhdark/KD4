@@ -30,19 +30,7 @@ pub struct ExtensionRegistryBuilder<C: Sync> {
 
 impl<C: Sync> Default for ExtensionRegistryBuilder<C> {
     fn default() -> Self {
-        Self {
-            event_sink: Arc::new(NoopExtensionEventSink),
-            thread_lifecycle_contributors: Vec::new(),
-            turn_lifecycle_contributors: Vec::new(),
-            config_contributors: Vec::new(),
-            token_usage_contributors: Vec::new(),
-            context_contributors: Vec::new(),
-            mcp_server_contributors: Vec::new(),
-            turn_input_contributors: Vec::new(),
-            tool_contributors: Vec::new(),
-            tool_lifecycle_contributors: Vec::new(),
-            turn_item_contributors: Vec::new(),
-        }
+        Self::with_event_sink(Arc::new(NoopExtensionEventSink))
     }
 }
 
@@ -56,7 +44,16 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
     pub fn with_event_sink(event_sink: Arc<dyn ExtensionEventSink>) -> Self {
         Self {
             event_sink,
-            ..Self::default()
+            thread_lifecycle_contributors: Vec::new(),
+            turn_lifecycle_contributors: Vec::new(),
+            config_contributors: Vec::new(),
+            token_usage_contributors: Vec::new(),
+            context_contributors: Vec::new(),
+            mcp_server_contributors: Vec::new(),
+            turn_input_contributors: Vec::new(),
+            tool_contributors: Vec::new(),
+            tool_lifecycle_contributors: Vec::new(),
+            turn_item_contributors: Vec::new(),
         }
     }
 

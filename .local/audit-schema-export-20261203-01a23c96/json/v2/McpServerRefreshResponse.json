@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "refreshId": {
+      "description": "Identifies this queued batch, not a completed startup. A pending batch may be replaced before a thread applies it. Absent on older servers.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "McpServerRefreshResponse",
+  "type": "object"
+}

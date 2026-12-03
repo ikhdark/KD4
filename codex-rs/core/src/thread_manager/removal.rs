@@ -74,13 +74,17 @@ impl Drop for ThreadRemovalGuard {
     }
 }
 
+fn incomplete_edge_coverage() -> CodexErr {
+    CodexErr::InvalidRequest(
+        "thread index is incomplete; archive or delete requires complete descendant coverage"
+            .to_string(),
+    )
+}
+
 impl ThreadManager {
-    /// Fence the actual session registries before selecting the final mixed subtree.
-    /// A late publication is either discovered before its parent is fenced, or rejected.
-    pub async fn begin_agent_subtree_removal(
-        &self,
-        root: ThreadId,
-    ) -> CodexResult<(ThreadRemovalGuard, Vec<ThreadId>)> {
+    /// Wait before taking exclusive mutation admission. This phase does not
+    /// inspect, fence or mutate a particular subtree.
+    pub async fn await_agent_subtree_removal_coverage(&self) -> CodexResult<()> {
         // Read-only restoration can use known edges, but destructive operations
         // must not orphan descendants missing from an incomplete index.
         let store = self.state.agent_graph_store().ok_or_else(|| {
@@ -94,10 +98,50 @@ impl ThreadManager {
             .await
             .map_err(|err| CodexErr::Fatal(err.to_string()))?
         {
-            return Err(CodexErr::InvalidRequest(
-                "thread index is incomplete; archive or delete requires complete descendant coverage"
+            return Err(incomplete_edge_coverage());
+        }
+        Ok(())
+    }
+
+    /// Fence the actual session registries before selecting the final mixed subtree.
+    /// A late publication is either discovered before its parent is fenced, or rejected.
+    pub async fn begin_agent_subtree_removal(
+        &self,
+        root: ThreadId,
+    ) -> CodexResult<(ThreadRemovalGuard, Vec<ThreadId>)> {
+        self.await_agent_subtree_removal_coverage().await?;
+        self.begin_agent_subtree_removal_if_covered(root).await
+    }
+
+    /// Recheck the coverage proof under admission without waiting for backfill.
+    pub async fn begin_agent_subtree_removal_if_covered(
+        &self,
+        root: ThreadId,
+    ) -> CodexResult<(ThreadRemovalGuard, Vec<ThreadId>)> {
+        let (guard, levels) = self
+            .begin_agent_subtree_removal_levels_if_covered(root)
+            .await?;
+        Ok((guard, levels.into_iter().flatten().collect()))
+    }
+
+    /// Return the exact fenced tree in ordered depths, so delete can quiesce
+    /// peers concurrently without requesting a parent's shutdown early.
+    pub async fn begin_agent_subtree_removal_levels_if_covered(
+        &self,
+        root: ThreadId,
+    ) -> CodexResult<(ThreadRemovalGuard, Vec<Vec<ThreadId>>)> {
+        let store = self.state.agent_graph_store().ok_or_else(|| {
+            CodexErr::InvalidRequest(
+                "descendant coverage is unavailable; archive or delete requires a durable index"
                     .to_string(),
-            ));
+            )
+        })?;
+        if !store
+            .edge_coverage_certified()
+            .await
+            .map_err(|err| CodexErr::Fatal(err.to_string()))?
+        {
+            return Err(incomplete_edge_coverage());
         }
         let mut guard = ThreadRemovalGuard {
             state: Arc::clone(&self.state),
@@ -106,14 +150,17 @@ impl ThreadManager {
         };
         guard.mark(&[root]).await?;
         loop {
-            let ids = self.list_agent_subtree_thread_ids(root).await?;
-            let new_ids = ids
+            let levels = self.state
+                .ordered_agent_subtree_levels(root, None, true)
+                .await?;
+            let new_ids = levels
                 .iter()
+                .flatten()
                 .filter(|id| !guard.ids.contains(id))
                 .copied()
                 .collect::<Vec<_>>();
             if new_ids.is_empty() {
-                return Ok((guard, ids));
+                return Ok((guard, levels));
             }
             guard.mark(&new_ids).await?;
         }

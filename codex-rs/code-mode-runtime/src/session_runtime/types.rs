@@ -4,6 +4,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use codex_code_mode_protocol::NestedCancellation;
+use codex_code_mode_protocol::OutputAttribution;
 use serde_json::Value as JsonValue;
 use tokio_util::sync::CancellationToken;
 
@@ -68,10 +69,40 @@ pub(crate) enum OutputItem {
     Text {
         text: String,
     },
+    AttributedText {
+        text: String,
+        // Keep the producer metadata off the plain text and image paths.
+        attribution: Box<OutputAttribution>,
+    },
     Image {
         image_url: String,
         detail: Option<ImageDetail>,
     },
+}
+
+impl OutputItem {
+    pub(crate) fn retained_payload_bytes(&self) -> usize {
+        match self {
+            Self::Text { text } => text.capacity(),
+            Self::AttributedText { text, attribution } => {
+                let frame_bytes = attribution
+                    .source_frames
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<codex_code_mode_protocol::SourceFrame>());
+                let record_bytes = attribution.search_records.iter().fold(
+                    attribution.search_records.capacity().saturating_mul(
+                        std::mem::size_of::<codex_code_mode_protocol::SearchRecord>(),
+                    ),
+                    |bytes, record| bytes.saturating_add(record.path.capacity()),
+                );
+                text.capacity()
+                    .saturating_add(std::mem::size_of_val(attribution.as_ref()))
+                    .saturating_add(frame_bytes)
+                    .saturating_add(record_bytes)
+            }
+            Self::Image { image_url, .. } => image_url.capacity(),
+        }
+    }
 }
 
 /// Requested image fidelity for an output image.

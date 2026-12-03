@@ -49,8 +49,7 @@ pub(super) struct ResponseLifecycle {
     connection: ConnectionResponseHistory,
     saw_unidentified_item: bool,
     completed_id: Option<String>,
-    finalized_summaries: HashMap<i64, String>,
-    finalized_summary_bytes: usize,
+    finalized_fragments: HashSet<(FragmentKind, u64)>,
 }
 
 struct ItemIdentity {
@@ -150,11 +149,11 @@ impl ResponseLifecycle {
         })
     }
 
-    pub(super) fn scoped_progress_owner<'a>(
+    pub(super) fn scoped_receipt_owner<'a>(
         &self,
         event: &'a ResponsesStreamEvent<'_>,
     ) -> Option<&'a str> {
-        if event.kind != "response.in_progress" {
+        if !matches!(event.kind.as_ref(), "response.in_progress" | "response.completed") {
             return None;
         }
         let nested = event
@@ -179,8 +178,7 @@ impl ResponseLifecycle {
         if text.is_empty() {
             return Ok(());
         }
-        let retained = self.retained_wire_bytes.saturating_add(self.active_wire_bytes)
-            .saturating_add(self.finalized_summary_bytes).saturating_add(self.active_fragment_bytes);
+        let retained = self.retained_bytes();
         if (self.active_fragments.len() >= MAX_ITEMS && !self.active_fragments.contains_key(&key))
             || text.len() > MAX_RETAINED_WIRE_BYTES.saturating_sub(retained)
         {
@@ -189,6 +187,12 @@ impl ResponseLifecycle {
         self.active_fragments.entry(key).or_default().push_str(text);
         self.active_fragment_bytes += text.len();
         Ok(())
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.retained_wire_bytes
+            .saturating_add(self.active_wire_bytes)
+            .saturating_add(self.active_fragment_bytes)
     }
 
     fn seed_fragments(&mut self, item: &ResponseItem) -> Result<(), ResponsesEventError> {
@@ -220,7 +224,7 @@ impl ResponseLifecycle {
 
     pub(super) fn owns_terminal_observation(&self, id: Option<&str>) -> bool {
         id.is_some_and(|id| {
-            !self.connection.responses.contains(id)
+            !id.is_empty() && !self.connection.responses.contains(id)
                 && self
                     .response_id
                     .as_deref()
@@ -270,6 +274,9 @@ impl ResponseLifecycle {
             return Err(invalid("event carries conflicting response ids"));
         }
         let supplied_response_id = nested_response_id.or(outer_response_id);
+        if supplied_response_id.is_some_and(str::is_empty) {
+            return Err(invalid("event carries an empty response id"));
+        }
         if supplied_response_id.is_some_and(|id| self.connection.responses.contains(id))
             || identity
                 .is_some_and(|item| item.keys().any(|key| self.connection.items.contains(&key)))
@@ -396,7 +403,8 @@ impl ResponseLifecycle {
                 {
                     return Err(invalid("negative output content index"));
                 }
-                if let Some(active) = &self.active {
+                let remaining_bytes = MAX_RETAINED_WIRE_BYTES.saturating_sub(self.retained_bytes());
+                if let Some(active) = &mut self.active {
                     let expected_kind = match kind {
                         "response.output_text.delta" | "response.refusal.delta" | "response.refusal.done" => Some("message"),
                         "response.function_call_arguments.delta" => Some("function_call"),
@@ -411,6 +419,32 @@ impl ResponseLifecycle {
                     {
                         return Err(invalid("delta does not belong to the active output item"));
                     }
+                    let new_item_id = event.item_id.as_ref().filter(|_| active.id.is_none());
+                    let new_call_id = event.call_id.as_ref().filter(|_| active.call_id.is_none());
+                    if new_item_id.is_some_and(|id| self.identities.contains_key(&format!("item:{id}")))
+                        || new_call_id.is_some_and(|id| {
+                            let key = format!("call:{id}");
+                            self.identities.contains_key(&key) || self.connection.items.contains(&key)
+                        })
+                        || (active.output_index.is_none() && event.output_index.is_some_and(|index| {
+                            self.identities.contains_key(&format!("index:{index}"))
+                        }))
+                    {
+                        return Err(invalid("delta uses a finalized output identity"));
+                    }
+                    let new_bytes = new_item_id.map_or(0, String::len)
+                        .saturating_add(new_call_id.map_or(0, String::len));
+                    if new_bytes > remaining_bytes {
+                        return Err(invalid("output item identity budget exceeded"));
+                    }
+                    self.active_wire_bytes += new_bytes;
+                    if let Some(id) = new_item_id {
+                        active.id = Some(id.clone());
+                    }
+                    if let Some(id) = new_call_id {
+                        active.call_id = Some(id.clone());
+                    }
+                    active.output_index = active.output_index.or(event.output_index);
                 } else {
                     return Err(invalid(
                         "output fragment received without an active output item",
@@ -418,12 +452,6 @@ impl ResponseLifecycle {
                 }
             }
             _ => {}
-        }
-        if matches!(event.kind.as_ref(),
-            "response.reasoning_summary_text.delta" | "response.reasoning_summary_part.added")
-            && event.summary_index.is_some_and(|index| self.finalized_summaries.contains_key(&index))
-        {
-            return Err(invalid("reasoning summary fragment received after finalization"));
         }
         let fragment_key = match event.kind.as_ref() {
             "response.output_text.delta" => Some((FragmentKind::OutputText, event.content_index.unwrap_or(0) as u64)),
@@ -434,41 +462,42 @@ impl ResponseLifecycle {
             "response.reasoning_summary_text.delta" => event.summary_index.map(|index| (FragmentKind::ReasoningSummary, index as u64)),
             _ => None,
         };
+        let touches_finalized = fragment_key.is_some_and(|key| self.finalized_fragments.contains(&key))
+            || (event.kind == "response.reasoning_summary_part.added"
+                && event.summary_index.is_some_and(|index| {
+                    self.finalized_fragments.contains(&(FragmentKind::ReasoningSummary, index as u64))
+                }));
+        if touches_finalized {
+            return Err(invalid("output fragment received after finalization"));
+        }
         if let (Some(key), Some(delta)) = (fragment_key, event.delta.as_deref()) {
             self.append_fragment(key, delta)?;
         }
-        let finalized_key = match event.kind.as_ref() {
-            "response.refusal.done" => Some((FragmentKind::Refusal, event.content_index.unwrap_or(0) as u64)),
-            "response.reasoning_summary_text.done" => event.summary_index.map(|index| (FragmentKind::ReasoningSummary, index as u64)),
+        let finalized = match event.kind.as_ref() {
+            "response.refusal.done" => event.refusal.as_deref().or(event.text.as_deref()).map(|text| {
+                ((FragmentKind::Refusal, event.content_index.unwrap_or(0) as u64), text)
+            }),
+            "response.reasoning_summary_text.done" => event.summary_index.zip(event.text.as_deref())
+                .map(|(index, text)| ((FragmentKind::ReasoningSummary, index as u64), text)),
             _ => None,
         };
-        if let (Some(key), Some(text)) = (finalized_key, event.text.as_deref()) {
+        if let Some((key, text)) = finalized {
             if let Some(streamed) = self.active_fragments.get(&key) {
                 if streamed != text {
                     return Err(invalid("finalized output text conflicts with streamed fragments"));
                 }
+            } else if text.is_empty() {
+                if self.active_fragments.len() >= MAX_ITEMS {
+                    return Err(invalid("output fragment budget exceeded"));
+                }
+                self.active_fragments.insert(key, String::new());
             } else {
                 self.append_fragment(key, text)?;
             }
-        }
-        if event.kind == "response.reasoning_summary_text.done"
-            && let (Some(index), Some(text), Some(_)) =
-                (event.summary_index, event.text.as_ref(), event.item_id.as_ref())
-        {
-            if let Some(previous) = self.finalized_summaries.get(&index) {
-                return if previous == text {
-                    Ok(None)
-                } else {
-                    Err(invalid("conflicting reasoning summary finalization"))
-                };
+            let repeated = !self.finalized_fragments.insert(key);
+            if repeated && key.0 == FragmentKind::ReasoningSummary && event.item_id.is_some() {
+                return Ok(None);
             }
-            if self.finalized_summaries.len() >= MAX_ITEMS
-                || text.len() > MAX_RETAINED_WIRE_BYTES.saturating_sub(self.finalized_summary_bytes)
-            {
-                return Err(invalid("reasoning summary finalization budget exceeded"));
-            }
-            self.finalized_summary_bytes += text.len();
-            self.finalized_summaries.insert(index, text.clone());
         }
         if event.kind == "response.output_item.done"
             && let (Some(active), Some(done)) = (&self.active, identity.as_mut())
@@ -486,13 +515,23 @@ impl ResponseLifecycle {
                     item.insert("id".into(), Value::String(id.clone()));
                 }
             }
+            if done.call_id.is_none()
+                && let Some(call_id) = &active.call_id
+                && matches!(done.kind.as_str(), "function_call" | "custom_tool_call" | "local_shell_call" | "tool_search_call" | "tool_search_output")
+            {
+                done.call_id = Some(call_id.clone());
+                if let Some(item) = event.item.as_mut().and_then(Value::as_object_mut) {
+                    item.insert("call_id".into(), Value::String(call_id.clone()));
+                }
+            }
             done.output_index = done.output_index.or(active.output_index);
         }
         let mut result = super::process_responses_event(event, completion_usage)?;
         match &mut result {
             Some(ResponseEvent::OutputItemAdded(item)) => {
-                self.finalized_summaries.clear();
-                self.finalized_summary_bytes = 0;
+                if wire_bytes > MAX_RETAINED_WIRE_BYTES.saturating_sub(self.retained_wire_bytes) {
+                    return Err(invalid("output item admission budget exceeded"));
+                }
                 self.active = identity;
                 self.active_wire_bytes = wire_bytes;
                 self.active_fragments.clear();
@@ -528,6 +567,9 @@ impl ResponseLifecycle {
                     return Err(invalid("response item identity budget exceeded"));
                 }
                 if let Some(index) = replay {
+                    if new_bytes > MAX_RETAINED_WIRE_BYTES.saturating_sub(self.retained_bytes()) {
+                        return Err(invalid("response item identity budget exceeded"));
+                    }
                     let admitted = &self.admitted[index];
                     if item.id().is_none() {
                         item.set_id(admitted.id().cloned());
@@ -567,20 +609,6 @@ impl ResponseLifecycle {
                         }
                     }
                 }
-                if let ResponseItem::Reasoning { summary, .. } = item
-                    && self.active.is_some()
-                {
-                    for (index, text) in &self.finalized_summaries {
-                        let Some(codex_protocol::models::ReasoningItemReasoningSummary::SummaryText {
-                            text: final_text,
-                        }) = usize::try_from(*index).ok().and_then(|index| summary.get(index)) else {
-                            return Err(invalid("final reasoning item omits a finalized summary"));
-                        };
-                        if final_text != text {
-                            return Err(invalid("final reasoning item conflicts with a finalized summary"));
-                        }
-                    }
-                }
                 let charged_bytes = wire_bytes.saturating_add(self.active_wire_bytes).saturating_add(new_bytes);
                 if self.admitted.len() >= MAX_ITEMS
                     || charged_bytes
@@ -596,6 +624,7 @@ impl ResponseLifecycle {
                 self.admitted_output_indices.push(identity.as_ref().and_then(|item| item.output_index));
                 self.admitted.push(item.clone());
                 self.active = None;
+                self.finalized_fragments.clear();
                 self.active_wire_bytes = 0;
                 self.active_fragments.clear();
                 self.active_fragment_bytes = 0;

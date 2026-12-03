@@ -127,6 +127,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                         "assignment_id":args.assignment_id, "queued":false, "error":error.to_string()})),
                 }
             }
+            let advisory_text = std::sync::OnceLock::new();
             for (thread, path) in targets {
                 if !recipients.insert(thread.to_string()) {
                     continue;
@@ -135,8 +136,11 @@ impl ToolExecutor<ToolInvocation> for Handler {
                     let thread_id = ThreadId::from_string(&thread).map_err(|e| e.to_string())?;
                     let recipient = path.parse::<AgentPath>().map_err(|e| e.to_string())?;
                     control.ensure_agent_in_tree(thread_id).await.map_err(|e| e.to_string())?;
-                    let text = format!("Advisory edit-intent overlap with assignment {}, attempt {}: {}. Declarations are not locks or overwrite permission; reconcile current bytes before publishing.",
-                        args.assignment_id, args.expected_attempt_id, serde_json::to_string(&warnings).map_err(|e| e.to_string())?);
+                    let text = advisory_text.get_or_init(|| {
+                        let warnings = serde_json::to_string(&warnings).map_err(|e| e.to_string())?;
+                        Ok::<_, String>(format!("Advisory edit-intent overlap with assignment {}, attempt {}: {}. Declarations are not locks or overwrite permission; reconcile current bytes before publishing.",
+                            args.assignment_id, args.expected_attempt_id, warnings))
+                    }).clone()?;
                     let mut communication = communication_from_plaintext_message(author.clone(), recipient, text);
                     communication.trigger_turn = false;
                     control.send_inter_agent_communication(thread_id, communication,

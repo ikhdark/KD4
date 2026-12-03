@@ -45,59 +45,18 @@ use rmcp::service::RxJsonRpcMessage;
 use rmcp::service::TxJsonRpcMessage;
 use rmcp::transport::Transport;
 use rmcp::transport::child_process::TokioChildProcess;
-use tokio::io::AsyncBufReadExt;
-use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio::time::timeout_at;
-use tracing::info;
 use tracing::warn;
 
 use crate::executor_process_transport::ExecutorProcessTransport;
-use crate::executor_process_transport::MCP_STDERR_MAX_LINE_BYTES;
+use crate::executor_process_transport::StderrDiagnostics;
 use crate::program_resolver;
 use crate::utils::create_env_for_mcp_server;
 use crate::utils::create_env_overlay_for_remote_mcp_server;
 use crate::utils::remote_mcp_env_var_names;
-
-// Consume oversized diagnostics through their delimiter without retaining them.
-// Byte framing keeps malformed UTF-8 from stopping the pipe consumer.
-async fn read_stderr_line(
-    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
-) -> io::Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    let mut oversized = false;
-    loop {
-        let bytes = reader.fill_buf().await?;
-        if bytes.is_empty() {
-            return Ok((!line.is_empty() && !oversized).then_some(line));
-        }
-        let newline = memchr::memchr(b'\n', bytes);
-        let len = newline.unwrap_or(bytes.len());
-        if !oversized {
-            if len > MCP_STDERR_MAX_LINE_BYTES - line.len() {
-                line.clear();
-                oversized = true;
-                warn!(
-                    "MCP server stderr line exceeded the {MCP_STDERR_MAX_LINE_BYTES}-byte limit; discarding diagnostic"
-                );
-            } else {
-                line.extend_from_slice(&bytes[..len]);
-            }
-        }
-        reader.consume(len + usize::from(newline.is_some()));
-        if newline.is_some() {
-            if !oversized {
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                return Ok(Some(line));
-            }
-            oversized = false;
-        }
-    }
-}
 
 // General purpose public code.
 
@@ -321,22 +280,7 @@ impl LocalStdioServerLauncher {
         );
 
         if let Some(stderr) = stderr {
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr);
-                loop {
-                    match read_stderr_line(&mut reader).await {
-                        Ok(Some(line)) => info!(
-                            "MCP server stderr ({program_name}): {}",
-                            String::from_utf8_lossy(&line)
-                        ),
-                        Ok(None) => break,
-                        Err(error) => {
-                            warn!("Failed to read MCP server stderr ({program_name}): {error}");
-                            break;
-                        }
-                    }
-                }
-            });
+            tokio::spawn(StderrDiagnostics::drain(stderr, program_name.into()));
         }
 
         Ok(StdioServerTransport {
@@ -346,26 +290,28 @@ impl LocalStdioServerLauncher {
     }
 }
 
-// The blocking result can settle after the manager or the native-operation
-// timeout drops its join handle. Report the exact error if no observer took it.
-struct LocalTerminationFailure {
+// Termination can settle after the caller stops observing it. Report the
+// exact error if no observer took the result.
+struct TerminationFailure {
+    placement: &'static str,
     program_name: String,
     error: Option<io::Error>,
 }
 
-impl LocalTerminationFailure {
+impl TerminationFailure {
     fn into_result(mut self) -> io::Result<()> {
         self.error.take().map_or(Ok(()), Err)
     }
 }
 
-impl Drop for LocalTerminationFailure {
+impl Drop for TerminationFailure {
     fn drop(&mut self) {
         if let Some(error) = &self.error {
             warn!(
                 program_name = %self.program_name,
                 %error,
-                "unobserved failure terminating local MCP stdio server process",
+                "unobserved failure terminating {} MCP stdio server process",
+                self.placement,
             );
         }
     }
@@ -429,7 +375,7 @@ impl StdioServerProcessHandle {
             return Ok(());
         }
 
-        // The native operation retains the permit even if its observer was
+        // The termination operation retains the permit even if its observer was
         // cancelled. Waiting behind it must not start a second, unbounded clock.
         let deadline = Instant::now() + WINDOWS_PROCESS_OPERATION_TIMEOUT;
         let termination_permit =
@@ -453,10 +399,10 @@ impl StdioServerProcessHandle {
             ));
         }
 
-        let result = match &self.inner.kind {
+        match &self.inner.kind {
             StdioServerProcessKind::Local(_) => {
                 let inner = Arc::clone(&self.inner);
-                return run_windows_process_operation(remaining, move || {
+                run_windows_process_operation(remaining, move || {
                     // Keep both native ownership and gate custody if the async
                     // observer is cancelled before the job is confirmed empty.
                     let _termination_permit = termination_permit;
@@ -468,24 +414,48 @@ impl StdioServerProcessHandle {
                             inner.terminated.store(true, Ordering::Release);
                             Ok(None)
                         }
-                        Err(error) => Ok(Some(LocalTerminationFailure {
+                        Err(error) => Ok(Some(TerminationFailure {
+                            placement: "local",
                             program_name: inner.program_name.clone(),
                             error: Some(error),
                         })),
                     }
                 })
                 .await?
-                .map_or(Ok(()), LocalTerminationFailure::into_result);
+                .map_or(Ok(()), TerminationFailure::into_result)
             }
             StdioServerProcessKind::Executor(process) => {
-                process.terminate().await.map_err(io::Error::other)
+                // Keep the RPC owner and permit alive across timeout or caller
+                // cancellation; neither proves the remote process has stopped.
+                let process = Arc::clone(process);
+                let inner = Arc::clone(&self.inner);
+                let termination = tokio::spawn(async move {
+                    let _termination_permit = termination_permit;
+                    match process.terminate().await {
+                        Ok(()) => {
+                            inner.terminated.store(true, Ordering::Release);
+                            None
+                        }
+                        Err(error) => Some(TerminationFailure {
+                            placement: "remote",
+                            program_name: inner.program_name.clone(),
+                            error: Some(io::Error::other(error)),
+                        }),
+                    }
+                });
+
+                timeout_at(deadline, termination)
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "remote MCP process termination was not confirmed before the deadline",
+                        )
+                    })?
+                    .map_err(io::Error::other)?
+                    .map_or(Ok(()), TerminationFailure::into_result)
             }
-        };
-        if result.is_ok() {
-            self.inner.terminated.store(true, Ordering::Release);
         }
-        drop(termination_permit);
-        result
     }
 
     pub(crate) fn termination_confirmed(&self) -> bool {

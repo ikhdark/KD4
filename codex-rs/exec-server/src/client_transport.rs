@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +12,9 @@ use codex_websocket_client::WebSocketConnector;
 use tokio::io::AsyncReadExt;
 use tokio::process::ChildStderr;
 use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::time::Instant;
+use tokio::time::timeout_at;
+use tokio_tungstenite::tungstenite::Error as WebSocketError;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::debug;
 use tracing::warn;
@@ -209,26 +212,23 @@ impl ExecServerClient {
         ensure_rustls_crypto_provider();
         let websocket_url = args.websocket_url.clone();
         let connect_timeout = args.connect_timeout;
-        let (stream, _) = timeout(connect_timeout, async {
-            let mut connector = routed_websocket_connector(args.http_client_factory.clone()).await?;
-            let mut request = websocket_url.as_str().into_client_request()?;
-            if let Some(authorization) = crate::server::loopback_authorization(request.uri())? {
-                connector = connector.with_direct_route_only();
-                request
-                    .headers_mut()
-                    .insert(http::header::AUTHORIZATION, authorization);
-            }
-            connector.connect(request, jsonrpc_websocket_config()).await
-        })
-        .await
-        .map_err(|_| ExecServerError::WebSocketConnectTimeout {
-            url: websocket_url.clone(),
-            timeout: connect_timeout,
-        })?
-        .map_err(|source| ExecServerError::WebSocketConnect {
-            url: websocket_url.clone(),
-            source,
-        })?;
+        let deadline = tokio::time::sleep(connect_timeout).deadline();
+        let (stream, _) =
+            websocket_connect_before_deadline(deadline, connect_timeout, &websocket_url, async {
+                let mut connector =
+                    routed_websocket_connector(args.http_client_factory.clone()).await?;
+                let mut request = websocket_url.as_str().into_client_request()?;
+                if let Some(authorization) = crate::server::loopback_authorization(request.uri())? {
+                    connector = connector.with_direct_route_only();
+                    request
+                        .headers_mut()
+                        .insert(http::header::AUTHORIZATION, authorization);
+                }
+                connector
+                    .connect_with_deadline(request, jsonrpc_websocket_config(), deadline)
+                    .await
+            })
+            .await?;
 
         let connection_label = format!("exec-server websocket {websocket_url}");
         let connection = if is_rendezvous_harness_url(&websocket_url) {
@@ -277,22 +277,16 @@ impl ExecServerClient {
         request
             .headers_mut()
             .extend(current_trace_context_headers());
-        let (stream, _) = timeout(connect_timeout, async {
-            let connector = routed_websocket_connector(http_client_factory).await?;
-            connector
-                .with_tcp_nodelay()
-                .connect(request, noise_relay_websocket_config())
-                .await
-        })
-        .await
-        .map_err(|_| ExecServerError::WebSocketConnectTimeout {
-            url: diagnostic_url.clone(),
-            timeout: connect_timeout,
-        })?
-        .map_err(|source| ExecServerError::WebSocketConnect {
-            url: diagnostic_url.clone(),
-            source,
-        })?;
+        let deadline = tokio::time::sleep(connect_timeout).deadline();
+        let (stream, _) =
+            websocket_connect_before_deadline(deadline, connect_timeout, &diagnostic_url, async {
+                let connector = routed_websocket_connector(http_client_factory).await?;
+                connector
+                    .with_tcp_nodelay()
+                    .connect_with_deadline(request, noise_relay_websocket_config(), deadline)
+                    .await
+            })
+            .await?;
 
         let connection_label = format!("Noise exec-server rendezvous websocket {diagnostic_url}");
         let connection = noise_harness_connection_from_websocket(
@@ -321,6 +315,34 @@ impl ExecServerClient {
     ) -> Result<Self, ExecServerError> {
         let connection = spawn_stdio_command(&args.command).await?;
         Self::connect(connection, args.into()).await
+    }
+}
+
+async fn websocket_connect_before_deadline<T>(
+    deadline: Instant,
+    connect_timeout: Duration,
+    diagnostic_url: &str,
+    connect: impl Future<Output = Result<T, WebSocketError>>,
+) -> Result<T, ExecServerError> {
+    match timeout_at(deadline, connect).await {
+        Ok(Ok(connected)) => Ok(connected),
+        // The dialer can report the shared deadline before the outer timer does.
+        Ok(Err(WebSocketError::Io(error)))
+            if error.kind() == std::io::ErrorKind::TimedOut && Instant::now() >= deadline =>
+        {
+            Err(ExecServerError::WebSocketConnectTimeout {
+                url: diagnostic_url.to_string(),
+                timeout: connect_timeout,
+            })
+        }
+        Err(_) => Err(ExecServerError::WebSocketConnectTimeout {
+            url: diagnostic_url.to_string(),
+            timeout: connect_timeout,
+        }),
+        Ok(Err(source)) => Err(ExecServerError::WebSocketConnect {
+            url: diagnostic_url.to_string(),
+            source,
+        }),
     }
 }
 
@@ -427,72 +449,34 @@ async fn finish_stdio_command_setup(
 
 async fn drain_stdio_stderr(mut stderr: ChildStderr) -> std::io::Result<()> {
     let mut buffer = [0; 8 * 1024];
-    // The extra byte lets a line of exactly the preview limit keep its CRLF.
+    // Keep only a bounded byte prefix. Decode after collecting it so code points
+    // split across reads are preserved and invalid bytes never close the pipe.
     let preview_capacity = STDIO_STDERR_PREVIEW_BYTES + 1;
-    let mut preview = String::with_capacity(preview_capacity);
+    let mut preview = Vec::with_capacity(preview_capacity);
     let mut truncated = false;
-    let mut invalid_utf8 = false;
-    let mut pending_utf8 = 0;
-
-    'read: loop {
-        let read = stderr.read(&mut buffer[pending_utf8..]).await?;
+    loop {
+        let read = stderr.read(&mut buffer).await?;
         if read == 0 {
-            if invalid_utf8 || pending_utf8 != 0 {
-                break;
-            }
             if !preview.is_empty() {
-                log_stdio_stderr_line(&preview, truncated, /*newline*/ false);
+                log_stdio_stderr_line(&String::from_utf8_lossy(&preview), truncated, /*newline*/ false);
             }
             return Ok(());
         }
 
-        let end = pending_utf8 + read;
-        pending_utf8 = 0;
-        for segment in buffer[..end].split_inclusive(|&byte| byte == b'\n') {
+        for segment in buffer[..read].split_inclusive(|&byte| byte == b'\n') {
             let line_end = segment.strip_suffix(b"\n");
             let bytes = line_end.unwrap_or(segment);
-            // Validate the full line, even after the preview is full, but wait
-            // for the delimiter or EOF before treating invalid UTF-8 as fatal.
-            if !invalid_utf8 {
-                let text = match std::str::from_utf8(bytes) {
-                    Ok(text) => text,
-                    Err(err) if err.error_len().is_none() && line_end.is_none() => {
-                        // An incomplete code point can span reads. Save only
-                        // its bytes, never the rest of an oversized line.
-                        let valid = err.valid_up_to();
-                        pending_utf8 = bytes.len() - valid;
-                        std::str::from_utf8(&bytes[..valid]).expect("valid UTF-8 prefix")
-                    }
-                    Err(_) => {
-                        invalid_utf8 = true;
-                        ""
-                    }
-                };
-                if !truncated {
-                    let take = text.floor_char_boundary(preview_capacity - preview.len());
-                    preview.push_str(&text[..take]);
-                    truncated = take < text.len();
-                }
-            }
+            let take = bytes.len().min(preview_capacity - preview.len());
+            preview.extend_from_slice(&bytes[..take]);
+            truncated |= take < bytes.len();
 
             if line_end.is_some() {
-                if invalid_utf8 {
-                    break 'read;
-                }
-                log_stdio_stderr_line(&preview, truncated, /*newline*/ true);
+                log_stdio_stderr_line(&String::from_utf8_lossy(&preview), truncated, /*newline*/ true);
                 preview.clear();
                 truncated = false;
             }
         }
-        if pending_utf8 != 0 {
-            buffer.copy_within(end - pending_utf8..end, 0);
-        }
     }
-
-    Err(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "invalid UTF-8",
-    ))
 }
 
 fn log_stdio_stderr_line(preview: &str, truncated: bool, newline: bool) {

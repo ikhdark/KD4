@@ -139,12 +139,11 @@ pub(crate) struct PluginRequestProcessor {
     workspace_settings_cache: Arc<workspace_settings::WorkspaceSettingsCache>,
 }
 
-fn plugin_skills_to_info(
-    skills: &[codex_core::skills::SkillMetadata],
+fn plugin_skills_to_info<'a>(
+    skills: impl Iterator<Item = &'a codex_core::skills::SkillMetadata>,
     disabled_skill_paths: &HashSet<AbsolutePathBuf>,
 ) -> Vec<SkillSummary> {
     skills
-        .iter()
         .map(|skill| SkillSummary {
             name: skill.name.clone(),
             description: skill.description.clone(),
@@ -210,7 +209,11 @@ fn marketplace_plugin_source_to_info(source: MarketplacePluginSource) -> PluginS
         } => PluginSource::Npm {
             package,
             version,
-            registry,
+            // Marketplace loading validates the URL but preserves its spelling
+            // for npm. The wire registry field requires a serialized HTTPS URI.
+            registry: registry
+                .and_then(|registry| url::Url::parse(&registry).ok())
+                .map(|registry| registry.to_string()),
         },
     }
 }
@@ -816,8 +819,9 @@ impl PluginRequestProcessor {
         let include_created_by_me_remote = global_plugins_enabled && marketplace_kinds
             .contains(&PluginListMarketplaceKind::CreatedByMeRemote)
             && config.features.enabled(Feature::RemotePlugin);
-        let include_global_remote =
-            global_plugins_enabled && !explicit_marketplace_kinds && config.features.enabled(Feature::RemotePlugin);
+        let include_global_remote = global_plugins_enabled
+            && (!explicit_marketplace_kinds || include_vertical)
+            && config.features.enabled(Feature::RemotePlugin);
         let use_remote_global_catalog =
             include_global_remote && auth_mode.is_some_and(DomainAuthMode::uses_codex_backend);
         let remote_plugin_service_config = RemotePluginServiceConfig::new(
@@ -908,9 +912,9 @@ impl PluginRequestProcessor {
             } else {
                 None
             };
-            // TODO(remote plugins): Remove this once remote plugins are ready and vertical plugins are
-            // served directly from the normal remote catalog.
-            if include_vertical && !config.features.enabled(Feature::RemotePlugin) {
+            // Vertical uses the normal Global catalog when enabled and supported. Otherwise
+            // keep the legacy collection, including its auth preflight for explicit requests.
+            if include_vertical && !use_remote_global_catalog {
                 match codex_core_plugins::remote::fetch_openai_curated_remote_collection_marketplace(
                     &remote_plugin_service_config,
                     auth.as_ref(),
@@ -987,7 +991,8 @@ impl PluginRequestProcessor {
         let ((mut data, mut marketplace_load_errors), (remote_data, remote_errors, refresh_global_remote_catalog_cache)) =
             join_plugin_listing_reads(local, remote).await?;
         marketplace_load_errors.extend(scope_load_errors);
-        if use_remote_global_catalog
+        if !explicit_marketplace_kinds
+            && use_remote_global_catalog
             && remote_data.iter().any(|marketplace| marketplace.name == REMOTE_GLOBAL_MARKETPLACE_NAME)
         {
             data.retain(|marketplace| marketplace.name != OPENAI_CURATED_MARKETPLACE_NAME);
@@ -1283,13 +1288,13 @@ impl PluginRequestProcessor {
                 RemotePluginCatalogError::AuthRequired
                 | RemotePluginCatalogError::UnsupportedAuthMode,
             ) => (Vec::new(), Vec::new()),
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "plugin/installed remote installed plugin fetch failed; returning local marketplaces only"
-                );
-                (Vec::new(), Vec::new())
-            }
+            Err(err) => (
+                Vec::new(),
+                visible_marketplaces
+                    .iter()
+                    .map(|name| remote_marketplace_load_error(name, &err))
+                    .collect(),
+            ),
         }
     }
 
@@ -1394,9 +1399,7 @@ impl PluginRequestProcessor {
                         skill.matches_product_restriction_for_product(
                             self.thread_manager.session_source().restriction_product(),
                         )
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
+                    });
                 PluginDetail {
                     marketplace_name: outcome.marketplace_name,
                     marketplace_path: outcome.marketplace_path,
@@ -1420,7 +1423,7 @@ impl PluginRequestProcessor {
                     share_url: None,
                     description: outcome.plugin.description,
                     skills: plugin_skills_to_info(
-                        &visible_skills,
+                        visible_skills,
                         &outcome.plugin.disabled_skill_paths,
                     ),
                     hooks: outcome
@@ -1850,6 +1853,30 @@ impl PluginRequestProcessor {
         })
     }
 
+    async fn remote_plugin_mutation_auth(
+        &self,
+        auth_epoch: u64,
+    ) -> Result<Option<CodexAuth>, JSONRPCErrorError> {
+        // Refresh as usual, then obtain credentials only for the identity that
+        // admitted the mutation. The config load and refresh can both yield.
+        if self.auth_manager.auth().await.is_some() {
+            self.auth_manager
+                .with_usable_auth(auth_epoch, |auth, _, _| auth.clone())
+                .map(Some)
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        invalid_request("authentication changed; retry the plugin request")
+                    } else {
+                        internal_error(error.to_string())
+                    }
+                })
+        } else {
+            self.auth_manager
+                .with_policy_auth_epoch(auth_epoch, || None)
+                .map_err(|_| invalid_request("authentication changed; retry the plugin request"))
+        }
+    }
+
     async fn remote_plugin_install_response(
         &self,
         remote_marketplace_name: String,
@@ -1865,7 +1892,7 @@ impl PluginRequestProcessor {
         }
         validate_remote_plugin_id(&remote_plugin_id)?;
 
-        let auth = self.auth_manager.auth().await;
+        let auth = self.remote_plugin_mutation_auth(auth_epoch).await?;
         if !workspace_codex_plugins_enabled(
             &config,
             auth.as_ref(),
@@ -2392,7 +2419,7 @@ impl PluginRequestProcessor {
         }
         validate_remote_plugin_id(&plugin_id)?;
 
-        let auth = self.auth_manager.auth().await;
+        let auth = self.remote_plugin_mutation_auth(auth_epoch).await?;
         let remote_plugin_service_config = RemotePluginServiceConfig::new(
             config.chatgpt_base_url.clone(),
             config.http_client_factory(),
@@ -2591,15 +2618,22 @@ fn remote_marketplace_load_errors(
             .copied()
             .filter(|name| include(name))
         {
-            warn!(marketplace = name, error = %failure.error, "failed to load remote marketplace");
-            errors.push(RemoteMarketplaceLoadErrorInfo {
-                remote_marketplace_name: name.to_string(),
-                message: format!("failed to load remote marketplace {name}"),
-                error: failure.error.error_data(),
-            });
+            errors.push(remote_marketplace_load_error(name, &failure.error));
         }
     }
     errors
+}
+
+fn remote_marketplace_load_error(
+    name: &str,
+    error: &RemotePluginCatalogError,
+) -> RemoteMarketplaceLoadErrorInfo {
+    warn!(marketplace = name, %error, "failed to load remote marketplace");
+    RemoteMarketplaceLoadErrorInfo {
+        remote_marketplace_name: name.to_string(),
+        message: format!("failed to load remote marketplace {name}"),
+        error: error.error_data(),
+    }
 }
 
 fn remote_marketplace_to_info(marketplace: RemoteMarketplace) -> PluginMarketplaceEntry {

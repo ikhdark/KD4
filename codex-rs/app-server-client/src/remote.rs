@@ -10,12 +10,14 @@ callers such as the TUI can switch between them without changing their
 higher-level session logic.
 */
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
@@ -53,6 +55,8 @@ use serde::de::DeserializeOwned;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpStream;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -82,41 +86,74 @@ const INVALID_PARAMS_ERROR_CODE: i64 = -32602;
 const MAX_PENDING_REMOTE_EVENTS: usize = 1024;
 const MAX_PENDING_REMOTE_EVENT_BYTES: usize = 16 << 20;
 
-// Keep one maximum supported frame charge in addition to the normal backlog.
-// The multiplier is the existing conservative decoded-size accounting policy.
-const MAX_REMOTE_EVENT_OWNERSHIP_BYTES: usize =
-    MAX_PENDING_REMOTE_EVENT_BYTES + REMOTE_APP_SERVER_MAX_WEBSOCKET_MESSAGE_SIZE * 8 + std::mem::size_of::<AppServerEvent>();
-
 struct BudgetedRemoteEvent {
     event: AppServerEvent,
-    _credit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _credit: Option<OwnedSemaphorePermit>,
 }
 
 impl BudgetedRemoteEvent {
     fn metadata(event: AppServerEvent) -> Self { Self { event, _credit: None } }
 }
 
-struct PendingRemoteEvents {
-    events: VecDeque<BudgetedRemoteEvent>,
-    budget: std::sync::Arc<tokio::sync::Semaphore>,
+#[derive(Clone)]
+struct RemoteEventBudget {
+    normal: Arc<Semaphore>,
+    oversized: Arc<Semaphore>,
 }
 
-impl Default for PendingRemoteEvents {
+impl Default for RemoteEventBudget {
     fn default() -> Self {
-        Self { events: VecDeque::new(), budget: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_REMOTE_EVENT_OWNERSHIP_BYTES)) }
+        Self {
+            normal: Arc::new(Semaphore::new(MAX_PENDING_REMOTE_EVENT_BYTES)),
+            oversized: Arc::new(Semaphore::new(1)),
+        }
     }
+}
+
+impl RemoteEventBudget {
+    fn wire_permits(&self, bytes: usize) -> IoResult<(&Arc<Semaphore>, u32)> {
+        if bytes > REMOTE_APP_SERVER_MAX_WEBSOCKET_MESSAGE_SIZE {
+            return Err(IoError::new(
+                ErrorKind::InvalidData,
+                "remote app-server event exceeds the supported WebSocket message size",
+            ));
+        }
+
+        // Keep the decoded-size accounting policy for ordinary events. Only a
+        // frame that cannot fit in an empty normal budget can use the reserve,
+        // and it holds the entire reserve until its event reaches the consumer.
+        let charge = remote_event_wire_charge(bytes)?;
+        if charge as usize <= MAX_PENDING_REMOTE_EVENT_BYTES {
+            Ok((&self.normal, charge))
+        } else {
+            Ok((&self.oversized, 1))
+        }
+    }
+
+    fn try_acquire_wire(&self, bytes: usize) -> IoResult<OwnedSemaphorePermit> {
+        let (budget, permits) = self.wire_permits(bytes)?;
+        Arc::clone(budget)
+            .try_acquire_many_owned(permits)
+            .map_err(|_| {
+                // Waiting for the consumer can deadlock an RPC on this socket.
+                // Retire the connection instead of silently losing a required event.
+                IoError::new(
+                    ErrorKind::OutOfMemory,
+                    "remote app-server event byte quota exhausted; connection retired",
+                )
+            })
+    }
+}
+
+#[derive(Default)]
+struct PendingRemoteEvents {
+    events: VecDeque<BudgetedRemoteEvent>,
+    budget: RemoteEventBudget,
 }
 
 impl PendingRemoteEvents {
     fn is_empty(&self) -> bool { self.events.is_empty() }
     fn pop_front(&mut self) -> Option<BudgetedRemoteEvent> { self.events.pop_front() }
-
-    fn acquire_wire(&self, bytes: usize) -> IoResult<tokio::sync::OwnedSemaphorePermit> {
-        let charge = remote_event_wire_charge(bytes)?;
-        self.budget.clone().try_acquire_many_owned(charge).map_err(|_| IoError::new(
-            ErrorKind::OutOfMemory, "remote app-server aggregate decoded/queued/retained event byte budget exceeded; connection retired",
-        ))
-    }
 
     fn push_back(&mut self, event: BudgetedRemoteEvent) -> IoResult<()> {
         if self.events.len() >= MAX_PENDING_REMOTE_EVENTS {
@@ -216,10 +253,56 @@ pub(crate) fn websocket_url_supports_auth_token(url: &Url) -> bool {
     }
 }
 
+type RemoteResponseSender = oneshot::Sender<IoResult<RequestResult>>;
+
+#[derive(Default)]
+struct PendingRemoteRequests {
+    // Keep dispatched IDs reserved through caller cancellation: a late reply
+    // must not be routed to a newer request with the same ID.
+    responses: HashMap<RequestId, RemoteResponseSender>,
+    possible_waiters: BTreeSet<RequestId>,
+}
+
+impl PendingRemoteRequests {
+    fn contains_key(&self, id: &RequestId) -> bool {
+        self.responses.contains_key(id)
+    }
+
+    fn len(&self) -> usize {
+        self.responses.len()
+    }
+
+    fn insert(&mut self, id: RequestId, sender: RemoteResponseSender) {
+        self.possible_waiters.insert(id.clone());
+        self.responses.insert(id, sender);
+    }
+
+    fn remove(&mut self, id: &RequestId) -> Option<RemoteResponseSender> {
+        self.possible_waiters.remove(id);
+        self.responses.remove(id)
+    }
+
+    fn has_waiter(&mut self) -> bool {
+        // Once a receiver closes it cannot reopen. Remove each canceled ID
+        // from the liveness index at most once, without releasing its tombstone.
+        while let Some(id) = self.possible_waiters.last() {
+            if self
+                .responses
+                .get(id)
+                .is_some_and(|sender| !sender.is_closed())
+            {
+                return true;
+            }
+            self.possible_waiters.pop_last();
+        }
+        false
+    }
+}
+
 enum RemoteClientCommand {
     Request {
         request: Box<JSONRPCRequest>,
-        response_tx: oneshot::Sender<IoResult<RequestResult>>,
+        response_tx: RemoteResponseSender,
     },
     Notify {
         notification: ClientNotification,
@@ -514,8 +597,7 @@ impl RemoteAppServerClient {
             let mut shutdown_completed_tx = None;
             let mut staged_command = None;
             let mut control_requests = std::collections::HashSet::<RequestId>::new();
-            let mut pending_requests =
-                HashMap::<RequestId, oneshot::Sender<IoResult<RequestResult>>>::new();
+            let mut pending_requests = PendingRemoteRequests::default();
             let mut pending_delivery = PendingRemoteEvents { events: VecDeque::new(), budget: event_budget };
             let mut skipped_events = 0usize;
             let mut worker_exit_error: Option<(ErrorKind, String)> = None;
@@ -524,8 +606,12 @@ impl RemoteAppServerClient {
             let mut pending_ping: Option<Vec<u8>> = None;
             let mut pending_ping_write: Option<oneshot::Receiver<IoResult<()>>> = None;
             loop {
-                let awaiting_reply = pending_requests.values().any(|waiter| !waiter.is_closed());
-                let can_read = pending_delivery.is_empty() || awaiting_reply;
+                let awaiting_reply = if pending_delivery.is_empty() {
+                    None
+                } else {
+                    Some(pending_requests.has_waiter())
+                };
+                let can_read = awaiting_reply.unwrap_or(true);
                 if !can_read || closing {
                     // Local event backpressure is not transport failure. A pong
                     // cannot be observed while this coordinator pauses reads.
@@ -652,8 +738,6 @@ impl RemoteAppServerClient {
                                     )));
                                     continue;
                                 }
-                                // Keep dispatched IDs reserved even if their caller is cancelled:
-                                // a late reply must not be routed to a newer request with that ID.
                                 let control = codex_app_server_protocol_types::client_request_is_control(&request.method);
                                 if if control { control_requests.len() >= 8 } else {
                                     pending_requests.len().saturating_sub(control_requests.len()) >= channel_capacity
@@ -776,16 +860,21 @@ impl RemoteAppServerClient {
                                 // With a live RPC waiter, decode one message at a time under
                                 // the WebSocket's predecode frame/message limits. Replies do
                                 // not depend on event credit held by a blocked consumer.
+                                let awaiting_reply = awaiting_reply
+                                    .unwrap_or_else(|| pending_requests.has_waiter());
                                 let wire_credit = if awaiting_reply {
                                     None
                                 } else {
-                                    match pending_delivery.acquire_wire(text.len()) {
+                                    match pending_delivery.budget.try_acquire_wire(text.len()) {
                                         Ok(credit) => Some(credit),
                                         Err(error) => { worker_exit_error = Some((error.kind(), error.to_string())); break; }
                                     }
                                 };
                                 let acquire_event_credit = || {
-                                    wire_credit.map_or_else(|| pending_delivery.acquire_wire(text.len()), Ok)
+                                    wire_credit.map_or_else(
+                                        || pending_delivery.budget.try_acquire_wire(text.len()),
+                                        Ok,
+                                    )
                                 };
                                 match serde_json::from_str::<JSONRPCMessage>(&text) {
                                     Ok(JSONRPCMessage::Response(response)) => {
@@ -960,10 +1049,9 @@ impl RemoteAppServerClient {
             }
             drop(stream);
             let disconnect_message = worker_exit_error.as_ref().map(|(_, message)| {
-                // Bound only the queued diagnostic, leaving RPC and worker errors intact.
-                // This is the largest message the existing ownership budget can admit.
-                let max_bytes =
-                    (MAX_REMOTE_EVENT_OWNERSHIP_BYTES - std::mem::size_of::<AppServerEvent>()) / 8;
+                // Bound only the queued diagnostic to the size of one supported frame,
+                // leaving RPC and worker errors intact.
+                let max_bytes = REMOTE_APP_SERVER_MAX_WEBSOCKET_MESSAGE_SIZE;
                 message[..message.floor_char_boundary(max_bytes)].to_owned()
             });
             let (err_kind, err_message) = worker_exit_error.unwrap_or_else(|| {
@@ -973,7 +1061,9 @@ impl RemoteAppServerClient {
                 )
             });
             let worker_result = disconnect_message.as_ref().map_or(Ok(()), |_| Err(IoError::new(err_kind, err_message.clone())));
-            for (_, response_tx) in pending_requests {
+            let PendingRemoteRequests { responses, possible_waiters } = pending_requests;
+            drop(possible_waiters);
+            for response_tx in responses.into_values() {
                 let _ = response_tx.send(Err(IoError::new(err_kind, err_message.clone())));
             }
             if let Some(completed_tx) = shutdown_completed_tx {
@@ -1396,7 +1486,7 @@ where
                                         ),
                                     ));
                                 }
-                                let credit = pending_events.acquire_wire(text.len())?;
+                                let credit = pending_events.budget.try_acquire_wire(text.len())?;
                                 pending_events.push_back(BudgetedRemoteEvent { event, _credit: Some(credit) })?;
                             }
                         }
@@ -1534,7 +1624,7 @@ fn forward_remote_event(
     pending_delivery: &mut PendingRemoteEvents,
     skipped_events: &mut usize,
     event: AppServerEvent,
-    credit: tokio::sync::OwnedSemaphorePermit,
+    credit: OwnedSemaphorePermit,
 ) -> IoResult<Option<ServerRequest>> {
     fn closed() -> IoError { IoError::new(ErrorKind::BrokenPipe, "remote app-server event consumer channel is closed") }
     fn rejected(event: BudgetedRemoteEvent) -> Option<ServerRequest> {
@@ -1613,10 +1703,10 @@ async fn deliver_disconnect(
     }
     // Moving an event to the channel does not release its byte credit. Wait
     // for the consumer to release enough credit, or stop if it has gone away.
-    let charge = remote_event_wire_charge(message.len())?;
+    let (budget, permits) = pending_delivery.budget.wire_permits(message.len())?;
     let credit = tokio::select! {
         _ = event_tx.closed() => return Err(IoError::new(ErrorKind::BrokenPipe, "event consumer closed")),
-        credit = pending_delivery.budget.clone().acquire_many_owned(charge) => credit.map_err(IoError::other)?,
+        credit = Arc::clone(budget).acquire_many_owned(permits) => credit.map_err(IoError::other)?,
     };
     event_tx
         .send(BudgetedRemoteEvent {

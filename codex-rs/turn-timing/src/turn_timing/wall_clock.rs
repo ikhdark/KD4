@@ -25,7 +25,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::ToolActionClass;
-use super::dependency::{Inputs, handler_spans};
+use super::dependency::{Inputs, handler_lifecycle_is_partial, handler_spans};
 use super::tool_action_class;
 
 const SCHEMA_VERSION: u16 = 1;
@@ -220,6 +220,9 @@ impl<'a> Operations<'a> {
             let envelope = span(ns(call.accepted_at_ms), ns(end)).map(clip);
             if envelope.is_none() {
                 gaps.insert("tool_envelope_endpoint_missing");
+            }
+            if handler_lifecycle_is_partial(timing, call) {
+                gaps.insert("tool_handler_lifecycle_truncated");
             }
             let execution = if let Some(spans) = handler_spans(call) {
                 spans.into_iter().map(clip).collect()
@@ -1178,10 +1181,17 @@ fn recovery_amplification(ops: &Operations<'_>, timing: &TurnTiming, path: &Resu
 }
 
 fn delegation(ops: &Operations<'_>, timing: &TurnTiming, inputs: &Inputs<'_>) -> Value {
+    let unavailable = |reason: &str| json!({
+        "status": "unavailable", "children": null, "joined": null,
+        "unmatchedJoinObservations": null, "rows": [], "gaps": [reason],
+    });
     let Some(agents) = timing.measurement_evidence.as_ref()
-        .map(|evidence| &evidence["causalAgents"]).filter(|agents| agents.is_object())
+        .and_then(|evidence| evidence.get("causalAgents"))
     else {
-        return json!({"status": "available", "children": 0, "joined": 0, "rows": []});
+        return unavailable("causal_agent_inventory_not_recorded");
+    };
+    let Some(observations) = agents["rows"].as_array() else {
+        return unavailable("invalid_causal_agent_inventory");
     };
     let envelopes = ops.tools.iter().map(|operation|
         (operation.call.execution_id.0.as_str(), operation.envelope)).collect::<HashMap<_, _>>();
@@ -1195,7 +1205,7 @@ fn delegation(ops: &Operations<'_>, timing: &TurnTiming, inputs: &Inputs<'_>) ->
     if agents["complete"] != true {
         gaps.insert("incomplete_causal_agent_inventory");
     }
-    for row in agents["rows"].as_array().into_iter().flatten() {
+    for row in observations {
         let (Some(child), Some(execution), Some(at)) = (
             row["childSession"].as_str(), row["executionId"].as_str(), ns(row["atMs"].as_u64()),
         ) else {
@@ -1207,7 +1217,7 @@ fn delegation(ops: &Operations<'_>, timing: &TurnTiming, inputs: &Inputs<'_>) ->
                 spawns.entry(child).and_modify(|spawn| *spawn = None).or_insert(Some((execution, at)));
             }
             Some("join") => joins.entry(child).or_default().push((execution, at)),
-            _ => {}
+            _ => { gaps.insert("invalid_causal_agent_observation"); }
         }
     }
     let mut totals = [Some(0u64); 4];
@@ -1275,6 +1285,26 @@ fn delegation(ops: &Operations<'_>, timing: &TurnTiming, inputs: &Inputs<'_>) ->
             "parentBlockedNs": selected_join, "parentConcurrentNs": outside_join,
             "breakEvenLatencyNs": break_even}));
     }
+    let mut unmatched_join_observations = 0usize;
+    for (child, child_joins) in &joins {
+        let (spawn_at, reason) = match spawns.get(child) {
+            Some(Some((_, at))) => (Some(*at), "join_precedes_retained_spawn"),
+            Some(None) => (None, "ambiguous_causal_agent_spawn"),
+            None => (None, "spawn_not_retained_in_current_capture"),
+        };
+        let unmatched = child_joins.iter()
+            .filter(|(_, at)| spawn_at.is_none_or(|spawn| *at < spawn))
+            .map(|(execution, at)| json!({"executionId": execution, "atNs": at}))
+            .collect::<Vec<_>>();
+        if unmatched.is_empty() { continue; }
+        gaps.insert(reason);
+        unmatched_join_observations += unmatched.len();
+        // This child was observed joining; no native span from spawn to
+        // join is available, so do not guess overlap, overhead or savings.
+        rows.push(json!({"childSession": child, "joined": true, "status": "partial",
+            "gaps": [reason], "joinObservations": unmatched,
+            "delegatedSpanNs": null, "spawnOverheadNs": null, "breakEvenLatencyNs": null}));
+    }
     let omitted = rows.len().saturating_sub(MAX_DELEGATION_ROWS);
     rows.truncate(MAX_DELEGATION_ROWS);
     let observed_spawn_sum = length(&spawn_spans);
@@ -1286,6 +1316,8 @@ fn delegation(ops: &Operations<'_>, timing: &TurnTiming, inputs: &Inputs<'_>) ->
         "gaps": reasons(&gaps),
         "children": spawns.len(),
         "joined": joined,
+        "unmatchedJoinObservations": unmatched_join_observations,
+        "countsBasis": "retained_current_capture_spawns_and_matched_joins",
         "totalsBasis": "per_child_sums_shared_executions_count_per_child",
         "joinEnvelopeBasis": "selected_join_tool_acceptance_clipped_to_spawn_through_observed_join_not_measured_blocking",
         "outsideJoinEnvelopeBasis": "may_include_other_waits_or_idle_time_not_productive_concurrency",
@@ -1318,8 +1350,7 @@ fn request_inventory_complete(timing: &TurnTiming) -> bool {
 }
 
 fn tool_inventory_complete(timing: &TurnTiming) -> bool {
-    timing.tool_closure.measurement_available
-        && timing.tool_closure.complete
+    timing.tool_closure.has_complete_coverage()
         && timing.tool_call_timing_overflow == 0
         && timing.tool_calls.len() == timing.tool_closure.accepted_count as usize
 }

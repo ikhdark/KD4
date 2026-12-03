@@ -13,11 +13,14 @@ import argparse
 import asyncio
 import base64
 from contextlib import nullcontext
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -29,7 +32,7 @@ DEFAULT_QUALITY = "medium"
 DEFAULT_OUTPUT_FORMAT = "png"
 DEFAULT_CONCURRENCY = 5
 DEFAULT_DOWNSCALE_SUFFIX = "-web"
-DEFAULT_OUTPUT_PATH = "output/imagegen/output.png"
+DEFAULT_OUTPUT_PATH = "output/imagegen/output"
 GPT_IMAGE_MODEL_PREFIX = "gpt-image-"
 
 ALLOWED_LEGACY_SIZES = {"1024x1024", "1536x1024", "1024x1536", "auto"}
@@ -37,14 +40,19 @@ ALLOWED_QUALITIES = {"low", "medium", "high", "auto"}
 ALLOWED_BACKGROUNDS = {"transparent", "opaque", "auto", None}
 ALLOWED_INPUT_FIDELITIES = {"low", "high", None}
 
-GPT_IMAGE_2_MODEL = "gpt-image-2"
+GPT_IMAGE_2_MODELS = {"gpt-image-2", "gpt-image-2-2026-04-21"}
+GPT_IMAGE_MINI_MODELS = {"gpt-image-1-mini"}
 GPT_IMAGE_2_MIN_PIXELS = 655_360
 GPT_IMAGE_2_MAX_PIXELS = 8_294_400
 GPT_IMAGE_2_MAX_EDGE = 3840
 GPT_IMAGE_2_MAX_RATIO = 3.0
 
 MAX_IMAGE_BYTES = 50 * 1024 * 1024
+MAX_MASK_BYTES = 4 * 1024 * 1024
+MAX_EDIT_IMAGES = 16
 MAX_BATCH_JOBS = 500
+MAX_BATCH_LINE_BYTES = 1024 * 1024
+MAX_POSTPROCESS_JOBS = 2
 
 
 def _die(message: str, code: int = 1) -> None:
@@ -78,28 +86,27 @@ def _ensure_api_key(dry_run: bool) -> None:
 
 
 def _read_prompt(prompt: Optional[str], prompt_file: Optional[str]) -> str:
-    if prompt and prompt_file:
+    if prompt is not None and prompt_file is not None:
         _die("Use --prompt or --prompt-file, not both.")
-    if prompt_file:
+    if prompt_file is not None:
         path = Path(prompt_file)
-        if not path.exists():
+        if not path.is_file():
             _die(f"Prompt file not found: {path}")
-        return path.read_text(encoding="utf-8").strip()
-    if prompt:
-        return prompt.strip()
-    _die("Missing prompt. Use --prompt or --prompt-file.")
-    return ""  # unreachable
+        prompt = path.read_text(encoding="utf-8")
+    if prompt is None or not prompt.strip():
+        _die("Provide a non-blank prompt with --prompt or --prompt-file.")
+    return prompt.strip()
 
 
 def _check_image_paths(paths: Iterable[str]) -> List[Path]:
-    resolved: List[Path] = []
-    for raw in paths:
-        path = Path(raw)
-        if not path.exists():
+    resolved = [Path(raw) for raw in paths]
+    if not 1 <= len(resolved) <= MAX_EDIT_IMAGES:
+        _die(f"An edit requires between 1 and {MAX_EDIT_IMAGES} input images.")
+    for path in resolved:
+        if not path.is_file():
             _die(f"Image file not found: {path}")
-        if path.stat().st_size > MAX_IMAGE_BYTES:
-            _warn(f"Image exceeds 50MB limit: {path}")
-        resolved.append(path)
+        if path.stat().st_size >= MAX_IMAGE_BYTES:
+            _die(f"Image must be smaller than 50 MB: {path}")
     return resolved
 
 
@@ -151,7 +158,7 @@ def _validate_gpt_image_2_size(size: str) -> None:
 
 
 def _validate_size(size: str, model: str) -> None:
-    if model == GPT_IMAGE_2_MODEL:
+    if model in GPT_IMAGE_2_MODELS:
         _validate_gpt_image_2_size(size)
         return
 
@@ -177,9 +184,11 @@ def _validate_input_fidelity(input_fidelity: Optional[str]) -> None:
 
 
 def _validate_model(model: str) -> None:
+    if model == "gpt-image-1":
+        _die("gpt-image-1 was retired; select a supported GPT Image model.")
     if not model.startswith(GPT_IMAGE_MODEL_PREFIX):
         _die(
-            "model must be a GPT Image model (for example gpt-image-1.5, gpt-image-1, or gpt-image-1-mini)."
+            "model must be a GPT Image model (for example gpt-image-2, gpt-image-1.5, or gpt-image-1-mini)."
         )
 
 
@@ -194,7 +203,9 @@ def _validate_model_specific_options(
     background: Optional[str],
     input_fidelity: Optional[str] = None,
 ) -> None:
-    if model != GPT_IMAGE_2_MODEL:
+    if model in GPT_IMAGE_MINI_MODELS and input_fidelity == "high":
+        _die(f"{model} supports only low input fidelity.")
+    if model not in GPT_IMAGE_2_MODELS:
         return
     if background == "transparent":
         _die(
@@ -237,6 +248,14 @@ def _validate_generate_payload(payload: Dict[str, Any], job: int) -> None:
         payload["output_compression"] = _batch_integer(oc, "output_compression", job, 0, 100)
 
 
+def _validate_output_options(payload: Dict[str, Any], output_format: str) -> None:
+    moderation = payload.get("moderation")
+    if moderation is not None and moderation not in {"auto", "low"}:
+        _die("moderation must be auto or low.")
+    if payload.get("output_compression") is not None and output_format not in {"jpeg", "webp"}:
+        _die("output-compression requires output-format jpeg or webp.")
+
+
 def _build_output_paths(
     out: str,
     output_format: str,
@@ -247,12 +266,10 @@ def _build_output_paths(
 
     if out_dir:
         out_base = Path(out_dir)
-        out_base.mkdir(parents=True, exist_ok=True)
         return [out_base / f"image_{i}{ext}" for i in range(1, count + 1)]
 
     out_path = Path(out)
-    if out_path.exists() and out_path.is_dir():
-        out_path.mkdir(parents=True, exist_ok=True)
+    if out_path.is_dir():
         return [out_path / f"image_{i}{ext}" for i in range(1, count + 1)]
 
     if out_path.suffix == "":
@@ -336,7 +353,9 @@ def _derive_downscale_path(path: Path, suffix: str) -> Path:
     return path.with_name(f"{path.stem}{suffix}{path.suffix}")
 
 
-def _check_output_paths(outputs: List[Path], args: argparse.Namespace) -> None:
+def _check_output_paths(
+    outputs: List[Path], args: argparse.Namespace, prepared_parents: Optional[set[Path]] = None
+) -> None:
     """Reject duplicate targets and check for existing files before live calls."""
     candidates = list(outputs)
     if args.downscale_max_dim is not None:
@@ -344,41 +363,76 @@ def _check_output_paths(outputs: List[Path], args: argparse.Namespace) -> None:
             _derive_downscale_path(path, args.downscale_suffix) for path in outputs
         )
     seen = set()
+    if prepared_parents is None:
+        prepared_parents = set()
     for path in candidates:
         identity = path.resolve()
         if identity in seen:
             _die(f"Output path is planned more than once: {path}")
         seen.add(identity)
-        if not args.dry_run and not args.force and path.exists():
-            _die(f"Output already exists: {path} (use --force to overwrite)")
+        if path.is_dir():
+            _die(f"Output path is a directory: {path}")
+        if not args.dry_run:
+            if not args.force and (path.exists() or path.is_symlink()):
+                _die(f"Output already exists: {path} (use --force to overwrite)")
+            parent = identity.parent
+            if parent not in prepared_parents:
+                try:
+                    parent.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryFile(dir=parent):
+                        pass
+                except OSError as error:
+                    _die(f"Cannot stage output at {path}: {error}")
+                prepared_parents.add(parent)
 
 
 class _OutputAlreadyExists(FileExistsError):
     pass
 
 
-def _write_image(path: Path, data: bytes, *, force: bool) -> None:
+def _stage_image(path: Path, data: bytes) -> Path:
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".imagegen-", suffix=".tmp")
+    staged = Path(name)
     try:
-        with path.open("wb" if force else "xb") as output:
+        with os.fdopen(fd, "wb") as output:
             output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    return staged
+
+
+def _publish_image(staged: Path, path: Path, *, force: bool) -> None:
+    try:
+        if force:
+            os.replace(staged, path)
+        elif os.name == "nt":
+            os.rename(staged, path)  # Windows rename refuses an existing target.
+        else:
+            os.link(staged, path)  # Atomic no-replace publication.
+            staged.unlink(missing_ok=True)
     except FileExistsError as error:
-        # A peer writer can win after preflight. Batch handling must be able
-        # to report that job failure without terminating every other job.
         raise _OutputAlreadyExists(
             f"Output already exists: {path} (use --force to overwrite)"
         ) from error
 
 
+def _require_downscale_dependencies(args: argparse.Namespace) -> None:
+    if args.downscale_max_dim is not None and not args.dry_run:
+        try:
+            from PIL import Image
+        except ImportError:
+            _die(f"Downscaling requires Pillow. {_dependency_hint('pillow')}")
+        if not hasattr(Image, "Resampling"):
+            _die(f"Downscaling requires a newer Pillow. {_dependency_hint('pillow', upgrade=True)}")
+
+
 def _downscale_image_bytes(
     image_bytes: bytes, *, max_dim: int, output_format: str
 ) -> bytes:
-    try:
-        from PIL import Image
-    except Exception:
-        _die(f"Downscaling requires Pillow. {_dependency_hint('pillow')}")
-
-    if max_dim < 1:
-        _die("--downscale-max-dim must be >= 1")
+    from PIL import Image
 
     with Image.open(BytesIO(image_bytes)) as img:
         img.load()
@@ -411,8 +465,31 @@ def _downscale_image_bytes(
         return out.getvalue()
 
 
+def _validate_encoded_image(raw: bytes, output_format: str) -> None:
+    # Validate container framing without making Pillow a dependency for plain
+    # output. Downscaling additionally requires a complete Pillow decode.
+    if output_format == "png":
+        valid = (
+            len(raw) >= 45
+            and raw.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+            and raw.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82")
+        )
+    elif output_format == "jpeg":
+        valid = len(raw) > 5 and raw.startswith(b"\xff\xd8\xff") and raw.endswith(b"\xff\xd9")
+    else:
+        valid = (
+            len(raw) >= 20
+            and raw[:4] == b"RIFF"
+            and raw[8:12] == b"WEBP"
+            and int.from_bytes(raw[4:8], "little") + 8 == len(raw)
+            and raw[12:16] in {b"VP8 ", b"VP8L", b"VP8X"}
+        )
+    if not valid:
+        raise ValueError(f"Image API returned incomplete or invalid {output_format} bytes.")
+
+
 def _decode_write_and_downscale(
-    images: List[str],
+    result: Any,
     outputs: List[Path],
     *,
     force: bool,
@@ -420,26 +497,46 @@ def _decode_write_and_downscale(
     downscale_suffix: str,
     output_format: str,
 ) -> None:
-    for idx, image_b64 in enumerate(images):
-        if idx >= len(outputs):
-            break
-        out_path = outputs[idx]
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+    images = getattr(result, "data", None)
+    if not isinstance(images, (list, tuple)) or len(images) != len(outputs):
+        raise ValueError(f"Image API did not return the expected {len(outputs)} image(s).")
 
-        raw = base64.b64decode(image_b64)
-        _write_image(out_path, raw, force=force)
-        print(f"Wrote {out_path}")
+    # Stage one image at a time to cap decoded memory. Refuse the whole result
+    # before publishing if any image is malformed or cannot be prepared.
+    staged: List[Tuple[Path, Path, Path]] = []
+    try:
+        for image, out_path in zip(images, outputs, strict=True):
+            encoded = getattr(image, "b64_json", None)
+            if not isinstance(encoded, str) or not encoded:
+                raise ValueError("Image API returned a missing base64 image.")
+            try:
+                raw = base64.b64decode(encoded, validate=True)
+            except ValueError as error:
+                raise ValueError("Image API returned an invalid base64 image.") from error
+            _validate_encoded_image(raw, output_format)
+            path = out_path.resolve() if force else out_path
+            staged.append((_stage_image(path, raw), path, out_path))
+            if downscale_max_dim is not None:
+                derived = _derive_downscale_path(out_path, downscale_suffix)
+                derivative_path = derived.resolve() if force else derived
+                resized = _downscale_image_bytes(
+                    raw, max_dim=downscale_max_dim, output_format=output_format
+                )
+                staged.append((_stage_image(derivative_path, resized), derivative_path, derived))
+    except BaseException:
+        for tmp, _, _ in staged:
+            tmp.unlink(missing_ok=True)
+        raise
 
-        if downscale_max_dim is None:
-            continue
-
-        derived = _derive_downscale_path(out_path, downscale_suffix)
-        derived.parent.mkdir(parents=True, exist_ok=True)
-        resized = _downscale_image_bytes(
-            raw, max_dim=downscale_max_dim, output_format=output_format
-        )
-        _write_image(derived, resized, force=force)
-        print(f"Wrote {derived}")
+    # Publication is atomic per file, not across the set. Keep unpublished
+    # staged bytes on a write-time race or failure; never resubmit the request.
+    for idx, (tmp, path, requested) in enumerate(staged):
+        try:
+            _publish_image(tmp, path, force=force)
+        except OSError as error:
+            recovery = ", ".join(f"{file} -> {dest}" for file, _, dest in staged[idx:])
+            raise RuntimeError(f"{error}; recover unpublished image bytes from: {recovery}") from error
+        print(f"Wrote {requested}")
 
 
 def _create_client():
@@ -497,26 +594,33 @@ def _normalize_job(job: Any, idx: int) -> Dict[str, Any]:
 
 def _read_jobs_jsonl(path: str) -> List[Dict[str, Any]]:
     p = Path(path)
-    if not p.exists():
+    if not p.is_file():
         _die(f"Input file not found: {p}")
     jobs: List[Dict[str, Any]] = []
-    for line_no, raw in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        try:
-            item: Any
-            if line.startswith("{"):
-                item = json.loads(line)
-            else:
+    with p.open("rb") as source:
+        line_no = 0
+        while raw := source.readline(MAX_BATCH_LINE_BYTES + 1):
+            line_no += 1
+            if len(raw) > MAX_BATCH_LINE_BYTES:
+                _die(f"Input line {line_no} exceeds {MAX_BATCH_LINE_BYTES} bytes.")
+            try:
+                line = raw.decode("utf-8").strip()
+            except UnicodeDecodeError as error:
+                _die(f"Invalid UTF-8 on line {line_no}: {error}")
+            if not line or line.startswith("#"):
+                continue
+            if len(jobs) == MAX_BATCH_JOBS:
+                _die(f"Too many jobs. Max is {MAX_BATCH_JOBS} (line {line_no}).")
+            try:
+                item: Any = json.loads(line) if line.startswith(("{", '"')) else line
+            except json.JSONDecodeError as error:
+                if line.startswith("{"):
+                    _die(f"Invalid JSON on line {line_no}: {error}")
+                # A plain-text prompt may begin with a quotation mark.
                 item = line
             jobs.append(_normalize_job(item, idx=line_no))
-        except json.JSONDecodeError as exc:
-            _die(f"Invalid JSON on line {line_no}: {exc}")
     if not jobs:
         _die("No jobs found in input file.")
-    if len(jobs) > MAX_BATCH_JOBS:
-        _die(f"Too many jobs ({len(jobs)}). Max is {MAX_BATCH_JOBS}.")
     return jobs
 
 
@@ -562,15 +666,24 @@ def _extract_retry_after_seconds(exc: Exception) -> Optional[float]:
     # Best-effort: openai SDK errors vary by version. Prefer a conservative fallback.
     response = getattr(exc, "response", None)
     if response is not None:
+        headers = response.headers
+        for header, divisor in (("retry-after-ms", 1000), ("retry-after", 1)):
+            try:
+                value = float(headers.get(header, "")) / divisor
+                if 0 <= value < float("inf"):
+                    return value
+            except (TypeError, ValueError):
+                pass
         try:
-            value = float(response.headers.get("retry-after", ""))
-            if 0 <= value < float("inf"):
-                return value
-        except (TypeError, ValueError):
+            retry_time = parsedate_to_datetime(headers.get("retry-after", ""))
+            if retry_time.tzinfo is None:
+                retry_time = retry_time.replace(tzinfo=timezone.utc)
+            return max(0.0, (retry_time - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
             pass
     for attr in ("retry_after", "retry_after_seconds"):
         val = getattr(exc, attr, None)
-        if isinstance(val, (int, float)) and val >= 0:
+        if isinstance(val, (int, float)) and 0 <= val < float("inf"):
             return float(val)
     msg = str(exc)
     m = re.search(r"retry[- ]after[:= ]+([0-9]+(?:\.[0-9]+)?)", msg, re.IGNORECASE)
@@ -587,6 +700,17 @@ def _is_safe_retry_error(exc: Exception) -> bool:
 
     if isinstance(exc, RateLimitError):
         response = exc.response
+        terminal_codes = {
+            "insufficient_quota", "quota_exceeded", "billing_hard_limit_reached",
+            "billing_not_active", "usage_limit_reached",
+        }
+        body = getattr(exc, "body", None)
+        details = body.get("error", body) if isinstance(body, dict) else None
+        signals = [getattr(exc, "code", None), getattr(exc, "type", None)]
+        if isinstance(details, dict):
+            signals.extend((details.get("code"), details.get("type")))
+        if any(isinstance(signal, str) and signal.lower() in terminal_codes for signal in signals):
+            return False
         return response.status_code == 429 and response.headers.get("x-should-retry") != "false"
     if not isinstance(exc, APIConnectionError):
         return False
@@ -676,6 +800,7 @@ async def _run_generate_batch(args: argparse.Namespace) -> int:
     # Check every job before starting any requests, including per-job overrides.
     prepared_jobs: List[Tuple[Dict[str, Any], List[Path], str]] = []
     claimed_outputs: Dict[Path, int] = {}
+    prepared_parents: set[Path] = set()
     for i, job in enumerate(jobs, start=1):
         prompt = str(job["prompt"]).strip()
         fields = _merge_non_null(base_fields, job.get("fields", {}))
@@ -687,6 +812,7 @@ async def _run_generate_batch(args: argparse.Namespace) -> int:
         _validate_generate_payload(payload, i)
         output_format = _normalize_output_format(payload.get("output_format"))
         _validate_transparency(payload.get("background"), output_format)
+        _validate_output_options(payload, output_format)
         payload["output_format"] = output_format
         outputs = _job_output_paths(
             out_dir=out_dir,
@@ -696,7 +822,7 @@ async def _run_generate_batch(args: argparse.Namespace) -> int:
             n=int(payload.get("n", 1)),
             explicit_out=job.get("out"),
         )
-        _check_output_paths(outputs, args)
+        _check_output_paths(outputs, args, prepared_parents)
         candidates = list(outputs)
         if args.downscale_max_dim is not None:
             candidates.extend(
@@ -726,8 +852,8 @@ async def _run_generate_batch(args: argparse.Namespace) -> int:
             })
         return 0
 
-    client = _create_async_client()
     sem = asyncio.Semaphore(args.concurrency)
+    postprocess_slots = asyncio.Semaphore(min(args.concurrency, MAX_POSTPROCESS_JOBS))
 
     any_failed = False
 
@@ -750,36 +876,29 @@ async def _run_generate_batch(args: argparse.Namespace) -> int:
                     job_label=job_label,
                 )
                 elapsed = time.time() - started
-                print(f"{job_label} completed in {elapsed:.1f}s", file=sys.stderr)
-                images = [item.b64_json for item in result.data]
-                _decode_write_and_downscale(
-                    images,
-                    outputs,
-                    force=args.force,
-                    downscale_max_dim=args.downscale_max_dim,
-                    downscale_suffix=args.downscale_suffix,
-                    output_format=effective_output_format,
-                )
+                async with postprocess_slots:
+                    await asyncio.to_thread(
+                        _decode_write_and_downscale,
+                        result,
+                        outputs,
+                        force=args.force,
+                        downscale_max_dim=args.downscale_max_dim,
+                        downscale_suffix=args.downscale_suffix,
+                        output_format=effective_output_format,
+                    )
+                print(f"{job_label} completed (API: {elapsed:.1f}s)", file=sys.stderr)
                 return i, None
             except Exception as exc:
                 any_failed = True
                 print(f"{job_label} failed: {exc}", file=sys.stderr)
-                if args.fail_fast:
-                    raise
                 return i, str(exc)
 
-    tasks = [
-        asyncio.create_task(run_job(i, prepared))
-        for i, prepared in enumerate(prepared_jobs, start=1)
-    ]
-
-    try:
-        await asyncio.gather(*tasks)
-    except Exception:
-        for t in tasks:
-            if not t.done():
-                t.cancel()
-        raise
+    async with _create_async_client() as client:
+        # Fail-fast prevents new requests; let already admitted owners settle
+        # instead of cancelling a thread that is already publishing outputs.
+        await asyncio.gather(
+            *(run_job(i, prepared) for i, prepared in enumerate(prepared_jobs, start=1))
+        )
 
     return 1 if any_failed else 0
 
@@ -809,6 +928,7 @@ def _generate(args: argparse.Namespace) -> None:
 
     output_format = _normalize_output_format(args.output_format)
     _validate_transparency(args.background, output_format)
+    _validate_output_options(payload, output_format)
     payload["output_format"] = output_format
     output_paths = _build_output_paths(args.out, output_format, args.n, args.out_dir)
     _check_output_paths(output_paths, args)
@@ -839,17 +959,15 @@ def _generate(args: argparse.Namespace) -> None:
         lambda: client.images.generate(**payload), attempts=3, job_label="Generation"
     )
     elapsed = time.time() - started
-    print(f"Generation completed in {elapsed:.1f}s.", file=sys.stderr)
-
-    images = [item.b64_json for item in result.data]
     _decode_write_and_downscale(
-        images,
+        result,
         output_paths,
         force=args.force,
         downscale_max_dim=args.downscale_max_dim,
         downscale_suffix=args.downscale_suffix,
         output_format=output_format,
     )
+    print(f"Generation completed (API: {elapsed:.1f}s).", file=sys.stderr)
 
 
 def _edit(args: argparse.Namespace) -> None:
@@ -859,12 +977,13 @@ def _edit(args: argparse.Namespace) -> None:
     image_paths = _check_image_paths(args.image)
     mask_path = Path(args.mask) if args.mask else None
     if mask_path:
-        if not mask_path.exists():
+        if not mask_path.is_file():
             _die(f"Mask file not found: {mask_path}")
-        if mask_path.suffix.lower() != ".png":
-            _warn(f"Mask should be a PNG with an alpha channel: {mask_path}")
-        if mask_path.stat().st_size > MAX_IMAGE_BYTES:
-            _warn(f"Mask exceeds 50MB limit: {mask_path}")
+        if mask_path.stat().st_size >= MAX_MASK_BYTES:
+            _die(f"Mask must be smaller than 4 MB: {mask_path}")
+        with mask_path.open("rb") as mask_file:
+            if mask_file.read(16) != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
+                _die(f"Mask must be a PNG image: {mask_path}")
 
     payload = {
         "model": args.model,
@@ -882,6 +1001,7 @@ def _edit(args: argparse.Namespace) -> None:
 
     output_format = _normalize_output_format(args.output_format)
     _validate_transparency(args.background, output_format)
+    _validate_output_options(payload, output_format)
     payload["output_format"] = output_format
     _validate_input_fidelity(args.input_fidelity)
     output_paths = _build_output_paths(args.out, output_format, args.n, args.out_dir)
@@ -925,16 +1045,15 @@ def _edit(args: argparse.Namespace) -> None:
     result = _call_with_retries(call_edit, attempts=3, job_label="Edit")
 
     elapsed = time.time() - started
-    print(f"Edit completed in {elapsed:.1f}s.", file=sys.stderr)
-    images = [item.b64_json for item in result.data]
     _decode_write_and_downscale(
-        images,
+        result,
         output_paths,
         force=args.force,
         downscale_max_dim=args.downscale_max_dim,
         downscale_suffix=args.downscale_suffix,
         output_format=output_format,
     )
+    print(f"Edit completed (API: {elapsed:.1f}s).", file=sys.stderr)
 
 
 def _open_files(paths: List[Path]):
@@ -1078,11 +1197,12 @@ def main() -> int:
         background=args.background,
         input_fidelity=getattr(args, "input_fidelity", None),
     )
+    _require_downscale_dependencies(args)
     _ensure_api_key(args.dry_run)
 
     try:
         args.func(args)
-    except _OutputAlreadyExists as error:
+    except (OSError, ValueError, RuntimeError) as error:
         _die(str(error))
     return 0
 

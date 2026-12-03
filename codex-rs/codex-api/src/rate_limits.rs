@@ -47,14 +47,9 @@ pub fn parse_all_rate_limits(headers: &HeaderMap) -> Vec<RateLimitSnapshot> {
     }
 
     snapshots.extend(limit_ids.into_iter().filter_map(|limit_id| {
-        let mut snapshot = parse_rate_limit_for_limit(headers, Some(limit_id.as_str()))?;
-        if !has_rate_limit_data(&snapshot) {
-            return None;
-        }
-        // The default snapshot already carries the one account observation
-        // from these headers. Keyed bucket updates are not additional samples.
-        snapshot.credits = None;
-        Some(snapshot)
+        // The default snapshot already carries the account observation.
+        let snapshot = parse_limit_headers(headers, Some(limit_id.as_str()), None);
+        has_rate_limit_data(&snapshot).then_some(snapshot)
     }));
 
     snapshots
@@ -68,6 +63,14 @@ pub fn parse_rate_limit_for_limit(
     headers: &HeaderMap,
     limit_id: Option<&str>,
 ) -> Option<RateLimitSnapshot> {
+    Some(parse_limit_headers(headers, limit_id, parse_credits_snapshot(headers)))
+}
+
+fn parse_limit_headers(
+    headers: &HeaderMap,
+    limit_id: Option<&str>,
+    credits: Option<CreditsSnapshot>,
+) -> RateLimitSnapshot {
     let normalized_limit = limit_id
         .map(str::trim)
         .filter(|name| !name.is_empty())
@@ -90,14 +93,13 @@ pub fn parse_rate_limit_for_limit(
     );
 
     let normalized_limit_id = normalize_limit_id(&normalized_limit);
-    let credits = parse_credits_snapshot(headers);
     let limit_name_header = format!("{prefix}-limit-name");
     let parsed_limit_name = parse_header_str(headers, &limit_name_header)
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(std::string::ToString::to_string);
 
-    Some(RateLimitSnapshot {
+    RateLimitSnapshot {
         limit_id: Some(normalized_limit_id),
         limit_name: parsed_limit_name,
         primary,
@@ -107,7 +109,7 @@ pub fn parse_rate_limit_for_limit(
         spend_control_reached: None,
         plan_type: None,
         rate_limit_reached_type: None,
-    })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,7 +137,9 @@ pub(crate) struct RateLimitEventBody {
     plan_type: Option<Value>,
     rate_limits: Option<Value>,
     credits: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     metered_limit_name: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     limit_name: Option<Value>,
 }
 
@@ -146,9 +150,10 @@ pub(crate) fn rate_limit_snapshot_from_event(
     let plan_type: Option<PlanType> = parse_event_field(event.plan_type, &mut malformed);
     let details: Option<RateLimitEventDetails> = parse_event_field(event.rate_limits, &mut malformed);
     let credits: Option<RateLimitEventCredits> = parse_event_field(event.credits, &mut malformed);
+    let explicit_identity = event.metered_limit_name.is_some() || event.limit_name.is_some();
     let metered_limit_name: Option<String> = parse_event_field(event.metered_limit_name, &mut malformed);
     let limit_name: Option<String> = parse_event_field(event.limit_name, &mut malformed);
-    let (primary, secondary) = if let Some(details) = details {
+    let (mut primary, mut secondary) = if let Some(details) = details {
         (
             map_event_window(parse_event_field(details.primary, &mut malformed)),
             map_event_window(parse_event_field(details.secondary, &mut malformed)),
@@ -163,8 +168,15 @@ pub(crate) fn rate_limit_snapshot_from_event(
         .find(|name| !name.is_empty())
         .map(normalize_limit_id);
 
+    let unusable_identity = explicit_identity && limit_id.is_none();
+    if unusable_identity {
+        // Preserve usable account-level data, not a window for an unknown bucket.
+        primary = None;
+        secondary = None;
+    }
+
     // Do not let a wholly unusable update select an unrelated default bucket.
-    if malformed
+    if (malformed || unusable_identity)
         && primary.is_none()
         && secondary.is_none()
         && credits.is_none()
@@ -180,7 +192,7 @@ pub(crate) fn rate_limit_snapshot_from_event(
         balance: credits.balance,
     });
     Some(RateLimitSnapshot {
-        limit_id: Some(limit_id.unwrap_or_else(|| "codex".to_string())),
+        limit_id: limit_id.or_else(|| (!explicit_identity).then(|| "codex".to_string())),
         limit_name: None,
         primary,
         secondary,
@@ -190,6 +202,12 @@ pub(crate) fn rate_limit_snapshot_from_event(
         plan_type,
         rate_limit_reached_type: None,
     })
+}
+
+fn deserialize_present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 fn parse_event_field<T: DeserializeOwned>(value: Option<Value>, malformed: &mut bool) -> Option<T> {

@@ -128,7 +128,8 @@ pub enum LoginAccountResponse {
         // Use plain String for identifiers to avoid TS/JSON Schema quirks around uuid-specific types.
         // Convert to/from UUIDs at the application layer as needed.
         login_id: String,
-        /// URL the client should open in a browser to initiate the OAuth flow.
+        /// HTTP(S) URL the client should open in a browser to initiate the OAuth flow.
+        #[schemars(schema_with = "browser_login_url_schema")]
         auth_url: String,
     },
     #[serde(rename = "chatgptDeviceCode", rename_all = "camelCase")]
@@ -137,7 +138,8 @@ pub enum LoginAccountResponse {
         // Use plain String for identifiers to avoid TS/JSON Schema quirks around uuid-specific types.
         // Convert to/from UUIDs at the application layer as needed.
         login_id: String,
-        /// URL the client should open in a browser to complete device code authorization.
+        /// HTTP(S) URL the client should open in a browser to complete device code authorization.
+        #[schemars(schema_with = "browser_login_url_schema")]
         verification_url: String,
         /// One-time code the user must enter after signing in.
         user_code: String,
@@ -145,6 +147,28 @@ pub enum LoginAccountResponse {
     #[serde(rename = "chatgptAuthTokens", rename_all = "camelCase")]
     #[ts(rename = "chatgptAuthTokens", rename_all = "camelCase")]
     ChatgptAuthTokens {},
+}
+
+// The login producer parses the OAuth issuer and allows both HTTP and HTTPS.
+// Assert the browser URL shape even when a validator treats URI format as an annotation.
+fn browser_login_url_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    let mut schema = String::json_schema(generator).into_object();
+    schema.format = Some("uri".to_owned());
+    schema.string().pattern = Some(
+        concat!(
+            r"^[Hh][Tt][Tt][Pp][Ss]?://(?:[A-Za-z0-9._~!$&'()*+,;=%-]+|\[[0-9A-Fa-f:.]+\])",
+            r"(?::[0-9]{1,5})?(?:[/?#][^\s\\]*)?$",
+        )
+        .to_owned(),
+    );
+
+    // Also reject a final newline where '$' can match just before it.
+    let mut controls = String::json_schema(generator).into_object();
+    controls.string().pattern = Some(r"[\s\x00-\x1F\x7F]".to_owned());
+    schema.subschemas().not = Some(Box::new(controls.into()));
+    schema.into()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

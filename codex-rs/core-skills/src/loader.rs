@@ -73,16 +73,15 @@ struct SkillFrontmatterMetadata {
 #[derive(Debug, Default, Deserialize)]
 struct SkillMetadataFile {
     #[serde(default)]
-    interface: Option<Interface>,
+    interface: Option<serde_yaml::Value>,
     #[serde(default)]
-    dependencies: Option<Dependencies>,
+    dependencies: Option<serde_yaml::Value>,
     #[serde(default)]
     policy: Option<Policy>,
 }
 
 #[derive(Default)]
 struct LoadedSkillMetadata {
-    has_retryable_read_failure: bool,
     interface: Option<SkillInterface>,
     dependencies: Option<SkillDependencies>,
     policy: Option<SkillPolicy>,
@@ -230,6 +229,7 @@ pub(crate) struct SkillRootSnapshot {
     pub(crate) skills: Vec<SkillMetadata>,
     pub(crate) errors: Vec<SkillError>,
     pub(crate) has_retryable_read_failures: bool,
+    pub(crate) discovery_dependencies: HashSet<AbsolutePathBuf>,
     pub(crate) file_system: Arc<dyn ExecutorFileSystem>,
 }
 
@@ -247,8 +247,8 @@ pub(crate) async fn load_skill_root(
     } = root;
     // Only repository roots follow the turn's authority; host-owned roots keep theirs.
     let sandbox = repository_sandbox.filter(|_| scope == SkillScope::Repo);
-    let root = canonicalize_for_skill_identity(file_system.as_ref(), &path, sandbox).await;
     let mut outcome = SkillLoadOutcome::default();
+    let root = canonicalize_for_skill_identity(file_system.as_ref(), &path, sandbox, &mut outcome).await;
     load_skills_under_root(
         file_system.as_ref(),
         &root,
@@ -290,6 +290,7 @@ pub(crate) async fn load_skill_root(
         skills: outcome.skills,
         errors: outcome.errors,
         has_retryable_read_failures: outcome.has_retryable_read_failures,
+        discovery_dependencies: outcome.discovery_dependencies,
         file_system,
     }
 }
@@ -300,7 +301,8 @@ pub(crate) async fn skill_roots(
     cwd: &AbsolutePathBuf,
     plugin_skill_roots: Vec<PluginSkillRoot>,
     extra_skill_roots: Vec<AbsolutePathBuf>,
-) -> Vec<SkillRoot> {
+    repository_sandbox: Option<&FileSystemSandboxContext>,
+) -> (Vec<SkillRoot>, Vec<SkillError>) {
     let home_dir =
         home_dir().and_then(|path| AbsolutePathBuf::from_absolute_path_checked(path).ok());
     skill_roots_with_home_dir(
@@ -310,6 +312,7 @@ pub(crate) async fn skill_roots(
         home_dir.as_ref(),
         plugin_skill_roots,
         extra_skill_roots,
+        repository_sandbox,
     )
     .await
 }
@@ -321,7 +324,8 @@ async fn skill_roots_with_home_dir(
     home_dir: Option<&AbsolutePathBuf>,
     plugin_skill_roots: Vec<PluginSkillRoot>,
     extra_skill_roots: Vec<AbsolutePathBuf>,
-) -> Vec<SkillRoot> {
+    repository_sandbox: Option<&FileSystemSandboxContext>,
+) -> (Vec<SkillRoot>, Vec<SkillError>) {
     let mut roots = skill_roots_from_layer_stack_inner(config_layer_stack, home_dir, fs.clone());
     roots.extend(plugin_skill_roots.into_iter().map(|root| SkillRoot {
         path: root.path,
@@ -339,9 +343,10 @@ async fn skill_roots_with_home_dir(
         plugin_namespace: None,
         plugin_root: None,
     }));
-    roots.extend(repo_agents_skill_roots(fs, config_layer_stack, cwd).await);
+    let (repo_roots, errors) = repo_agents_skill_roots(fs, config_layer_stack, cwd, repository_sandbox).await;
+    roots.extend(repo_roots);
     dedupe_skill_roots_by_path(&mut roots);
-    roots
+    (roots, errors)
 }
 
 fn skill_roots_from_layer_stack_inner(
@@ -436,15 +441,19 @@ async fn repo_agents_skill_roots(
     fs: Option<Arc<dyn ExecutorFileSystem>>,
     config_layer_stack: &ConfigLayerStack,
     cwd: &AbsolutePathBuf,
-) -> Vec<SkillRoot> {
+    sandbox: Option<&FileSystemSandboxContext>,
+) -> (Vec<SkillRoot>, Vec<SkillError>) {
     let Some(fs) = fs else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
+    let mut errors = Vec::new();
     let project_root = match config_layer_stack.project_discovery() {
-        Some(discovery) if discovery.matches(cwd, fs.as_ref()) => discovery.project_root().clone(),
+        Some(discovery) if sandbox.is_none() && discovery.matches(cwd, fs.as_ref()) => {
+            discovery.project_root().clone()
+        }
         _ => {
             let project_root_markers = project_root_markers_from_stack(config_layer_stack);
-            find_project_root(fs.as_ref(), cwd, &project_root_markers).await
+            find_project_root(fs.as_ref(), cwd, &project_root_markers, sandbox, &mut errors).await
         }
     };
     let dirs = dirs_between_project_root_and_cwd(cwd, &project_root);
@@ -452,7 +461,7 @@ async fn repo_agents_skill_roots(
     for dir in dirs {
         let agents_skills = dir.join(AGENTS_DIR_NAME).join(SKILLS_DIR_NAME);
         let agents_skills_uri = PathUri::from_abs_path(&agents_skills);
-        match fs.get_metadata(&agents_skills_uri, /*sandbox*/ None).await {
+        match fs.get_metadata(&agents_skills_uri, sandbox).await {
             Ok(metadata) if metadata.is_directory => roots.push(SkillRoot {
                 path: agents_skills,
                 scope: SkillScope::Repo,
@@ -473,14 +482,15 @@ async fn repo_agents_skill_roots(
                 plugin_root: None,
             }),
             Err(err) => {
-                tracing::warn!(
-                    "failed to stat repo skills root {}: {err:#}",
-                    agents_skills.display()
-                );
+                errors.push(SkillError {
+                    message: format!("failed to stat repo skills root: {err:#}"),
+                    path: agents_skills,
+                    is_warning: true,
+                });
             }
         }
     }
-    roots
+    (roots, errors)
 }
 
 fn project_root_markers_from_stack(config_layer_stack: &ConfigLayerStack) -> Vec<String> {
@@ -509,6 +519,8 @@ async fn find_project_root(
     fs: &dyn ExecutorFileSystem,
     cwd: &AbsolutePathBuf,
     project_root_markers: &[String],
+    sandbox: Option<&FileSystemSandboxContext>,
+    errors: &mut Vec<SkillError>,
 ) -> AbsolutePathBuf {
     if project_root_markers.is_empty() {
         return cwd.clone();
@@ -523,7 +535,7 @@ async fn find_project_root(
                 let marker_path = ancestor.join(marker);
                 async move {
                     let marker_path_uri = PathUri::from_abs_path(&marker_path);
-                    let result = fs.get_metadata(&marker_path_uri, /*sandbox*/ None).await;
+                    let result = fs.get_metadata(&marker_path_uri, sandbox).await;
                     (marker_path, result)
                 }
             })
@@ -538,10 +550,13 @@ async fn find_project_root(
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => {
-                    tracing::warn!(
-                        "failed to stat project root marker {}: {err:#}",
-                        marker_path.display()
-                    );
+                    if retryable_skill_io(&err) {
+                        errors.push(SkillError {
+                            path: marker_path,
+                            message: format!("failed to stat project root marker: {err:#}"),
+                            is_warning: true,
+                        });
+                    }
                 }
             }
         }
@@ -588,12 +603,27 @@ async fn canonicalize_for_skill_identity(
     fs: &dyn ExecutorFileSystem,
     path: &AbsolutePathBuf,
     sandbox: Option<&FileSystemSandboxContext>,
+    outcome: &mut SkillLoadOutcome,
 ) -> AbsolutePathBuf {
     let path_uri = PathUri::from_abs_path(path);
-    fs.canonicalize(&path_uri, sandbox)
-        .await
-        .and_then(|path| path.to_abs_path())
-        .unwrap_or_else(|_| path.clone())
+    outcome.discovery_dependencies.insert(path.clone());
+    match fs.canonicalize(&path_uri, sandbox).await.and_then(|path| path.to_abs_path()) {
+        Ok(resolved) => {
+            outcome.discovery_dependencies.insert(resolved.clone());
+            resolved
+        }
+        Err(error) => {
+            if retryable_skill_io(&error) {
+                outcome.has_retryable_read_failures = true;
+                outcome.errors.push(SkillError {
+                    path: path.clone(),
+                    message: format!("could not confirm skill root identity: {error}"),
+                    is_warning: true,
+                });
+            }
+            path.clone()
+        }
+    }
 }
 
 async fn load_skills_under_root(
@@ -607,7 +637,7 @@ async fn load_skills_under_root(
     outcome: &mut SkillLoadOutcome,
 ) {
     let plugin_root = match plugin_root {
-        Some(plugin_root) => Some(canonicalize_for_skill_identity(fs, plugin_root, sandbox).await),
+        Some(plugin_root) => Some(canonicalize_for_skill_identity(fs, plugin_root, sandbox, outcome).await),
         None => None,
     };
     let directory_symlinks = match scope {
@@ -649,35 +679,48 @@ async fn load_skills_under_root(
     let root_uri = PathUri::from_abs_path(root);
     let mut resolved_skills = futures::stream::iter(skills.into_iter().enumerate())
         .map(|(index, skill)| async move {
-            let path_uri = fs
-                .canonicalize(&skill.path, sandbox)
-                .await
-                .unwrap_or_else(|_| skill.path.clone());
+            let (path_uri, retryable_error) = match fs.canonicalize(&skill.path, sandbox).await {
+                Ok(path) => (path, None),
+                Err(error) => (skill.path.clone(), retryable_skill_io(&error).then(|| error.to_string())),
+            };
             let path = match path_uri.to_abs_path() {
                 Ok(path) => path,
                 Err(err) => {
                     error!("failed to convert discovered skill path {path_uri}: {err}");
-                    return (index, None);
+                    return (index, None, Some(err.to_string()));
                 }
             };
             (
                 index,
                 Some(ResolvedDiscoveredSkill { skill, path, path_uri }),
+                retryable_error,
             )
         })
         .buffer_unordered(MAX_CONCURRENT_SKILL_LOADS)
         .collect::<Vec<_>>()
         .await;
-    resolved_skills.sort_unstable_by_key(|(index, _)| *index);
+    resolved_skills.sort_unstable_by_key(|(index, _, _)| *index);
     let resolved_skills = resolved_skills
         .into_iter()
-        .filter_map(|(_, skill)| skill)
+        .filter_map(|(_, skill, error)| {
+            if let Some(error) = error {
+                outcome.has_retryable_read_failures = true;
+                let path = skill.as_ref().map_or_else(|| root.clone(), |skill| skill.path.clone());
+                outcome.errors.push(SkillError {
+                    path,
+                    message: format!("skill path identity could not be established: {error}"),
+                    is_warning: true,
+                });
+            }
+            skill
+        })
         .collect::<Vec<_>>();
     namespace_roots.extend(resolved_skills.iter().filter_map(|skill| {
         (skill.path_uri != skill.skill.path)
             .then(|| skill.path_uri.parent())
             .flatten()
     }));
+    outcome.discovery_dependencies.extend(resolved_skills.iter().map(|skill| skill.path.clone()));
     let skill_paths = resolved_skills
         .iter()
         .map(|skill| skill.path_uri.clone())
@@ -724,6 +767,7 @@ async fn load_skills_under_root(
         .boxed();
     let ((namespace_resolver, warnings), mut skill_results) =
         tokio::join!(namespace_resolver, skill_results);
+    outcome.discovery_dependencies.extend(namespace_resolver.manifest_dependencies());
     outcome.has_retryable_read_failures |= !warnings.is_empty();
     for warning in warnings {
         error!("{warning}");
@@ -752,10 +796,9 @@ async fn load_skills_under_root(
             });
         match result {
             Ok(skill) => outcome.skills.push(skill),
-            Err(err) if scope != SkillScope::System => {
+            Err(err) => {
                 outcome.errors.push(SkillError { path, message: err, is_warning: false })
             }
-            Err(_) => {}
         }
     }
 }
@@ -774,10 +817,15 @@ async fn parse_skill_file(
         .parent()
         .and_then(|parent| parent.join(SKILLS_METADATA_DIR).ok())
         .and_then(|directory| directory.join(SKILLS_METADATA_FILENAME).ok());
-    let metadata = match &skill.metadata {
-        SkillMetadataDiscovery::Present(_) => metadata_path.map(SkillMetadataDiscovery::Present),
-        SkillMetadataDiscovery::Probe(_) => metadata_path.map(SkillMetadataDiscovery::Probe),
-        SkillMetadataDiscovery::Absent => None,
+    let metadata = if skill.path.parent() != path_uri.parent() {
+        // Alias directory observations do not establish target metadata presence.
+        metadata_path.map(SkillMetadataDiscovery::Probe)
+    } else {
+        match &skill.metadata {
+            SkillMetadataDiscovery::Present(_) => metadata_path.map(SkillMetadataDiscovery::Present),
+            SkillMetadataDiscovery::Probe(_) => metadata_path.map(SkillMetadataDiscovery::Probe),
+            SkillMetadataDiscovery::Absent => None,
+        }
     }
     .unwrap_or(SkillMetadataDiscovery::Absent);
     let (contents, loaded_metadata) = tokio::join!(
@@ -791,12 +839,11 @@ async fn parse_skill_file(
         short_description,
     } = parse_skill_frontmatter_metadata_inner(&contents, || default_skill_name(path))?;
     let LoadedSkillMetadata {
-        has_retryable_read_failure,
         interface,
         dependencies,
         policy,
         diagnostics,
-    } = loaded_metadata;
+    } = loaded_metadata?;
 
     let errors = if let Some(skill_dir) = path.parent() {
         diagnostics
@@ -833,7 +880,7 @@ async fn parse_skill_file(
             plugin_id: plugin_id.map(str::to_string),
         },
         errors,
-        has_retryable_read_failure,
+        false,
     ))
 }
 
@@ -909,91 +956,71 @@ fn retryable_skill_io(error: &io::Error) -> bool {
     )
 }
 
+fn parse_optional_metadata<T: serde::de::DeserializeOwned + 'static>(
+    value: Option<serde_yaml::Value>,
+    field: &str,
+    diagnostics: &mut Vec<String>,
+) -> Option<T> {
+    match value.map(serde_yaml::from_value).transpose() {
+        Ok(value) => value,
+        Err(error) => {
+            diagnostics.push(format!("ignoring invalid skill metadata field `{field}`: {error}"));
+            None
+        }
+    }
+}
+
 async fn load_skill_metadata(
     fs: &dyn ExecutorFileSystem,
     skill_path: &AbsolutePathBuf,
     metadata: &SkillMetadataDiscovery,
     plugin_root: Option<&AbsolutePathBuf>,
     sandbox: Option<&FileSystemSandboxContext>,
-) -> LoadedSkillMetadata {
-    // Optional metadata failures are reported without blocking valid SKILL.md content.
-    let mut diagnostics = Vec::new();
+) -> Result<LoadedSkillMetadata, SkillParseError> {
     let Some(skill_dir) = skill_path.parent() else {
-        return LoadedSkillMetadata {
-            diagnostics,
-            ..LoadedSkillMetadata::default()
-        };
+        return Ok(LoadedSkillMetadata::default());
     };
-    let metadata_path_uri = match metadata {
+    let metadata_path = match metadata {
+        SkillMetadataDiscovery::Absent => return Ok(LoadedSkillMetadata::default()),
         SkillMetadataDiscovery::Present(path) => path,
-        SkillMetadataDiscovery::Absent => return LoadedSkillMetadata::default(),
         SkillMetadataDiscovery::Probe(path) => {
             match fs.get_metadata(path, sandbox).await {
                 Ok(metadata) if metadata.is_file => {}
-                Ok(_) => return LoadedSkillMetadata::default(),
+                Ok(_) => return Ok(LoadedSkillMetadata::default()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return LoadedSkillMetadata {
-                        diagnostics,
-                        ..LoadedSkillMetadata::default()
-                    };
+                    return Ok(LoadedSkillMetadata::default());
                 }
-                Err(error) => {
-                    diagnostics.push(format!(
-                        "ignoring {path}: failed to stat {SKILLS_METADATA_FILENAME}: {error}"
-                    ));
-                    return LoadedSkillMetadata {
-                        has_retryable_read_failure: retryable_skill_io(&error),
-                        diagnostics,
-                        ..LoadedSkillMetadata::default()
-                    };
-                }
+                Err(error) => return Err(SkillParseError::Read(io::Error::new(
+                    error.kind(), format!("could not inspect skill policy at {path}: {error}"),
+                ))),
             }
             path
         }
     };
 
-    let contents = match fs.read_file_text(metadata_path_uri, sandbox).await {
-        Ok(contents) => contents,
-        Err(error) => {
-            diagnostics.push(format!(
-                "ignoring {metadata_path_uri}: failed to read {SKILLS_METADATA_FILENAME}: {error}"
-            ));
-            return LoadedSkillMetadata {
-                has_retryable_read_failure: retryable_skill_io(&error),
-                diagnostics,
-                ..LoadedSkillMetadata::default()
-            };
+    let contents = fs.read_file_text(metadata_path, sandbox).await.map_err(|error| {
+        SkillParseError::Read(io::Error::new(
+            error.kind(), format!("could not read skill policy at {metadata_path}: {error}"),
+        ))
+    })?;
+    let _guard = AbsolutePathBufGuard::new(skill_dir.as_path());
+    // Policy is not optional when the document is present but cannot be decoded.
+    // A bad presentation field, on the other hand, cannot discard valid policy.
+    let parsed: SkillMetadataFile = serde_yaml::from_str(&contents).map_err(|error| {
+        SkillParseError::InvalidField {
+            field: SKILLS_METADATA_FILENAME,
+            reason: error.to_string(),
         }
-    };
-
-    let parsed: SkillMetadataFile = {
-        let _guard = AbsolutePathBufGuard::new(skill_dir.as_path());
-        match serde_yaml::from_str(&contents) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                diagnostics.push(format!(
-                    "ignoring {metadata_path_uri}: invalid {SKILLS_METADATA_FILENAME}: {error}"
-                ));
-                return LoadedSkillMetadata {
-                    diagnostics,
-                    ..LoadedSkillMetadata::default()
-                };
-            }
-        }
-    };
-
-    let SkillMetadataFile {
-        interface,
-        dependencies,
-        policy,
-    } = parsed;
-    LoadedSkillMetadata {
-        has_retryable_read_failure: false,
+    })?;
+    let mut diagnostics = Vec::new();
+    let interface = parse_optional_metadata(parsed.interface, "interface", &mut diagnostics);
+    let dependencies = parse_optional_metadata(parsed.dependencies, "dependencies", &mut diagnostics);
+    Ok(LoadedSkillMetadata {
         interface: resolve_interface(&mut diagnostics, interface, &skill_dir, plugin_root),
         dependencies: resolve_dependencies(&mut diagnostics, dependencies),
-        policy: resolve_policy(policy),
+        policy: resolve_policy(parsed.policy),
         diagnostics,
-    }
+    })
 }
 
 fn resolve_interface(
@@ -1099,12 +1126,20 @@ fn resolve_dependency_tool(
         MAX_DEPENDENCY_TRANSPORT_LEN,
         "dependencies.tools.transport",
     );
-    let command = resolve_str(
-        diagnostics,
-        tool.command,
-        MAX_DEPENDENCY_COMMAND_LEN,
-        "dependencies.tools.command",
-    );
+    let command = tool.command.and_then(|command| {
+        let command = command.trim();
+        match validate_len(command, MAX_DEPENDENCY_COMMAND_LEN, "dependencies.tools.command") {
+            Ok(()) if !command.contains('\0') => Some(command.to_owned()),
+            Ok(()) => {
+                diagnostics.push("ignoring dependencies.tools.command: contains NUL".to_owned());
+                None
+            }
+            Err(error) => {
+                diagnostics.push(format!("ignoring {error}"));
+                None
+            }
+        }
+    });
     let url = resolve_str(
         diagnostics,
         tool.url,
@@ -1259,6 +1294,12 @@ fn repair_frontmatter_scalar_fields(frontmatter: &str) -> Option<String> {
         }
 
         let trimmed_start = value.trim_start();
+        if trimmed_start.starts_with(['[', '{'])
+            && serde_yaml::from_str::<serde_yaml::Value>(trimmed_start).is_ok()
+        {
+            repaired_lines.push(std::borrow::Cow::Borrowed(line));
+            continue;
+        }
         let leading_whitespace = &value[..value.len() - trimmed_start.len()];
         let mut scalar = trimmed_start;
         let mut comment = "";
@@ -1415,7 +1456,7 @@ async fn read_skill_frontmatter(
                     return;
                 }
                 self.opened = true;
-            } else if self.line.trim() == "---" {
+            } else if self.line.trim_end() == "---" {
                 self.finished = true;
             }
             self.retained.push_str(&self.line);
@@ -1490,7 +1531,7 @@ fn extract_frontmatter(contents: &str) -> Option<String> {
     let mut frontmatter_lines: Vec<&str> = Vec::new();
     let mut found_closing = false;
     for line in lines.by_ref() {
-        if line.trim() == "---" {
+        if line.trim_end() == "---" {
             found_closing = true;
             break;
         }

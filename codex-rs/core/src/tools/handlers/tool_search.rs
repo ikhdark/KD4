@@ -264,6 +264,7 @@ impl ToolSearchIndex {
         search_infos: &[ToolSearchInfo],
         source: Option<&str>,
         exact_matches: &[ToolSearchDocumentId],
+        admit: impl Fn(ToolSearchDocumentId) -> bool,
     ) -> (Vec<ToolSearchDocumentId>, Vec<ToolSearchDocumentId>) {
         if limit == 0 || self.document_count == 0 {
             return (Vec::new(), Vec::new());
@@ -293,7 +294,7 @@ impl ToolSearchIndex {
         let mut by_source = HashMap::<_, BinaryHeap<Reverse<RankedToolSearchDocument>>>::new();
         let mut weak_by_source = HashMap::<_, BinaryHeap<Reverse<RankedToolSearchDocument>>>::new();
         for (id, score) in scores {
-            if !matches_source(id.info(search_infos), source) {
+            if !matches_source(id.info(search_infos), source) || !admit(id) {
                 continue;
             }
             if !required.iter().all(|term| {
@@ -1107,9 +1108,13 @@ impl ToolSearchHandler {
         let mut key = validate_tool_search_query(query, limit)?;
         if !self.exact_name_index.contains_key(&key.query) {
             let folded = key.query.to_lowercase();
-            let alternatives = self.folded_name_index.get(&folded).map(Vec::as_slice).unwrap_or_default();
-            match alternatives {
-                [name] => key.query = name.clone(),
+            let alternatives = self.folded_name_index.get(&folded).into_iter().flatten()
+                .filter(|name| self.exact_name_index.get(*name).is_some_and(|ids| {
+                    ids.iter().any(|id| matches_source(id.info(&self.search_infos), key.source.as_deref()))
+                }))
+                .map(String::as_str).collect::<Vec<_>>();
+            match alternatives.as_slice() {
+                [name] => key.query = (*name).to_owned(),
                 // Preserve exact identities within batches and mixed queries;
                 // lowercasing them can select a different callable.
                 [] if key
@@ -1301,18 +1306,9 @@ impl ToolSearchHandler {
         let explicit_names = key.query.split_whitespace().collect::<Vec<_>>();
         let explicit_multi_name = explicit_names.len() > 1
             && explicit_names.iter().all(|term| {
-                let matches = self
-                    .exact_name_index
-                    .get(*term)
-                    .into_iter()
-                    .flatten()
-                    .filter(|id| matches_source(id.info(&self.search_infos), key.source.as_deref()))
-                    .collect::<Vec<_>>();
-                matches.len() == 1
-                    && matches[0]
-                        .name_index(&self.name_indexes)
-                        .output_names_for(term)
-                        .is_some_and(|names| names.len() == 1)
+                self.exact_name_index.get(*term).is_some_and(|ids| {
+                    ids.iter().any(|id| matches_source(id.info(&self.search_infos), key.source.as_deref()))
+                })
             });
         let identity_terms = self.identity_query_terms(&key.query);
         let exact_terms = if self.exact_name_index.contains_key(&key.query) {
@@ -1381,6 +1377,7 @@ impl ToolSearchHandler {
             &self.search_infos,
             key.source.as_deref(),
             &exact_matches,
+            |_| true,
         );
         let candidate_count = candidates.len();
         // Reaching the bounded candidate window does not prove exhaustion.
@@ -1493,6 +1490,7 @@ impl ToolSearchHandler {
         let mut omitted_result_count = 0usize;
         let mut enumeration_complete = true;
         let mut selected = HashSet::new();
+        let required = exact_query.map(required_query_terms).unwrap_or_default();
         let query_tokens = exact_query
             .map(|query| ToolSearchTokenizer.tokenize(query))
             .unwrap_or_default();
@@ -1565,9 +1563,29 @@ impl ToolSearchHandler {
                 .as_ref()
             {
                 LoadableToolSpec::Function(_) => {
-                    Box::new(std::iter::once_with(|| result.output.as_ref().clone()))
+                    if required.iter().all(|term| self.search_index.callable_terms[result_id.0].contains(term)) {
+                        Box::new(std::iter::once_with(|| result.output.as_ref().clone()))
+                    } else {
+                        Box::new(std::iter::empty())
+                    }
                 }
                 LoadableToolSpec::Namespace(namespace) => {
+                    let remaining = limit.saturating_sub(selected.len());
+                    let selected_members = namespace.tools.iter().enumerate()
+                        .filter_map(|(index, member)| {
+                            let ResponsesApiNamespaceTool::Function(member) = member;
+                            selected.contains(&ToolName::namespaced(namespace.name.clone(), member.name.clone()))
+                                .then_some(index)
+                        }).collect::<HashSet<_>>();
+                    let indexed = self.namespace_member_indexes.get(&result_id);
+                    let member_has_required = |index: usize| {
+                        required.iter().all(|term| indexed.map_or_else(
+                            || self.search_index.callable_terms[result_id.0].contains(term),
+                            |(_, index_data)| index_data.postings.get(term).is_some_and(|rows| {
+                                rows.binary_search_by_key(&ToolSearchDocumentId(index), |(id, _)| *id).is_ok()
+                            }),
+                        ))
+                    };
                     let order = if let Some(query) = exact_query
                         .filter(|_| namespace.tools.len() > 1 && exact_output_names.is_none())
                     {
@@ -1575,20 +1593,22 @@ impl ToolSearchHandler {
                         // limit. Share the authoritative output Arc; do not clone
                         // every schema merely to build ranking documents.
                         let (members, index) = &self.namespace_member_indexes[&result_id];
-                        index
-                            .top_matches(
-                                query,
-                                members.len(),
-                                members,
-                                source.map(|_| namespace.name.as_str()),
-                                &[],
-                            )
-                            .0
-                            .into_iter()
-                            .map(|id| id.0)
-                            .collect::<Vec<_>>()
+                        let ranked = index.top_matches(
+                            query,
+                            remaining.saturating_add(1),
+                            members,
+                            source.map(|_| namespace.name.as_str()),
+                            &[],
+                            |id| !selected_members.contains(&id.0) && member_has_required(id.0),
+                        ).0;
+                        ranked.into_iter().map(|id| id.0).collect::<Vec<_>>()
                     } else {
-                        (0..namespace.tools.len()).collect()
+                        let eligible = (0..namespace.tools.len()).filter(|index| {
+                            let ResponsesApiNamespaceTool::Function(tool) = &namespace.tools[*index];
+                            !selected_members.contains(index) && member_has_required(*index)
+                                && exact_output_names.as_ref().is_none_or(|names| names.contains(&tool.name))
+                        });
+                        eligible.take(remaining.saturating_add(1)).collect()
                     };
                     Box::new(
                         order

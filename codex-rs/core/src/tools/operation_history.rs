@@ -3,7 +3,7 @@ use crate::FunctionCallError;
 use crate::tools::context::{ToolCallSource, ToolInvocation};
 use crate::tools::registry::AnyToolResult;
 pub(crate) use codex_conversation::operation_history::{
-    OperationAttempt, annotate_failure, retry_advice_for_delivery,
+    OperationAttempt, OperationAttemptAdvisory, annotate_failure, retry_advice_for_delivery,
 };
 use codex_conversation::operation_history::{OperationAttemptInput, digest};
 

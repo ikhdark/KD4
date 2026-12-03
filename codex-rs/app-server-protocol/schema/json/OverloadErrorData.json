@@ -20,6 +20,7 @@
       "$ref": "#/definitions/OverloadReason"
     },
     "retryable": {
+      "description": "Whether the rejected operation may be attempted again after backoff. For `transportEgress`, the current server only emits a retryable error for a read-only history page whose response could not be queued. A lost reply or event is not by itself permission to replay a mutating request.",
       "type": "boolean"
     }
   },

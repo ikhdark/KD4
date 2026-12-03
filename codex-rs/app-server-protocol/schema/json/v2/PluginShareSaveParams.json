@@ -57,18 +57,22 @@
         {
           "type": "null"
         }
-      ]
+      ],
+      "description": "On creation, omit or pass null to leave visibility to the service default. On republishing, omit or pass null to leave visibility unchanged; other values are rejected."
     },
     "pluginPath": {
       "$ref": "#/definitions/AbsolutePathBuf"
     },
     "remotePluginId": {
+      "description": "Omit or pass null to create a share; supply the remote ID to republish its contents.",
+      "minLength": 1,
       "type": [
         "string",
         "null"
       ]
     },
     "shareTargets": {
+      "description": "On creation, omit or pass null to leave targets unspecified, or pass [] to supply no explicit targets. UNLISTED still grants workspace link access. On republishing, omit or pass null to leave targets unchanged; any array is rejected. Identical entries are collapsed; conflicting roles for one principal are rejected.",
       "items": {
         "$ref": "#/definitions/PluginShareTarget"
       },

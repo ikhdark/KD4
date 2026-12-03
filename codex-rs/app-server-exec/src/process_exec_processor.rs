@@ -1,4 +1,7 @@
+#[cfg(windows)]
+use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,6 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use codex_app_server_protocol_types::ClientResponsePayload;
 use codex_app_server_protocol_types::JSONRPCErrorError;
+use codex_app_server_protocol_types::ProcessExitUnconfirmedNotification;
 use codex_app_server_protocol_types::ProcessExitedNotification;
 use codex_app_server_protocol_types::ProcessKillParams;
 use codex_app_server_protocol_types::ProcessKillResponse;
@@ -23,6 +27,8 @@ use codex_core::exec::ExecExpirationOutcome;
 use codex_core::exec::IO_DRAIN_TIMEOUT_MS;
 use codex_exec_server::EnvironmentManager;
 use codex_protocol::exec_output::bytes_to_string_smart_with_truncation;
+#[cfg(windows)]
+use codex_protocol::shell_environment::WindowsEnvironmentKey;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 use codex_utils_pty::ProcessHandle;
@@ -35,12 +41,19 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::command_exec::ConnectionSessionMap;
+use crate::command_exec::EXEC_SESSIONS_PER_CONNECTION;
+use crate::command_exec::EXEC_SESSIONS_PER_SERVER;
+use crate::command_exec::NativeExitObservation;
 use crate::command_exec::OutputByteCap;
 use crate::command_exec::StdinWriteRequest;
+use crate::command_exec::observe_process_exit;
+use crate::command_exec::recover_unobserved_process_exit;
 use crate::command_exec::request_terminate_off_runtime;
 use crate::command_exec::spawn_stdin_writer;
 use crate::command_exec::terminal_size_from_protocol;
 use crate::command_exec::validate_command_argv;
+use crate::command_exec::validate_stdin_close;
 use codex_app_server_rpc::connection_rpc_gate::ConnectionRpcGate;
 use codex_app_server_rpc::error_code::capacity_error;
 use codex_app_server_rpc::error_code::internal_error;
@@ -57,10 +70,6 @@ use codex_app_server_rpc::outgoing_message::RoutePublicationFence;
 const EXEC_TIMEOUT_EXIT_CODE: i32 = 124;
 const MAX_PENDING_STDIN_WRITES: usize = 32;
 const OUTPUT_CHUNK_SIZE_HINT: usize = 64 * 1024;
-// Every live process/spawn session owns a child process, stdin/control workers
-// and notification state, so admission is bounded like fs/watch.
-const PROCESS_SESSIONS_PER_CONNECTION: usize = 128;
-const PROCESS_SESSIONS_PER_SERVER: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcessSpawnLogMetadata {
@@ -107,7 +116,7 @@ fn log_process_spawn_request(params: &ProcessSpawnParams) {
 pub struct ProcessExecRequestProcessor {
     outgoing: Arc<OutgoingMessageSender>,
     environment_manager: Arc<EnvironmentManager>,
-    sessions: Arc<Mutex<crate::command_exec::ConnectionSessionMap<ConnectionProcessHandle, ProcessSession>>>,
+    sessions: Arc<Mutex<ProcessSessions>>,
     run_tasks: tokio_util::task::TaskTracker,
 }
 
@@ -152,30 +161,22 @@ impl ProcessExecRequestProcessor {
         if size.is_some() && !tty {
             return Err(invalid_params("process/spawn size requires tty: true"));
         }
-        let mut env = std::env::vars_os().map(|(key, value)| {
-            let key = key.into_string().map_err(|_| internal_error("inherited environment contains a non-Unicode name"))?;
-            let value = value.into_string().map_err(|_| internal_error("inherited environment contains a non-Unicode value"))?;
-            Ok((key, value))
-        }).collect::<Result<HashMap<_, _>, JSONRPCErrorError>>()?;
-        if let Some(env_overrides) = env_overrides {
-            #[cfg(windows)]
-            validate_environment_override_keys(&env_overrides, method_name)?;
-            for (key, value) in env_overrides {
-                // Windows treats environment names as case-insensitive. Remove
-                // the inherited spelling before applying either an unset or a
-                // replacement, so duplicate spellings cannot win during spawn.
-                #[cfg(windows)]
-                env.retain(|inherited_key, _| !environment_keys_equal(inherited_key, &key));
-                match value {
-                    Some(value) => {
-                        env.insert(key, value);
-                    }
-                    None => {
-                        env.remove(&key);
-                    }
-                }
-            }
-        }
+        let overrides = EnvironmentOverrides::new(env_overrides.unwrap_or_default(), method_name)?;
+        // An explicit removal or replacement can repair an inherited value
+        // the string-based native launch interface cannot represent.
+        let mut env = std::env::vars_os()
+            .filter(|(key, _)| !overrides.replaces(key))
+            .map(|(key, value)| {
+                let key = key.into_string().map_err(|_| {
+                    internal_error("inherited environment contains a non-Unicode name")
+                })?;
+                let value = value.into_string().map_err(|_| {
+                    internal_error("inherited environment contains a non-Unicode value")
+                })?;
+                Ok((key, value))
+            })
+            .collect::<Result<HashMap<_, _>, JSONRPCErrorError>>()?;
+        overrides.insert_replacements(&mut env);
         let expiration = match timeout_ms {
             Some(Some(timeout_ms)) => match u64::try_from(timeout_ms) {
                 Ok(timeout_ms) => timeout_ms.into(),
@@ -279,7 +280,11 @@ struct ProcessSession {
     control_tx: mpsc::Sender<ProcessControlRequest>,
     write_tx: mpsc::Sender<StdinWriteRequest>,
     write_slots: Arc<Semaphore>,
+    tty: bool,
 }
+
+// Closing a connection detaches controls without returning the reservation.
+type ProcessSessions = ConnectionSessionMap<ConnectionProcessHandle, Option<ProcessSession>>;
 
 enum ProcessControl {
     Resize { size: TerminalSize },
@@ -323,7 +328,7 @@ struct RunProcessParams {
 }
 
 struct ProcessTerminalCleanup {
-    sessions: Arc<Mutex<crate::command_exec::ConnectionSessionMap<ConnectionProcessHandle, ProcessSession>>>,
+    sessions: Arc<Mutex<ProcessSessions>>,
     process_key: ConnectionProcessHandle,
 }
 
@@ -400,8 +405,8 @@ impl ProcessExecRequestProcessor {
                     // terminal cleanup is pending. Refuse before creating a bucket.
                     if let Some(scope) = sessions.admission_limit(
                         process_key.connection_id,
-                        PROCESS_SESSIONS_PER_CONNECTION,
-                        PROCESS_SESSIONS_PER_SERVER,
+                        EXEC_SESSIONS_PER_CONNECTION,
+                        EXEC_SESSIONS_PER_SERVER,
                     ) {
                         return Err(capacity_error(
                             "processSpawnCapacity",
@@ -411,11 +416,12 @@ impl ProcessExecRequestProcessor {
                     }
                     sessions.insert(
                         process_key.clone(),
-                        ProcessSession {
+                        Some(ProcessSession {
                             control_tx,
                             write_tx,
                             write_slots,
-                        },
+                            tty,
+                        }),
                     );
                     Ok(())
                 })
@@ -426,6 +432,7 @@ impl ProcessExecRequestProcessor {
         // An RPC cancellation drops only the waiter, never the reservation owner.
         let spawn_owner = tokio::spawn(async move {
         let Some((program, args)) = command.split_first() else {
+            sessions.lock().await.remove(&process_key);
             return Err(internal_error("validated process command unexpectedly empty"));
         };
         let spawned = if tty {
@@ -513,8 +520,10 @@ impl ProcessExecRequestProcessor {
             .lock()
             .await
             .get(&process_key)
+            .and_then(Option::as_ref)
             .cloned()
             .ok_or_else(|| no_active_process_error(&process_key.process_handle))?;
+        validate_stdin_close(session.tty, params.close_stdin)?;
         let busy = || invalid_request("process stdin write queue is full; retry after a pending write completes");
         let slot = session.write_slots.try_acquire_owned().map_err(|_| busy())?;
         let write_permit = session.write_tx.try_reserve_owned().map_err(|error| match error {
@@ -589,9 +598,13 @@ impl ProcessExecRequestProcessor {
     }
 
     async fn close_connection_processes(&self, connection_id: ConnectionId) {
-        let controls = {
-            self.sessions.lock().await.remove_connection(connection_id)
-        };
+        let controls: Vec<_> = self
+            .sessions
+            .lock()
+            .await
+            .connection_values_mut(connection_id)
+            .filter_map(Option::take)
+            .collect();
 
         futures::future::join_all(controls.into_iter().map(|control| async move {
             let _ = control
@@ -619,6 +632,7 @@ impl ProcessExecRequestProcessor {
             .lock()
             .await
             .get(&process_key)
+            .and_then(Option::as_ref)
             .cloned()
             .ok_or_else(|| no_active_process_error(&process_key.process_handle))?;
         let (response_tx, response_rx) = oneshot::channel();
@@ -682,8 +696,26 @@ async fn run_process(params: RunProcessParams) {
         exit_rx,
     } = spawned;
     let session = Arc::new(session);
-    let native_exit = crate::command_exec::observe_process_exit(Arc::clone(&session), exit_rx);
-    tokio::pin!(native_exit);
+    let native_exit = observe_process_exit(&session, exit_rx);
+    let recovery = recover_unobserved_process_exit(&session);
+    let unknown_exit_delivery = async {
+        tokio::select! {
+            biased;
+            _ = connection_cancellation.cancelled() => return,
+            _ = response_ready.cancelled() => {}
+        }
+        publish_process_exit_unconfirmed(
+            &outgoing,
+            request_id.connection_id,
+            &process_handle,
+            &connection_cancellation,
+            /*cleanup_pending*/ true,
+        )
+        .await;
+    };
+    tokio::pin!(native_exit, recovery, unknown_exit_delivery);
+    let mut observation_lost = false;
+    let mut unknown_exit_reported = false;
     let mut expiration_outcome = None;
     let mut termination_retry = None;
     let (stdio_timeout_tx, stdio_timeout_rx) = watch::channel(false);
@@ -722,13 +754,21 @@ async fn run_process(params: RunProcessParams) {
     let exit_code = loop {
         tokio::select! {
             biased;
-            exit = &mut native_exit => {
-                break exit.map(|code| if matches!(expiration_outcome, Some(ExecExpirationOutcome::TimedOut)) {
-                    EXEC_TIMEOUT_EXIT_CODE
-                } else { code });
+            exit = &mut native_exit, if !observation_lost => {
+                match exit {
+                    NativeExitObservation::Exited(code) => break Some(code),
+                    NativeExitObservation::Lost => {
+                        observation_lost = true;
+                        termination_retry = None;
+                    }
+                }
             }
-            outcome = &mut expiration, if expiration_outcome.is_none() => {
-                if let Some(code) = session.exit_code() { break Ok(code); }
+            () = &mut unknown_exit_delivery, if observation_lost && !unknown_exit_reported => {
+                unknown_exit_reported = true;
+            }
+            exit = &mut recovery, if observation_lost => break exit,
+            outcome = &mut expiration, if expiration_outcome.is_none() && !observation_lost => {
+                if let Some(code) = session.exit_code() { break Some(code); }
                 expiration_outcome = Some(outcome);
                 termination_retry = Some(tokio::time::Instant::now() + Duration::from_secs(1));
                 if let Err(error) = request_terminate_off_runtime(&session).await {
@@ -740,7 +780,7 @@ async fn run_process(params: RunProcessParams) {
                 if let Some(deadline) = termination_retry {
                     tokio::time::sleep_until(deadline).await;
                 } else { std::future::pending::<()>().await; }
-            } => {
+            }, if termination_retry.is_some() => {
                 if let Err(error) = request_terminate_off_runtime(&session).await {
                     tracing::warn!(%process_handle, %error, cleanup_pending = true,
                         "automatic process termination failed; native exit remains unconfirmed and cleanup will retry");
@@ -755,7 +795,7 @@ async fn run_process(params: RunProcessParams) {
                     connection_cancellation.cancel();
                 }
             }
-            _ = connection_cancellation.cancelled(), if !connection_cancelled => {
+            _ = connection_cancellation.cancelled(), if !connection_cancelled && !observation_lost => {
                 connection_cancelled = true;
                 termination_retry = Some(tokio::time::Instant::now() + Duration::from_secs(1));
                 if let Err(error) = request_terminate_off_runtime(&session).await {
@@ -788,8 +828,11 @@ async fn run_process(params: RunProcessParams) {
                     },
                     None => {
                         control_open = false;
-                        termination_retry = Some(tokio::time::Instant::now() + Duration::from_secs(1));
-                        let _ = request_terminate_off_runtime(&session).await;
+                        if !observation_lost {
+                            termination_retry =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(1));
+                            let _ = request_terminate_off_runtime(&session).await;
+                        }
                     }
                 }
             }
@@ -816,26 +859,38 @@ async fn run_process(params: RunProcessParams) {
             delivered = &mut response_barrier => delivered,
             _ = connection_cancellation.cancelled() => false,
         };
-        if !delivered {
+        if delivered {
+            response_ready.cancel();
+        } else {
             connection_cancellation.cancel();
         }
     }
 
+    if observation_lost && !unknown_exit_reported {
+        unknown_exit_delivery.await;
+    }
+
     // Keep the client handle reserved until the terminal is accepted or its
     // connection explicitly fails; a successor must not overtake this result.
-    let notification = match exit_code {
-        Ok(exit_code) => ServerNotification::ProcessExited(ProcessExitedNotification {
-            process_handle,
+    if let Some(exit_code) = exit_code {
+        let exit_code = if matches!(expiration_outcome, Some(ExecExpirationOutcome::TimedOut)) {
+            EXEC_TIMEOUT_EXIT_CODE
+        } else {
+            exit_code
+        };
+        let native_capture = session.output_capture();
+        let notification = ServerNotification::ProcessExited(ProcessExitedNotification {
+            process_handle: process_handle.clone(),
             exit_code,
             stdout_base64: stdout.base64,
             stderr_base64: stderr.base64,
             stdout_capture: Some(codex_app_server_protocol_types::ProcessOutputCaptureState {
-                reached_eof: stdout.reached_eof && session.output_capture().stdout_complete(),
+                reached_eof: stdout.reached_eof && native_capture.stdout_complete(),
                 cap_reached: stdout.cap_reached,
                 drain_timed_out: stdout.drain_timed_out,
             }),
             stderr_capture: Some(codex_app_server_protocol_types::ProcessOutputCaptureState {
-                reached_eof: stderr.reached_eof && session.output_capture().stderr_complete(),
+                reached_eof: stderr.reached_eof && native_capture.stderr_complete(),
                 cap_reached: stderr.cap_reached,
                 drain_timed_out: stderr.drain_timed_out,
             }),
@@ -843,29 +898,36 @@ async fn run_process(params: RunProcessParams) {
             stdout_cap_reached: stdout.cap_reached,
             stderr: stderr.text,
             stderr_cap_reached: stderr.cap_reached,
-        }),
-        Err(message) => ServerNotification::Warning(
-            codex_app_server_protocol_types::WarningNotification {
-                thread_id: None,
-                message: format!("process {process_handle}: {message}"),
-            },
-        ),
-    };
-    let delivered = outgoing
-        .send_server_notification_to_connection_bounded(
+        });
+        let delivered = outgoing
+            .send_server_notification_to_connection_bounded(
+                request_id.connection_id,
+                notification,
+                &connection_cancellation,
+            )
+            .await;
+        if !delivered {
+            outgoing.fail_connection_delivery(request_id.connection_id).await;
+        }
+    } else {
+        // The native tree is confirmed empty, but its lost status must never
+        // be represented as a fabricated process/exited code.
+        publish_process_exit_unconfirmed(
+            &outgoing,
             request_id.connection_id,
-            notification,
+            &process_handle,
             &connection_cancellation,
+            /*cleanup_pending*/ false,
         )
         .await;
-    if !delivered {
-        outgoing
-            .fail_connection_delivery(request_id.connection_id)
-            .await;
     }
     // Root exit and output settlement are observed; release without signalling
     // intentionally surviving descendants on the normal completion path.
-    if expiration_outcome.is_none() && !connection_cancellation.is_cancelled() {
+    if (!observation_lost
+        && expiration_outcome.is_none()
+        && !connection_cancellation.is_cancelled())
+        || (observation_lost && session.termination_is_confirmed())
+    {
         session.finish();
     }
     terminal_cleanup
@@ -873,6 +935,28 @@ async fn run_process(params: RunProcessParams) {
         .lock()
         .await
         .remove(&terminal_cleanup.process_key);
+}
+
+async fn publish_process_exit_unconfirmed(
+    outgoing: &OutgoingMessageSender,
+    connection_id: ConnectionId,
+    process_handle: &str,
+    cancellation: &CancellationToken,
+    cleanup_pending: bool,
+) {
+    let delivered = outgoing
+        .send_server_notification_to_connection_bounded(
+            connection_id,
+            ServerNotification::ProcessExitUnconfirmed(ProcessExitUnconfirmedNotification {
+                process_handle: process_handle.to_string(),
+                cleanup_pending,
+            }),
+            cancellation,
+        )
+        .await;
+    if !delivered {
+        outgoing.fail_connection_delivery(connection_id).await;
+    }
 }
 
 fn collect_spawn_process_output(
@@ -994,45 +1078,110 @@ async fn handle_process_resize(
 }
 
 #[cfg(windows)]
-pub(super) fn validate_environment_override_keys(
-    overrides: &HashMap<String, Option<String>>,
-    method_name: &str,
-) -> Result<(), JSONRPCErrorError> {
-    let mut keys = overrides.keys().collect::<Vec<_>>();
-    if keys.iter().any(|key| key.encode_utf16().count() > 32767) {
-        return Err(invalid_params(format!("{method_name} environment name is too long")));
+type EnvironmentOverrideMap = BTreeMap<WindowsEnvironmentKey, (String, Option<String>)>;
+#[cfg(not(windows))]
+type EnvironmentOverrideMap = HashMap<String, Option<String>>;
+
+/// Shared name identity, validation and precedence for both exec endpoints.
+pub(super) struct EnvironmentOverrides(EnvironmentOverrideMap);
+
+impl EnvironmentOverrides {
+    pub(super) fn new(
+        overrides: HashMap<String, Option<String>>,
+        method_name: &str,
+    ) -> Result<Self, JSONRPCErrorError> {
+        #[cfg(windows)]
+        let overrides = index_environment_overrides(overrides, method_name)?;
+        #[cfg(not(windows))]
+        let _ = method_name;
+        Ok(Self(overrides))
     }
-    keys.sort_by(|left, right| compare_environment_keys(left, right));
-    for pair in keys.windows(2) {
-        if environment_keys_equal(pair[0], pair[1]) {
-            return Err(invalid_params(format!(
-                "{method_name} env contains conflicting case-insensitive key {:?}", pair[1]
-            )));
+
+    fn replaces(&self, key: &OsStr) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            self.0.contains_key(&WindowsEnvironmentKey::new(key))
+        }
+        #[cfg(not(windows))]
+        {
+            key.to_str().is_some_and(|name| self.0.contains_key(name))
         }
     }
-    Ok(())
-}
 
-#[cfg(windows)]
-fn compare_environment_keys(left: &str, right: &str) -> std::cmp::Ordering {
-    let left = left.encode_utf16().collect::<Vec<_>>();
-    let right = right.encode_utf16().collect::<Vec<_>>();
-    // SAFETY: Both counted UTF-16 buffers remain live; the RPC admission limit
-    // bounds their lengths well below i32::MAX.
-    let order = unsafe { windows_sys::Win32::Globalization::CompareStringOrdinal(
-        left.as_ptr(), left.len() as i32, right.as_ptr(), right.len() as i32, 1,
-    ) };
-    match order {
-        1 => std::cmp::Ordering::Less,
-        2 => std::cmp::Ordering::Equal,
-        3 => std::cmp::Ordering::Greater,
-        _ => left.cmp(&right),
+    fn insert_replacements(self, env: &mut HashMap<String, String>) {
+        #[cfg(windows)]
+        let overrides = self.0.into_values();
+        #[cfg(not(windows))]
+        let overrides = self.0;
+        env.extend(
+            overrides
+                .into_iter()
+                .filter_map(|(name, value)| value.map(|value| (name, value))),
+        );
+    }
+
+    pub(super) fn apply(self, env: &mut HashMap<String, String>) {
+        #[cfg(windows)]
+        {
+            // Remove all inherited spellings before inserting replacements;
+            // one pass covers both deletions and replacements.
+            if !self.0.is_empty() {
+                env.retain(|name, _| !self.replaces(name.as_ref()));
+                self.insert_replacements(env);
+            }
+        }
+        #[cfg(not(windows))]
+        for (name, value) in self.0 {
+            match value {
+                Some(value) => {
+                    env.insert(name, value);
+                }
+                None => {
+                    env.remove(&name);
+                }
+            }
+        }
     }
 }
 
 #[cfg(windows)]
-pub(super) fn environment_keys_equal(left: &str, right: &str) -> bool {
-    compare_environment_keys(left, right) == std::cmp::Ordering::Equal
+fn index_environment_overrides(
+    overrides: HashMap<String, Option<String>>,
+    method_name: &str,
+) -> Result<EnvironmentOverrideMap, JSONRPCErrorError> {
+    use std::collections::btree_map::Entry;
+
+    // Keep the native name-length check ahead of the duplicate-name check.
+    let encoded = overrides
+        .into_iter()
+        .map(|(name, value)| {
+            let key = WindowsEnvironmentKey::new(name.as_ref());
+            if key.utf16_len() > 32767 {
+                return Err(invalid_params(format!(
+                    "{method_name} environment name is too long"
+                )));
+            }
+            Ok((key, (name, value)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut indexed = BTreeMap::new();
+    for (key, (name, value)) in encoded {
+        match indexed.entry(key) {
+            Entry::Occupied(_) => {
+                return Err(invalid_params(format!(
+                    "{method_name} env contains conflicting case-insensitive key {name:?}"
+                )));
+            }
+            Entry::Vacant(entry) => {
+                entry.insert((name, value));
+            }
+        }
+    }
+    Ok(indexed)
 }
 
 fn no_active_process_error(process_handle: &str) -> JSONRPCErrorError {

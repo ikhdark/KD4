@@ -27,6 +27,19 @@ pub struct McpResourceReadResult {
     pub contents: Vec<ResourceContent>,
 }
 
+impl TryFrom<rmcp::model::ReadResourceResult> for McpResourceReadResult {
+    type Error = anyhow::Error;
+
+    fn try_from(result: rmcp::model::ReadResourceResult) -> Result<Self> {
+        let contents = result
+            .contents
+            .into_iter()
+            .map(resource_content_from_rmcp)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { contents })
+    }
+}
+
 struct McpResourceLease {
     _generation: Arc<dyn Send + Sync>,
     manager: Arc<McpConnectionManager>,
@@ -145,12 +158,7 @@ impl McpResourceClient {
             .manager
             .read_resource(server, ReadResourceRequestParams::new(uri.to_string()))
             .await?;
-        let contents = result
-            .contents
-            .into_iter()
-            .map(resource_content_from_rmcp)
-            .collect::<Result<Vec<_>>>()?;
-        Ok(McpResourceReadResult { contents })
+        result.try_into()
     }
 }
 
@@ -168,6 +176,7 @@ pub(crate) fn resource_from_rmcp(resource: rmcp::model::Resource) -> Result<Reso
         ..
     } = resource;
 
+    Resource::validate_uri(&uri)?;
     let annotations = annotations
         .map(serde_json::to_value)
         .transpose()

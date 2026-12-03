@@ -47,6 +47,8 @@ pub struct ExtractionOutcome {
     pub metadata: ThreadMetadata,
     /// The explicit parent thread identifier from rollout metadata, if present.
     pub parent_thread_id: Option<ThreadId>,
+    /// Whether a valid canonical session metadata record supplied this row.
+    pub has_canonical_session_meta: bool,
     /// The number of rollout lines that failed to parse.
     pub parse_errors: usize,
     /// Unreadable external payloads that can be repaired without changing the rollout.

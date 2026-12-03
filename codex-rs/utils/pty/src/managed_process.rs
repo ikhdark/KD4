@@ -638,6 +638,13 @@ impl ManagedRootProcess {
         self.job.terminate()
     }
 
+    /// Request tree termination and check native accounting once. An
+    /// incomplete job remains owned for a later reconciliation step.
+    #[cfg(windows)]
+    pub(crate) fn try_terminate(&self) -> io::Result<bool> {
+        self.job.try_terminate()
+    }
+
     #[cfg(windows)]
     pub(crate) fn tree_is_empty(&self) -> io::Result<bool> {
         self.job.active_process_count().map(|count| count == 0)
@@ -673,7 +680,7 @@ impl ManagedRootProcess {
             "codex-failed-conpty-spawn-cleanup",
             move || {
                 if !job_empty {
-                    match owner.job.try_terminate() {
+                    match owner.try_terminate() {
                         Ok(empty) => job_empty = empty,
                         Err(_) if !root_reaped => {
                             if let Some(process) = child.as_raw_handle() {
@@ -708,7 +715,7 @@ impl ManagedRootProcess {
         self,
         child: tokio::process::Child,
     ) -> impl Future<Output = io::Result<()>> {
-        self.cleanup_child(child, /*always_terminate_root*/ true, None, |_| {})
+        self.cleanup_child(child, /*always_terminate_root*/ true, None, None)
     }
 
     /// Like failed-attachment cleanup, with a root exit observer owned by the
@@ -720,7 +727,12 @@ impl ManagedRootProcess {
         child: tokio::process::Child,
         on_root_exit: impl FnOnce(std::process::ExitStatus) + Send + 'static,
     ) -> impl Future<Output = io::Result<()>> {
-        self.cleanup_child(child, /*always_terminate_root*/ true, None, on_root_exit)
+        self.cleanup_child(
+            child,
+            /*always_terminate_root*/ true,
+            None,
+            Some(Box::new(on_root_exit)),
+        )
     }
 
     /// Terminate a contained process tree and retain its admission until reaped.
@@ -730,7 +742,7 @@ impl ManagedRootProcess {
         self,
         child: tokio::process::Child,
     ) -> impl Future<Output = io::Result<()>> {
-        self.terminate_and_reap_with_exit_observer(child, |_| {})
+        self.cleanup_child(child, /*always_terminate_root*/ false, None, None)
     }
 
     /// Observe the root being reaped independently of descendant cleanup.
@@ -740,7 +752,12 @@ impl ManagedRootProcess {
         child: tokio::process::Child,
         on_root_exit: impl FnOnce(std::process::ExitStatus) + Send + 'static,
     ) -> impl Future<Output = io::Result<()>> {
-        self.cleanup_child(child, /*always_terminate_root*/ false, None, on_root_exit)
+        self.cleanup_child(
+            child,
+            /*always_terminate_root*/ false,
+            None,
+            Some(Box::new(on_root_exit)),
+        )
     }
 
     /// Transfer an observed child to retained cleanup. Pass `attached = true`
@@ -753,7 +770,7 @@ impl ManagedRootProcess {
         observation: crate::process_observation::ObservedProcess,
         attached: bool,
     ) -> impl Future<Output = io::Result<()>> {
-        self.cleanup_child(child, !attached, Some(observation), |_| {})
+        self.cleanup_child(child, !attached, Some(observation), None)
     }
 
     #[cfg(windows)]
@@ -762,13 +779,19 @@ impl ManagedRootProcess {
         mut child: tokio::process::Child,
         always_terminate_root: bool,
         observation: Option<crate::process_observation::ObservedProcess>,
-        on_root_exit: impl FnOnce(std::process::ExitStatus) + Send + 'static,
+        on_root_exit: Option<Box<dyn FnOnce(std::process::ExitStatus) + Send>>,
     ) -> impl Future<Output = io::Result<()>> {
         self.admission.observe(RootCustody::CleanupWait, "cleanup_wait");
         let (finished, completion) = tokio::sync::oneshot::channel();
         let mut finished = Some(finished);
         let mut owner = Some(self);
-        let mut on_root_exit = Some(on_root_exit);
+        let (mut on_root_exit, observer_completion) = match on_root_exit {
+            Some(observer) => {
+                let (finished, completion) = tokio::sync::oneshot::channel();
+                (Some((observer, finished)), Some(completion))
+            }
+            None => (None, None),
+        };
         let mut root_reaped = false;
         let mut tree_empty = false;
         let mut warned_job = false;
@@ -786,7 +809,7 @@ impl ManagedRootProcess {
                 };
                 let mut job_request_failed = false;
                 if !tree_empty {
-                    match managed.job.try_terminate() {
+                    match managed.try_terminate() {
                         Ok(empty) => tree_empty = empty,
                         Err(error) => {
                             job_request_failed = true;
@@ -813,8 +836,21 @@ impl ManagedRootProcess {
                             if let Some(observation) = &observation {
                                 observation.cleanup_observed("root_reaped; descendants_unknown");
                             }
-                            if let Some(on_root_exit) = on_root_exit.take() {
-                                on_root_exit(status);
+                            if let Some((observer, finished)) = on_root_exit.take() {
+                                // An arbitrary observer must not hold admission
+                                // or block the shared native cleanup queue.
+                                let mut notification = Some((observer, finished, status));
+                                crate::process::retain_blocking_process_reconciliation(
+                                    "codex-managed-root-exit-observer",
+                                    move || {
+                                        if let Some((observer, finished, status)) = notification.take() {
+                                            observer(status);
+                                            let _ = finished.send(());
+                                        }
+                                        Ok(())
+                                    },
+                                    |error| log::error!("could not start root exit observer worker; callback retained: {error}"),
+                                );
                             }
                         }
                         Ok(None) => {}
@@ -839,7 +875,8 @@ impl ManagedRootProcess {
             |error| log::error!("could not start failed-spawn cleanup; native custody retained: {error}"),
         );
         async move {
-            tokio::time::timeout(Duration::from_secs(5), completion)
+            let deadline = Instant::now() + Duration::from_secs(5);
+            tokio::time::timeout_at(deadline, completion)
                 .await
                 .map_err(|_| {
                     io::Error::new(
@@ -847,7 +884,21 @@ impl ManagedRootProcess {
                         "managed process cleanup did not finish within five seconds; its owner is still reconciling native shutdown",
                     )
                 })?
-                .map_err(|error| io::Error::other(format!("managed process cleanup owner failed: {error}")))
+                .map_err(|error| io::Error::other(format!("managed process cleanup owner failed: {error}")))?;
+            if let Some(observer_completion) = observer_completion {
+                // Preserve callback-before-success for callers that observe
+                // exit, without gating native cleanup or admission release.
+                // An observer panic is not a native shutdown failure.
+                let _ = tokio::time::timeout_at(deadline, observer_completion)
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "managed process root exit observer did not finish within five seconds; native shutdown was confirmed",
+                        )
+                    })?;
+            }
+            Ok(())
         }
     }
 

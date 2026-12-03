@@ -53,8 +53,7 @@ impl Client {
         if turn_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut url =
-            url::Url::parse(&self.base_url).map_err(|error| RequestError::Other(error.into()))?;
+        let mut url = self.base_url()?.clone();
         let analytics_host = match url.host_str() {
             Some("chatgpt.com" | "chat.openai.com") => Some("api.chatgpt.com"),
             Some("chatgpt-staging.com") => Some("api.chatgpt-staging.com"),
@@ -65,8 +64,6 @@ impl Client {
                 .map_err(|error| RequestError::Other(error.into()))?;
         }
         url.set_path("/v1/analytics/codex/turn-costs");
-        url.set_query(None);
-        url.set_fragment(None);
         let provider_scope_headers = provider_headers
             .iter()
             .filter(|(name, _)| {

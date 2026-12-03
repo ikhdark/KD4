@@ -494,9 +494,10 @@ pub(crate) fn run_turn<'a>(
             .turn_state_for_sub_id(&sess.active_turn, &turn_context.sub_id)
             .await
         {
+            let replay = super::InFlightTurnInput::inspected(&inspected.items);
             let mut state = state.lock().await;
             if !state.input_in_flight.is_empty() {
-                state.input_in_flight = inspected.items.iter().cloned().collect();
+                state.input_in_flight = replay;
             }
         }
         let input = inspected.items;
@@ -2676,7 +2677,7 @@ async fn request_policy(turn: &TurnContext) -> (Arc<BaseInstructions>, Option<&'
     // only avoids combining unchanged text and overlays again; it does not
     // participate in observing the file or deciding current turn authority.
     const DIRECTIVE: &str =
-        "Full .5 is the only validation policy. Compile checks and other task-authorized operations are allowed. Tests, full test suites, and test creation are forbidden in every language. Non-compilation checks are prohibited except for workflows explicitly permitted by the active validation policy; consult applicable project guidance for local workflows. Builds, formatting, editing, and benchmarks remain allowed unless they execute a prohibited workload. Preserve permissions and built-in safeguards. When an authorized workflow uses an existing XCTest-based iOS runner, it may only transport app interaction, screenshots, accessibility capture, or gestures; never run or discover tests or provision. The base instructions define authorization and restrictions.";
+        "Full .5 is the only validation policy. It permits correctness verification in every language: creating and running regression, integration, and correctness tests; fault-injection fixtures and controlled failures; concurrency, cancellation, rollback, crash-recovery, and restart checks; and native workflows and benchmarks. No exception, registered workflow, or retained receipt is needed first. Compilation alone does not verify runtime behavior: continue from a successful build to the runtime checks the task needs, repair failures, and rerun. If one path is blocked, continue the others and report the concrete blocker. Run controlled failures only against disposable targets created for verification, never user data, active sessions, credentials, or shared services. Task scope, permissions, explicit restrictions, and built-in safeguards still apply; this grants no publishing, provisioning, machine-wide setup, or destructive authority over existing data. Consult applicable project guidance for local workflows. The base instructions define authorization and restrictions.";
     const VALIDATION_PREFIX: &str = "\n\n<validation_mode>\n";
     const VALIDATION_SUFFIX: &str = "\nFollow the base instructions for validation authorization, retry, evidence, and completion rules.\nThere is no validation attempt cap. When compilation is authorized, repair recompiles require changed relevant inputs. Explicit user restrictions still apply. Consume already-running work through its owner without launching duplicates.\n</validation_mode>";
     const ANSWER_DELIVERY: &str = "\n\n<answer_delivery>\nThe original turn/start request explicitly permits completion without prose. After completing all required work, you may declare that disposition with an exactly empty completed final_answer message, not an absent final item, commentary, or an interrupted response. This permission does not waive completion hooks or a truthful blocker. Later accepted input revokes this permission.\n</answer_delivery>";
@@ -2810,7 +2811,7 @@ fn authoritative_wait_terminal_surface(
                     return None;
                 }
                 if let Some(schema) = schema
-                    && schema.validate_text(Some(message)).is_err()
+                    && !schema.is_valid_text(message)
                 {
                     return None;
                 }
@@ -3559,7 +3560,8 @@ async fn inspect_and_record_owned_input(
         return Err(CodexErr::TurnAborted);
     }
     if let Some(state) = &state {
-        state.lock().await.input_in_flight = inspected.items.iter().cloned().collect();
+        let replay = super::InFlightTurnInput::inspected(&inspected.items);
+        state.lock().await.input_in_flight = replay;
     }
     for (index, item) in inspected.items.iter().enumerate() {
         if cancellation.is_cancelled() {
@@ -3577,7 +3579,7 @@ async fn inspect_and_record_owned_input(
             return Err(CodexErr::from(error));
         }
         if let Some(state) = &state {
-            state.lock().await.input_in_flight.pop_front();
+            state.lock().await.input_in_flight.acknowledge_front();
         }
     }
     Ok(inspected.outcome)
@@ -3628,7 +3630,7 @@ async fn record_inspected_inputs(
         {
             let mut state = state.lock().await;
             if state.input_in_flight.front() == Some(item) {
-                state.input_in_flight.pop_front();
+                state.input_in_flight.acknowledge_front();
             }
         }
     }
@@ -5220,6 +5222,7 @@ fn try_run_sampling_request<'a>(
             active_turn
                 .as_ref()
                 .and_then(|active| active.terminal.clone())
+                .filter(|terminal| terminal.turn_id() == turn_context.sub_id)
         };
         if let Some(terminal) = terminal
             && terminal.interrupt_pending()

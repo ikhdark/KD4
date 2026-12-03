@@ -22,7 +22,6 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use anyhow::Result;
-use codex_exec_server::CreateDirectoryOptions;
 use codex_exec_server::ExecutorFileSystem;
 use codex_exec_server::FileMetadata;
 use codex_exec_server::FileSystemSandboxContext;
@@ -42,6 +41,7 @@ use sha2::Sha256;
 use similar::TextDiff;
 pub use streaming_parser::StreamingPatchParser;
 use thiserror::Error;
+use std::sync::Arc;
 
 pub use invocation::apply_patch_command_cwd;
 pub use provenance::change_ownership_hints;
@@ -289,7 +289,7 @@ pub enum ApplyPatchFileChange {
         unified_diff: String,
         move_path: Option<PathUri>,
         /// new_content that will result after the unified_diff is applied.
-        new_content: String,
+        new_content: Arc<str>,
     },
 }
 
@@ -681,6 +681,7 @@ async fn apply_hunks_with_verified_action(
 ) -> Result<AppliedPatchDelta, ApplyPatchFailure> {
     let mut delta = AppliedPatchDelta::unattempted(hunks, cwd);
     let mut retained_deletions = RetainedDeletions::new();
+    let mut created_parents = CreatedParentJournal::default();
     // Keep endpoint ownership alive through failure reconciliation and rollback,
     // not just the successful write path. Preflight has no filesystem effects.
     let mut _transaction = None;
@@ -712,7 +713,7 @@ async fn apply_hunks_with_verified_action(
                         "delete source changed after verification; refusing to delete {path}");
                     let index = hunks.iter().position(|hunk| hunk.resolve_path(cwd).ok().as_ref() == Some(path))
                         .context("verified delete is missing from patch")?;
-                    anyhow::ensure!(prepared[index].as_ref().is_some_and(|source| source.original_contents == *content),
+                    anyhow::ensure!(prepared[index].as_ref().is_some_and(|source| source.original_contents.as_ref() == content),
                         "delete source changed during preparation; refusing to delete {path}");
                 }
             }
@@ -720,7 +721,7 @@ async fn apply_hunks_with_verified_action(
         }
         let verified_sites = verified.is_some() || !revision_guards.is_empty()
             || hunks.iter().any(Hunk::has_exact_anchor);
-        apply_hunks_to_files(hunks, revision_guards, cwd, fs, sandbox, &mut delta, &mut retained_deletions, prepared, &destinations, is_cancelled, verified_sites).await
+        apply_hunks_to_files(hunks, revision_guards, cwd, fs, sandbox, &mut delta, &mut retained_deletions, &mut created_parents, prepared, &destinations, is_cancelled, verified_sites).await
     }
     .await;
     match result {
@@ -728,6 +729,14 @@ async fn apply_hunks_with_verified_action(
             // Settlement is after all hunks commit. Never roll back after some
             // originals have been discarded; retain failed cleanup locators.
             let mut errors = Vec::new();
+            let settlements = std::mem::take(&mut created_parents.leases).into_iter()
+                .map(|(path, parents)| (path, parents.settle(/*rollback*/ false)))
+                .collect::<Vec<_>>();
+            for (path, settlement) in settlements {
+                if let Err(error) = settlement.await {
+                    errors.push(format!("parent custody at {path}: {error}"));
+                }
+            }
             for (path, files) in retained_deletions {
                 for (file, content) in files {
                 let retained_path = file.path.clone();
@@ -741,7 +750,7 @@ async fn apply_hunks_with_verified_action(
                 }
             }
             if !errors.is_empty() {
-                let error = io::Error::other(format!("patch committed, but original-object settlement requires recovery: {}", errors.join("; ")));
+                let error = io::Error::other(format!("patch committed, but filesystem settlement requires recovery: {}", errors.join("; ")));
                 let _ = writeln!(stderr, "{error}\n{}", delta.failure_summary());
                 return Err(ApplyPatchFailure::new(error.into(), delta));
             }
@@ -777,9 +786,10 @@ async fn apply_hunks_with_verified_action(
             let recovery_path = error
                 .downcast_ref::<PatchRecoveryRequired>()
                 .map(|recovery| &recovery.path);
-            let rollback_errors =
+            let mut rollback_errors =
                 rollback_committed_changes(&mut delta, &mut retained_deletions, fs, sandbox, recovery_path).await;
             delta.manifest.finish_rollback();
+            rollback_errors.extend(created_parents.rollback().await);
             let error = if rollback_errors.is_empty() {
                 error
             } else {
@@ -823,6 +833,17 @@ async fn rollback_committed_changes(
     recovery_path: Option<&PathUri>,
 ) -> Vec<String> {
     let mut errors = Vec::new();
+    let mut recovering_endpoints = std::collections::HashSet::new();
+    let capture_recovering = |path: &PathUri, endpoints: &mut std::collections::HashSet<String>| {
+        delta.endpoint_identities.get(&path.to_path_buf()).is_some_and(|identity| {
+            endpoints.insert(identity.clone());
+            true
+        })
+    };
+    // A recovery result normally comes from an endpoint already bound just
+    // before publication. If its identity is missing, no alias is safe to guess.
+    let mut recovery_identity_unknown = recovery_path
+        .is_some_and(|path| !capture_recovering(path, &mut recovering_endpoints));
     // Split moves into their actual writes so a partially restored move still
     // has an exact delta (e.g. source restored, destination remains installed).
     delta.changes = std::mem::take(&mut delta.changes)
@@ -889,7 +910,16 @@ async fn rollback_committed_changes(
     for index in (0..delta.changes.len()).rev() {
         let applied = &delta.changes[index];
         let path = &applied.path_uri;
-        if recovery_path == Some(path) {
+        let on_recovering_endpoint = if recovering_endpoints.is_empty() {
+            false
+        } else {
+            delta.endpoint_identities.get(&path.to_path_buf())
+                .is_none_or(|identity| recovering_endpoints.contains(identity))
+                || invocation::mutation_continuity_identity(fs, path, sandbox)
+                    .await
+                    .map_or(true, |identity| recovering_endpoints.contains(&identity))
+        };
+        if recovery_path == Some(path) || recovery_identity_unknown || on_recovering_endpoint {
             // A failed suffix may have published these same bytes but left
             // displaced-object recovery unfinished. Equality cannot authorize
             // rolling that endpoint back as part of the earlier prefix.
@@ -953,6 +983,10 @@ async fn rollback_committed_changes(
                 // Keep any actual displaced-object recovery locator visible
                 // instead of discarding the rollback error behind the first failure.
                 errors.push(format!("{error:#}"));
+                if let Some(recovery) = error.downcast_ref::<PatchRecoveryRequired>() {
+                    recovery_identity_unknown |=
+                        !capture_recovering(&recovery.path, &mut recovering_endpoints);
+                }
                 reconcile_failed_mutation(&error, path, expected, fs, sandbox, &mut delta.exact, &mut delta.manifest).await;
             }
         }
@@ -966,6 +1000,98 @@ async fn rollback_committed_changes(
 }
 
 type RetainedDeletions = HashMap<PathUri, Vec<(codex_exec_server::RetainedFile, String)>>;
+type CreatedParentLease = (PathUri, Box<dyn codex_exec_server::PatchParentsLease>);
+
+#[derive(Default)]
+struct CreatedParentJournal {
+    leases: Vec<CreatedParentLease>,
+    // When set, reaching NotFound in publication must not request new
+    // remote custody after earlier file hunks may already have committed.
+    prepared_before_publication: bool,
+}
+
+impl CreatedParentJournal {
+    async fn prepare_remote(
+        &mut self,
+        hunks: &[Hunk],
+        cwd: &PathUri,
+        destinations: &HashMap<PathUri, Option<String>>,
+        fs: &dyn ExecutorFileSystem,
+        sandbox: Option<&FileSystemSandboxContext>,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> anyhow::Result<()> {
+        if destinations.is_empty() {
+            return Ok(());
+        }
+        check_patch_cancelled(is_cancelled)?;
+        let Some(preparation) = fs.begin_patch_parent_preparation(sandbox).await? else {
+            return Ok(());
+        };
+        self.prepared_before_publication = true;
+        let mut seen = HashSet::new();
+        for hunk in hunks {
+            check_patch_cancelled(is_cancelled)?;
+            let path = match hunk {
+                Hunk::AddFile { .. } => hunk.resolve_path(cwd)?,
+                Hunk::UpdateFile { move_path: Some(path), .. } => cwd.join(&path.to_string_lossy())?,
+                _ => continue,
+            };
+            if !destinations.get(&path).is_some_and(Option::is_none) {
+                continue;
+            }
+            if let Some(parent) = path.parent()
+                && seen.insert(parent.clone())
+                && let Some(lease) = preparation.prepare_missing_parent(&parent).await
+                    .with_context(|| format!("Could not prepare parent custody for {path} before file publication"))?
+            {
+                self.leases.push((parent, lease));
+            }
+        }
+        Ok(())
+    }
+
+    async fn rollback(&mut self) -> Vec<String> {
+        if self.leases.is_empty() {
+            return Vec::new();
+        }
+        let leases = std::mem::take(&mut self.leases);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Self::rollback_in_order(leases).await;
+        };
+        // A dropped waiter must not turn ordered cleanup into competing
+        // per-lease Drop hooks. The executor task retains the entire journal.
+        runtime.spawn(Self::rollback_in_order(leases)).await.unwrap_or_else(|error| {
+            vec![format!("parent cleanup did not settle: {error}")]
+        })
+    }
+
+    async fn rollback_in_order(leases: Vec<CreatedParentLease>) -> Vec<String> {
+        // File rollback precedes this on the normal failure path. Across
+        // hunks, later creations can be children of earlier ones.
+        let mut errors = Vec::new();
+        for (path, parents) in leases.into_iter().rev() {
+            if let Err(error) = parents.settle(/*rollback*/ true).await {
+                errors.push(format!("parent cleanup at {path}: {error}"));
+            }
+        }
+        errors
+    }
+}
+
+impl Drop for CreatedParentJournal {
+    fn drop(&mut self) {
+        if !self.leases.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let leases = std::mem::take(&mut self.leases);
+            drop(runtime.spawn(async move {
+                for error in Self::rollback_in_order(leases).await {
+                    tracing::warn!(%error, "abandoned patch parent cleanup incomplete");
+                }
+            }));
+        }
+    }
+}
 
 async fn retain_deletion(
     fs: &dyn ExecutorFileSystem,
@@ -1002,6 +1128,7 @@ async fn apply_hunks_to_files(
     sandbox: Option<&FileSystemSandboxContext>,
     delta: &mut AppliedPatchDelta,
     retained_deletions: &mut RetainedDeletions,
+    created_parents: &mut CreatedParentJournal,
     mut prepared: Vec<Option<AppliedPatch>>,
     destinations: &HashMap<PathUri, Option<String>>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
@@ -1019,6 +1146,10 @@ async fn apply_hunks_to_files(
     // detect observed external edits, not CAS against nonparticipating writers.
     // I/O failures still report the exact committed delta.
     let final_updates = final_update_roots(hunks, &previous_updates);
+    let roots = update_roots(&previous_updates);
+    let chained_json_roots = final_updates.iter().enumerate().filter_map(|(index, root)| {
+        root.filter(|root| *root != index)
+    }).collect::<std::collections::HashSet<_>>();
     for (index, hunk) in hunks.iter().enumerate() {
         check_patch_cancelled(is_cancelled)?;
         let Some(previous) = &prepared[index] else {
@@ -1038,7 +1169,7 @@ async fn apply_hunks_to_files(
                 };
                 update.new_contents.clone()
             }
-            None => fs.read_file_text(&path, sandbox).await?,
+            None => fs.read_file_text(&path, sandbox).await?.into(),
         };
         if source == previous.original_contents {
             continue;
@@ -1061,15 +1192,17 @@ async fn apply_hunks_to_files(
             chunks,
             extra_source_bytes,
             is_cancelled,
-            move |path, source, chunks| {
+            move |path, source, chunks, worker_cancel| {
                 let new_contents =
-                    new_contents_from_chunks(path, &source, chunks, Some(index + 1))
+                    new_contents_from_prepared(
+                        path, &PreparedSource::with_cancel(&source, worker_cancel), chunks, Some(index + 1),
+                    )
                         .map_err(|mut error| {
                             mark_chained_mismatch(&mut error, previous_update);
                             error
                         })?;
                 let update = AppliedPatch {
-                    new_contents,
+                    new_contents: Arc::from(new_contents),
                     original_contents: source,
                 };
                 // Rebuilding against a newer snapshot must enforce the same guard as
@@ -1078,8 +1211,8 @@ async fn apply_hunks_to_files(
                     update_json_regression(&hunk_path, index, json_first, &prepared, &update)
                 {
                     return Err(ApplyPatchError::ComputeReplacements(format!(
-                        "{} was valid JSON before this patch; candidate is invalid: {error}",
-                        path.inferred_native_path_string(),
+                        "{} was valid JSON before this patch; candidate is invalid: {}",
+                        path.inferred_native_path_string(), json_edit::bounded_json_error(&error),
                     )));
                 }
                 prepared[index] = Some(update);
@@ -1092,6 +1225,10 @@ async fn apply_hunks_to_files(
     // Recheck read-only dependencies and absence as well as mutation sources.
     // Guard endpoints share the existing leases through publication/rollback.
     validate_revision_guards_interruptible(revision_guards, cwd, fs, sandbox, is_cancelled).await?;
+
+    // Obtain remote parent custody before any hunk is published. A capacity
+    // refusal unwinds only directory leases, never a committed file prefix.
+    created_parents.prepare_remote(hunks, cwd, destinations, fs, sandbox, is_cancelled).await?;
 
     // A failed write may truncate its destination, but failures such as Windows
     // sharing violations leave it unchanged. Reconcile the known source before
@@ -1151,6 +1288,7 @@ async fn apply_hunks_to_files(
                         &mut delta.exact,
                         &mut delta.manifest,
                         retained_deletions,
+                        created_parents,
                     )
                     .await,
                     &path_uri,
@@ -1184,7 +1322,7 @@ async fn apply_hunks_to_files(
                 anyhow::ensure!(
                     prepared[hunk_index]
                         .as_ref()
-                        .is_some_and(|source| source.original_contents == deleted_content),
+                        .is_some_and(|source| source.original_contents.as_ref() == deleted_content),
                     "source changed after patch preparation; refusing to delete {}",
                     path_uri.inferred_native_path_string()
                 );
@@ -1223,9 +1361,14 @@ async fn apply_hunks_to_files(
                 };
                 // This comparison read is the pre-write source check. Only a
                 // re-derived update needs another read to confirm its snapshot.
-                if fs.read_file_text(&path_uri, sandbox).await? != update.original_contents {
+                if fs.read_file_text(&path_uri, sandbox).await? != update.original_contents.as_ref() {
                     anyhow::ensure!(!verified_sites,
                         "source changed after verified edit-site preparation; refusing to reselect an update in {}",
+                        path_uri.inferred_native_path_string());
+                    // A late rebase cannot infer the original strict-JSON
+                    // baseline from a possibly invalid intermediate file.
+                    anyhow::ensure!(!chained_json_roots.contains(&roots[hunk_index]),
+                        "source changed while publishing a chained JSON update in {}; refusing late rebase",
                         path_uri.inferred_native_path_string());
                     update = derive_new_contents_from_chunks(
                         &path_uri,
@@ -1233,10 +1376,11 @@ async fn apply_hunks_to_files(
                         Some(hunk_index + 1),
                         fs,
                         sandbox,
+                        is_cancelled,
                     )
                     .await?;
                     anyhow::ensure!(
-                        fs.read_file_text(&path_uri, sandbox).await? == update.original_contents,
+                        fs.read_file_text(&path_uri, sandbox).await? == update.original_contents.as_ref(),
                         "source changed after patch preparation: {}",
                         path_uri.inferred_native_path_string()
                     );
@@ -1272,7 +1416,7 @@ async fn apply_hunks_to_files(
                             fs,
                             &dest_uri,
                             overwritten_move_content.as_deref(),
-                            new_contents.clone().into_bytes(),
+                            new_contents.as_bytes().to_vec(),
                             if overwritten_move_content.is_none() {
                                 codex_exec_server::FileMutationRetention::CopySourceSecurity {
                                     source: path_uri.clone(),
@@ -1285,6 +1429,7 @@ async fn apply_hunks_to_files(
                             &mut delta.exact,
                             &mut delta.manifest,
                             retained_deletions,
+                            created_parents,
                         )
                         .await,
                         &dest_uri,
@@ -1301,7 +1446,7 @@ async fn apply_hunks_to_files(
                             move_path_uri: None,
                             write_receipt: write_receipt.clone(),
                             change: AppliedPatchFileChange::Add {
-                                content: new_contents.clone(),
+                                content: new_contents.to_string(),
                                 overwritten_content: overwritten_move_content.clone(),
                             },
                         });
@@ -1324,7 +1469,7 @@ async fn apply_hunks_to_files(
                     anyhow::ensure!(
                         invocation::mutation_endpoint_identity(fs, &path_uri, sandbox).await?
                             == source_identity
-                            && fs.read_file_text(&path_uri, sandbox).await? == original_contents,
+                            && fs.read_file_text(&path_uri, sandbox).await? == original_contents.as_ref(),
                         "move source changed during destination publication; refusing to remove {}",
                         path_uri.inferred_native_path_string()
                     );
@@ -1348,9 +1493,9 @@ async fn apply_hunks_to_files(
                         write_receipt,
                         change: AppliedPatchFileChange::Update {
                             move_path: Some(dest_uri.to_path_buf()),
-                            old_content: original_contents,
+                            old_content: original_contents.to_string(),
                             overwritten_move_content,
-                            new_content: new_contents,
+                            new_content: new_contents.to_string(),
                         },
                     };
                     if dest_write_change_index < delta.changes.len() {
@@ -1366,7 +1511,7 @@ async fn apply_hunks_to_files(
                             fs,
                             &path_uri,
                             Some(&original_contents),
-                            Some(new_contents.clone().into_bytes()),
+                            Some(new_contents.as_bytes().to_vec()),
                             codex_exec_server::FileMutationRetention::RetainReplaced,
                             sandbox,
                             &mut delta.exact,
@@ -1378,14 +1523,14 @@ async fn apply_hunks_to_files(
                             path_uri.inferred_native_path_string()
                         )),
                         &path_uri,
-                        Some(original_contents.as_str())
+                        Some(original_contents.as_ref())
                     );
                     if write_receipt.is_none() {
                         delta.manifest.finish_hunk();
                         continue;
                     }
                     if let Some(file) = retained {
-                        retained_deletions.entry(path_uri.clone()).or_default().push((file, original_contents.clone()));
+                        retained_deletions.entry(path_uri.clone()).or_default().push((file, original_contents.to_string()));
                     }
                     delta.changes.push(AppliedPatchChange {
                         path: path_uri.to_path_buf(),
@@ -1394,9 +1539,9 @@ async fn apply_hunks_to_files(
                         write_receipt,
                         change: AppliedPatchFileChange::Update {
                             move_path: None,
-                            old_content: original_contents,
+                            old_content: original_contents.to_string(),
                             overwritten_move_content: None,
-                            new_content: new_contents,
+                            new_content: new_contents.to_string(),
                         },
                     });
                 }
@@ -1413,9 +1558,12 @@ struct ConflictReport {
     omitted: usize,
 }
 
+const MAX_CONFLICT_BYTES: usize = 32 * 1024;
+
 impl ConflictReport {
     fn push(&mut self, message: &str) {
-        const MAX_BYTES: usize = 32 * 1024;
+        // Leave space for the omitted count, even after a full first entry.
+        const MAX_BYTES: usize = MAX_CONFLICT_BYTES - 64;
         const TRUNCATED: &str = "\n[conflict truncated; read the target for exact source]";
         if self.omitted > 0 {
             self.omitted += 1;
@@ -1580,7 +1728,7 @@ async fn preflight_hunks_interruptible(
                     // remains to check this hunk against.
                     Some(previous) => match prepared.get(previous) {
                         Some(Some(AppliedPatch { new_contents, .. })) => {
-                            String::clone(new_contents)
+                            Arc::clone(new_contents)
                         }
                         _ => {
                             prepared.push(None);
@@ -1589,7 +1737,7 @@ async fn preflight_hunks_interruptible(
                     },
                     // A read failure applies to every chunk alike; report it once.
                     None => match read_update_source(&path, fs, sandbox).await {
-                        Ok(contents) => contents,
+                        Ok(contents) => Arc::from(contents),
                         Err(error) => {
                             rejected.push(rejected_read(ordinal, &error));
                             failures.push(error, false);
@@ -1614,11 +1762,11 @@ async fn preflight_hunks_interruptible(
                     chunks,
                     extra_source_bytes,
                     is_cancelled,
-                    move |path, original_contents, chunks| {
+                    move |path, original_contents, chunks, worker_cancel| {
                         let mut rejected_source = None;
-                        let source = PreparedSource::new(&original_contents);
+                        let source = PreparedSource::with_cancel(&original_contents, worker_cancel);
                         let candidate = reused.map_or_else(
-                            || new_contents_from_prepared(path, &source, chunks, hunk_ordinal),
+                            || new_contents_from_prepared(path, &source, chunks, hunk_ordinal).map(Arc::from),
                             Ok,
                         );
                         match candidate {
@@ -1639,8 +1787,8 @@ async fn preflight_hunks_interruptible(
                                 ) {
                                     rejected_source = Some(observed_preimage(ordinal, previous_update, &update.original_contents));
                                     failures.push(ApplyPatchError::ComputeReplacements(format!(
-                                        "{} was valid JSON before this patch; candidate is invalid: {error}. No files were changed.",
-                                        hunk_path.display()
+                                        "{} was valid JSON before this patch; candidate is invalid: {}. No files were changed.",
+                                        hunk_path.display(), json_edit::bounded_json_error(&error)
                                     )), false);
                                     prepared.push(None);
                                 } else {
@@ -1663,7 +1811,26 @@ async fn preflight_hunks_interruptible(
                                     _ => 0,
                                 };
                                 failures.push(error, false);
+                                const MAX_EXTRA_MATCH_WORK: usize = 32 * 1024 * 1024;
+                                let mut remaining = MAX_EXTRA_MATCH_WORK.max(
+                                    original_contents.len().saturating_mul(4)
+                                );
                                 for (index, chunk) in chunks.iter().enumerate().skip(failed_chunks) {
+                                    check_patch_cancelled(worker_cancel)?;
+                                    let work = source.counted_work.borrow();
+                                    if work.already_reported_guard(chunk) {
+                                        continue;
+                                    }
+                                    let cost = estimated_chunk_work(original_contents.len(), chunk);
+                                    if work.exhausted() || cost > remaining {
+                                        failures.push(ApplyPatchError::ComputeReplacements(format!(
+                                            "Hunk {}: {} independent chunk checks not performed after the diagnostic work limit.",
+                                            ordinal + 1, chunks.len() - index
+                                        )), false);
+                                        break;
+                                    }
+                                    drop(work);
+                                    remaining -= cost;
                                     if let Err(mut error) = check_independent_chunk(
                                         path,
                                         &source,
@@ -1698,8 +1865,8 @@ async fn preflight_hunks_interruptible(
             }
             Hunk::DeleteFile { .. } => match fs.read_file_text(&path, sandbox).await {
                 Ok(contents) => prepared.push(Some(AppliedPatch {
-                    original_contents: contents,
-                    new_contents: String::new(),
+                    original_contents: Arc::from(contents),
+                    new_contents: Arc::from(""),
                 })),
                 Err(source) => {
                     let observed = (source.kind() == io::ErrorKind::NotFound)
@@ -1739,7 +1906,15 @@ async fn preflight_hunks_interruptible(
     }
     let error = match failures.errors.len() {
         0 => return Ok(prepared),
-        1 => failures.errors.remove(0),
+        1 => match failures.errors.remove(0) {
+            ApplyPatchError::ComputeReplacements(message) if message.len() > MAX_CONFLICT_BYTES => {
+                ApplyPatchError::ComputeReplacements(failures.report.finish())
+            }
+            ApplyPatchError::RevisionGuardMismatch(message) if message.len() > MAX_CONFLICT_BYTES => {
+                ApplyPatchError::RevisionGuardMismatch(failures.report.finish())
+            }
+            error => error,
+        },
         _ => {
             let report = format!(
                 "Patch preflight found {} conflicts; no files were changed.\n{}",
@@ -1888,7 +2063,7 @@ fn update_json_regression(
     update: &AppliedPatch,
 ) -> Option<serde_json::Error> {
     let source = if first? == index {
-        update.original_contents.as_str()
+        update.original_contents.as_ref()
     } else {
         prior_json_source(first, index, prepared)?
     };
@@ -2060,6 +2235,7 @@ async fn write_file_with_missing_parent_retry(
     exact: &mut bool,
     manifest: &mut manifest::PatchManifest,
     retained_deletions: &mut RetainedDeletions,
+    created_parents: &mut CreatedParentJournal,
 ) -> anyhow::Result<Option<AppliedPatchWriteReceipt>> {
     match conditional_mutation_with_retention(fs, path, expected, Some(contents.clone()), retention.clone(), sandbox, exact, manifest).await {
         Ok((receipt, file)) => {
@@ -2073,15 +2249,21 @@ async fn write_file_with_missing_parent_retry(
                 .downcast_ref::<io::Error>()
                 .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
         {
+            if created_parents.prepared_before_publication {
+                return Err(err).with_context(|| format!(
+                    "Patch destination {path} became unavailable after parent preparation; refusing to acquire additional remote custody during file publication"
+                ));
+            }
             if let Some(parent) = path.parent() {
-                fs.create_directory(&parent, CreateDirectoryOptions { recursive: true }, sandbox)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "Failed to create parent directories for {}",
-                            path.inferred_native_path_string()
-                        )
-                    })?;
+                let lease = fs.create_patch_parents(&parent, sandbox).await.with_context(|| {
+                    format!(
+                        "Failed to create parent directories for {}",
+                        path.inferred_native_path_string()
+                    )
+                })?;
+                if let Some(lease) = lease {
+                    created_parents.leases.push((parent, lease));
+                }
             }
             conditional_mutation_with_retention(fs, path, expected, Some(contents), retention, sandbox, exact, manifest)
                 .await
@@ -2194,8 +2376,8 @@ async fn conditional_mutation_with_retention(
 
 #[derive(Clone, Debug, PartialEq)]
 struct AppliedPatch {
-    original_contents: String,
-    new_contents: String,
+    original_contents: Arc<str>,
+    new_contents: Arc<str>,
 }
 
 fn check_patch_cancelled(is_cancelled: &(dyn Fn() -> bool + Sync)) -> Result<(), ApplyPatchError> {
@@ -2220,7 +2402,7 @@ async fn patch_cancellation(is_cancelled: &(dyn Fn() -> bool + Sync)) -> ApplyPa
 /// checks, publication, rollback, and receipts remain with its caller.
 async fn run_patch_text_work<T, F>(
     path: &PathUri,
-    original_contents: String,
+    original_contents: Arc<str>,
     chunks: &[UpdateFileChunk],
     extra_source_bytes: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
@@ -2228,9 +2410,11 @@ async fn run_patch_text_work<T, F>(
 ) -> Result<T, ApplyPatchError>
 where
     T: Send + 'static,
-    F: FnOnce(&PathUri, String, &[UpdateFileChunk]) -> Result<T, ApplyPatchError> + Send + 'static,
+    F: FnOnce(&PathUri, Arc<str>, &[UpdateFileChunk], &(dyn Fn() -> bool + Sync))
+        -> Result<T, ApplyPatchError> + Send + 'static,
 {
     const OFFLOAD_BYTES: usize = 256 * 1024;
+    const OFFLOAD_MATCH_WORK: usize = 1024 * 1024;
     static TEXT_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
     check_patch_cancelled(is_cancelled)?;
@@ -2256,8 +2440,15 @@ where
                     bytes >= OFFLOAD_BYTES
                 })
         });
-    if !large {
-        return work(path, original_contents, chunks);
+    let estimated_work = if large {
+        0
+    } else {
+        chunks.iter().fold(0_usize, |work, chunk| {
+            work.saturating_add(estimated_chunk_work(original_contents.len(), chunk))
+        })
+    };
+    if !large && estimated_work < OFFLOAD_MATCH_WORK {
+        return work(path, original_contents, chunks, is_cancelled);
     }
 
     let permit = match TEXT_SLOTS.try_acquire() {
@@ -2273,10 +2464,14 @@ where
     check_patch_cancelled(is_cancelled)?;
     let path = path.clone();
     let chunks = chunks.to_vec();
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel_on_drop = CancelPatchWorker(Arc::clone(&cancelled));
     let mut job = tokio::task::spawn_blocking(move || {
         // Keep the permit until the read-only CPU work ends.
         let _permit = permit;
-        work(&path, original_contents, &chunks)
+        let is_cancelled = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
+        check_patch_cancelled(&is_cancelled)?;
+        work(&path, original_contents, &chunks, &is_cancelled)
     });
     let result = tokio::select! {
         biased;
@@ -2291,6 +2486,24 @@ where
     result.map_err(|error| {
         ApplyPatchError::ComputeReplacements(format!("patch text worker failed: {error}"))
     })?
+}
+
+struct CancelPatchWorker(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelPatchWorker {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn estimated_chunk_work(source_bytes: usize, chunk: &UpdateFileChunk) -> usize {
+    // Source bytes bound line starts and the trimming cost of one complete
+    // scan. Pattern length, retries across tiers and candidate trials can
+    // multiply it even when the patch itself fits the inline byte budget.
+    let pattern_lines = chunk.old_lines.len().saturating_add(usize::from(chunk.change_context.is_some()));
+    source_bytes.max(1)
+        .saturating_mul(pattern_lines.max(1))
+        .saturating_mul(4)
 }
 
 fn invalid_json_candidate(
@@ -2316,30 +2529,33 @@ async fn derive_new_contents_from_chunks(
     hunk_ordinal: Option<usize>,
     fs: &dyn ExecutorFileSystem,
     sandbox: Option<&FileSystemSandboxContext>,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> std::result::Result<AppliedPatch, ApplyPatchError> {
-    let original_contents = read_update_source(path, fs, sandbox).await?;
+    let original_contents = Arc::from(read_update_source(path, fs, sandbox).await?);
     run_patch_text_work(
         path,
         original_contents,
         chunks,
         0,
-        &|| false,
-        move |path, original_contents, chunks| {
+        is_cancelled,
+        move |path, original_contents, chunks, worker_cancel| {
             let new_contents =
-                new_contents_from_chunks(path, &original_contents, chunks, hunk_ordinal)?;
+                new_contents_from_prepared(
+                    path, &PreparedSource::with_cancel(&original_contents, worker_cancel), chunks, hunk_ordinal,
+                )?;
             if let Some(error) =
                 invalid_json_candidate(&path.to_path_buf(), &original_contents, &new_contents)
             {
                 // Rebuilding against a newer snapshot must enforce the same guard as
                 // preflight. Earlier hunks may already be committed at this point.
                 return Err(ApplyPatchError::ComputeReplacements(format!(
-                    "{} was valid JSON before this patch; candidate is invalid: {error}",
-                    path.inferred_native_path_string(),
+                    "{} was valid JSON before this patch; candidate is invalid: {}",
+                    path.inferred_native_path_string(), json_edit::bounded_json_error(&error),
                 )));
             }
             Ok(AppliedPatch {
                 original_contents,
-                new_contents,
+                new_contents: Arc::from(new_contents),
             })
         },
     )
@@ -2375,19 +2591,34 @@ fn new_contents_from_chunks(
 
 struct PreparedSource<'a> {
     contents: &'a str,
-    lines: std::cell::OnceCell<PreparedLines>,
+    lines: std::cell::OnceCell<PreparedLines<'a>>,
     newline: std::cell::OnceCell<&'static str>,
     hash: std::cell::OnceCell<String>,
+    counted_work: std::cell::RefCell<counted_replace::SearchWork<'a>>,
 }
 
-struct PreparedLines {
-    physical: Vec<String>,
-    logical: Vec<String>,
+struct PreparedLines<'a> {
+    physical: Vec<&'a str>,
+    logical: Vec<&'a str>,
 }
 
 impl<'a> PreparedSource<'a> {
     fn new(contents: &'a str) -> Self {
-        Self { contents, lines: std::cell::OnceCell::new(), newline: std::cell::OnceCell::new(), hash: std::cell::OnceCell::new() }
+        Self::with_cancel(contents, &|| false)
+    }
+
+    fn with_cancel(contents: &'a str, is_cancelled: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        Self {
+            contents,
+            lines: std::cell::OnceCell::new(),
+            newline: std::cell::OnceCell::new(),
+            hash: std::cell::OnceCell::new(),
+            counted_work: std::cell::RefCell::new(counted_replace::SearchWork::new(contents.len(), is_cancelled)),
+        }
+    }
+
+    fn source_hash(&self) -> &str {
+        self.hash.get_or_init(|| hex::encode(Sha256::digest(self.contents.as_bytes())))
     }
 
     fn newline(&self) -> &'static str {
@@ -2396,19 +2627,19 @@ impl<'a> PreparedSource<'a> {
             .map_or("\n", |_| "\r\n"))
     }
 
-    fn lines(&self) -> &PreparedLines {
+    fn lines(&self) -> &PreparedLines<'a> {
         self.lines.get_or_init(|| {
-            let physical = self.contents.split_inclusive('\n').map(String::from).collect::<Vec<_>>();
+            let physical = self.contents.split_inclusive('\n').collect::<Vec<_>>();
             let logical = physical.iter().enumerate().map(|(index, line)| {
                 let line = if index == 0 { line.strip_prefix('\u{feff}').unwrap_or(line) } else { line };
-                line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(line).to_string()
+                line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(line)
             }).collect();
             PreparedLines { physical, logical }
         })
     }
 
     /// A BOM is outside the logical first line unless it is explicitly edited.
-    fn line_view(&self, chunks: &[UpdateFileChunk]) -> (std::borrow::Cow<'_, [String]>, bool) {
+    fn line_view(&self, chunks: &[UpdateFileChunk]) -> (std::borrow::Cow<'_, [&'a str]>, bool) {
         use std::borrow::Cow;
 
         if !self.contents.starts_with('\u{feff}') {
@@ -2420,7 +2651,8 @@ impl<'a> PreparedSource<'a> {
         });
         if explicit {
             let mut lines = self.lines().logical.clone();
-            lines[0].insert(0, '\u{feff}');
+            let first = self.lines().physical[0];
+            lines[0] = first.strip_suffix("\r\n").or_else(|| first.strip_suffix('\n')).unwrap_or(first);
             (Cow::Owned(lines), false)
         } else {
             (Cow::Borrowed(&self.lines().logical), true)
@@ -2453,7 +2685,7 @@ fn edit_from_prepared(
     let explain_rejection = |mut error: ApplyPatchError| {
         if let ApplyPatchError::ComputeReplacements(message)
             | ApplyPatchError::RevisionGuardMismatch(message) = &mut error {
-            let hash = source.hash.get_or_init(|| hex::encode(Sha256::digest(original_contents.as_bytes())));
+            let hash = source.source_hash();
             let expected = bounded_expected_lines(chunks.iter().flat_map(|chunk|
                 chunk.old_lines.iter().map(String::as_str)));
             let current = bounded_expected_lines(original_contents.lines());
@@ -2463,12 +2695,13 @@ fn edit_from_prepared(
     };
 
     if chunks.iter().any(unique_anchor::is_anchor_chunk) {
-        return unique_anchor::edit(path, original_contents, chunks, materialize).map_err(explain_rejection);
+        return unique_anchor::edit(path, original_contents, || source.source_hash(), chunks, materialize)
+            .map_err(explain_rejection);
     }
 
     if chunks.iter().any(json_edit::is_json_chunk) {
         // JSON operations must apply in sequence even when only checking the result.
-        return json_edit::apply(path, original_contents, chunks, source.newline())
+        return json_edit::apply(path, original_contents, source.source_hash(), chunks, source.newline())
             .map(|candidate| materialize.then_some(candidate))
             .map_err(explain_rejection);
     }
@@ -2476,7 +2709,10 @@ fn edit_from_prepared(
     if chunks.iter().any(|chunk| chunk.change_context.as_deref()
         .is_some_and(|context| context.starts_with(counted_replace::PREFIX)))
     {
-        return counted_replace::edit(path, original_contents, chunks, materialize).map_err(|error| {
+        return counted_replace::edit(
+            path, original_contents, source.source_hash(), chunks, materialize,
+            &mut source.counted_work.borrow_mut(),
+        ).map_err(|error| {
             // A refused shared guard diagnoses a source revision, not an
             // individual literal. Keep its bounded current source for recovery
             // but omit chunk-specific expected lines, which are already in the
@@ -2499,12 +2735,12 @@ fn edit_from_prepared(
     let path_text = path.inferred_native_path_string();
     let replacements = compute_replacements_with_hash(
         &logical_lines,
-        original_contents,
+        source,
+        preserve_bom,
         path,
         &path_text,
         hunk_ordinal,
         chunks,
-        &source.hash,
     )?;
     Ok(materialize.then(|| materialize_line_edits(
         source,
@@ -2557,13 +2793,13 @@ fn chunk_edit_operations(chunk: &UpdateFileChunk, pattern: &[String]) -> Result<
 }
 
 fn compute_replacements_with_hash(
-    original_lines: &[String],
-    original_contents: &str,
+    original_lines: &[&str],
+    source: &PreparedSource<'_>,
+    preserve_bom: bool,
     path_uri: &PathUri,
     path: &str,
     hunk_ordinal: Option<usize>,
     chunks: &[UpdateFileChunk],
-    source_hash: &std::cell::OnceCell<String>,
 ) -> std::result::Result<Vec<(usize, usize, Vec<String>)>, ApplyPatchError> {
     let attempt = |chunks: &[UpdateFileChunk]| -> std::result::Result<
         Vec<(usize, usize, Vec<String>)>,
@@ -2571,12 +2807,12 @@ fn compute_replacements_with_hash(
     > {
         let matcher = ChunkMatcher {
             original_lines,
-            original_contents,
+            source,
+            preserve_bom,
             path_uri,
             path,
             hunk_ordinal,
             chunks,
-            source_hash,
         };
         let mut cursor = ChunkCursor::default();
         matcher.match_from(0, &mut cursor, Pass::Primary)?;
@@ -2600,7 +2836,7 @@ fn compute_replacements_with_hash(
 /// guessed. Blank context that has a source line to match stays a
 /// precondition, as do removed blank lines.
 fn trailing_blank_as_end_of_file(
-    original_lines: &[String],
+    original_lines: &[&str],
     chunks: &[UpdateFileChunk],
     error: &ApplyPatchError,
 ) -> Option<Vec<UpdateFileChunk>> {
@@ -2764,33 +3000,29 @@ enum Pass {
 }
 
 /// Matches one hunk's chunks against one immutable source snapshot.
-struct ChunkMatcher<'a> {
-    original_lines: &'a [String],
-    original_contents: &'a str,
+struct ChunkMatcher<'a, 'src> {
+    original_lines: &'a [&'a str],
+    source: &'a PreparedSource<'src>,
+    preserve_bom: bool,
     path_uri: &'a PathUri,
     path: &'a str,
     hunk_ordinal: Option<usize>,
     chunks: &'a [UpdateFileChunk],
-    // Keep hashing lazy for ordinary context patches, and still compare every
-    // supplied range hash.
-    source_hash: &'a std::cell::OnceCell<String>,
 }
 
-impl<'a> ChunkMatcher<'a> {
+impl<'a> ChunkMatcher<'a, '_> {
     fn source_hash(&self) -> &str {
-        self.source_hash.get_or_init(|| {
-            hex::encode(Sha256::digest(self.original_contents.as_bytes()))
-        })
+        self.source.source_hash()
     }
 
     fn source(&self) -> PatchMismatchSource<'a> {
         PatchMismatchSource {
             original_lines: self.original_lines,
-            original_contents: self.original_contents,
+            original_contents: self.source.contents,
             chunks: self.chunks,
             path: self.path_uri,
             hunk_ordinal: self.hunk_ordinal,
-            source_hash: self.source_hash,
+            source_hash: &self.source.hash,
         }
     }
 
@@ -2900,6 +3132,13 @@ impl<'a> ChunkMatcher<'a> {
             return Err(invalid(
                 PatchContextMismatchKind::StaleRange,
                 "codex-range source hash changed; reconcile current source before editing",
+                excerpt(),
+            ));
+        }
+        if chunk.is_end_of_file && end != original_lines.len() {
+            return Err(invalid(
+                PatchContextMismatchKind::RangeOutOfBounds,
+                "EOF-marked codex-range must end at the final source line",
                 excerpt(),
             ));
         }
@@ -3189,7 +3428,7 @@ impl<'a> ChunkMatcher<'a> {
                 let old_range = operation.old_range();
                 for old_index in old_range.clone() {
                     let expected = &pattern[old_index];
-                    let actual = &lines[start_idx + old_index];
+                    let actual = lines[start_idx + old_index];
                     if !expected.trim().is_empty()
                         && expected[..expected.len() - expected.trim_start().len()]
                             != actual[..actual.len() - actual.trim_start().len()]
@@ -3339,49 +3578,22 @@ impl<'a> ChunkMatcher<'a> {
         let Some(((_, first), rest)) = trials.split_first() else {
             return false;
         };
-        let output = self.trial_output(first);
-        output.is_some()
-            && rest
-                .iter()
-                .all(|(_, trial)| self.trial_output(trial) == output)
-    }
-
-    /// The lines a trial writes, where a kept source line (with its own line
-    /// ending) never equals a patched line, so equal outputs are equal bytes.
-    fn trial_output<'t>(&'t self, trial: &'t ChunkCursor) -> Option<Vec<(bool, &'t str, &'static str)>> {
-        let physical = self.original_contents.split_inclusive('\n').collect::<Vec<_>>();
-        let newline = physical.iter().find_map(|line| line_ending(line)).unwrap_or("\n");
-        if physical.len() != self.original_lines.len() {
-            return None;
+        if rest.is_empty() {
+            return true;
         }
-        let mut output = Vec::with_capacity(physical.len());
-        let mut consumed = 0;
-        let sorted = trial.sorted();
-        if sorted.windows(2).any(|pair| pair[0].start + pair[0].old_len > pair[1].start) {
-            // Preserve the prior trial representation for unusual same-position
-            // overlaps; the common disjoint case needs no suffix movement.
-            output.extend(physical.iter().map(|&line| (false, line, "")));
-            for replacement in sorted.into_iter().rev() {
-                output.splice(replacement.start..replacement.start + replacement.old_len,
-                    replacement.new_lines.iter().enumerate().map(|(index, line)| {
-                        (true, line.as_str(), replacement_newline(
-                            &physical, newline, replacement.start, replacement.old_len, index,
-                        ))
-                    }));
-            }
-            return Some(output);
-        }
-        for replacement in sorted {
-            output.extend(physical[consumed..replacement.start].iter().map(|&line| (false, line, "")));
-            output.extend(replacement.new_lines.iter().enumerate().map(|(index, line)| {
-                (true, line.as_str(), replacement_newline(
-                    &physical, newline, replacement.start, replacement.old_len, index,
-                ))
-            }));
-            consumed = replacement.start + replacement.old_len;
-        }
-        output.extend(physical[consumed..].iter().map(|&line| (false, line, "")));
-        Some(output)
+        // Compare exactly the bytes publication would produce, not whether a
+        // line was kept or inserted. Keep at most two materializations live.
+        let materialize = |trial: &ChunkCursor| {
+            materialize_line_edits(
+                self.source,
+                self.preserve_bom,
+                trial.sorted().into_iter().map(|edit| {
+                    (edit.start, edit.old_len, edit.new_lines.as_slice())
+                }),
+            )
+        };
+        let output = materialize(first);
+        rest.iter().all(|(_, trial)| materialize(trial) == output)
     }
 
     /// Zero-based candidate starts for an ambiguous search, one past the report
@@ -3531,14 +3743,14 @@ impl<'a> ChunkMatcher<'a> {
         let chunk = &self.chunks[chunk_index];
         let lines = self.original_lines;
         let path = self.path;
-        let anchor = chunk.change_context.as_ref();
+        let anchor = chunk.change_context.as_deref();
         let new_end = position.saturating_add(chunk.new_lines.len());
         let postimage_present = !chunk.new_lines.is_empty()
             && chunk.old_lines != chunk.new_lines
-            && anchor == lines.get(position - 1)
-            && lines.get(position..new_end) == Some(chunk.new_lines.as_slice())
+            && anchor == lines.get(position - 1).copied()
+            && lines.get(position..new_end).is_some_and(|lines| lines == chunk.new_lines)
             && (!chunk.is_end_of_file || new_end == lines.len())
-            && lines.iter().filter(|line| Some(*line) == anchor).take(2).count() == 1;
+            && lines.iter().filter(|&&line| Some(line) == anchor).take(2).count() == 1;
         let guidance = if postimage_present {
             "The exact replacement already follows this unique anchor. No edit is needed at this site unless a different result was intended."
         } else {
@@ -3646,7 +3858,7 @@ fn bounded_expected_lines<'a>(lines: impl Iterator<Item = &'a str>) -> String {
 }
 
 struct PatchMismatchSource<'a> {
-    original_lines: &'a [String],
+    original_lines: &'a [&'a str],
     original_contents: &'a str,
     chunks: &'a [UpdateFileChunk],
     path: &'a PathUri,
@@ -3719,7 +3931,7 @@ fn located_patch_mismatch(
 }
 
 fn bounded_patch_mismatch_excerpt(
-    original_lines: &[String],
+    original_lines: &[&str],
     chunk: &UpdateFileChunk,
 ) -> Option<(usize, usize, String)> {
     if let Some(excerpt) = bounded_exact_patch_mismatch_excerpt(original_lines, chunk) {
@@ -3751,11 +3963,11 @@ fn bounded_patch_mismatch_excerpt(
 }
 
 /// Whether `passes` scans of the source exceed the diagnostic work budget.
-fn patch_mismatch_budget_exceeded(original_lines: &[String], passes: usize) -> bool {
+fn patch_mismatch_budget_exceeded(original_lines: &[&str], passes: usize) -> bool {
     original_lines.len().saturating_mul(passes) > 64 * 1024
         || original_lines
             .iter()
-            .map(String::len)
+            .map(|line| line.len())
             .sum::<usize>()
             .saturating_mul(passes)
             > 4 * 1024 * 1024
@@ -3820,7 +4032,7 @@ impl RegionCloseness {
 /// similar line. Each tier is bounded and never chooses between equally close
 /// regions.
 fn bounded_patch_mismatch_region(
-    original_lines: &[String],
+    original_lines: &[&str],
     chunk: &UpdateFileChunk,
     expected: &[String],
 ) -> Option<((usize, usize, String), RegionCloseness)> {
@@ -3833,14 +4045,9 @@ fn bounded_patch_mismatch_region(
     }
     if let Some((start, end)) = rewrapped_region(original_lines, expected) {
         // Identical text lines are not reformatted code; name the blank lines.
-        let text = |lines: &[String]| {
-            lines
-                .iter()
-                .filter(|line| !line.trim().is_empty())
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let closeness = if text(&original_lines[start..end]) == text(expected) {
+        let current = original_lines[start..end].iter().copied().filter(|line| !line.trim().is_empty());
+        let expected = expected.iter().map(String::as_str).filter(|line| !line.trim().is_empty());
+        let closeness = if current.eq(expected) {
             RegionCloseness::BlankLines { start, end }
         } else {
             RegionCloseness::Rewrapped { start, end }
@@ -3856,7 +4063,7 @@ fn bounded_patch_mismatch_region(
 
 /// Where the chunk's replacement lines match uniquely, when they contain text
 /// that its expected lines lack.
-fn already_applied_start(original_lines: &[String], chunk: &UpdateFileChunk) -> Option<usize> {
+fn already_applied_start(original_lines: &[&str], chunk: &UpdateFileChunk) -> Option<usize> {
     let old_lines = chunk
         .old_lines
         .iter()
@@ -3883,7 +4090,7 @@ fn already_applied_start(original_lines: &[String], chunk: &UpdateFileChunk) -> 
 /// formatting (whitespace, line breaks, and a trailing comma before a closing
 /// bracket), unless its lines already equal `expected` up to surrounding
 /// whitespace.
-fn rewrapped_region(original_lines: &[String], expected: &[String]) -> Option<(usize, usize)> {
+fn rewrapped_region(original_lines: &[&str], expected: &[String]) -> Option<(usize, usize)> {
     if patch_mismatch_budget_exceeded(original_lines, /*passes*/ 1) {
         return None;
     }
@@ -3929,12 +4136,12 @@ fn rewrapped_region(original_lines: &[String], expected: &[String]) -> Option<(u
 
 /// `lines` without whitespace or a comma before a closing bracket, as one
 /// string, with the offset in it where each line and the end begin.
-fn formatting_free_text(lines: &[String]) -> (String, Vec<usize>) {
+fn formatting_free_text(lines: &[impl AsRef<str>]) -> (String, Vec<usize>) {
     let mut text = String::new();
     let mut starts = Vec::with_capacity(lines.len() + 1);
     for line in lines {
         let mut start = None;
-        for character in line.chars().filter(|character| !character.is_whitespace()) {
+        for character in line.as_ref().chars().filter(|character| !character.is_whitespace()) {
             // Formatters add a trailing comma when they wrap a list.
             if matches!(character, ')' | ']' | '}') && text.ends_with(',') {
                 text.pop();
@@ -3955,7 +4162,7 @@ fn formatting_free_text(lines: &[String]) -> (String, Vec<usize>) {
 /// The line most similar to an expected line by character-bigram Dice
 /// coefficient, when that is at least 0.7 and ahead of every other line by at
 /// least 0.05.
-fn most_similar_line(original_lines: &[String], expected: &[String]) -> Option<usize> {
+fn most_similar_line(original_lines: &[&str], expected: &[String]) -> Option<usize> {
     // Shorter lines, such as braces, carry too little text to compare; the
     // longest expected lines are the most distinctive.
     const MIN_CHARS: usize = 8;
@@ -3987,7 +4194,7 @@ fn most_similar_line(original_lines: &[String], expected: &[String]) -> Option<u
         if line.trim().chars().count() < MIN_CHARS {
             continue;
         }
-        let current = bigrams(line.as_str());
+        let current = bigrams(line);
         let score = probes
             .iter()
             .map(|probe| bigram_dice(probe, &current))
@@ -4028,7 +4235,7 @@ fn bigram_dice(left: &[(char, char)], right: &[(char, char)]) -> f64 {
 }
 
 fn bounded_exact_patch_mismatch_excerpt(
-    original_lines: &[String],
+    original_lines: &[&str],
     chunk: &UpdateFileChunk,
 ) -> Option<(usize, usize, String)> {
     if original_lines.is_empty() {
@@ -4046,7 +4253,7 @@ fn bounded_exact_patch_mismatch_excerpt(
     // it aligns with. One pass over the source finds every equal pair, so a
     // long chunk does not cost a pass per expected line; blank expected lines
     // score but do not propose candidates.
-    if original_lines.iter().map(String::len).sum::<usize>() > 16 * 1024 * 1024 {
+    if original_lines.iter().map(|line| line.len()).sum::<usize>() > 16 * 1024 * 1024 {
         return None;
     }
     let mut expected_offsets = HashMap::<&str, Vec<usize>>::new();
@@ -4061,7 +4268,7 @@ fn bounded_exact_patch_mismatch_excerpt(
     let mut votes = 256 * 1024usize;
     let mut candidate_scores = BTreeMap::<usize, usize>::new();
     for (current_index, current_line) in original_lines.iter().enumerate() {
-        let Some(offsets) = expected_offsets.get(current_line.as_str()) else {
+        let Some(offsets) = expected_offsets.get(current_line) else {
             continue;
         };
         for &offset in offsets {
@@ -4084,7 +4291,7 @@ fn bounded_exact_patch_mismatch_excerpt(
                 .filter(|offset| {
                     original_lines
                         .get(*start + **offset)
-                        .is_some_and(String::is_empty)
+                        .is_some_and(|line| line.is_empty())
                 })
                 .count();
         }
@@ -4107,7 +4314,7 @@ fn bounded_exact_patch_mismatch_excerpt(
             let mut anchored = tied
                 .iter()
                 .copied()
-                .filter(|start| original_lines.get(start + anchor_offset) == Some(anchor));
+                .filter(|start| original_lines.get(start + anchor_offset).copied() == Some(anchor.as_str()));
             let start = anchored.next()?;
             if anchored.next().is_some() {
                 return None;
@@ -4119,7 +4326,7 @@ fn bounded_exact_patch_mismatch_excerpt(
         .iter()
         .enumerate()
         .find_map(|(offset, line)| {
-            (original_lines.get(candidate_start + offset) != Some(line))
+            (original_lines.get(candidate_start + offset).copied() != Some(line.as_str()))
                 .then_some(candidate_start + offset)
         })
         .unwrap_or(candidate_start)
@@ -4128,7 +4335,7 @@ fn bounded_exact_patch_mismatch_excerpt(
 }
 
 fn bounded_source_excerpt(
-    original_lines: &[String],
+    original_lines: &[&str],
     candidate_start: usize,
     expected_end: usize,
 ) -> Option<(usize, usize, String)> {
@@ -4221,6 +4428,7 @@ fn materialize_line_edits<'a>(
         result.push('\u{feff}');
     }
     let mut previous_line = false;
+    let mut last_ending_was_generated = false;
     let mut append = |line: &str, ending: &str| {
         if previous_line && !result.ends_with('\n') {
             result.push_str(source.newline());
@@ -4228,9 +4436,10 @@ fn materialize_line_edits<'a>(
         result.push_str(line);
         result.push_str(ending);
         previous_line = true;
+        last_ending_was_generated = !ending.is_empty();
     };
     let kept = |index: usize| {
-        let line = physical[index].as_str();
+        let line = physical[index];
         if index == 0 && preserve_bom {
             line.strip_prefix('\u{feff}').unwrap_or(line)
         } else {
@@ -4250,7 +4459,7 @@ fn materialize_line_edits<'a>(
     for index in cursor..physical.len() {
         append(kept(index), "");
     }
-    if !original.is_empty() && !original.ends_with('\n')
+    if last_ending_was_generated && !original.is_empty() && !original.ends_with('\n')
         && let Some(ending) = line_ending(&result)
     {
         result.truncate(result.len() - ending.len());
@@ -4262,7 +4471,7 @@ fn materialize_line_edits<'a>(
 #[derive(Debug, Eq, PartialEq)]
 pub struct ApplyPatchFileUpdate {
     unified_diff: String,
-    content: String,
+    content: Arc<str>,
 }
 
 
@@ -4311,7 +4520,7 @@ impl AppliedPatch {
             config.timeout(std::time::Duration::from_millis(100));
         }
         let unified_diff = config
-            .diff_lines(&self.original_contents, &self.new_contents)
+            .diff_lines(self.original_contents.as_ref(), self.new_contents.as_ref())
             .unified_diff()
             .context_radius(context)
             .to_string();

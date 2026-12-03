@@ -140,7 +140,10 @@
     "RateLimitWindow": {
       "properties": {
         "resetsAt": {
+          "description": "Reset time as seconds since the Unix epoch, or null when unavailable.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"
@@ -148,10 +151,14 @@
         },
         "usedPercent": {
           "format": "int32",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
           "type": "integer"
         },
         "windowDurationMins": {
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": 0.0,
           "type": [
             "integer",
             "null"
@@ -170,10 +177,15 @@
         },
         "remainingPercent": {
           "format": "int32",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
           "type": "integer"
         },
         "resetsAt": {
+          "description": "Reset time as seconds since the Unix epoch.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer"
         },
         "used": {

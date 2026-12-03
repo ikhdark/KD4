@@ -1,18 +1,19 @@
 //! Model-visible output selection, authenticated recovery and bounded delivery.
 
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
+use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::protocol::DeterministicContinuationClass;
 use codex_protocol::protocol::DeterministicContinuationHostAction;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_tools::CanonicalByteRange;
-use codex_tools::CanonicalJsonPointer;
+use codex_tools::CanonicalJsonIndex;
 use codex_tools::CanonicalToolResult;
 use codex_tools::CanonicalToolResultKind;
 use codex_tools::ToolName;
@@ -72,6 +73,8 @@ pub(crate) struct ModelToolProjection {
     pub(super) deterministic_continuation_content: Vec<Value>,
     pub(super) source_dependencies: std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
     applied_token_limit: usize,
+    response_non_text_tokens: usize,
+    response_non_text_bytes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -112,8 +115,8 @@ impl ModelToolProjection {
         if self.passthrough_response {
             return self.original_response.clone();
         }
-        projected_response_item(
-            self.original_response.clone(),
+        project_borrowed_response_item(
+            &self.original_response,
             self.bounded.rendered().to_string(),
             self.preserve_non_text_content,
         )
@@ -174,21 +177,17 @@ impl ModelToolProjection {
             let preserved_start = preserved.len();
             preserved.extend(continuation.preserved_content.iter().cloned());
             candidate.result["preserved_content"] = Value::Array(preserved);
-            let selected_text = without_preserved_recovery_text(
-                &projected_text,
-                candidate.result["preserved_content"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default(),
-            );
+            // Equal bytes do not establish provenance: the cell may have
+            // printed the same text independently of the structured read.
+            let selected_text = projected_text.as_str();
             let accepted_candidate =
-                [selected_text.as_str(), ""]
+                [selected_text, ""]
                     .into_iter()
                     .find_map(|selected_text| {
                         let candidate_bounded = serialize_projection_with_limit(
                             candidate.clone(),
                             selected_text,
-                            self.applied_token_limit,
+                            self.applied_token_limit.saturating_sub(self.response_non_text_tokens),
                         )?;
                         let accepted_envelope = candidate_bounded.envelope().cloned()?;
                         drained_content_survived(
@@ -209,76 +208,13 @@ impl ModelToolProjection {
         }
         self.bounded = bounded;
         let rendered = self.bounded.rendered().to_string();
-        self.projected_tokens = approx_token_count(&rendered) as u64;
-        self.model_bytes = rendered.len() as u64;
+        self.projected_tokens = approx_token_count(&rendered).saturating_add(self.response_non_text_tokens) as u64;
+        self.model_bytes = rendered.len().saturating_add(self.response_non_text_bytes) as u64;
         if let Some(candidate) = &mut self.candidate {
             candidate.bounded_model_output = Arc::new(rendered);
         }
         accepted
     }
-}
-
-// A code-mode cell often prints the recovered selection itself. The owner
-// envelope also preserves that selection, so remove only exact copies from
-// the presentation string before adding the authoritative structured value.
-fn without_preserved_recovery_text(selected: &str, preserved: &[Value]) -> String {
-    let mut selected = selected.to_string();
-    for value in preserved {
-        if value.get("artifact_id").is_none() || value.get("results").is_none() {
-            continue;
-        }
-        for serialized in [
-            serde_json::to_string(value),
-            serde_json::to_string_pretty(value),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            selected = selected.replace(&serialized, "");
-        }
-        let Some(results) = value["results"].as_array() else {
-            continue;
-        };
-        for result in results {
-            let texts = result
-                .get("text")
-                .and_then(Value::as_str)
-                .into_iter()
-                .chain(
-                    result["value"]["hydrated_ranges"]
-                        .as_array()
-                        .filter(|_| {
-                            result["selector"]["kind"] == "search" && result["status"] == "ok"
-                        })
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|range| range["text"].as_str()),
-                );
-            for text in texts.filter(|text| !text.is_empty()).flat_map(|text| {
-                std::iter::once(text.to_string()).chain(serde_json::to_string(text).ok())
-            }) {
-                // Only remove a complete printed selection, never a substring
-                // of a cell's independent commentary or another result.
-                let mut ranges = selected
-                    .match_indices(text.as_str())
-                    .filter_map(|(start, value)| {
-                        let end = start + value.len();
-                        ((start == 0
-                            || text.starts_with('\n')
-                            || selected[..start].ends_with('\n'))
-                            && (end == selected.len()
-                                || text.ends_with('\n')
-                                || selected[end..].starts_with('\n')))
-                        .then_some(start..end)
-                    })
-                    .collect::<Vec<_>>();
-                for range in ranges.drain(..).rev() {
-                    selected.replace_range(range, "");
-                }
-            }
-        }
-    }
-    selected
 }
 
 pub(super) fn valid_owner_drained_receipt(receipt: &TurnTimingDeterministicContinuationReceipt) -> bool {
@@ -312,6 +248,10 @@ pub(super) struct ModelProjectionInput {
     projection_truncated: bool,
     /// The producer or truncation needs a durable canonical artifact.
     canonical_artifact_required: bool,
+    /// These packets can have recovery, but are ineligible for retirement.
+    live_code_mode_output: bool,
+    /// Recovery-only projections have no retirement candidate to register.
+    recovery_owner: Option<Arc<crate::session::Session>>,
     predetermined_ranges: Vec<ToolOutputProjectionRange>,
     predetermined_json_pointers: Vec<ToolOutputProjectionJsonPointer>,
     original_response: ResponseInputItem,
@@ -435,8 +375,12 @@ pub(super) async fn prepare_model_projection(
                 .iter()
                 .any(crate::tools::code_mode::command_owns_work)
         });
-    if admit_code_mode_output
-        && (metadata.outcome == ToolOutputOutcome::Yielded || has_running_nested_command)
+    let live_code_mode_output = admit_code_mode_output
+        && (metadata.outcome == ToolOutputOutcome::Yielded || has_running_nested_command);
+    if live_code_mode_output
+        && metadata.essential_inline
+            .get(crate::tools::code_mode::VISIBLE_OUTPUT_TRUNCATED_KEY)
+            != Some(&Value::Bool(true))
     {
         return None;
     }
@@ -444,7 +388,7 @@ pub(super) async fn prepare_model_projection(
         (metadata.spillable_text.len() > 1).then(|| metadata.spillable_text.join("\n"));
     let spillable_text = joined_spillable_text
         .as_deref()
-        .or_else(|| metadata.spillable_text.first().map(String::as_str))
+        .or_else(|| metadata.spillable_text.first().map(AsRef::as_ref))
         .unwrap_or_default();
     if spillable_text.is_empty() && preserved_content.is_empty() && metadata.fragments.is_empty() {
         return None;
@@ -551,6 +495,7 @@ pub(super) async fn prepare_model_projection(
         limits.applied_limit,
         limits.hard_limit,
     );
+    let mut typed_projection_bounded = false;
     let (typed_projected_text, selection_facts) =
         if materialization == ProjectionMaterialization::InlineCarrier {
             (
@@ -582,11 +527,22 @@ pub(super) async fn prepare_model_projection(
                     partial_ids: Vec::new(),
                 },
             )
+        } else if materialization == ProjectionMaterialization::AdmissionOnly {
+            // Admission delivers the producer's packet. Only its directory
+            // uses the deduplicated fragment identities, never rendered text.
+            (None, full_typed_fragment_facts(&metadata.fragments))
         } else {
-            // Select from original fragments only after the rendered header is sized.
-            let (text, facts) = select_typed_projection_fragments(&metadata.fragments, usize::MAX);
+            // If distinct raw fragment bytes alone exceed the carrier
+            // ceiling, a full rendered candidate cannot fit even before its
+            // headings and envelope. Avoid materializing it; the serializer
+            // can still refit directly from the original fragments.
+            typed_projection_bounded =
+                distinct_fragment_bytes_exceed(&metadata.fragments, applied_token_limit);
+            let ceiling = if typed_projection_bounded { applied_token_limit } else { usize::MAX };
+            let (text, facts) = select_typed_projection_fragments(&metadata.fragments, ceiling);
             (Some(text), facts)
         };
+    let projection_truncated = projection_truncated || typed_projection_bounded;
 
     let mut canonical = result
         .result
@@ -665,6 +621,9 @@ pub(super) async fn prepare_model_projection(
         &invocation.payload,
         parsed_function_arguments,
     );
+    let recovery_owner = (live_code_mode_output || (force_inline_carrier && metadata.essential_inline
+        .get(crate::tools::code_mode::VISIBLE_OUTPUT_TRUNCATED_KEY) == Some(&Value::Bool(true))))
+        .then(|| Arc::clone(&invocation.session));
     Some(ModelProjectionInput {
         fragments: metadata.fragments,
         outcome: metadata.outcome,
@@ -672,11 +631,15 @@ pub(super) async fn prepare_model_projection(
         origin_call_id: result.call_id.clone(),
         selection_facts,
         applied_token_limit,
-        projected_text: typed_projected_text.unwrap_or_else(|| {
-            joined_spillable_text.unwrap_or_else(|| {
-                metadata.spillable_text.into_iter().next().unwrap_or_default()
+        projected_text: if materialization == ProjectionMaterialization::AdmissionOnly {
+            String::new()
+        } else {
+            typed_projected_text.unwrap_or_else(|| {
+                joined_spillable_text.unwrap_or_else(|| {
+                    metadata.spillable_text.into_iter().next().map(|text| text.to_string()).unwrap_or_default()
+                })
             })
-        }),
+        },
         non_text_tokens,
         non_text_bytes: non_text_projection_byte_cost(&preserved_content),
         preserved_content,
@@ -692,6 +655,8 @@ pub(super) async fn prepare_model_projection(
         source_dependencies,
         projection_truncated,
         canonical_artifact_required: needs_canonical_artifact,
+        live_code_mode_output,
+        recovery_owner,
         predetermined_ranges: metadata.predetermined_ranges,
         predetermined_json_pointers: metadata.predetermined_json_pointers,
         original_response,
@@ -719,7 +684,7 @@ fn admission_fallback_metadata(
         outcome,
         diagnostic_class: ToolOutputDiagnosticClass::Normal,
         fragments: Vec::new(),
-        spillable_text: vec![spillable_text],
+        spillable_text: vec![spillable_text.into()],
         essential_inline: serde_json::json!({}),
         requested_limit: None,
         predetermined_ranges: Vec::new(),
@@ -789,20 +754,25 @@ fn history_output_body_text(body: &FunctionCallOutputBody) -> Option<String> {
 }
 
 pub(super) fn consolidated_history_output_text(response: &ResponseInputItem) -> String {
+    let mcp_body;
     let body = match response {
         ResponseInputItem::FunctionCallOutput { output, .. }
-        | ResponseInputItem::CustomToolCallOutput { output, .. } => output.body.clone(),
+        | ResponseInputItem::CustomToolCallOutput { output, .. } => &output.body,
         ResponseInputItem::McpToolCallOutput { output, .. } => {
-            output.as_function_call_output_payload().body
+            mcp_body = output.as_function_call_output_payload().body;
+            if let FunctionCallOutputBody::Text(text) = mcp_body {
+                return text;
+            }
+            &mcp_body
         }
         _ => return String::new(),
     };
     match body {
-        FunctionCallOutputBody::Text(text) => text,
+        FunctionCallOutputBody::Text(text) => text.clone(),
         FunctionCallOutputBody::ContentItems(items) => items
-            .into_iter()
+            .iter()
             .filter_map(|item| match item {
-                FunctionCallOutputContentItem::InputText { text } => Some(text),
+                FunctionCallOutputContentItem::InputText { text } => Some(text.as_str()),
                 FunctionCallOutputContentItem::InputImage { .. }
                 | FunctionCallOutputContentItem::EncryptedContent { .. } => None,
             })
@@ -858,11 +828,12 @@ fn canonical_projection_sections(
         .chain(predetermined_json_pointers.iter().filter_map(|selector| {
             canonical
                 .json_pointers
-                .get(&selector.pointer)
-                .map(|pointer| (selector.id.as_str(), pointer.range))
+                .range(&selector.pointer)
+                .map(|range| (selector.id.as_str(), range))
         }))
         .collect::<HashMap<_, _>>();
     let mut cursor = 0_usize;
+    let mut search_budget = canonical.bytes.len().saturating_mul(4);
     let mut sections = fragments
         .iter()
         .enumerate()
@@ -872,16 +843,20 @@ fn canonical_projection_sections(
                 .clone()
                 .unwrap_or_else(|| format!("fragment:{index}"));
             let range = declared_ranges.get(id.as_str()).copied().or_else(|| {
-                if fragment.text.is_empty() {
+                let bytes = &canonical.bytes[cursor..];
+                if fragment.text.is_empty() || bytes.len() > search_budget {
                     return None;
                 }
-                memchr::memmem::find(&canonical.bytes[cursor..], fragment.text.as_bytes())
-                    .map(|offset| {
-                        let start = cursor + offset;
-                        let end = start + fragment.text.len();
-                        cursor = end;
-                        CanonicalByteRange::new(start as u64, end as u64)
-                    })
+                let offset = memchr::memmem::find(bytes, fragment.text.as_bytes());
+                search_budget = search_budget.saturating_sub(
+                    offset.map_or(bytes.len(), |offset| offset.saturating_add(fragment.text.len())),
+                );
+                offset.map(|offset| {
+                    let start = cursor + offset;
+                    let end = start + fragment.text.len();
+                    cursor = end;
+                    CanonicalByteRange::new(start as u64, end as u64)
+                })
             })?;
             Some(ToolProjectionSection {
                 exact_bytes: range.len(),
@@ -917,29 +892,21 @@ fn canonical_projection_sections(
     }
     for selector in predetermined_json_pointers {
         if section_ids.insert(selector.id.clone())
-            && let Some(pointer) = canonical.json_pointers.get(&selector.pointer)
+            && let Some(range) = canonical.json_pointers.range(&selector.pointer)
         {
             sections.push(omitted_projection_section(
                 selector.id.clone(),
-                pointer.range,
+                range,
             ));
         }
     }
 
     if canonical.kind == CanonicalToolResultKind::Json {
         const MAX_TOP_LEVEL_JSON_SECTIONS: usize = 64;
-        if let Some(root) = canonical.json_pointers.get("") {
-            for pointer in root
-                .direct_children
-                .iter()
-                .take(MAX_TOP_LEVEL_JSON_SECTIONS)
-            {
-                let id = format!("json:{pointer}");
-                if section_ids.insert(id.clone())
-                    && let Some(entry) = canonical.json_pointers.get(pointer)
-                {
-                    sections.push(omitted_projection_section(id, entry.range));
-                }
+        for (pointer, range) in canonical.json_pointers.root_children(MAX_TOP_LEVEL_JSON_SECTIONS) {
+            let id = format!("json:{pointer}");
+            if section_ids.insert(id.clone()) {
+                sections.push(omitted_projection_section(id, range));
             }
         }
     }
@@ -1022,23 +989,61 @@ const PROJECTION_FRAGMENT_KIND_ORDER: [ToolOutputProjectionFragmentKind; 4] = [
     ToolOutputProjectionFragmentKind::ContextualSpillableText,
 ];
 
+fn distinct_fragment_bytes_exceed(
+    fragments: &[ToolOutputProjectionFragment],
+    token_limit: usize,
+) -> bool {
+    let byte_limit = codex_utils_string::approx_bytes_for_tokens(token_limit);
+    let mut seen = HashSet::new();
+    let mut bytes = 0usize;
+    fragments.iter().filter(|fragment| seen.insert(*fragment)).any(|fragment| {
+        bytes = bytes.saturating_add(fragment.text.len());
+        bytes > byte_limit
+    })
+}
+
+fn unique_projection_fragments(
+    fragments: &[ToolOutputProjectionFragment],
+) -> Vec<(usize, &ToolOutputProjectionFragment)> {
+    let mut seen = HashSet::new();
+    fragments.iter().enumerate().filter(|(_, fragment)| seen.insert(*fragment)).collect()
+}
+
+fn full_typed_fragment_facts(fragments: &[ToolOutputProjectionFragment]) -> ProjectionSelectionFacts {
+    let unique = unique_projection_fragments(fragments);
+    let id_for = |(index, fragment): &(usize, &ToolOutputProjectionFragment)| {
+        fragment.id.clone().unwrap_or_else(|| format!("fragment:{index}"))
+    };
+    let selected_ids = PROJECTION_FRAGMENT_KIND_ORDER.into_iter().flat_map(|kind| {
+        unique.iter().filter(move |(_, fragment)| fragment.kind == kind && !fragment.text.is_empty())
+    }).map(id_for).collect::<Vec<_>>();
+    let selected_id_set = selected_ids.iter().collect::<HashSet<_>>();
+    let omitted_inline_ids = unique.iter().map(id_for)
+        .filter(|id| !selected_id_set.contains(id)).collect();
+    ProjectionSelectionFacts {
+        mode: "typed_fragments",
+        available_fragments: fragments.len(),
+        selected_fragments: selected_ids.len(),
+        exact_duplicates_removed: fragments.len().saturating_sub(unique.len()),
+        selected_ids,
+        omitted_inline_ids,
+        partial_ids: Vec::new(),
+    }
+}
+
 fn select_typed_projection_fragments(
     fragments: &[ToolOutputProjectionFragment],
     token_limit: usize,
 ) -> (String, ProjectionSelectionFacts) {
-    let mut seen = HashSet::new();
-    let unique = fragments
-        .iter()
-        .filter(|fragment| seen.insert(*fragment))
-        .collect::<Vec<_>>();
+    let unique = unique_projection_fragments(fragments);
     let exact_duplicates_removed = fragments.len().saturating_sub(unique.len());
     let active_kinds = PROJECTION_FRAGMENT_KIND_ORDER
         .iter()
-        .filter(|kind| unique.iter().any(|fragment| fragment.kind == **kind))
+        .filter(|kind| unique.iter().any(|(_, fragment)| fragment.kind == **kind))
         .count();
     let active_headings = PROJECTION_FRAGMENT_KIND_ORDER
         .iter()
-        .filter(|kind| unique.iter().any(|fragment| fragment.kind == **kind))
+        .filter(|kind| unique.iter().any(|(_, fragment)| fragment.kind == **kind))
         .map(|kind| fragment_section_heading(*kind))
         .collect::<Vec<_>>();
     // Approximate-token counting carries per-call framing overhead. Count the
@@ -1052,8 +1057,8 @@ fn select_typed_projection_fragments(
     let demands = PROJECTION_FRAGMENT_KIND_ORDER.map(|kind| {
         unique
             .iter()
-            .filter(|fragment| fragment.kind == kind)
-            .map(|fragment| approx_token_count(&fragment.text).saturating_add(1))
+            .filter(|(_, fragment)| fragment.kind == kind)
+            .map(|(_, fragment)| approx_token_count(&fragment.text).saturating_add(1))
             .sum::<usize>()
     });
     let mut allocations = demands.map(|demand| demand.min(section_budget));
@@ -1073,14 +1078,15 @@ fn select_typed_projection_fragments(
     for (kind, allocation) in PROJECTION_FRAGMENT_KIND_ORDER.into_iter().zip(allocations) {
         let section_fragments = unique
             .iter()
-            .filter(|fragment| fragment.kind == kind)
+            .filter(|(_, fragment)| fragment.kind == kind)
+            .copied()
             .collect::<Vec<_>>();
         if section_fragments.is_empty() {
             continue;
         }
         let mut remaining_budget = allocation;
         let mut bounded_fragments = Vec::new();
-        for fragment in section_fragments {
+        for (index, fragment) in section_fragments {
             if remaining_budget == 0 {
                 break;
             }
@@ -1090,7 +1096,7 @@ fn select_typed_projection_fragments(
             }
             remaining_budget = remaining_budget.saturating_sub(separator_tokens);
             let bounded = if token_limit == usize::MAX {
-                fragment.text.clone()
+                fragment.text.to_string()
             } else if let Some(source) = &fragment.shell_output {
                 crate::tools::shell_output_summary::summarize_shell_output_for_model_with_streams(
                     &fragment.text,
@@ -1126,12 +1132,12 @@ fn select_typed_projection_fragments(
                 continue;
             }
             remaining_budget = remaining_budget.saturating_sub(approx_token_count(&bounded));
-            if let Some(id) = &fragment.id {
-                selected_ids.push(id.clone());
-                if bounded != fragment.text {
-                    partial_ids.push(id.clone());
-                }
+            let id = fragment.id.clone().unwrap_or_else(|| format!("fragment:{index}"));
+            let original: &str = &fragment.text;
+            if bounded.as_str() != original {
+                partial_ids.push(id.clone());
             }
+            selected_ids.push(id);
             bounded_fragments.push(bounded);
         }
         if bounded_fragments.is_empty() {
@@ -1156,9 +1162,8 @@ fn select_typed_projection_fragments(
     let selected_id_set = selected_ids.iter().collect::<HashSet<_>>();
     let omitted_inline_ids = unique
         .iter()
-        .filter_map(|fragment| fragment.id.as_ref())
+        .map(|(index, fragment)| fragment.id.clone().unwrap_or_else(|| format!("fragment:{index}")))
         .filter(|id| !selected_id_set.contains(id))
-        .cloned()
         .collect();
     (
         selected_text,
@@ -1422,7 +1427,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
     let ModelProjectionInput {
         fragments,
         outcome,
-        essential_inline,
+        mut essential_inline,
         origin_call_id,
         selection_facts,
         mut applied_token_limit,
@@ -1442,6 +1447,8 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         source_dependencies,
         projection_truncated,
         canonical_artifact_required,
+        live_code_mode_output,
+        recovery_owner,
         predetermined_ranges,
         predetermined_json_pointers,
         original_response,
@@ -1454,7 +1461,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         .get(crate::tools::code_mode::VISIBLE_OUTPUT_TRUNCATED_KEY)
         == Some(&Value::Bool(true));
     let missing_selector = essential_inline.get("cell_output_recovery_selector");
-    let cell_pages = (materialization == ProjectionMaterialization::AdmissionOnly
+    let cell_pages = (materialization != ProjectionMaterialization::CanonicalArtifact
         && visible_output_truncated)
         .then(|| missing_selector.and_then(|selector| cell_recovery_pages(&canonical, selector)))
         .flatten();
@@ -1470,15 +1477,18 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         && !canonical_artifact_required
         && !admission_only_artifact_is_profitable(&canonical);
     let persisted_artifact =
-        if materialization == ProjectionMaterialization::InlineCarrier || lazy_inline_admission {
+        if (materialization == ProjectionMaterialization::InlineCarrier && recovery_owner.is_none())
+            || lazy_inline_admission {
             None
         } else {
             let existing_artifact_id = essential_inline
                 .get("raw_output_artifact_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let mut artifact_created = existing_artifact_id.is_none();
-            let artifact = if let Some(artifact_id) = existing_artifact_id {
+            let mut artifact_created = recovery_owner.is_some() || existing_artifact_id.is_none();
+            let artifact = if let Some(owner) = recovery_owner {
+                owner.create_source_snapshot_artifact(origin_call_id.clone(), Arc::new(canonical.clone()), None).await
+            } else if let Some(artifact_id) = existing_artifact_id {
                 let attached = attach_canonical_output_artifact(&codex_home, &thread_id, &artifact_id, &canonical)
                     .await;
             if attached.complete && attached.retained_bytes == canonical.exact_bytes {
@@ -1547,6 +1557,30 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         ToolOutputOutcome::Skipped => "skipped",
     };
     if materialization == ProjectionMaterialization::InlineCarrier {
+        let artifact_id = persisted_artifact.as_ref().map(|(_, id, _)| id.clone());
+        let projected_text = if let Some(id) = artifact_id.as_deref() {
+            let selector = if cell_pages.is_some() {
+                cell_recovery_section_selector(CELL_RECOVERY_START)
+            } else {
+                let mut selector = missing_selector.cloned().unwrap_or_else(|| {
+                    serde_json::json!({"kind":"bytes","start":0,"end":canonical.exact_bytes.min(4096)})
+                });
+                if let Some(selector) = selector.as_object_mut() {
+                    selector.remove("ranges");
+                }
+                selector
+            };
+            essential_inline["cell_output_recovery"] = serde_json::json!({
+                "tool": "read_tool_output",
+                "arguments": {"artifact_id": id, "selectors": [selector]},
+            });
+            projected_text.replace("artifact_id={cell_output_artifact_id}", &format!("artifact_id={id}"))
+        } else if visible_output_truncated {
+            essential_inline["cell_output_recovery"] = serde_json::json!({"status":"saved_output_unavailable"});
+            projected_text.replace("artifact_id={cell_output_artifact_id}", "saved output unavailable")
+        } else {
+            projected_text
+        };
         let result_value = serde_json::json!({
             "essential": essential_inline,
             "selection": {
@@ -1573,7 +1607,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             canonical_complete: canonical.complete,
             model_bytes: 0,
             model_approximate_tokens: 0,
-            artifact_id: None,
+            artifact_id,
             sections: Vec::new(),
             omitted_sections: Vec::new(),
             result: result_value,
@@ -1594,14 +1628,16 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             canonical_tokens: canonical.approximate_tokens,
             canonical_sha256: canonical_sha256.clone(),
             model_bytes: rendered.len().saturating_add(retained_non_text_bytes) as u64,
-            artifact_created: false,
-            artifact_reused: false,
-            projection_truncated,
+            artifact_created: persisted_artifact.as_ref().is_some_and(|(_, _, created)| *created),
+            artifact_reused: persisted_artifact.as_ref().is_some_and(|(_, _, created)| !*created),
+            projection_truncated: projection_truncated || visible_output_truncated,
             omitted_sections: 0,
             deterministic_continuation_receipt: None,
             deterministic_continuation_content: Vec::new(),
             source_dependencies,
             applied_token_limit: total_applied_token_limit,
+            response_non_text_tokens: retained_non_text_tokens,
+            response_non_text_bytes: retained_non_text_bytes,
         });
     }
     // Admission preserves the producer's packet rather than applying the
@@ -1639,6 +1675,8 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             deterministic_continuation_content: Vec::new(),
             source_dependencies: source_dependencies.clone(),
             applied_token_limit: total_applied_token_limit,
+            response_non_text_tokens: retained_non_text_tokens,
+            response_non_text_bytes: retained_non_text_bytes,
         }
     };
     let Some((artifact, artifact_id, artifact_created)) = persisted_artifact else {
@@ -1691,7 +1729,42 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                 .get("cell_output_packet_token_limit")
                 .and_then(Value::as_u64)
                 .and_then(|limit| usize::try_from(limit).ok());
-            let compact_text = || format!("{qualified}\n{compact}");
+            let fits = |text: &str| fit_limit.is_none_or(|limit| {
+                codex_utils_output_truncation::model_token_count(text) <= limit
+            });
+            let compact_text = || {
+                let full = format!("{qualified}\n{compact}");
+                if fits(&full) {
+                    return full;
+                }
+                let notice = compact.to_string();
+                let minimal = serde_json::json!({"output_truncated": true, "artifact_id": artifact_id}).to_string();
+                // Do not recut a live packet through its status or continuation
+                // controls. The producer already reserved notice space. If
+                // mandatory controls exceed that estimate, keep the controls
+                // and use only the minimal recovery identity.
+                if live_code_mode_output {
+                    return format!("{qualified}\n{minimal}");
+                }
+                let tail = if fits(&notice) { &notice } else { &minimal };
+                if !fits(tail) {
+                    // The producer normally reserves room for the artifact ID.
+                    // Keep the bound even for a malformed or tiny producer limit.
+                    return String::new();
+                }
+                let mut budget = fit_limit.unwrap_or(usize::MAX).saturating_sub(
+                    codex_utils_output_truncation::model_token_count(tail),
+                );
+                while budget > 0 {
+                    let preview = bounded_fragment_text(&qualified, budget);
+                    let joined = format!("{preview}\n{tail}");
+                    if fits(&joined) {
+                        return joined;
+                    }
+                    budget /= 2;
+                }
+                tail.to_owned()
+            };
             let text = if let Some(pages) = &cell_pages {
                 let continuation = pages.continuation();
                 let mut notice = compact.clone();
@@ -1706,9 +1779,6 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                     notice["continuation"] = continuation;
                 }
                 let text = format!("{qualified}\n{notice}");
-                let fits = |text: &str| fit_limit.is_none_or(|limit| {
-                    codex_utils_output_truncation::model_token_count(text) <= limit
-                });
                 if fits(&text) {
                     text
                 } else {
@@ -1736,7 +1806,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             bounded,
             passthrough_response: true,
             preserve_non_text_content: true,
-            candidate: Some(crate::tool_history::ToolHistoryCandidate {
+            candidate: (!live_code_mode_output).then(|| crate::tool_history::ToolHistoryCandidate {
                 call_id: origin_call_id,
                 tool_identity: tool_name,
                 semantic_class,
@@ -1771,6 +1841,8 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
             deterministic_continuation_content: Vec::new(),
             source_dependencies,
             applied_token_limit: total_applied_token_limit,
+            response_non_text_tokens: retained_non_text_tokens,
+            response_non_text_bytes: retained_non_text_bytes,
         });
     }
     let preserved_content_start = preserved_content.len();
@@ -1857,6 +1929,7 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
                 if let Some(receipt) = receipt {
                     let mut with_content = base.clone();
                     append_projection_recovery(&mut with_content, &content);
+                    mark_delivered_recovery_sections(&mut with_content, &content);
                     let rendered = render_projection_with_exact_metrics(&mut with_content)?;
                     let recovered = if with_content.model_approximate_tokens
                         <= applied_token_limit as u64
@@ -1939,7 +2012,64 @@ pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<
         deterministic_continuation_content,
         source_dependencies,
         applied_token_limit: total_applied_token_limit,
+        response_non_text_tokens: retained_non_text_tokens,
+        response_non_text_bytes: retained_non_text_bytes,
     })
+}
+
+fn project_borrowed_response_item(
+    original: &ResponseInputItem,
+    rendered: String,
+    preserve_non_text_content: bool,
+) -> ResponseInputItem {
+    let project_function = |output: &FunctionCallOutputPayload, rendered| {
+        let body = match &output.body {
+            FunctionCallOutputBody::ContentItems(items) if preserve_non_text_content => {
+                FunctionCallOutputBody::ContentItems(
+                    std::iter::once(FunctionCallOutputContentItem::InputText { text: rendered })
+                        .chain(items.iter().filter(|item| {
+                            !matches!(item, FunctionCallOutputContentItem::InputText { .. })
+                        }).cloned())
+                        .collect(),
+                )
+            }
+            _ => FunctionCallOutputBody::Text(rendered),
+        };
+        FunctionCallOutputPayload { body, success: output.success }
+    };
+    match original {
+        ResponseInputItem::FunctionCallOutput { call_id, output } => {
+            ResponseInputItem::FunctionCallOutput {
+                call_id: call_id.clone(),
+                output: project_function(output, rendered),
+            }
+        }
+        ResponseInputItem::CustomToolCallOutput { call_id, name, output } => {
+            ResponseInputItem::CustomToolCallOutput {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                output: project_function(output, rendered),
+            }
+        }
+        ResponseInputItem::McpToolCallOutput { call_id, output } => {
+            let mut content = vec![serde_json::json!({ "type": "text", "text": rendered })];
+            if preserve_non_text_content {
+                content.extend(output.content.iter().filter(|item| {
+                    item.get("type").and_then(Value::as_str) != Some("text")
+                }).cloned());
+            }
+            ResponseInputItem::McpToolCallOutput {
+                call_id: call_id.clone(),
+                output: CallToolResult {
+                    content,
+                    structured_content: None,
+                    is_error: output.is_error,
+                    meta: output.meta.clone(),
+                },
+            }
+        }
+        other => other.clone(),
+    }
 }
 
 fn projected_response_item(
@@ -2073,7 +2203,7 @@ fn validated_omitted_predetermined_ranges(
 
 fn validated_predetermined_json_pointers(
     pointers: &[ToolOutputProjectionJsonPointer],
-    canonical_json_pointers: &BTreeMap<String, CanonicalJsonPointer>,
+    canonical_json_pointers: &CanonicalJsonIndex,
 ) -> Vec<ToolOutputProjectionJsonPointer> {
     if pointers.is_empty() || pointers.len() > 64 {
         return Vec::new();
@@ -2092,7 +2222,7 @@ fn validated_predetermined_json_pointers(
             || !selector.pointer.starts_with('/')
             || !ids.insert(selector.id.clone())
             || !selectors.insert(selector.pointer.clone())
-            || !canonical_json_pointers.contains_key(&selector.pointer)
+            || canonical_json_pointers.range(&selector.pointer).is_none()
     }) {
         return Vec::new();
     }
@@ -2102,7 +2232,7 @@ fn validated_predetermined_json_pointers(
 fn validated_omitted_predetermined_json_pointers(
     pointers: &[ToolOutputProjectionJsonPointer],
     sections: &[ToolProjectionSection],
-    canonical_json_pointers: &BTreeMap<String, CanonicalJsonPointer>,
+    canonical_json_pointers: &CanonicalJsonIndex,
 ) -> Vec<ToolOutputProjectionJsonPointer> {
     let validated = validated_predetermined_json_pointers(pointers, canonical_json_pointers);
     if !pointers.is_empty() && validated.len() != pointers.len() {
@@ -2132,7 +2262,7 @@ fn validated_omitted_predetermined_selectors(
     ranges: &[ToolOutputProjectionRange],
     pointers: &[ToolOutputProjectionJsonPointer],
     sections: &[ToolProjectionSection],
-    canonical_json_pointers: &BTreeMap<String, CanonicalJsonPointer>,
+    canonical_json_pointers: &CanonicalJsonIndex,
 ) -> (
     Vec<ToolOutputProjectionRange>,
     Vec<ToolOutputProjectionJsonPointer>,
@@ -2183,7 +2313,7 @@ async fn drain_predetermined_artifact_selectors(
     ranges: &[ToolOutputProjectionRange],
     json_pointers: &[ToolOutputProjectionJsonPointer],
     sections: &[ToolProjectionSection],
-    canonical_json_pointers: &BTreeMap<String, CanonicalJsonPointer>,
+    canonical_json_pointers: &CanonicalJsonIndex,
     token_ceiling: usize,
     producer: Option<&CanonicalToolResult>,
 ) -> (
@@ -2290,8 +2420,8 @@ async fn drain_predetermined_artifact_selectors(
                     continue;
                 };
                 if !canonical_json_pointers
-                    .get(pointer)
-                    .is_some_and(|entry| selected.canonical_range == Some(entry.range))
+                    .range(pointer)
+                    .is_some_and(|range| selected.canonical_range == Some(range))
                 {
                     continue;
                 }
@@ -2384,6 +2514,21 @@ fn recovery_matches_section_identity(
         end = expected.end;
     }
     end == actual.end
+}
+
+// Only the owner-created, accepted drain enters here. Each delivered
+// range ID was verified against the section's exact byte coordinates.
+fn mark_delivered_recovery_sections(envelope: &mut ToolProjectionV1, content: &[Value]) {
+    for id in content.iter()
+        .filter_map(|record| record["predetermined_ranges"].as_array())
+        .flatten()
+        .filter_map(|range| range["id"].as_str())
+    {
+        if let Some(section) = envelope.sections.iter_mut().find(|section| section.id == id) {
+            section.inclusion = ToolProjectionInclusion::Included;
+        }
+        envelope.omitted_sections.retain(|section| section != id);
+    }
 }
 
 fn append_projection_recovery(envelope: &mut ToolProjectionV1, content: &[Value]) {

@@ -17,7 +17,8 @@
         "indices": {
           "items": {
             "format": "uint32",
-            "minimum": 0.0,
+            "maximum": 4294967295,
+            "minimum": 0,
             "type": "integer"
           },
           "type": [
@@ -36,7 +37,8 @@
         },
         "score": {
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -72,7 +74,8 @@
       "default": 0,
       "description": "Number of indexed files and directories, including entries that did not match.",
       "format": "uint",
-      "minimum": 0.0,
+      "maximum": 18446744073709551615,
+      "minimum": 0,
       "type": "integer"
     },
     "sessionId": {
@@ -82,7 +85,8 @@
       "default": 0,
       "description": "Matches found among scanned entries, before the result limit is applied. Zero when the query is empty and results are suppressed.",
       "format": "uint",
-      "minimum": 0.0,
+      "maximum": 18446744073709551615,
+      "minimum": 0,
       "type": "integer"
     },
     "walkComplete": {

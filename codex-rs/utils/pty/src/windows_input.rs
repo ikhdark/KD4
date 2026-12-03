@@ -13,20 +13,34 @@ pub struct WindowsTtyInputNormalizer {
 
 impl WindowsTtyInputNormalizer {
     pub fn normalize(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut normalized = Vec::with_capacity(bytes.len());
-        for &byte in bytes {
-            match byte {
-                b'\x08' => normalized.push(b'\x7f'),
-                b'\n' => {
-                    if !self.previous_was_cr {
-                        normalized.push(b'\r');
-                    }
-                }
-                _ => normalized.push(byte),
-            }
-            self.previous_was_cr = byte == b'\r';
-        }
+        let mut normalized = bytes.to_vec();
+        self.normalize_in_place(&mut normalized);
         normalized
+    }
+
+    /// Normalize the bytes already held in stdin custody without allocating a
+    /// second buffer or releasing the charge for any compacted bytes early.
+    pub fn normalize_payload(&mut self, payload: &mut crate::StdinPayload) {
+        self.normalize_in_place(payload.bytes_for_normalization());
+    }
+
+    fn normalize_in_place(&mut self, bytes: &mut Vec<u8>) {
+        let mut write = 0;
+        for read in 0..bytes.len() {
+            let byte = bytes[read];
+            let normalized = match byte {
+                b'\x08' => Some(b'\x7f'),
+                b'\n' if self.previous_was_cr => None,
+                b'\n' => Some(b'\r'),
+                _ => Some(byte),
+            };
+            self.previous_was_cr = byte == b'\r';
+            if let Some(normalized) = normalized {
+                bytes[write] = normalized;
+                write += 1;
+            }
+        }
+        bytes.truncate(write);
     }
 }
 

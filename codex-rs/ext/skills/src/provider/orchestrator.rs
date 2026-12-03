@@ -8,6 +8,7 @@ use codex_protocol::mcp::ResourceContent;
 use tokio::time::Instant;
 use url::Url;
 
+use crate::catalog::MAX_QUALIFIED_SKILL_NAME_CHARS;
 use crate::catalog::SkillAuthority;
 use crate::catalog::SkillCatalog;
 use crate::catalog::SkillCatalogEntry;
@@ -31,7 +32,6 @@ const MAX_RAW_RESOURCE_RECORDS: usize = 512;
 const MAX_ORCHESTRATOR_SKILLS: usize = 100;
 const MAX_NORMALIZATION_INPUT_BYTES: usize = 16 * 1024;
 const MAX_SKILL_NAME_CHARS: usize = 64;
-const MAX_QUALIFIED_SKILL_NAME_CHARS: usize = 128;
 const MAX_SKILL_PACKAGE_URI_CHARS: usize = 1_024;
 const MAX_SKILL_RESOURCE_URI_CHARS: usize = 2_048;
 const MAX_SKILL_RESOURCE_CONTENT_BYTES: usize = 1024 * 1024;
@@ -289,7 +289,7 @@ where
     if has_more {
         catalog.continuation = Some(progress);
     }
-    if catalog.discovery_blocked() {
+    if catalog.continuation.as_ref().is_some_and(|continuation| continuation.blocked) {
         catalog.warnings.push("Orchestrator skill discovery stopped on repeated pagination. Known skills remain available; follow skills.list next_cursor to retry.".to_string());
     } else if catalog.continuation.is_some() {
         catalog.warnings.push("Orchestrator skill discovery is incomplete. Follow skills.list next_cursor to continue discovery.".to_string());

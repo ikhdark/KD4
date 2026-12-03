@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +13,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::ExecuteClaims;
+use super::types::CancellableRequest;
 use super::types::DeferredWait;
 use super::types::DriverEvent;
 use super::types::InitialResponse;
@@ -19,6 +23,7 @@ use super::types::UnclaimedExecute;
 
 pub(super) enum CancellationAction {
     Send(RequestId),
+    DropWait(DeferredWait),
     Terminate {
         request_id: RequestId,
         execute: UnclaimedExecute,
@@ -38,7 +43,7 @@ struct ControlDeadline {
 #[derive(Clone, Copy)]
 enum AbandonedShutdownState {
     InFlight(RequestId),
-    Backoff(Instant),
+    Backoff,
 }
 
 struct AbandonedShutdown {
@@ -47,16 +52,49 @@ struct AbandonedShutdown {
     state: AbandonedShutdownState,
 }
 
+pub(super) enum AbandonedControl {
+    Shutdown(RemoteSession, Duration),
+    Terminate(RemoteSession, WireCellId),
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct WaitKey {
+    session_id: SessionId,
+    generation: u64,
+    cell_id: WireCellId,
+}
+
+impl WaitKey {
+    fn new(session: &RemoteSession, cell_id: &WireCellId) -> Self {
+        Self {
+            session_id: session.id.clone(),
+            generation: session.generation,
+            cell_id: cell_id.clone(),
+        }
+    }
+}
+
+struct TrackedDeferredWait {
+    wait: DeferredWait,
+    _cancellation: CancellableRequest,
+}
+
 pub(super) struct RequestTracker {
     pending: HashMap<RequestId, PendingRequest>,
     // Each late abandoned open owns one close observation, either on the
     // wire under a control deadline or waiting to retry its exact generation.
     abandoned_shutdowns: HashMap<SessionId, AbandonedShutdown>,
+    shutdown_retries: BTreeSet<(Instant, SessionId)>,
+    abandoned_terminations: BTreeMap<Instant, VecDeque<(RemoteSession, WireCellId)>>,
+    abandoned_termination_count: usize,
     control_deadlines: HashMap<RequestId, ControlDeadline>,
     unclaimed_executes: HashMap<RequestId, UnclaimedExecute>,
+    claim_only: usize,
     execute_claims: Arc<ExecuteClaims>,
     initial_responses: HashMap<RequestId, InitialResponse>,
-    deferred_waits: VecDeque<DeferredWait>,
+    pending_waits: HashMap<WaitKey, HashSet<RequestId>>,
+    deferred_waits: HashMap<WaitKey, BTreeMap<RequestId, TrackedDeferredWait>>,
+    deferred_keys: HashMap<RequestId, WaitKey>,
     next_request_id: i64,
 }
 
@@ -65,11 +103,17 @@ impl RequestTracker {
         Self {
             pending: HashMap::new(),
             abandoned_shutdowns: HashMap::new(),
+            shutdown_retries: BTreeSet::new(),
+            abandoned_terminations: BTreeMap::new(),
+            abandoned_termination_count: 0,
             control_deadlines: HashMap::new(),
             unclaimed_executes: HashMap::new(),
+            claim_only: 0,
             execute_claims,
             initial_responses: HashMap::new(),
-            deferred_waits: VecDeque::new(),
+            pending_waits: HashMap::new(),
+            deferred_waits: HashMap::new(),
+            deferred_keys: HashMap::new(),
             next_request_id: 1,
         }
     }
@@ -125,6 +169,12 @@ impl RequestTracker {
                 },
             );
         }
+        if let PendingRequest::Wait { session, cell_id, .. } = &pending {
+            self.pending_waits
+                .entry(WaitKey::new(session, cell_id))
+                .or_default()
+                .insert(id);
+        }
         let replaced = self.pending.insert(id, pending);
         debug_assert!(replaced.is_none());
         if let Some(cancellation) = self
@@ -138,7 +188,16 @@ impl RequestTracker {
 
     pub(super) fn remove_pending(&mut self, id: RequestId) -> Option<PendingRequest> {
         self.control_deadlines.remove(&id);
-        self.pending.remove(&id)
+        let pending = self.pending.remove(&id)?;
+        if let PendingRequest::Wait { session, cell_id, .. } = &pending {
+            let key = WaitKey::new(session, cell_id);
+            let ids = self.pending_waits.get_mut(&key).expect("pending wait indexed");
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.pending_waits.remove(&key);
+            }
+        }
+        Some(pending)
     }
 
     pub(super) fn track_abandoned_shutdown(
@@ -174,41 +233,61 @@ impl RequestTracker {
             .map(|entry| entry.delay)
     }
 
-    pub(super) fn defer_abandoned_shutdown(&mut self, session: RemoteSession, delay: Duration) {
+    pub(super) fn schedule_abandoned_shutdown(
+        &mut self,
+        session: RemoteSession,
+        delay: Duration,
+        first: bool,
+    ) {
+        let due = if first { Instant::now() } else { Instant::now() + delay };
+        self.shutdown_retries.insert((due, session.id.clone()));
         let replaced = self.abandoned_shutdowns.insert(
             session.id.clone(),
             AbandonedShutdown {
                 session,
-                delay: (delay * 2).min(Duration::from_secs(2)),
-                state: AbandonedShutdownState::Backoff(Instant::now() + delay),
+                delay: if first { delay } else { (delay * 2).min(Duration::from_secs(2)) },
+                state: AbandonedShutdownState::Backoff,
             },
         );
         debug_assert!(replaced.is_none());
     }
 
-    fn next_abandoned_shutdown(&self) -> Option<(&SessionId, Instant)> {
-        self.abandoned_shutdowns
-            .iter()
-            .filter_map(|(id, entry)| match entry.state {
-                AbandonedShutdownState::Backoff(due) => Some((id, due)),
-                AbandonedShutdownState::InFlight(_) => None,
-            })
-            .min_by_key(|(_, due)| *due)
+    pub(super) fn schedule_abandoned_termination(
+        &mut self,
+        session: RemoteSession,
+        cell_id: WireCellId,
+        delay: Duration,
+    ) {
+        self.abandoned_terminations
+            .entry(Instant::now() + delay)
+            .or_default()
+            .push_back((session, cell_id));
+        self.abandoned_termination_count += 1;
     }
 
-    pub(super) fn next_abandoned_shutdown_retry(&self) -> Option<Instant> {
-        self.next_abandoned_shutdown().map(|(_, due)| due)
+    pub(super) fn next_abandoned_control(&self) -> Option<Instant> {
+        let close = self.shutdown_retries.first().map(|(due, _)| *due);
+        let terminate = self.abandoned_terminations.first_key_value().map(|(due, _)| *due);
+        close.into_iter().chain(terminate).min()
     }
 
-    pub(super) fn take_due_abandoned_shutdown(&mut self) -> Option<(RemoteSession, Duration)> {
-        let (id, due) = self.next_abandoned_shutdown()?;
+    pub(super) fn take_due_abandoned_control(&mut self) -> Option<AbandonedControl> {
+        let due = self.next_abandoned_control()?;
         if due > Instant::now() {
             return None;
         }
-        let id = id.clone();
-        self.abandoned_shutdowns
-            .remove(&id)
-            .map(|entry| (entry.session, entry.delay))
+        if self.shutdown_retries.first().is_some_and(|(at, _)| *at == due) {
+            let (_, id) = self.shutdown_retries.pop_first()?;
+            let entry = self.abandoned_shutdowns.remove(&id)?;
+            return Some(AbandonedControl::Shutdown(entry.session, entry.delay));
+        }
+        let entry = self.abandoned_terminations.get_mut(&due)?;
+        let (session, cell_id) = entry.pop_front()?;
+        if entry.is_empty() {
+            self.abandoned_terminations.remove(&due);
+        }
+        self.abandoned_termination_count -= 1;
+        Some(AbandonedControl::Terminate(session, cell_id))
     }
 
     pub(super) fn next_control_deadline(&self) -> Option<tokio::time::Instant> {
@@ -278,7 +357,9 @@ impl RequestTracker {
 
     pub(super) fn remove_initial_response(&mut self, id: RequestId) -> Option<InitialResponse> {
         let response = self.initial_responses.remove(&id);
-        if !self.unclaimed_executes.contains_key(&id) {
+        if self.unclaimed_executes.contains_key(&id) {
+            self.claim_only += usize::from(response.is_some());
+        } else {
             self.execute_claims.retire(id);
         }
         response
@@ -296,34 +377,15 @@ impl RequestTracker {
     }
 
     pub(super) fn claim_execute(&mut self, id: RequestId) {
-        self.unclaimed_executes.remove(&id);
+        self.remove_unclaimed_execute(id);
     }
 
-    pub(super) fn collect_cancellations(&mut self) -> Vec<CancellationAction> {
-        let mut actions = self
-            .pending
-            .iter_mut()
-            .filter_map(|(id, pending)| {
-                let cancellation = pending.cancellation_mut()?;
-                (cancellation.is_cancelled() && cancellation.mark_reported())
-                    .then_some(CancellationAction::Send(*id))
-            })
-            .collect::<Vec<_>>();
-        let claims = &self.execute_claims;
-        actions.extend(
-            self.unclaimed_executes
-                .extract_if(|_, execute| {
-                    execute.cancellation.is_cancelled() && execute.cancellation.mark_reported()
-                })
-                .map(|(request_id, execute)| {
-                    claims.retire(request_id);
-                    CancellationAction::Terminate {
-                        request_id,
-                        execute,
-                    }
-                }),
-        );
-        actions
+    fn remove_unclaimed_execute(&mut self, id: RequestId) -> Option<UnclaimedExecute> {
+        let execute = self.unclaimed_executes.remove(&id)?;
+        if !self.initial_responses.contains_key(&id) {
+            self.claim_only -= 1;
+        }
+        Some(execute)
     }
 
     pub(super) fn mark_cancelled(&mut self, id: RequestId) -> Option<CancellationAction> {
@@ -336,87 +398,130 @@ impl RequestTracker {
                 .mark_reported()
                 .then_some(CancellationAction::Send(id));
         }
+        if let Some(key) = self.deferred_keys.remove(&id) {
+            let waits = self.deferred_waits.get_mut(&key).expect("deferred wait indexed");
+            let tracked = waits.remove(&id).expect("deferred wait exists");
+            if waits.is_empty() {
+                self.deferred_waits.remove(&key);
+            }
+            return Some(CancellationAction::DropWait(tracked.wait));
+        }
         let execute = self.unclaimed_executes.get_mut(&id)?;
         if !execute.cancellation.mark_reported() {
             return None;
         }
         self.execute_claims.retire(id);
-        self.unclaimed_executes
-            .remove(&id)
+        self.remove_unclaimed_execute(id)
             .map(|execute| CancellationAction::Terminate {
                 request_id: id,
                 execute,
             })
     }
 
-    pub(super) fn has_cancelled_wait(&self, session: &RemoteSession, cell_id: &WireCellId) -> bool {
-        self.pending.values().any(|pending| {
-            matches!(
-                pending,
-                PendingRequest::Wait {
-                    session: pending_session,
-                    cell_id: pending_cell_id,
-                    cancellation,
-                    ..
-                } if pending_session == session
-                    && pending_cell_id == cell_id
-                    && cancellation.is_cancelled()
-            )
+    fn has_cancelled_wait_for_key(&self, key: &WaitKey) -> bool {
+        self.pending_waits.get(key).is_some_and(|ids| {
+            ids.iter().any(|id| {
+                matches!(
+                    self.pending.get(id),
+                    Some(PendingRequest::Wait { cancellation, .. }) if cancellation.is_cancelled()
+                )
+            })
         })
     }
 
-    pub(super) fn push_deferred_wait(&mut self, wait: DeferredWait) {
-        self.deferred_waits.push_back(wait);
+    pub(super) fn has_cancelled_wait(&self, session: &RemoteSession, cell_id: &WireCellId) -> bool {
+        self.has_cancelled_wait_for_key(&WaitKey::new(session, cell_id))
     }
 
-    pub(super) fn take_deferred_waits(&mut self) -> VecDeque<DeferredWait> {
-        std::mem::take(&mut self.deferred_waits)
+    pub(super) fn push_deferred_wait(
+        &mut self,
+        id: RequestId,
+        wait: DeferredWait,
+        event_tx: &mpsc::Sender<DriverEvent>,
+    ) {
+        let key = WaitKey::new(&wait.session, &wait.request.cell_id);
+        let cancellation = CancellableRequest::new(wait.caller_cancellation.clone());
+        cancellation.spawn_watcher(id, event_tx.clone());
+        self.deferred_keys.insert(id, key.clone());
+        self.deferred_waits.entry(key).or_default().insert(
+            id,
+            TrackedDeferredWait {
+                wait,
+                _cancellation: cancellation,
+            },
+        );
+    }
+
+    pub(super) fn pop_ready_deferred_wait(
+        &mut self,
+        session: &RemoteSession,
+        cell_id: &WireCellId,
+    ) -> Option<DeferredWait> {
+        let key = WaitKey::new(session, cell_id);
+        if !self.deferred_waits.contains_key(&key) || self.has_cancelled_wait_for_key(&key) {
+            return None;
+        }
+        let waits = self.deferred_waits.get_mut(&key)?;
+        let (id, tracked) = waits.pop_first()?;
+        if waits.is_empty() {
+            self.deferred_waits.remove(&key);
+        }
+        self.deferred_keys.remove(&id);
+        Some(tracked.wait)
     }
 
     pub(super) fn remove_unclaimed_for_session(&mut self, session_id: &SessionId) {
-        let claims = &self.execute_claims;
-        self.unclaimed_executes.retain(|id, execute| {
-            if &execute.session.id != session_id {
-                return true;
-            }
-            claims.retire(*id);
-            false
-        });
+        let initial = &self.initial_responses;
+        let claim_only = &mut self.claim_only;
+        let retired: Vec<_> = self
+            .unclaimed_executes
+            .extract_if(|_, execute| &execute.session.id == session_id)
+            .map(|(id, _)| {
+                *claim_only -= usize::from(!initial.contains_key(&id));
+                id
+            })
+            .collect();
+        if !retired.is_empty() {
+            self.execute_claims.retire_many(retired);
+        }
     }
 
-    pub(super) fn operation_count(&self) -> usize {
+    pub(super) fn control_count(&self) -> usize {
+        self.control_deadlines.len()
+    }
+
+    pub(super) fn work_count(&self) -> usize {
         // A started execute can have both an initial response and a claim
         // outstanding. Count it once, until the last obligation is settled.
-        let claim_only = self
-            .unclaimed_executes
-            .keys()
-            .filter(|id| !self.initial_responses.contains_key(*id))
-            .count();
-        let close_backoffs = self
-            .abandoned_shutdowns
-            .values()
-            .filter(|entry| matches!(entry.state, AbandonedShutdownState::Backoff(_)))
-            .count();
-        self.pending.len()
+        self.pending.len() - self.control_count()
             + self.initial_responses.len()
-            + self.deferred_waits.len()
-            + claim_only
-            + close_backoffs
+            + self.deferred_keys.len()
+            + self.claim_only
+            + self.shutdown_retries.len()
+            + self.abandoned_termination_count
     }
 
     pub(super) fn fail_all(&mut self, reason: &str) {
         self.execute_claims.close();
         self.control_deadlines.clear();
         self.abandoned_shutdowns.clear();
+        self.shutdown_retries.clear();
+        self.abandoned_terminations.clear();
+        self.abandoned_termination_count = 0;
         for (_, pending) in self.pending.drain() {
             pending.fail(reason.to_string());
         }
         self.unclaimed_executes.clear();
+        self.claim_only = 0;
         for (_, initial) in self.initial_responses.drain() {
             let _ = initial.response_tx.send(Err(reason.to_string()));
         }
-        for wait in self.deferred_waits.drain(..) {
-            let _ = wait.response_tx.send(Err(reason.to_string()));
+        self.pending_waits.clear();
+        self.deferred_keys.clear();
+        for (_, waits) in self.deferred_waits.drain() {
+            for tracked in waits.into_values() {
+                let _ = tracked.wait.response_tx.send(Err(reason.to_string()));
+            }
         }
     }
 }

@@ -145,16 +145,22 @@ fn same_file_contents(new: &mut fs::File, existing: &mut fs::File) -> io::Result
     let mut new_block = [0; 8192];
     let mut old_block = [0; 8192];
     loop {
-        let length = match new.read(&mut new_block) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
+        let length = read_retrying_interrupted(new, &mut new_block)?;
         if length == 0 {
-            return Ok(existing.read(&mut old_block[..1])? == 0);
+            return Ok(read_retrying_interrupted(existing, &mut old_block[..1])? == 0);
         }
         existing.read_exact(&mut old_block[..length])?;
         if new_block[..length] != old_block[..length] {
             return Ok(false);
+        }
+    }
+}
+
+fn read_retrying_interrupted(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
         }
     }
 }

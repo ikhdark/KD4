@@ -148,7 +148,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
         }
         ToolSpec::Function(ResponsesApiTool {
             name: "file_search".into(),
-            description: "Read-only search backend for search_files. Prefer that helper for parsed counts, coverage, hydration and pagination. Fixed ripgrep argv: nonempty paths, 1-64 patterns (none for inventory), and ordered globs; original helper path/glob cardinality is preserved. No shell, caller-selected executable, preprocessing, config file, or write options. Returns exact stdout/stderr and exit_code (0 matches, 1 no match, 2 partial/error), not a command handle. Local full-disk-read environments only, as for native Git inspection. Capture is bounded to 8 MiB per stream and 60 seconds; overflow, invalid UTF-8, cancellation and unsupported environments fail explicitly, never as complete search coverage. Does not grant worker command execution.".into(),
+            description: "Read-only search backend for search_files. Prefer that helper for parsed counts, coverage, hydration and pagination. Fixed ripgrep argv: nonempty paths, 1-64 patterns (none for inventory), and ordered globs; original helper path/glob cardinality is preserved. No shell, caller-selected executable, preprocessing, config file, or write options. Returns exact stdout/stderr and exit_code (0 matches, 1 no match, 2 partial/error), not a command handle. Requires bundled ripgrep and a local full-disk-read environment. Capture is bounded to 8 MiB per stream and 60 seconds; overflow, invalid UTF-8, cancellation and unsupported environments fail explicitly, never as complete search coverage. Does not grant worker command execution.".into(),
             strict: false, defer_loading: None,
             parameters: JsonSchema::object(properties, Some(vec!["paths".into()]), Some(false.into())),
             output_schema: Some(json!({
@@ -174,8 +174,8 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
-            // Until ripgrep is launched nothing has run. After launch a PATH
-            // executable may have run, so later failures keep unknown effects.
+            // Until ripgrep is launched nothing has run. Later failures may
+            // follow a started process and keep unknown effects.
             let settled = super::read_tool_output::settled_recovery_failure;
             let ToolPayload::Function { ref arguments } = invocation.payload else {
                 return Err(settled(FunctionCallError::RespondToModel(
@@ -216,29 +216,44 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 .cwd()
                 .to_abs_path()
                 .map_err(|e| settled(FunctionCallError::RespondToModel(e.to_string())))?;
-            let env = std::env::vars()
-                .filter(|(key, _)| key != "RIPGREP_CONFIG_PATH")
-                .collect();
-            // Resolve through the existing selected-environment owner. Passing a
-            // bare executable to CreateProcess would also search an untrusted cwd.
-            let lookup = codex_exec_server::LookupExecutableParams {
-                name: "rg".into(),
-                all_matches: false,
-                cwd: environment.cwd().clone(),
-                sandbox: Some(
-                    invocation
-                        .step_context
-                        .turn
-                        .file_system_sandbox_context(None, environment.cwd()),
-                ),
+            let mut env = std::collections::HashMap::new();
+            for (key, value) in std::env::vars_os() {
+                let key = key.into_string().map_err(|_| {
+                    settled(FunctionCallError::RespondToModel(
+                        "file_search cannot launch with a non-Unicode environment name".into(),
+                    ))
+                })?;
+                if key == "RIPGREP_CONFIG_PATH"
+                    || (cfg!(windows) && key.eq_ignore_ascii_case("RIPGREP_CONFIG_PATH"))
+                {
+                    continue;
+                }
+                let value = value.into_string().map_err(|_| {
+                    settled(FunctionCallError::RespondToModel(
+                        "file_search cannot launch with a non-Unicode environment value".into(),
+                    ))
+                })?;
+                env.insert(key, value);
+            }
+            let executable = codex_install_context::InstallContext::current()
+                .trusted_bundled_rg()
+                .ok_or_else(|| settled(FunctionCallError::RespondToModel(
+                    "file_search requires ripgrep bundled with this Windows installation; use read_file search selectors for known files".into(),
+                )))?;
+            #[cfg(windows)]
+            let _executable_lease = {
+                use std::os::windows::fs::OpenOptionsExt;
+                // Hold read access without allowing an in-place write/delete
+                // between package resolution and the process owner's launch.
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true).share_mode(1); // FILE_SHARE_READ
+                options.open(executable.as_path()).map_err(|error| settled(
+                    FunctionCallError::RespondToModel(format!("cannot open bundled ripgrep: {error}")),
+                ))?
             };
-            let executable = tokio::select! {
-                biased;
-                _ = invocation.cancellation_token.cancelled() => return Err(cancelled_before_launch(&invocation, /*handler_entered*/ true)),
-                result = environment.environment.lookup_executable(lookup) => result
-                    .map_err(|e| settled(FunctionCallError::RespondToModel(e.to_string())))?
-                    .path.ok_or_else(|| settled(FunctionCallError::RespondToModel("configured ripgrep executable unavailable".into())))?,
-            }.inferred_native_path_string();
+            let executable = executable.as_path().to_str().ok_or_else(|| settled(
+                FunctionCallError::RespondToModel("bundled ripgrep path is not Unicode".into()),
+            ))?;
             if invocation.cancellation_token.is_cancelled() {
                 return Err(cancelled_before_launch(&invocation, /*handler_entered*/ true));
             }
@@ -248,7 +263,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             // and retains failed cleanup custody on cancellation/drop. No new tasks
             // or locks outlive that owner, and no model-visible process is created.
             let mut process = codex_utils_pty::spawn_pipe_process_no_stdin(
-                &executable,
+                executable,
                 &argv,
                 cwd.as_path(),
                 &env,

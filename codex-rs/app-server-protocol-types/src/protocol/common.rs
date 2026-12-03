@@ -177,29 +177,132 @@ pub enum FuzzyFileSearchMatchType {
     Directory,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, Default)]
+#[derive(Debug, Clone, PartialEq, JsonSchema, TS, Default)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename_all = "camelCase")]
 pub struct FuzzyFileSearchResponse {
     pub files: Vec<FuzzyFileSearchResult>,
     /// Matches found among scanned entries, before the result limit is applied.
+    /// If sent, this count must be at least the number of returned files.
     #[serde(default)]
     pub total_match_count: usize,
     /// Number of indexed files and directories, including entries that did not match.
+    /// If sent, this count must be at least the number of returned files.
     #[serde(default)]
     pub scanned_file_count: usize,
     /// False if scanning was skipped or paths were omitted due to limits, cancellation, or errors.
     #[serde(default)]
     pub walk_complete: bool,
-    /// Known reasons for an incomplete terminal result. If walkComplete is
-    /// false and reasons are absent, the cause is unknown.
+    /// Known reasons for an incomplete terminal result. A complete walk cannot
+    /// have any reasons. If incomplete and reasons are absent, the cause is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub incompleteness_reasons: Option<Vec<FuzzyFileSearchIncompletenessReason>>,
     /// Counts and one bounded example per reason or specific walk limit.
+    /// A complete walk cannot have any incompleteness details.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub incompleteness_details: Option<Vec<FuzzyFileSearchIncompletenessDetail>>,
+}
+
+impl Serialize for FuzzyFileSearchResponse {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        // Legacy reads store an absent count as zero. If files were returned,
+        // do not turn that fallback into a contradictory explicit wire count.
+        let emit_total = self.total_match_count != 0 || self.files.is_empty();
+        let emit_scanned = self.scanned_file_count != 0 || self.files.is_empty();
+        let fields = 2
+            + usize::from(emit_total)
+            + usize::from(emit_scanned)
+            + usize::from(self.incompleteness_reasons.is_some())
+            + usize::from(self.incompleteness_details.is_some());
+        let mut wire = serializer.serialize_struct("FuzzyFileSearchResponse", fields)?;
+        wire.serialize_field("files", &self.files)?;
+        if emit_total {
+            wire.serialize_field("totalMatchCount", &self.total_match_count)?;
+        }
+        if emit_scanned {
+            wire.serialize_field("scannedFileCount", &self.scanned_file_count)?;
+        }
+        wire.serialize_field("walkComplete", &self.walk_complete)?;
+        if let Some(reasons) = &self.incompleteness_reasons {
+            wire.serialize_field("incompletenessReasons", reasons)?;
+        }
+        if let Some(details) = &self.incompleteness_details {
+            wire.serialize_field("incompletenessDetails", details)?;
+        }
+        wire.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for FuzzyFileSearchResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename = "FuzzyFileSearchResponse", rename_all = "camelCase")]
+        struct WireResponse {
+            files: Vec<FuzzyFileSearchResult>,
+            #[serde(default, deserialize_with = "deserialize_present_search_count")]
+            total_match_count: Option<usize>,
+            #[serde(default, deserialize_with = "deserialize_present_search_count")]
+            scanned_file_count: Option<usize>,
+            #[serde(default)]
+            walk_complete: bool,
+            incompleteness_reasons: Option<Vec<FuzzyFileSearchIncompletenessReason>>,
+            incompleteness_details: Option<Vec<FuzzyFileSearchIncompletenessDetail>>,
+        }
+
+        let wire = WireResponse::deserialize(deserializer)?;
+        let returned = wire.files.len();
+        if wire.total_match_count.is_some_and(|count| count < returned) {
+            return Err(serde::de::Error::custom(
+                "totalMatchCount is less than the number of returned search results",
+            ));
+        }
+        if wire.scanned_file_count.is_some_and(|count| count < returned) {
+            return Err(serde::de::Error::custom(
+                "scannedFileCount is less than the number of returned search results",
+            ));
+        }
+        if wire.walk_complete
+            && (wire
+                .incompleteness_reasons
+                .as_ref()
+                .is_some_and(|reasons| !reasons.is_empty())
+                || wire
+                    .incompleteness_details
+                    .as_ref()
+                    .is_some_and(|details| !details.is_empty()))
+        {
+            return Err(serde::de::Error::custom(
+                "complete search results cannot report known incompleteness",
+            ));
+        }
+
+        Ok(Self {
+            files: wire.files,
+            total_match_count: wire.total_match_count.unwrap_or_default(),
+            scanned_file_count: wire.scanned_file_count.unwrap_or_default(),
+            walk_complete: wire.walk_complete,
+            incompleteness_reasons: wire.incompleteness_reasons,
+            incompleteness_details: wire.incompleteness_details,
+        })
+    }
+}
+
+// The legacy default applies to missing counts only. Explicit null is not a count.
+fn deserialize_present_search_count<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    usize::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]

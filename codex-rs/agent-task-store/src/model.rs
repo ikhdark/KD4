@@ -115,11 +115,33 @@ pub struct NativeCommandResult {
     pub input_fingerprints: std::collections::BTreeMap<std::path::PathBuf, String>,
 }
 
+pub(crate) type NativeInputFingerprints = std::collections::BTreeMap<
+    std::path::PathBuf, (String, u64),
+>;
+
 impl NativeCommandResult {
     pub fn is_success(&self, call_id: &str) -> bool {
         self.kind == "native_command_execution_v1" && self.call_id == call_id
             && !call_id.trim().is_empty() && self.status == crate::ValidationCallStatus::Succeeded
             && self.argv.first().is_some_and(|arg| !arg.trim().is_empty())
+    }
+
+    /// The native execution owner currently binds only this closed Node syntax workload.
+    pub fn closed_syntax_operands(argv: &[String]) -> Option<(&std::path::Path, &std::path::Path)> {
+        use std::path::{Component, Path};
+        let [program, flag, source] = argv else { return None; };
+        let tool = Path::new(program);
+        let source_path = Path::new(source);
+        if !tool.is_absolute() || !tool.file_name()?.to_str()?.eq_ignore_ascii_case("node.exe")
+            || !matches!(flag.as_str(), "--check" | "-c")
+            || source.starts_with('-') || source_path.extension()?.to_str()? != "cjs"
+            || (!source_path.is_absolute()
+                && (source_path.has_root() || matches!(source_path.components().next(), Some(Component::Prefix(_)))))
+            || source_path.components().chain(tool.components()).any(|part| part == Component::ParentDir)
+        {
+            return None;
+        }
+        Some((tool, source_path))
     }
 
     /// Bind the criterion's literal source operand separately from repository containment.
@@ -147,10 +169,21 @@ impl NativeCommandResult {
         &self, argv: &[String], criterion_cwd: &std::path::Path, repository: &std::path::Path,
         sandbox: Option<&codex_file_system::FileSystemSandboxContext>,
     ) -> Result<(), &'static str> {
+        self.verify_current_in_observation(
+            argv, criterion_cwd, repository, sandbox, &mut NativeInputFingerprints::new(),
+        ).await
+    }
+
+    /// A fresh fingerprint per input within one assessment observation. The
+    /// caller never shares this across observations, roots, or sandboxes.
+    pub(crate) async fn verify_current_in_observation(
+        &self, argv: &[String], criterion_cwd: &std::path::Path, repository: &std::path::Path,
+        sandbox: Option<&codex_file_system::FileSystemSandboxContext>,
+        fingerprints: &mut NativeInputFingerprints,
+    ) -> Result<(), &'static str> {
         use codex_file_system::ExecutorFileSystem;
         use codex_utils_absolute_path::AbsolutePathBuf;
         use codex_utils_path_uri::PathUri;
-        use sha2::Digest;
         if !self.is_success(&self.call_id) || self.argv != argv {
             return Err("successful native receipt does not match the required command");
         }
@@ -175,17 +208,25 @@ impl NativeCommandResult {
                 return Err("bound input no longer identifies the applicable repository or binary");
             }
             let limit = remaining.min(128 * 1024 * 1024);
-            if !fs.get_metadata(&uri, sandbox).await.is_ok_and(|meta| meta.is_file && meta.size <= limit) {
-                return Err("bound input unavailable or exceeds receipt verification bounds");
-            }
-            let digest = fs.checksum_file(&uri, false, sandbox).await.ok().flatten()
-                .filter(|digest| digest.file_bytes <= limit).ok_or("bound input unavailable or changed while reading")?;
-            if Self::input_fingerprint(&digest) != *expected
-                || fs.canonicalize(&uri, sandbox).await.ok().and_then(|value| value.to_abs_path().ok()).as_ref() != Some(&canonical)
-            {
+            let (fingerprint, bytes) = if let Some((fingerprint, bytes)) = fingerprints.get(path) {
+                (fingerprint.clone(), *bytes)
+            } else {
+                if !fs.get_metadata(&uri, sandbox).await.is_ok_and(|meta| meta.is_file && meta.size <= limit) {
+                    return Err("bound input unavailable or exceeds receipt verification bounds");
+                }
+                let digest = fs.checksum_file(&uri, false, sandbox).await.ok().flatten()
+                    .filter(|digest| digest.file_bytes <= limit).ok_or("bound input unavailable or changed while reading")?;
+                if fs.canonicalize(&uri, sandbox).await.ok().and_then(|value| value.to_abs_path().ok()).as_ref() != Some(&canonical) {
+                    return Err("source or binary revision no longer matches the retained receipt");
+                }
+                let fingerprint = Self::input_fingerprint(&digest);
+                fingerprints.insert(path.clone(), (fingerprint.clone(), digest.file_bytes));
+                (fingerprint, digest.file_bytes)
+            };
+            if bytes > limit || fingerprint != *expected {
                 return Err("source or binary revision no longer matches the retained receipt");
             }
-            remaining -= digest.file_bytes;
+            remaining -= bytes;
         }
         Ok(())
     }
@@ -250,9 +291,16 @@ impl AcceptanceCriterion {
                 }
             }
             CriterionEvidenceRequirement::ValidationExecution => {
-                if requirement.starts_with("inspect:") || required_command_argv(requirement).is_none() {
-                    return Err(StoreError::InvalidAssignment(
+                let argv = required_command_argv(requirement)
+                    .filter(|_| !requirement.starts_with("inspect:"))
+                    .ok_or_else(|| StoreError::InvalidAssignment(
                         "validation_execution requires exact command argv".into(),
+                    ))?;
+                if policy.freshness == EvidenceFreshness::Current
+                    && NativeCommandResult::closed_syntax_operands(&argv).is_none()
+                {
+                    return Err(StoreError::InvalidAssignment(
+                        "current validation_execution requires an absolute node.exe, --check (or -c), and one literal .cjs source operand".into(),
                     ));
                 }
             }

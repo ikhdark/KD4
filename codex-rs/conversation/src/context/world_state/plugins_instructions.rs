@@ -16,6 +16,11 @@ impl PluginsInstructionsState {
     }
 }
 
+fn latest_delivery(items: &[codex_protocol::models::ResponseItem]) -> Option<&str> {
+    super::retained_texts(items, "developer")
+        .rfind(|text| AvailablePluginsInstructions::matches_text(text))
+}
+
 impl WorldStateSection for PluginsInstructionsState {
     const ID: &'static str = "plugins_instructions";
     type Snapshot = bool;
@@ -28,12 +33,9 @@ impl WorldStateSection for PluginsInstructionsState {
         role == "developer" && AvailablePluginsInstructions::matches_text(text)
     }
 
-    fn has_retained_fragment_matcher() -> bool {
-        true
-    }
-
-    fn matches_retained_fragment(role: &str, text: &str) -> bool {
-        Self::matches_legacy_fragment(role, text)
+    fn needs_full_history_retraction(&self, items: &[codex_protocol::models::ResponseItem]) -> bool {
+        !self.available
+            && latest_delivery(items).is_some_and(|text| !text.contains(&PluginsInstructionsUnavailable.render()))
     }
 
     fn required() -> bool {
@@ -44,15 +46,12 @@ impl WorldStateSection for PluginsInstructionsState {
         previous: &Self::Snapshot,
         items: &[codex_protocol::models::ResponseItem],
     ) -> bool {
-        let latest = super::retained_texts(items, "developer")
-            .rev()
-            .find(|text| Self::matches_legacy_fragment("developer", text));
         let expected = if *previous {
             AvailablePluginsInstructions.render()
         } else {
             PluginsInstructionsUnavailable.render()
         };
-        latest.map_or(!*previous, |text| text.contains(&expected))
+        latest_delivery(items).map_or(!*previous, |text| text.contains(&expected))
     }
 
     fn render_diff(

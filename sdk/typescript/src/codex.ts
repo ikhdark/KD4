@@ -23,7 +23,7 @@ export class Codex {
    * @returns A new thread instance.
    */
   startThread(options: ThreadOptions = {}): Thread {
-    return new Thread(this.exec, this.options, options);
+    return Thread.create(this.exec, this.options, options);
   }
 
   /**
@@ -34,6 +34,9 @@ export class Codex {
    * @returns A new thread instance.
    */
   resumeThread(id: string, options: ThreadOptions = {}): Thread {
-    return new Thread(this.exec, this.options, options, id);
+    if (typeof id !== "string" || id.trim().length === 0) {
+      throw new Error("A nonblank thread ID is required to resume a conversation");
+    }
+    return Thread.create(this.exec, this.options, options, id);
   }
 }

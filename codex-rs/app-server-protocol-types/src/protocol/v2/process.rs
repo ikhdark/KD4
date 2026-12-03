@@ -29,7 +29,8 @@ impl ProcessTerminalSize {
 ///
 /// `process/spawn` returns after the process has started and the connection-scoped
 /// `processHandle` has been registered. Process output and exit are reported via
-/// `process/outputDelta` and `process/exited` notifications.
+/// `process/outputDelta` and `process/exited` notifications. If the exit cannot
+/// be confirmed, the server reports `process/exitUnconfirmed` instead.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -109,7 +110,8 @@ pub struct ProcessSpawnResponse {}
 pub struct ProcessWriteStdinParams {
     /// Client-supplied, connection-scoped `processHandle` from `process/spawn`.
     pub process_handle: String,
-    /// Optional base64-encoded stdin bytes to write.
+    /// Optional stdin bytes encoded as standard padded base64.
+    #[schemars(with = "Option<ExactOutputBase64>")]
     #[ts(optional = nullable)]
     pub delta_base64: Option<String>,
     /// Close input after queued bytes. Unix PTYs drain accepted input and return
@@ -183,6 +185,19 @@ pub struct ProcessOutputDeltaNotification {
     /// True on the final streamed chunk for this stream when output was
     /// truncated by `outputBytesCap`.
     pub cap_reached: bool,
+}
+
+/// Terminal observation failure for `process/spawn`. No exit code or
+/// successful descendant shutdown is asserted.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ProcessExitUnconfirmedNotification {
+    /// Client-supplied, connection-scoped `processHandle` from `process/spawn`.
+    pub process_handle: String,
+    /// Whether server-side process and cleanup ownership is still retained.
+    /// The handle cannot be reused while that ownership remains active.
+    pub cleanup_pending: bool,
 }
 
 /// Final process exit notification for `process/spawn`.

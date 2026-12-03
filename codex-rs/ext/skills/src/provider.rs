@@ -22,6 +22,7 @@ use crate::catalog::SkillResourceId;
 
 pub use executor::ExecutorSkillProvider;
 pub use host::HostSkillProvider;
+pub(crate) use host::host_skill_metadata;
 pub(crate) use orchestrator::OrchestratorResourcePage;
 pub use orchestrator::OrchestratorSkillProvider;
 

@@ -1,8 +1,26 @@
+// Maximum decoded length among ordinary ranks in the vendored o200k_base.tiktoken.
+// Keep this bound in sync if the fixed projection vocabulary changes.
+const MAX_ORDINARY_TOKEN_BYTES: usize = 128;
+
 /// Count ordinary text in o200k-base, the fixed vocabulary for this output
 /// projection budget. This is not a provider/model-specific usage count.
 /// Strings resembling special tokens are counted as literal tool output.
 pub fn model_token_count(text: &str) -> usize {
-    tiktoken_rs::o200k_base_singleton().count_ordinary(text)
+    tiktoken_rs::o200k_base_singleton()
+        .ordinary_token_byte_edges(text, 0, 0)
+        .0
+}
+
+/// Exact through the limit, then a single overflow sentinel. An input too
+/// large even at the vocabulary's longest token cannot reach the exact
+/// tokenizer, including a giant single-regex-piece payload.
+pub fn model_token_count_capped(text: &str, limit: usize) -> usize {
+    let overflow = limit.saturating_add(1);
+    if text.len() > limit.saturating_mul(MAX_ORDINARY_TOKEN_BYTES) {
+        overflow
+    } else {
+        model_token_count(text).min(overflow)
+    }
 }
 
 /// Loads the o200k vocabulary ahead of the first count that needs it. The load
@@ -58,7 +76,7 @@ pub fn truncate_model_text_at_lines_with_recovery(
 }
 
 /// Retain a whole packet up to `whole_packet_limit`, otherwise truncate to
-/// `limit`. Reuse the same encoding for admission and truncation. Callers own
+/// `limit`. Check admission exactly when a whole packet might fit. Callers own
 /// the hard cap; a zero truncation budget never admits a nonempty packet.
 pub fn truncate_model_text_at_lines_with_limits(
     text: &str,
@@ -67,6 +85,48 @@ pub fn truncate_model_text_at_lines_with_limits(
     line_offset: usize,
     total_lines: usize,
     artifact_id: Option<&str>,
+) -> (String, Option<(usize, usize)>) {
+    truncate_model_text_with_attribution(
+        text, limit, whole_packet_limit, line_offset, total_lines, artifact_id,
+        OutputAttribution::default(),
+    )
+}
+
+/// Exact producer-supplied byte positions in one diagnostic text item. Never
+/// construct these records by interpreting subprocess output or display text.
+#[derive(Default)]
+pub struct OutputAttribution<'a> {
+    pub source_frames: &'a [SourceFrame],
+    pub search_records: &'a [SearchRecord<'a>],
+}
+
+/// The producer's label is `label_start..body_start`, including its newline.
+pub struct SourceFrame {
+    pub label_start: usize,
+    pub body_start: usize,
+    pub body_end: usize,
+}
+
+/// The range covers a declared search record or envelope containing these
+/// hits. Partly omitted ranges never contribute to the annotated count.
+pub struct SearchRecord<'a> {
+    pub start: usize,
+    pub end: usize,
+    pub path: &'a str,
+    pub hits: usize,
+}
+
+/// As with the generic truncator, selectors address the original text, not
+/// the optional display annotations. Enrichment never displaces source text
+/// or expands the token budget.
+pub fn truncate_model_text_with_attribution(
+    text: &str,
+    limit: usize,
+    whole_packet_limit: usize,
+    line_offset: usize,
+    total_lines: usize,
+    artifact_id: Option<&str>,
+    attribution: OutputAttribution<'_>,
 ) -> (String, Option<(usize, usize)>) {
     let all_lines = ||
         (!text.is_empty()).then(|| (line_offset + 1, line_offset + text.lines().count()));
@@ -82,34 +142,66 @@ pub fn truncate_model_text_at_lines_with_limits(
         return (text.to_string(), None);
     }
     let bpe = tiktoken_rs::o200k_base_singleton();
-    let tokens = bpe.encode_ordinary(text);
-    if tokens.len() <= whole_packet_limit {
-        return (text.to_string(), None);
-    }
+    let head_limit = limit / 2;
+    let tail_limit = limit - head_limit;
+    let max_whole_bytes = whole_packet_limit.saturating_mul(MAX_ORDINARY_TOKEN_BYTES);
+    let (head, tail) = if text.len() > max_whole_bytes {
+        // Even the longest tokens cannot make this capture fit. Tokenize
+        // separate edge samples so BPE scratch cannot grow with a giant regex
+        // piece in the discarded middle. The samples need not tokenize like
+        // the original across the cuts; the final joined packet is counted.
+        let head_end = text.ceil_char_boundary(head_limit * MAX_ORDINARY_TOKEN_BYTES);
+        let tail_start =
+            text.floor_char_boundary(text.len() - tail_limit * MAX_ORDINARY_TOKEN_BYTES);
+        if head_end <= tail_start {
+            let (_, head, _) = bpe.ordinary_token_byte_edges(&text[..head_end], head_limit, 0);
+            let (_, _, tail) = bpe.ordinary_token_byte_edges(&text[tail_start..], 0, tail_limit);
+            (head, tail)
+        } else {
+            // UTF-8 rounding made the samples overlap. The whole capture is
+            // still within one character of the budget-derived byte bound.
+            let (_, head, tail) = bpe.ordinary_token_byte_edges(text, head_limit, tail_limit);
+            (head, tail)
+        }
+    } else {
+        let (count, head, tail) = bpe.ordinary_token_byte_edges(text, head_limit, tail_limit);
+        if count <= whole_packet_limit {
+            return (text.to_string(), None);
+        }
+        (head, tail)
+    };
+    let prefix_lengths = |sizes: &mut dyn Iterator<Item = usize>| {
+        let mut lengths = vec![0];
+        for size in sizes {
+            lengths.push(lengths.last().copied().unwrap_or(0) + size);
+        }
+        lengths
+    };
+    let head_lengths = prefix_lengths(&mut head.into_iter());
+    let tail_lengths = prefix_lengths(&mut tail.into_iter().rev());
     let newline_count = count_newlines(text);
     let initial_cut = |retained: usize| {
         let head = retained / 2;
         let tail = retained - head;
-        // Tokens can split a UTF-8 character. Recover the actual source
-        // boundaries rather than retaining a malformed character fragment.
-        let head_len = bpe.decode_bytes(&tokens[..head]).map_or(0, |bytes| bytes.len());
-        let tail_len = bpe
-            .decode_bytes(&tokens[tokens.len() - tail..])
-            .map_or(0, |bytes| bytes.len());
+        // A token may split a UTF-8 character. Keep valid source seams.
         (
-            text.floor_char_boundary(head_len),
-            text.ceil_char_boundary(text.len() - tail_len),
+            text.floor_char_boundary(head_lengths[head]),
+            text.ceil_char_boundary(text.len() - tail_lengths[tail]),
         )
     };
 
+    // Advance the line counts with the moving seams rather than scanning
+    // both retained slices again on each exact-token fit attempt.
     let fit = |budget: usize| {
         let evidence_reserve = (budget / 2).min(8);
         let mut retained = budget;
         let mut cut = initial_cut(retained);
+        let mut head_newlines = count_newlines(&text[..cut.0]);
+        let mut tail_newlines = count_newlines(&text[cut.1..]);
         loop {
             let (head, tail) = cut;
-            let first = count_newlines(&text[..head]) + 1 + line_offset;
-            let last = newline_count - count_newlines(&text[tail..]) + 1 + line_offset
+            let first = head_newlines + 1 + line_offset;
+            let last = newline_count - tail_newlines + 1 + line_offset
                 - usize::from(text[..tail].ends_with('\n'));
             let partial = (head > 0 && !text[..head].ends_with('\n'))
                 || (tail < text.len() && !text[..tail].ends_with('\n'));
@@ -140,166 +232,90 @@ pub fn truncate_model_text_at_lines_with_limits(
             }
             let excess = (cost - budget).min(retained.saturating_sub(32));
             retained = retained.saturating_sub(excess.max(1).max(retained / 100));
-            cut = initial_cut(retained);
+            let next = initial_cut(retained);
+            head_newlines -= count_newlines(&text[next.0..cut.0]);
+            tail_newlines -= count_newlines(&text[cut.1..next.1]);
+            cut = next;
         }
     };
 
-    let reserve = (limit / 5).min(128);
-    // Price optional metadata once against a fixed candidate cut. It cannot
-    // change the gap whose filenames and source label it describes.
-    if reserve >= 16 {
-        let (_, (head, tail), lines, mut marker) = fit(limit - reserve);
-        if marker != "…" {
-            let files = omitted_file_counts(text, head, tail);
-            let label = omitted_source_label(text, head, tail);
-            let mut enriched = false;
-            // Prefer the tail's attribution if both enrichments cannot fit.
-            let label = label.filter(|label| model_token_count(label) < reserve);
-            let fits = |marker: &str, files: &str, label: Option<&str>| {
-                model_token_count(&format!(
-                    "{}{marker}{files}{}{}{}",
-                    &text[..head],
-                    label.unwrap_or_default(),
-                    if label.is_some() { "\n" } else { "" },
-                    &text[tail..]
-                )) <= limit
-            };
-            if !files.is_empty() && fits(&marker, &files, label) {
-                marker.push_str(&files);
-                enriched = true;
+    let (mut packet, (head, tail), lines, marker) = fit(limit);
+    if head < tail && marker != "…" {
+        let label = omitted_tail_label(text, head, tail, attribution.source_frames);
+        let counts = omitted_search_counts(text, head, tail, attribution.search_records);
+        let enrich = |counts: &str, label: &str| {
+            if counts.is_empty() && label.is_empty() {
+                return None;
             }
-            if let Some(label) = label.filter(|label| fits(&marker, "", Some(label))) {
-                marker.push_str(label);
-                marker.push('\n');
-                enriched = true;
-            }
-            if enriched {
-                return (format!("{}{marker}{}", &text[..head], &text[tail..]), Some(lines));
-            }
+            let candidate = format!("{}{marker}{counts}{label}{}", &text[..head], &text[tail..]);
+            (model_token_count(&candidate) <= limit).then_some(candidate)
+        };
+        if let Some(enriched) = enrich(&counts, label)
+            .or_else(|| if counts.is_empty() { None } else { enrich("", label) })
+            .or_else(|| if label.is_empty() { None } else { enrich(&counts, "") })
+        {
+            packet = enriched;
         }
     }
-
-    let (packet, _, lines, _) = fit(limit);
     (packet, Some(lines))
+}
+
+fn omitted_tail_label<'a>(text: &'a str, head: usize, tail: usize, frames: &[SourceFrame]) -> &'a str {
+    const MAX_FRAMES: usize = 256;
+    if frames.len() > MAX_FRAMES {
+        return "";
+    }
+    let mut matches = frames.iter().filter_map(|frame| {
+        if head > frame.label_start
+            || frame.label_start >= frame.body_start
+            || frame.body_start > tail
+            || tail >= frame.body_end
+            || frame.body_start - frame.label_start > 2048
+            || !text.is_char_boundary(frame.body_end)
+        {
+            return None;
+        }
+        let label = text.get(frame.label_start..frame.body_start)?;
+        (label.starts_with("[source ") && label.ends_with("]\n")
+            && !label[..label.len() - 1].contains('\n')).then_some(label)
+    });
+    match (matches.next(), matches.next()) {
+        (Some(label), None) => label,
+        _ => "",
+    }
+}
+
+fn omitted_search_counts(text: &str, head: usize, tail: usize, records: &[SearchRecord<'_>]) -> String {
+    const MAX_RECORDS: usize = 256;
+    const MAX_FILES: usize = 16;
+    if records.len() > MAX_RECORDS {
+        return String::new();
+    }
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for record in records {
+        if record.start < head || record.end > tail || record.start >= record.end
+            || record.hits == 0 || record.path.is_empty() || record.path.len() > 512
+            || text.get(record.start..record.end).is_none()
+        {
+            continue;
+        }
+        let total = counts.entry(record.path).or_default();
+        *total = total.saturating_add(record.hits);
+        if counts.len() > MAX_FILES {
+            // A partial file inventory would misrepresent the declared rows.
+            return String::new();
+        }
+    }
+    if counts.is_empty() {
+        return String::new();
+    }
+    serde_json::to_string(&counts).map_or_else(
+        |_| String::new(),
+        |counts| format!("Omitted hits by file: {counts}\n"),
+    )
 }
 
 fn count_newlines(text: &str) -> usize {
     text.bytes().filter(|&byte| byte == b'\n').count()
 }
 
-/// Mirrors the per-body label printed by the code-mode output projection.
-const SOURCE_LABEL_PREFIX: &str = "[source {";
-
-/// Last source label that starts and ends in the omitted range.
-fn omitted_source_label(text: &str, start: usize, end: usize) -> Option<&str> {
-    if text[end..].starts_with(SOURCE_LABEL_PREFIX) {
-        return None;
-    }
-    // Labels are optional bounded enrichment, not a second scan of a large
-    // artifact. If the last candidate crosses the seam, don't restore an
-    // older label that may belong to a different source.
-    let start = text.ceil_char_boundary(start.max(end.saturating_sub(64 * 1024)));
-    let offset = text[start..end]
-        .rmatch_indices(SOURCE_LABEL_PREFIX)
-        .map(|(relative, _)| start + relative)
-        .find(|&offset| offset == 0 || text.as_bytes()[offset - 1] == b'\n')?;
-    let line = match text[offset..end].split_once('\n') {
-        Some((line, _)) => line,
-        None if end == text.len() || text.as_bytes()[end] == b'\n' => &text[offset..end],
-        None => return None,
-    };
-    let line = line.trim_end_matches('\r');
-    line.ends_with("}]").then_some(line)
-}
-
-fn omitted_file_counts(text: &str, start: usize, end: usize) -> String {
-    // Report exact counts or nothing. The marker still names the complete
-    // omitted range when its optional per-file census would be too costly.
-    const SCAN_BYTES: usize = 1024 * 1024;
-    if end - start > SCAN_BYTES {
-        return String::new();
-    }
-    let floor = text.ceil_char_boundary(end.saturating_sub(SCAN_BYTES));
-    let first = match text[floor..start].rfind('\n') {
-        Some(offset) => floor + offset + 1,
-        None if floor == 0 || text[..floor].ends_with('\n') => floor,
-        None => return String::new(),
-    };
-    let last = if text[..end].ends_with('\n') {
-        end
-    } else {
-        let ceiling = text.floor_char_boundary(first.saturating_add(SCAN_BYTES).min(text.len()));
-        match text[end..ceiling].find('\n') {
-            Some(offset) => end + offset,
-            None if ceiling == text.len() || text.as_bytes()[ceiling] == b'\n' => ceiling,
-            None => return String::new(),
-        }
-    };
-    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
-    for line in text[first..last].lines() {
-        if let Some(path) = search_result_path(line)
-            .filter(|path| !path.is_empty() && !path.contains(['\u{1b}', '\t']))
-        {
-            *counts.entry(path).or_default() += 1;
-        }
-    }
-    if counts.is_empty() {
-        return String::new();
-    }
-    let mut notice = String::from("Omitted hits by file (includes partial boundary lines):\n");
-    let mut shown = 0;
-    for (path, count) in &counts {
-        if shown == 8 {
-            break;
-        }
-        if path.len() > 160 {
-            continue;
-        }
-        notice.push_str(&format!("{path}: {count}\n"));
-        shown += 1;
-    }
-    if shown < counts.len() {
-        notice.push_str(&format!(
-            "{} additional files not listed\n",
-            counts.len() - shown
-        ));
-    }
-    notice
-}
-
-
-fn search_result_path(line: &str) -> Option<&str> {
-    let mut has_separator = false;
-    let mut has_whitespace = false;
-    let starts_with_digit = line.starts_with(|ch: char| ch.is_ascii_digit());
-    let mut previous_colon = None;
-    let mut valid_prefix = false;
-    let mut digits = true;
-    for (index, ch) in line.char_indices() {
-        if ch == ':' {
-            if let Some(previous) = previous_colon
-                && valid_prefix
-                && digits
-                && index > previous + 1
-            {
-                return Some(&line[..previous]);
-            }
-            previous_colon = Some(index);
-            valid_prefix = has_separator || !(has_whitespace || starts_with_digit);
-            digits = true;
-        } else {
-            digits &= ch.is_ascii_digit();
-            has_separator |= matches!(ch, '/' | '\\');
-            has_whitespace |= ch.is_whitespace();
-        }
-    }
-    // Bare paths from rg --files/-l. Do not turn ordinary prose or
-    // source lines into invented filenames.
-    (!line.is_empty()
-        && !has_whitespace
-        && (has_separator
-            || line.rsplit_once('.').is_some_and(|(base, ext)| {
-                !base.is_empty() && !ext.is_empty() && ext.chars().all(char::is_alphanumeric)
-            })))
-    .then_some(line)
-}

@@ -201,10 +201,15 @@ use codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::TurnEnvironmentSelections;
 use codex_tools::validate_dynamic_tools;
+use futures::StreamExt as _;
+use std::collections::VecDeque;
+use tokio::sync::OnceCell;
 
 pub(super) const THREAD_PAGE_DEFAULT_LIMIT: usize = 25;
 pub(super) const THREAD_PAGE_MAX_LIMIT: usize = 100;
 const MAX_STORAGE_PAGES_PER_LIST_RPC: usize = 16;
+pub(super) const SUBTREE_PREFLIGHT_CONCURRENCY: usize = 8;
+const MAX_FALLBACK_HISTORY_PROJECTIONS: usize = 8;
 const MAX_THREAD_START_CONFIG_ATTEMPTS: usize = 3;
 const MAX_THREAD_RESUME_CONFIG_ATTEMPTS: usize = 3;
 const CODEX_TUI_CLIENT_NAME: &str = "codex-tui";
@@ -553,6 +558,15 @@ fn should_finalize_failed_thread_setup(
     rollback_succeeded || !thread_id_still_loaded
 }
 
+type HistoryProjection = Arc<Mutex<ThreadState>>;
+type SharedHistoryProjection = Arc<OnceCell<HistoryProjection>>;
+
+struct FallbackHistoryProjection {
+    thread_id: ThreadId,
+    revision: u64,
+    projection: SharedHistoryProjection,
+}
+
 #[derive(Clone)]
 pub(crate) struct ThreadRequestProcessor {
     pub(super) auth_manager: Arc<AuthManager>,
@@ -571,6 +585,7 @@ pub(crate) struct ThreadRequestProcessor {
     pub(super) skills_watcher: Arc<SkillsWatcher>,
     pub(super) initial_config_warnings: Arc<Vec<ConfigWarningNotification>>,
     pub(crate) thread_queue_processor: Option<ThreadQueueRequestProcessor>,
+    fallback_history_projections: Arc<Mutex<VecDeque<FallbackHistoryProjection>>>,
 }
 
 /// Outcome of trying to satisfy a resume request from an already loaded thread.
@@ -756,6 +771,7 @@ impl ThreadRequestProcessor {
             skills_watcher,
             initial_config_warnings: Arc::new(initial_config_warnings),
             thread_queue_processor: None,
+            fallback_history_projections: Arc::default(),
         }
     }
 
@@ -770,10 +786,33 @@ impl ThreadRequestProcessor {
         self.background_tasks
             .spawn(
                 async move {
-                    let mut archived_thread_ids = Vec::new();
-                    let result = processor
-                        .thread_archive_inner(params, &mut archived_thread_ids)
+                    let thread_id = ThreadId::from_string(&params.thread_id)
+                        .map_err(|err| invalid_request(format!("invalid session id: {err}")))?;
+                    processor
+                        .thread_manager
+                        .await_agent_subtree_removal_coverage()
+                        .await
+                        .map_err(|err| internal_error(format!("failed to fence subtree archive: {err}")))?;
+                    let delivery = processor
+                        .thread_list_state_permit
+                        .acquire_mutation_delivery()
                         .await;
+                    let mut archived_thread_ids = Vec::new();
+                    let mut related_thread_ids = Vec::new();
+                    let result = processor
+                        .thread_archive_inner(
+                            thread_id,
+                            &mut archived_thread_ids,
+                            &mut related_thread_ids,
+                        )
+                        .await;
+                    let _delivery = processor.thread_list_state_permit.finish_subtree_delivery(
+                        delivery,
+                        thread_id,
+                        related_thread_ids
+                            .into_iter()
+                            .chain(archived_thread_ids.iter().copied()),
+                    );
                     match result {
                         Ok(response) => {
                             processor.outgoing.send_response(request_id, response).await;
@@ -787,7 +826,9 @@ impl ThreadRequestProcessor {
                         processor
                             .outgoing
                             .send_server_notification(ServerNotification::ThreadArchived(
-                                ThreadArchivedNotification { thread_id },
+                                ThreadArchivedNotification {
+                                    thread_id: thread_id.to_string(),
+                                },
                             ))
                             .await;
                     }
@@ -810,7 +851,10 @@ impl ThreadRequestProcessor {
         let Some(name) = codex_thread_store::normalize_thread_name(&name) else {
             return Err(invalid_request("thread name must not be empty"));
         };
-        let delivery = self.thread_list_state_permit.acquire_mutation_delivery().await;
+        let delivery = self
+            .thread_list_state_permit
+            .acquire_thread_mutation_delivery(thread_id)
+            .await;
         let permit = self.acquire_owned_thread_list_state_permit().await;
         let processor = self.clone();
         // Admission stays cancellable; an admitted durable mutation owns its
@@ -842,14 +886,20 @@ impl ThreadRequestProcessor {
         request_id: ConnectionRequestId,
         params: ThreadUnarchiveParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let delivery = self.thread_list_state_permit.acquire_mutation_delivery().await;
+        let thread_id = ThreadId::from_string(&params.thread_id)
+            .map_err(|err| invalid_request(format!("invalid session id: {err}")))?;
+        let delivery = self
+            .thread_list_state_permit
+            .acquire_thread_mutation_delivery(thread_id)
+            .await;
         let permit = self.acquire_owned_thread_list_state_permit().await;
         let processor = self.clone();
         self.background_tasks
             .spawn(
                 async move {
                     let _delivery = delivery;
-                    let (response, notification) = processor.thread_unarchive_inner(params).await?;
+                    let (response, notification) =
+                        processor.thread_unarchive_inner(thread_id).await?;
                     drop(permit);
                     processor.outgoing.send_response(request_id, response).await;
                     processor
@@ -938,14 +988,25 @@ impl ThreadRequestProcessor {
     }
 
     async fn finalize_thread_teardown(&self, thread_id: ThreadId) {
-        self.thread_manager
-            .cleanup_absent_thread_with(thread_id, || self.cleanup_retired_thread_state(thread_id))
+        self.finalize_thread_teardown_with_disposition(thread_id, /*deleted*/ false)
             .await;
     }
 
-    async fn cleanup_retired_thread_state(&self, thread_id: ThreadId) {
+    async fn finalize_thread_teardown_with_disposition(&self, thread_id: ThreadId, deleted: bool) {
+        self.thread_manager
+            .cleanup_absent_thread_with(thread_id, || {
+                self.cleanup_retired_thread_state(thread_id, deleted)
+            })
+            .await;
+    }
+
+    async fn cleanup_retired_thread_state(&self, thread_id: ThreadId, deleted: bool) {
         if let Some(queue) = &self.thread_queue_processor {
-            queue.retire_thread(thread_id).await;
+            if deleted {
+                queue.retire_deleted_thread(thread_id).await;
+            } else {
+                queue.retire_thread(thread_id).await;
+            }
         }
         // Only the task owning an unload may release its closing marker.
         self.outgoing
@@ -1032,6 +1093,7 @@ impl ThreadRequestProcessor {
         &self,
         thread_id: ThreadId,
         expected_thread: &Arc<CodexThread>,
+        deleted: bool,
     ) -> Result<bool, CodexErr> {
         self.thread_manager
             .retire_thread_with_cleanup(
@@ -1041,7 +1103,7 @@ impl ThreadRequestProcessor {
                 /*allow_confirmed_loop_failure*/ false,
                 |_, replacement_present| async move {
                     if !replacement_present {
-                        self.cleanup_retired_thread_state(thread_id).await;
+                        self.cleanup_retired_thread_state(thread_id, deleted).await;
                     }
                 },
             )
@@ -1053,7 +1115,9 @@ impl ThreadRequestProcessor {
         thread_id: ThreadId,
     ) -> Result<(), JSONRPCErrorError> {
         if let Ok(thread) = self.thread_manager.get_thread(thread_id).await {
-            let retired = self.retire_subtree_thread_runtime(thread_id, &thread).await;
+            let retired = self
+                .retire_subtree_thread_runtime(thread_id, &thread, /*deleted*/ false)
+                .await;
             if !matches!(retired, Ok(true)) {
                 return Err(internal_error(format!(
                     "thread {thread_id} writer did not quiesce; archive was not performed"
@@ -1083,16 +1147,27 @@ impl ThreadRequestProcessor {
         // The durable commit permanently fences this ID before handing its
         // physical owner to the post-commit retirement task. It can disappear,
         // but no replacement can be installed.
+        let mut evicted = Vec::new();
+        self.fallback_history_projections.lock().await.retain(|entry| {
+            if entry.thread_id == thread_id {
+                evicted.push(Arc::clone(&entry.projection));
+                false
+            } else {
+                true
+            }
+        });
+        drop(evicted);
         if let Some(thread) = self.thread_manager.committed_thread_cleanup_owner(thread_id).await {
             if !retry_owned_thread_retirement(thread_id, || {
-                self.retire_subtree_thread_runtime(thread_id, &thread)
+                self.retire_subtree_thread_runtime(thread_id, &thread, /*deleted*/ true)
             })
             .await
             {
                 warn!(%thread_id, "preserving unexpected replacement during committed thread teardown");
             }
         } else {
-            self.finalize_thread_teardown(thread_id).await;
+            self.finalize_thread_teardown_with_disposition(thread_id, /*deleted*/ true)
+                .await;
         }
     }
 
@@ -1527,25 +1602,6 @@ impl ThreadRequestProcessor {
             thread_extension_init.insert(selected_capability_roots);
         }
         let create_thread_started_at = std::time::Instant::now();
-        // Match project deletion's publication owner. Validate again under it,
-        // since config loading may have overlapped deletion after initial validation.
-        let _project_permit = if let Some(id) = project_id.as_ref() {
-            let permit = listener_task_context
-                .thread_list_state_permit
-                .acquire_publication()
-                .await;
-            if thread_store
-                .read_project(id.clone())
-                .await
-                .map_err(|error| internal_error(error.to_string()))?
-                .is_none()
-            {
-                return Err(invalid_request(format!("project not found: {id}")));
-            }
-            Some(permit)
-        } else {
-            None
-        };
         config_manager
             .validate_policy_generation(policy_generation)
             .map_config_load_error()?;
@@ -1569,6 +1625,28 @@ impl ThreadRequestProcessor {
                 Default::default()
             });
         phases.mark("skills_watch");
+        // Match project deletion's publication owner. Validate again under it,
+        // since config loading may have overlapped deletion after initial validation.
+        let project_permit = if let Some(id) = project_id.as_ref() {
+            let permit = listener_task_context
+                .thread_list_state_permit
+                .acquire_publication()
+                .await;
+            if thread_store
+                .read_project(id.clone())
+                .await
+                .map_err(|error| internal_error(error.to_string()))?
+                .is_none()
+            {
+                return Err(invalid_request(format!("project not found: {id}")));
+            }
+            Some(permit)
+        } else {
+            None
+        };
+        config_manager
+            .validate_policy_generation(policy_generation)
+            .map_config_load_error()?;
         let NewThread {
             thread_id,
             thread,
@@ -1782,6 +1860,11 @@ impl ThreadRequestProcessor {
             active_permission_profile,
             reasoning_effort: config_snapshot.reasoning_effort,
         };
+        let _publication_delivery = project_permit.map(|permit| {
+            listener_task_context
+                .thread_list_state_permit
+                .into_publication_delivery(permit, thread_id, None)
+        });
         listener_task_context
             .outgoing
             .send_response_with_thread_originator(request_id, response, thread_originator)
@@ -1852,28 +1935,36 @@ impl ThreadRequestProcessor {
     )]
     async fn thread_archive_inner(
         &self,
-        params: ThreadArchiveParams,
-        archived_thread_ids: &mut Vec<String>,
+        thread_id: ThreadId,
+        archived_thread_ids: &mut Vec<ThreadId>,
+        related_thread_ids: &mut Vec<ThreadId>,
     ) -> Result<ThreadArchiveResponse, JSONRPCErrorError> {
         let _thread_list_state_permit = self.acquire_thread_list_state_permit().await;
-        self.thread_archive_response(params, archived_thread_ids).await
+        self.thread_archive_response(thread_id, archived_thread_ids, related_thread_ids)
+            .await
     }
 
     async fn thread_archive_response(
         &self,
-        params: ThreadArchiveParams,
-        archived_thread_ids: &mut Vec<String>,
+        thread_id: ThreadId,
+        archived_thread_ids: &mut Vec<ThreadId>,
+        related_thread_ids: &mut Vec<ThreadId>,
     ) -> Result<ThreadArchiveResponse, JSONRPCErrorError> {
-        let thread_id = ThreadId::from_string(&params.thread_id)
-            .map_err(|err| invalid_request(format!("invalid session id: {err}")))?;
-
         // Reuse deletion's reversible admission fence. Never commit it: an
         // archived thread must remain resumable after unarchive.
         let (_archive_fence, thread_ids) = self
             .thread_manager
-            .begin_agent_subtree_removal(thread_id)
+            .begin_agent_subtree_removal_if_covered(thread_id)
             .await
             .map_err(|err| internal_error(format!("failed to fence subtree archive: {err}")))?;
+        // Keep one sentinel member over the bound so the delivery owner
+        // can distinguish an oversized subtree from a smaller complete set.
+        related_thread_ids.extend(
+            thread_ids
+                .iter()
+                .take(super::thread_list_state::MAX_SUBTREE_DELIVERY_KEYS + 1)
+                .copied(),
+        );
         let root = self
             .thread_store
             .read_thread(StoreReadThreadParams {
@@ -1889,21 +1980,29 @@ impl ThreadRequestProcessor {
                 .archive_thread(StoreArchiveThreadParams { thread_id })
                 .await
                 .map_err(|err| thread_store_archive_error("archive", err))?;
-            archived_thread_ids.push(thread_id.to_string());
+            archived_thread_ids.push(thread_id);
         }
 
-        let mut failures = Vec::new();
-        for descendant_thread_id in thread_ids.into_iter().skip(1).rev() {
-            let result = async {
-                let descendant = self
+        // Read-only preflights can overlap. Keep the retirement, store writes
+        // and partial-success receipts in their original subtree order.
+        let mut preflights = futures::stream::iter(thread_ids.into_iter().skip(1).rev())
+            .map(|descendant_thread_id| async move {
+                let result = self
                     .thread_store
                     .read_thread(StoreReadThreadParams {
                         thread_id: descendant_thread_id,
                         include_archived: true,
                         include_history: false,
                     })
-                    .await
-                    .map_err(|err| thread_store_archive_error("archive", err))?;
+                    .await;
+                (descendant_thread_id, result)
+            })
+            .buffered(SUBTREE_PREFLIGHT_CONCURRENCY);
+        let mut failures = Vec::new();
+        while let Some((descendant_thread_id, preflight)) = preflights.next().await {
+            let result = async {
+                let descendant =
+                    preflight.map_err(|err| thread_store_archive_error("archive", err))?;
                 if descendant.archived_at.is_some() {
                     return Ok(false);
                 }
@@ -1918,7 +2017,7 @@ impl ThreadRequestProcessor {
             }
             .await;
             match result {
-                Ok(true) => archived_thread_ids.push(descendant_thread_id.to_string()),
+                Ok(true) => archived_thread_ids.push(descendant_thread_id),
                 Ok(false) => {}
                 Err(error) => {
                     warn!(%descendant_thread_id, message = %error.message,
@@ -2228,19 +2327,16 @@ impl ThreadRequestProcessor {
 
     async fn thread_unarchive_inner(
         &self,
-        params: ThreadUnarchiveParams,
+        thread_id: ThreadId,
     ) -> Result<(ThreadUnarchiveResponse, ThreadUnarchivedNotification), JSONRPCErrorError> {
-        let (response, thread_id) = self.thread_unarchive_response(params).await?;
+        let (response, thread_id) = self.thread_unarchive_response(thread_id).await?;
         Ok((response, ThreadUnarchivedNotification { thread_id }))
     }
 
     async fn thread_unarchive_response(
         &self,
-        params: ThreadUnarchiveParams,
+        thread_id: ThreadId,
     ) -> Result<(ThreadUnarchiveResponse, String), JSONRPCErrorError> {
-        let thread_id = ThreadId::from_string(&params.thread_id)
-            .map_err(|err| invalid_request(format!("invalid session id: {err}")))?;
-
         let fallback_provider = self.config.model_provider_id.clone();
         let stored_thread = self
             .thread_store
@@ -2810,10 +2906,66 @@ impl ThreadRequestProcessor {
         turn_id: &str,
         item_id: &str,
     ) -> Result<Option<String>, JSONRPCErrorError> {
-        if let Some(state) = self.thread_state_manager.existing_thread_state(thread_id).await
-            && let Some(artifact_id) = state.lock().await.command_output_artifact_id(turn_id, item_id)
-        {
-            return Ok(Some(artifact_id.to_owned()));
+        let registered = self.thread_state_manager.existing_thread_state(thread_id).await;
+        let live_in_progress = if let Some(state) = registered.as_ref() {
+            let state = state.lock().await;
+            if let Some(artifact_id) = state.command_output_artifact_id(turn_id, item_id) {
+                return Ok(Some(artifact_id.to_owned()));
+            }
+            state.in_progress_turn_id().is_some()
+        } else {
+            false
+        };
+        if !live_in_progress {
+            match self
+                .thread_store
+                .command_output_artifact_id(thread_id, turn_id.to_owned(), item_id.to_owned())
+                .await
+            {
+                Ok(artifact_id) => return Ok(artifact_id),
+                Err(ThreadStoreError::Unsupported { .. }) => {
+                    // A revision can be supplied by a store with a native item
+                    // projection. Only use reconstruction if that authoritative
+                    // projection itself is unsupported.
+                    if registered.is_none()
+                        && let Ok(Some(revision)) = self.thread_store.history_revision(thread_id).await
+                        && matches!(
+                            self.thread_store
+                                .list_items(StoreListItemsParams {
+                                    thread_id,
+                                    turn_id: Some(turn_id.to_owned()),
+                                    include_archived: true,
+                                    cursor: None,
+                                    page_size: 1,
+                                    sort_direction: StoreSortDirection::Desc,
+                                })
+                                .await,
+                            Err(ThreadStoreError::Unsupported { .. })
+                        )
+                    {
+                        let projection = self
+                            .history_projection_at_revision(thread_id, "thread/items/list", revision)
+                            .await?;
+                        return Ok(projection
+                            .lock()
+                            .await
+                            .command_output_artifact_id(turn_id, item_id)
+                            .map(str::to_owned));
+                    }
+                }
+                // A live writer without a persisted rollout still needs the
+                // same materialization/error handling as thread/items/list.
+                Err(ThreadStoreError::ThreadNotFound { thread_id: missing })
+                    if missing == thread_id
+                        && self.thread_manager.get_thread(thread_id).await.is_ok() => {}
+                Err(err) => {
+                    return Err(thread_read_view_error(thread_list_history_load_error(
+                        thread_id,
+                        "thread/items/list",
+                        err,
+                    )));
+                }
+            }
         }
         let mut cursor = None;
         loop {
@@ -2952,6 +3104,15 @@ impl ThreadRequestProcessor {
             Err(ThreadStoreError::ThreadNotFound {
                 thread_id: missing_thread_id,
             }) if missing_thread_id == thread_id => Ok(None),
+            Err(err @ ThreadStoreError::RolloutNotMaterialized { .. }) if include_turns => {
+                Err(thread_read_history_load_error(thread_id, err))
+            }
+            Err(ThreadStoreError::RolloutNotMaterialized { .. }) => {
+                Err(ThreadReadViewError::ClassifiedInvalidRequest {
+                    message: format!("thread {thread_id} is not materialized yet"),
+                    reason: ThreadErrorReason::NotMaterialized,
+                })
+            }
             Err(ThreadStoreError::InvalidRequest { message }) => {
                 Err(ThreadReadViewError::InvalidRequest(message))
             }
@@ -3048,9 +3209,11 @@ impl ThreadRequestProcessor {
         let thread_state = self
             .thread_state_manager
             .existing_thread_state(thread_uuid)
-            .await
-            .unwrap_or_default();
-        let indexed_live_in_progress = thread_state.lock().await.in_progress_turn_id().is_some();
+            .await;
+        let indexed_live_in_progress = match thread_state.as_ref() {
+            Some(state) => state.lock().await.in_progress_turn_id().is_some(),
+            None => false,
+        };
         if !indexed_live_in_progress {
             match self
                 .thread_store
@@ -3159,6 +3322,9 @@ impl ThreadRequestProcessor {
                 }
             }
         }
+        let thread_state = self
+            .fallback_history_state(thread_uuid, "thread/turns/list", thread_state)
+            .await?;
         let (indexed_page, indexed_live_in_progress, history_generation) = {
             let state = thread_state.lock().await;
             (
@@ -3277,9 +3443,11 @@ impl ThreadRequestProcessor {
         let thread_state = self
             .thread_state_manager
             .existing_thread_state(thread_id)
-            .await
-            .unwrap_or_default();
-        let indexed_live_in_progress = thread_state.lock().await.in_progress_turn_id().is_some();
+            .await;
+        let indexed_live_in_progress = match thread_state.as_ref() {
+            Some(state) => state.lock().await.in_progress_turn_id().is_some(),
+            None => false,
+        };
         let stored_page = if indexed_live_in_progress {
             Err(ThreadStoreError::Unsupported {
                 operation: "list_items_with_live_turn",
@@ -3317,6 +3485,9 @@ impl ThreadRequestProcessor {
                     .as_deref()
                     .map(parse_reconstructed_thread_items_cursor)
                     .transpose()?;
+                let thread_state = self
+                    .fallback_history_state(thread_id, "thread/items/list", thread_state)
+                    .await?;
                 let (indexed_page, history_generation) = {
                     let state = thread_state.lock().await;
                     (
@@ -3453,6 +3624,102 @@ impl ThreadRequestProcessor {
         })
     }
 
+    async fn fallback_history_state(
+        &self,
+        thread_id: ThreadId,
+        operation: &'static str,
+        existing: Option<HistoryProjection>,
+    ) -> Result<HistoryProjection, JSONRPCErrorError> {
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
+        Ok(self
+            .versioned_history_projection(thread_id, operation)
+            .await?
+            .unwrap_or_default())
+    }
+
+    // Only stores that can name immutable history generations may share
+    // fallback projections across requests. In-flight pages own their chosen
+    // snapshot; new pages re-read the revision before using any cached index.
+    async fn versioned_history_projection(
+        &self,
+        thread_id: ThreadId,
+        operation: &'static str,
+    ) -> Result<Option<HistoryProjection>, JSONRPCErrorError> {
+        let Ok(Some(revision)) = self.thread_store.history_revision(thread_id).await else {
+            // Preserve the underlying read's error classification and live
+            // fallback when revision discovery is unavailable.
+            return Ok(None);
+        };
+        self.history_projection_at_revision(thread_id, operation, revision)
+            .await
+            .map(Some)
+    }
+
+    async fn history_projection_at_revision(
+        &self,
+        thread_id: ThreadId,
+        operation: &'static str,
+        revision: u64,
+    ) -> Result<HistoryProjection, JSONRPCErrorError> {
+        let (projection, evicted) = {
+            let mut cache = self.fallback_history_projections.lock().await;
+            if let Some(position) = cache
+                .iter()
+                .position(|entry| entry.thread_id == thread_id && entry.revision == revision)
+            {
+                let entry = cache.remove(position).expect("located cache entry");
+                let projection = Arc::clone(&entry.projection);
+                cache.push_back(entry);
+                (projection, None)
+            } else {
+                let projection = SharedHistoryProjection::default();
+                let evicted = if cache.len() >= MAX_FALLBACK_HISTORY_PROJECTIONS {
+                    cache.pop_front()
+                } else {
+                    None
+                };
+                cache.push_back(FallbackHistoryProjection {
+                    thread_id,
+                    revision,
+                    projection: Arc::clone(&projection),
+                });
+                (projection, evicted)
+            }
+        };
+        // A large evicted projection need not be destroyed under cache admission.
+        drop(evicted);
+        let projection = projection
+            .get_or_try_init(|| async {
+                let history = self
+                    .load_thread_list_history(thread_id, operation)
+                    .await
+                    .map_err(thread_read_view_error)?;
+                let prepared = tokio::task::spawn_blocking(move || {
+                    ThreadState::prepare_turn_index(&history)
+                })
+                .await
+                .map_err(|error| internal_error(format!("thread history projection failed: {error}")))?;
+                let changed = || invalid_request(
+                    "thread history changed during pagination; retry the request",
+                );
+                if self.thread_store.history_revision(thread_id).await.ok().flatten()
+                    != Some(revision)
+                {
+                    return Err(changed());
+                }
+                let mut state = ThreadState::default();
+                let seed_generation = state.turn_index_history_generation();
+                state
+                    .try_seed_prepared_turn_index(prepared, seed_generation)
+                    .map_err(|()| changed())?;
+                Ok::<_, JSONRPCErrorError>(Arc::new(Mutex::new(state)))
+            })
+            .await?;
+        Ok(Arc::clone(projection))
+    }
+
     async fn load_thread_list_history(
         &self,
         thread_id: ThreadId,
@@ -3480,6 +3747,9 @@ impl ThreadRequestProcessor {
             Err(ThreadStoreError::ThreadNotFound {
                 thread_id: missing_thread_id,
             }) if missing_thread_id == thread_id => {}
+            Err(err @ ThreadStoreError::RolloutNotMaterialized { .. }) => {
+                return Err(thread_list_history_load_error(thread_id, operation, err));
+            }
             Err(ThreadStoreError::InvalidRequest { message }) => {
                 return Err(ThreadReadViewError::InvalidRequest(message));
             }
@@ -4259,12 +4529,14 @@ impl ThreadRequestProcessor {
                 {
                     return Ok(());
                 }
-                // Own response delivery through idle finalization so disconnects
-                // cannot strand an already resumed thread.
+                // Setup is now committed. Keep the exact thread's delivery
+                // ownership through the response, usage and idle finalization.
+                let delivery = _thread_list_state_permit
+                    .finish_with_delivery(&self.thread_list_state_permit, thread_id);
                 let processor = self.clone();
                 self.background_tasks
                     .spawn(async move {
-                        let _thread_list_state_permit = _thread_list_state_permit;
+                        let (_resume_identity, _delivery) = (_thread_list_state_permit, delivery);
                         processor
                             .outgoing
                             .send_response_with_thread_originator(
@@ -4942,21 +5214,6 @@ impl ThreadRequestProcessor {
             .await?;
         let source_thread_id = source_thread.thread_id;
         verify_prepared_thread_identity(prepared_thread_id, source_thread_id)?;
-        let _project_permit = if let Some(id) = source_thread.project_id.as_ref() {
-            let permit = self.thread_list_state_permit.acquire_publication().await;
-            if self
-                .thread_store
-                .read_project(id.clone())
-                .await
-                .map_err(|error| internal_error(error.to_string()))?
-                .is_none()
-            {
-                return Err(invalid_request(format!("project not found: {id}")));
-            }
-            Some(permit)
-        } else {
-            None
-        };
         let use_head_metadata_fallback = last_turn_id.is_none();
         let source_thread_name = source_thread
             .name
@@ -5027,6 +5284,74 @@ impl ThreadRequestProcessor {
             .load_for_cwd(request_overrides, typesafe_overrides, history_cwd)
             .await
             .map_config_load_error()?;
+
+        let prepare_pathless_display = || {
+            let display_source = Arc::clone(&history_items);
+            let source_path = source_thread.rollout_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let preview = preview_from_rollout_items(&display_source);
+                let history = include_turns.then(|| {
+                    let display_history = codex_core::interrupted_fork_history_for_display(
+                        InitialHistory::Resumed(ResumedHistory {
+                            conversation_id: source_thread_id,
+                            history: display_source,
+                            rollout_path: source_path,
+                            diagnostic_origins: Default::default(),
+                        }),
+                    );
+                    let (turns, usage_replay) =
+                        super::token_usage_replay::build_turns_with_token_usage_replay(
+                            display_history.get_rollout_items(),
+                        );
+                    let usage = usage_replay.into_snapshot(&turns);
+                    (turns, usage)
+                });
+                (preview, history)
+            })
+        };
+        let projection_error = |error| {
+            internal_error(format!("fork history projection failed: {error}"))
+        };
+        // An ephemeral fork has no new rollout to read. Its full response
+        // history depends only on the captured source, so build it before
+        // holding project publication admission. Keep the existing path for
+        // persistent forks and other pathless responses.
+        let prepared_pathless_display =
+            if config.ephemeral && include_turns && source_thread.project_id.is_some() {
+                Some(prepare_pathless_display().await.map_err(projection_error)?)
+            } else {
+                None
+            };
+
+        // Preparation can overlap unrelated mutations. Revalidate the source
+        // and inherited project under publication admission before activation.
+        let project_permit = if let Some(id) = source_thread.project_id.as_ref() {
+            let permit = self.thread_list_state_permit.acquire_publication().await;
+            let current = self
+                .read_stored_thread_for_resume(&parsed_thread_id, path.as_ref(), false)
+                .await?;
+            if current.thread_id != source_thread_id
+                || current.rollout_path != source_thread.rollout_path
+                || current.archived_at != source_thread.archived_at
+                || current.project_id.as_ref() != Some(id)
+            {
+                return Err(invalid_request(
+                    "fork source changed during preparation; retry the request",
+                ));
+            }
+            if self
+                .thread_store
+                .read_project(id.clone())
+                .await
+                .map_err(|error| internal_error(error.to_string()))?
+                .is_none()
+            {
+                return Err(invalid_request(format!("project not found: {id}")));
+            }
+            Some(permit)
+        } else {
+            None
+        };
 
         let fallback_model_provider = config.model_provider_id.clone();
         self.config_manager
@@ -5153,31 +5478,15 @@ impl ThreadRequestProcessor {
                 );
                 thread.forked_from_id = Some(source_thread_id.to_string());
                 thread.project_id = source_thread.project_id.clone();
-                let display_source = Arc::clone(&history_items);
-                let source_path = source_thread.rollout_path.clone();
-                let (thread, token_usage_snapshot) = tokio::task::spawn_blocking(move || {
-                    thread.preview = preview_from_rollout_items(&display_source);
-                    let usage = if include_turns {
-                        let display_history = codex_core::interrupted_fork_history_for_display(
-                            InitialHistory::Resumed(ResumedHistory {
-                                conversation_id: source_thread_id,
-                                history: display_source,
-                                rollout_path: source_path,
-                                diagnostic_origins: Default::default(),
-                            }),
-                        );
-                        super::thread_lifecycle::populate_thread_turns_from_history_with_token_usage(
-                            &mut thread,
-                            display_history.get_rollout_items(),
-                            /*active_turn*/ None,
-                        )
-                    } else {
-                        None
-                    };
-                    (thread, usage)
-                })
-                .await
-                .map_err(|error| internal_error(format!("fork history projection failed: {error}")))?;
+                let (preview, history) = match prepared_pathless_display {
+                    Some(display) => display,
+                    None => prepare_pathless_display().await.map_err(projection_error)?,
+                };
+                thread.preview = preview;
+                let token_usage_snapshot = history.and_then(|(turns, usage)| {
+                    thread.turns = turns;
+                    usage
+                });
                 (thread, token_usage_snapshot, Some(config_snapshot))
             };
             Ok::<_, JSONRPCErrorError>((
@@ -5293,6 +5602,15 @@ impl ThreadRequestProcessor {
             reasoning_effort: session_configured.reasoning_effort,
         };
 
+        // A project-bearing fork publishes both from its source and under its
+        // new ID. The delivery handoff must exclude mutations of either thread.
+        let _publication_delivery = project_permit.map(|permit| {
+            self.thread_list_state_permit.into_publication_delivery(
+                permit,
+                thread_id,
+                Some(source_thread_id),
+            )
+        });
         let connection_id = request_id.connection_id;
         self.outgoing
             .send_response_with_thread_originator(request_id, response, thread_originator)

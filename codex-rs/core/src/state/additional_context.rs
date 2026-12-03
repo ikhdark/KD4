@@ -26,13 +26,18 @@ pub(crate) struct AdditionalContextStore {
     #[serde(default)]
     delivered_keys: IndexSet<String>,
     delivery_invalidated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history_reset: Option<AdditionalContextKind>,
     #[serde(default)]
     legacy: Arc<Vec<ResponseItem>>,
 }
 
 impl AdditionalContextStore {
     pub(crate) fn is_current(&self, values: &IndexMap<String, AdditionalContextEntry>) -> bool {
-        self.values.as_ref() == values && !self.delivery_invalidated && self.legacy.is_empty()
+        self.values.iter().eq(values.iter())
+            && !self.delivery_invalidated
+            && self.history_reset.is_none()
+            && self.legacy.is_empty()
     }
 
     pub(crate) fn from_legacy_history(history: &[ResponseItem]) -> Self {
@@ -230,6 +235,24 @@ impl AdditionalContextStore {
             input_text(&item).is_some_and(|text| effective.contains(entry.kind, text))
         });
         self.delivery_invalidated |= self.delivered_keys.len() != before;
+        self.history_reset = if self.legacy.is_empty()
+            && (!effective.application.is_empty() || !effective.untrusted.is_empty())
+        {
+            let (desired, _) = plan_snapshot(&self.values, false);
+            let desired = desired
+                .values()
+                .filter_map(input_text)
+                .collect::<std::collections::HashSet<_>>();
+            if effective.application.values().any(|(text, _, _)| !desired.contains(text)) {
+                Some(AdditionalContextKind::Application)
+            } else if effective.untrusted.values().any(|(text, _, _)| !desired.contains(text)) {
+                Some(AdditionalContextKind::Untrusted)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
     }
 
     pub(crate) fn merge(
@@ -242,9 +265,9 @@ impl AdditionalContextStore {
         let (desired, _) = plan_snapshot(&values, false);
         let mut batch = WireBudget::batch();
         let mut fragments = Vec::new();
-        let mut overflowed = false;
+        let mut overflowed = self.history_reset.is_some();
         let needs_legacy_reset = !self.legacy.is_empty();
-        if needs_legacy_reset {
+        if needs_legacy_reset && !overflowed {
             let reset = control_item(
                 ADDITIONAL_CONTEXT_RESET_SOURCE,
                 ADDITIONAL_CONTEXT_RESET,
@@ -254,7 +277,7 @@ impl AdditionalContextStore {
                 fragments.push(reset);
             }
         }
-        for key in &self.delivered_keys {
+        for key in self.delivered_keys.iter().take_while(|_| self.history_reset.is_none()) {
             let old = &self.values[key];
             if desired.contains_key(key.as_str()) && values[key].kind == old.kind {
                 continue;
@@ -280,9 +303,11 @@ impl AdditionalContextStore {
         }
         let delivered = desired.keys().map(|key| (*key).to_string()).collect();
         if overflowed {
-            // Only an actual overlarge delta, such as many revocations, needs
-            // a reset and replay. Persistently omitted items do not join it.
+            // An overlarge delta or obsolete history whose sources are no
+            // longer tracked needs a reset and bounded replay.
             let kind = if needs_legacy_reset
+                || self.history_reset == Some(AdditionalContextKind::Application)
+                || desired.keys().any(|key| values[*key].kind == AdditionalContextKind::Application)
                 || self
                     .delivered_keys
                     .iter()
@@ -326,6 +351,7 @@ impl AdditionalContextStore {
         self.values = Arc::new(values);
         self.delivered_keys = delivered;
         self.delivery_invalidated = false;
+        self.history_reset = None;
         fragments
     }
 }

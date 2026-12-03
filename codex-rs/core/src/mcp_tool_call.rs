@@ -173,11 +173,6 @@ pub(crate) async fn handle_mcp_tool_call(
     let server = live_tool_info.server_name.clone();
     let tool_name = live_tool_info.tool.name.to_string();
     let hook_tool_name = live_mcp_hook_tool_name(&live_tool_info);
-    let invocation = McpInvocation {
-        server: server.clone(),
-        tool: tool_name.clone(),
-        arguments: arguments_value.clone(),
-    };
     let metadata = tokio::select! {
         biased;
         _ = cancellation_token.cancelled() => {
@@ -195,20 +190,34 @@ pub(crate) async fn handle_mcp_tool_call(
             &live_tool_info,
         ) => Some(metadata),
     };
+    let invocation = McpInvocation {
+        server: server.clone(),
+        tool: tool_name.clone(),
+        arguments: arguments_value,
+    };
     let item_metadata = McpToolCallItemMetadata::from_tool_metadata(&server, metadata.as_ref());
     if !mcp_tool_contract_matches(tool_info, &live_tool_info) {
         let result = notify_mcp_tool_call_skip(
             sess.as_ref(),
             turn_context.as_ref(),
             &call_id,
-            invocation,
+            invocation.clone(),
             item_metadata,
             changed_mcp_contract_message(&live_tool_info),
         )
         .await;
+        emit_mcp_call_metrics(
+            turn_context.as_ref(),
+            &McpCallMetricOutcome::from_status("error"),
+            &server,
+            &tool_name,
+            live_tool_info.connector_id.as_deref(),
+            live_tool_info.connector_name.as_deref(),
+            /*duration*/ None,
+        );
         return HandledMcpToolCall {
             result: CallToolResult::from_result(result),
-            tool_input: arguments_value
+            tool_input: invocation.arguments
                 .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
         };
     }
@@ -225,7 +234,7 @@ pub(crate) async fn handle_mcp_tool_call(
                     sess.as_ref(),
                     turn_context.as_ref(),
                     &call_id,
-                    invocation,
+                    invocation.clone(),
                     item_metadata.clone(),
                     format!("MCP tool call blocked: {error}"),
                 )
@@ -241,7 +250,7 @@ pub(crate) async fn handle_mcp_tool_call(
                 );
                 return HandledMcpToolCall {
                     result: CallToolResult::from_result(result),
-                    tool_input: arguments_value
+                    tool_input: invocation.arguments
                         .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
                 };
             }
@@ -265,7 +274,7 @@ pub(crate) async fn handle_mcp_tool_call(
             sess.as_ref(),
             turn_context.as_ref(),
             &call_id,
-            invocation,
+            invocation.clone(),
             item_metadata.clone(),
             "MCP tool call blocked by app configuration".to_string(),
         )
@@ -283,7 +292,7 @@ pub(crate) async fn handle_mcp_tool_call(
         );
         return HandledMcpToolCall {
             result: CallToolResult::from_result(result),
-            tool_input: arguments_value
+            tool_input: invocation.arguments
                 .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
         };
     }
@@ -296,10 +305,9 @@ pub(crate) async fn handle_mcp_tool_call(
     )
     .await;
     let lifecycle_started = Instant::now();
-    let default_tool_input = arguments_value
-        .clone()
-        .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()));
-    let operation_invocation = invocation.clone();
+    let fallback_tool_input = || {
+        invocation.arguments.clone().unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()))
+    };
     let dispatched = std::sync::atomic::AtomicBool::new(false);
     let operation = async {
         let approval_mode = if server == CODEX_APPS_MCP_SERVER_NAME {
@@ -312,7 +320,7 @@ pub(crate) async fn handle_mcp_tool_call(
             &sess,
             step_context,
             &call_id,
-            &operation_invocation,
+            &invocation,
             &hook_tool_name,
             metadata.as_ref(),
             approval_mode,
@@ -326,13 +334,13 @@ pub(crate) async fn handle_mcp_tool_call(
                 McpToolApprovalDecision::Decline { message } => {
                     return McpToolCallOutcome::skipped(
                         message.unwrap_or_else(|| "user rejected MCP tool call".to_string()),
-                        default_tool_input.clone(),
+                        fallback_tool_input(),
                     );
                 }
                 McpToolApprovalDecision::Cancel => {
                     return McpToolCallOutcome::skipped(
                         "user cancelled MCP tool call".to_string(),
-                        default_tool_input.clone(),
+                        fallback_tool_input(),
                     );
                 }
             }
@@ -342,7 +350,7 @@ pub(crate) async fn handle_mcp_tool_call(
             sess.as_ref(),
             step_context.as_ref(),
             &call_id,
-            operation_invocation,
+            &invocation,
             &live_tool_info,
             metadata.as_ref(),
             &dispatched,
@@ -354,7 +362,7 @@ pub(crate) async fn handle_mcp_tool_call(
         tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => McpToolCallOutcome::cancelled(
-                default_tool_input.clone(),
+                fallback_tool_input(),
                 lifecycle_started.elapsed(),
                 dispatched.load(std::sync::atomic::Ordering::Acquire),
             ),
@@ -498,7 +506,7 @@ async fn execute_approved_mcp_tool_call(
     sess: &Session,
     step_context: &StepContext,
     call_id: &str,
-    invocation: McpInvocation,
+    invocation: &McpInvocation,
     tool_info: &ToolInfo,
     metadata: Option<&McpToolApprovalMetadata>,
     dispatched: &std::sync::atomic::AtomicBool,
@@ -550,7 +558,7 @@ async fn execute_approved_mcp_tool_call(
     let rewrite = prepare_mcp_tool_arguments_for_openai_files(
         sess,
         step_context,
-        arguments_value.clone(),
+        arguments_value.as_ref(),
         metadata.and_then(|metadata| metadata.openai_file_input_params.as_deref()),
     )
     .await;
@@ -558,8 +566,9 @@ async fn execute_approved_mcp_tool_call(
     let tool_input = rewrite
         .as_ref()
         .ok()
-        .and_then(|prepared| prepared.arguments.clone())
-        .or_else(|| arguments_value.clone())
+        .and_then(|prepared| prepared.arguments.as_ref())
+        .or(arguments_value.as_ref())
+        .cloned()
         .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new()));
     let span = mcp_tool_call_span(
         sess,
@@ -579,7 +588,7 @@ async fn execute_approved_mcp_tool_call(
             sess,
             step_context,
             call_id,
-            &invocation,
+            invocation,
             tool_info,
             rewritten_arguments,
             metadata,
@@ -741,7 +750,7 @@ async fn execute_mcp_tool_call(
     .map_err(|e| format!("failed to build MCP tool request metadata: {e:#}"))?;
     let request_meta =
         with_tool_call_progress_token_meta(request_meta, turn_context.sub_id.as_str(), call_id);
-    let (arguments, upload_custody) = rewritten_arguments.into_dispatch(dispatched);
+    let (arguments, upload_custody) = rewritten_arguments.into_dispatch(invocation.arguments.as_ref(), dispatched);
     let on_dispatch = || turn_context.record_dispatched_mcp_server(&invocation.server);
     let result = manager
         .call_tool_with_contract_observing_dispatch(
@@ -954,7 +963,12 @@ fn truncate_mcp_tool_result_for_event(
                 .map(|value| budget.project(value, 0));
             let meta = result.meta.as_ref().map(|value| budget.project(value, 0));
             if !budget.truncated {
-                return Ok(result.clone());
+                return Ok(CallToolResult {
+                    content,
+                    structured_content: structured,
+                    is_error: result.is_error,
+                    meta,
+                });
             }
             let preview = serde_json::json!({
                 "content": content, "structuredContent": structured, "_meta": meta,

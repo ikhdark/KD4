@@ -349,10 +349,15 @@ impl RawOutputArtifactTask {
         let file = OpenOptions::new().create_new(true).read(true).write(true).open(&self.path)?;
         // Retained receipts only read this plain log. Do not keep write access
         // alive after EOF: it would prevent recovery's immutable read pin.
-        let read_handle = match command_log_read_handle(&file) {
+        // On Unix the writer holds an exclusive advisory lock until terminal
+        // publication. A status probe tries an exclusive independent lease;
+        // the retained read handle must not keep the write lease alive.
+        #[cfg(unix)]
+        file.try_lock()?;
+        let read_handle = match command_log_read_handle(&file, &self.path) {
             Ok(handle) => handle,
             Err(error) => {
-                if let Err(cleanup_error) = discard_unpublished_command_log(&file) {
+                if let Err(cleanup_error) = discard_unpublished_command_log(&file, &self.path) {
                     tracing::warn!(%cleanup_error, "could not discard unpublished command log");
                 }
                 return Err(error);
@@ -576,7 +581,8 @@ impl Drop for AbandonedRawOutputJob {
     }
 }
 
-fn discard_unpublished_command_log(file: &File) -> std::io::Result<()> {
+#[cfg(windows)]
+fn discard_unpublished_command_log(file: &File, _path: &Path) -> std::io::Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -616,7 +622,41 @@ fn discard_unpublished_command_log(file: &File) -> std::io::Result<()> {
     Ok(())
 }
 
-fn command_log_read_handle(file: &File) -> std::io::Result<File> {
+#[cfg(not(windows))]
+fn discard_unpublished_command_log(file: &File, path: &Path) -> std::io::Result<()> {
+    // Only remove a path that still names the unpublished object we own.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let original = file.metadata()?;
+        let current = std::fs::symlink_metadata(path)?;
+        if current.is_file() && original.dev() == current.dev() && original.ino() == current.ino() {
+            return std::fs::remove_file(path);
+        }
+    }
+    let _ = (file, path);
+    Err(std::io::Error::other("command log path ownership could not be verified"))
+}
+
+#[cfg(not(windows))]
+fn command_log_read_handle(file: &File, path: &Path) -> std::io::Result<File> {
+    let (read, _) = super::open_regular_artifact(path)
+        .map_err(|error| std::io::Error::other(error.for_model()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let original = file.metadata()?;
+        let current = read.metadata()?;
+        if original.dev() != current.dev() || original.ino() != current.ino() {
+            return Err(std::io::Error::other("command log path no longer names its writer"));
+        }
+    }
+    let _ = file;
+    Ok(read)
+}
+
+#[cfg(windows)]
+fn command_log_read_handle(file: &File, _path: &Path) -> std::io::Result<File> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -712,6 +752,12 @@ struct CachedCommandLogIndex {
 static COMMAND_LOG_INDEXES: std::sync::LazyLock<std::sync::Mutex<std::collections::VecDeque<CachedCommandLogIndex>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
 
+fn lookup_command_log_index(identity: &CommandLogIdentity) -> CommandLogLineIndex {
+    COMMAND_LOG_INDEXES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter().find(|entry| &entry.identity == identity)
+        .map_or_else(CommandLogLineIndex::default, |entry| entry.index.clone())
+}
+
 fn retain_command_log_index(identity: CommandLogIdentity, mut index: CommandLogLineIndex) {
     let mut cache = COMMAND_LOG_INDEXES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(position) = cache.iter().position(|entry| entry.identity == identity)
@@ -736,6 +782,15 @@ fn retain_command_log_index(identity: CommandLogIdentity, mut index: CommandLogL
 // A cache hit requires an actual file identity and its change generation, not
 // path/mtime or the unauthenticated status digest. Deny writes only during this
 // read; retain no file handles in the cache and do not block rename/cleanup.
+#[cfg(not(windows))]
+fn open_command_log(path: &Path) -> std::io::Result<(File, Option<CommandLogIdentity>)> {
+    // Advisory-lock platforms do not share Windows' file cache pin contract.
+    super::open_regular_artifact(path)
+        .map(|(file, _)| (file, None))
+        .map_err(|error| std::io::Error::other(error.for_model()))
+}
+
+#[cfg(windows)]
 fn open_command_log(path: &Path) -> std::io::Result<(File, Option<CommandLogIdentity>)> {
     use std::mem::MaybeUninit;
     use std::os::windows::fs::OpenOptionsExt;
@@ -825,6 +880,57 @@ impl Seek for CommandLogReader<'_> {
     }
 }
 
+fn position_command_jsonl_reader<'a>(
+    file: File,
+    cancellation: Option<&'a CancellationToken>,
+    start_row: usize,
+    length: u64,
+    index: &mut CommandLogLineIndex,
+) -> std::io::Result<BufReader<CommandLogReader<'a>>> {
+    let (mut row, mut offset) = index.before(start_row);
+    let mut stride = LineCheckpointStride::new(length);
+    stride.resume(offset);
+    let mut reader = BufReader::new(CommandLogReader { file, cancellation });
+    reader.seek(SeekFrom::Start(offset))?;
+    while row < start_row {
+        check_read_cancellation(cancellation)?;
+        let skipped = reader.skip_until(b'\n')?;
+        if skipped == 0 {
+            break;
+        }
+        offset += skipped as u64;
+        row += 1;
+        stride.record(row, offset, index);
+    }
+    index.record(row, offset);
+    Ok(reader)
+}
+
+#[cfg(windows)]
+fn pin_finished_command_log(path: &Path) -> Result<File, super::ReadToolOutputError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+    OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
+                super::ReadToolOutputError::StillWriting
+            } else {
+                super::ReadToolOutputError::Io(error.to_string())
+            }
+        })
+}
+
+#[cfg(not(windows))]
+fn pin_finished_command_log(path: &Path) -> Result<File, super::ReadToolOutputError> {
+    let (file, _) = super::open_regular_artifact(path)?;
+    file.try_lock_shared().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => super::ReadToolOutputError::StillWriting,
+        std::fs::TryLockError::Error(error) => super::ReadToolOutputError::Io(error.to_string()),
+    })?;
+    Ok(file)
+}
+
 /// Return None for an old/indexed artifact so its existing recovery owner handles it.
 /// Reads are thread-confined, bounded-memory and never mutate saved logs.
 pub async fn read_command_log(
@@ -863,22 +969,7 @@ pub async fn read_command_log_cancellable(
         let (status_file, _) = match super::open_regular_artifact(&status_path) {
             Ok(status) => status,
             Err(super::ReadToolOutputError::Expired) => {
-                use std::os::windows::fs::OpenOptionsExt;
-                use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
-                use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
-                // The producer keeps its write handle until it publishes the
-                // status. A write-excluding pin distinguishes an ended log
-                // from one with active writer custody.
-                let pin = OpenOptions::new()
-                    .read(true)
-                    .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-                    .open(&path);
-                if let Err(error) = pin.as_ref()
-                    && error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
-                {
-                    return Err(super::ReadToolOutputError::StillWriting);
-                }
-                let _pin = pin.map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
+                let _pin = pin_finished_command_log(&path)?;
                 // The writer may have completed between the first read and
                 // the pin. Do not pronounce status missing without a reread.
                 super::open_regular_artifact(&status_path).map_err(|error| {
@@ -1023,15 +1114,45 @@ pub async fn read_command_log_cancellable(
                     });
                     continue;
                 }
-                let file = File::open(&path)
-                    .map_err(|error| super::ReadToolOutputError::Io(error.to_string()))?;
-                let selected = super::structured::select_cancellable(
-                    BufReader::new(CommandLogReader { file, cancellation }), selector.clone(),
-                    status["complete"] == true && status["bytes"].as_u64() == Some(metadata.len()),
-                    cancellation,
-                    |frame| frame.value.as_ref().map_or(remaining, |value| serde_json::to_vec(value)
-                        .map_or(0, |bytes| remaining.saturating_sub(bytes.len()))),
-                );
+                let coverage_complete = status["complete"] == true
+                    && status["bytes"].as_u64() == Some(metadata.len());
+                let capacity = |frame: &super::ToolOutputSelectorResult| {
+                    frame.value.as_ref().map_or(remaining, |value| serde_json::to_vec(value)
+                        .map_or(0, |bytes| remaining.saturating_sub(bytes.len())))
+                };
+                let selected = if matches!(selector, ToolOutputSelector::Structured {
+                    format: super::structured::Format::Jsonl, ..
+                }) {
+                    let (file, observed) = open_command_log(&path).map_err(io_error)?;
+                    if let Some(identity) = observed {
+                        if identity.bytes != metadata.len() {
+                            return Err(super::ReadToolOutputError::Io(
+                                "command log changed during structured recovery".into(),
+                            ));
+                        }
+                        let mut line_index = lookup_command_log_index(&identity);
+                        let page = super::structured::select_positioned_jsonl(
+                            selector.clone(), coverage_complete, cancellation, capacity,
+                            |start_row| position_command_jsonl_reader(
+                                file, cancellation, start_row, identity.bytes, &mut line_index,
+                            ).map_err(|error| format!("row read failed: {error}")),
+                        );
+                        check_cancelled()?;
+                        retain_command_log_index(identity, line_index);
+                        page
+                    } else {
+                        super::structured::select_cancellable(
+                            BufReader::new(CommandLogReader { file, cancellation }), selector.clone(),
+                            coverage_complete, cancellation, capacity,
+                        )
+                    }
+                } else {
+                    let file = File::open(&path).map_err(io_error)?;
+                    super::structured::select_cancellable(
+                        BufReader::new(CommandLogReader { file, cancellation }), selector.clone(),
+                        coverage_complete, cancellation, capacity,
+                    )
+                };
                 check_cancelled()?;
                 // Like the snapshot owner, charge only a delivered (ok) page.
                 remaining = remaining.saturating_sub(selected.value.as_ref()
@@ -1084,10 +1205,7 @@ pub async fn read_command_log_cancellable(
             };
             (Some(BufReader::new(CommandLogReader { file, cancellation })), identity)
         };
-        let mut line_index = identity.as_ref().and_then(|identity|
-            COMMAND_LOG_INDEXES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter().find(|entry| &entry.identity == identity).map(|entry| entry.index.clone())
-        ).unwrap_or_default();
+        let mut line_index = identity.as_ref().map(lookup_command_log_index).unwrap_or_default();
         let mut stride = identity.as_ref().map(|identity| LineCheckpointStride::new(identity.bytes));
         let mut scanned_line = 1usize;
         let mut offset = 0u64;

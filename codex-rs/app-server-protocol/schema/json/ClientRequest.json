@@ -96,7 +96,7 @@
       "type": "object"
     },
     "AppsListParams": {
-      "description": "List available apps/connectors.",
+      "description": "List available apps/connectors with catalog presentation metadata. For installed runtime availability without catalog metadata, use `app/installed`.",
       "properties": {
         "cursor": {
           "description": "Opaque pagination cursor returned by a previous call.",
@@ -106,13 +106,14 @@
           ]
         },
         "forceRefetch": {
-          "description": "When true, bypass app caches and fetch the latest data from sources.",
+          "description": "On the first page, bypass app caches and fetch the latest data from sources. Ignored on cursor continuations; omit the cursor to refresh again.",
           "type": "boolean"
         },
         "limit": {
-          "description": "Optional page size; defaults to a reasonable server-side value.",
+          "description": "Optional page size; defaults to all remaining apps. Zero is treated as 1.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -199,6 +200,7 @@
       ]
     },
     "BugCreateParams": {
+      "additionalProperties": false,
       "description": "Exact decoded report text. The server accepts no attachments or turn data.",
       "properties": {
         "rawText": {
@@ -217,13 +219,17 @@
     "ByteRange": {
       "properties": {
         "end": {
+          "description": "Exclusive UTF-8 byte offset into the parent text. Queue admission checks ordering, bounds and UTF-8 character boundaries; Draft-07 checks the shape only.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "start": {
+          "description": "Inclusive UTF-8 byte offset into the parent text.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -254,8 +260,22 @@
               "type": "string"
             },
             "path": {
-              "description": "Absolute path for the root in the selected environment.",
-              "type": "string"
+              "allOf": [
+                {
+                  "description": "Absolute path for the root in the selected environment.",
+                  "type": "string"
+                },
+                {
+                  "anyOf": [
+                    {
+                      "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+                    },
+                    {
+                      "pattern": "^file://(?:/|[^/]+/)"
+                    }
+                  ]
+                }
+              ]
             },
             "type": {
               "enum": [
@@ -526,7 +546,8 @@
         "outputBytesCap": {
           "description": "Optional per-stream stdout/stderr capture cap in bytes.\n\nWhen omitted, the server default applies. Cannot be combined with `disableOutputCap`.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -540,7 +561,7 @@
           ]
         },
         "processId": {
-          "description": "Optional client-supplied, connection-scoped process id.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
+          "description": "Optional client-supplied, connection-scoped process id. Must be at most 8192 UTF-8 bytes.\n\nRequired for `tty`, `streamStdin`, `streamStdoutStderr`, `disableTimeout`, and follow-up `command/exec/write`, `command/exec/resize`, and `command/exec/terminate` calls. When omitted, buffered execution gets an internal id that is not exposed to the client.",
           "type": [
             "string",
             "null"
@@ -579,6 +600,8 @@
         "timeoutMs": {
           "description": "Optional timeout in milliseconds.\n\nWhen omitted, the server default applies. Cannot be combined with `disableTimeout`.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": [
             "integer",
             "null"
@@ -637,7 +660,12 @@
           "type": "boolean"
         },
         "deltaBase64": {
-          "description": "Optional base64-encoded stdin bytes to write.",
+          "description": "Optional stdin bytes encoded as standard padded base64.",
+          "not": {
+            "pattern": "[^A-Za-z0-9+/=]",
+            "type": "string"
+          },
+          "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
           "type": [
             "string",
             "null"
@@ -892,125 +920,6 @@
         }
       ]
     },
-    "DynamicToolNamespaceTool": {
-      "oneOf": [
-        {
-          "properties": {
-            "deferLoading": {
-              "type": "boolean"
-            },
-            "description": {
-              "type": "string"
-            },
-            "inputSchema": {
-              "anyOf": [
-                {
-                  "additionalProperties": true,
-                  "type": "object"
-                },
-                {
-                  "const": true
-                }
-              ],
-              "description": "JSON Schema object describing the function's arguments. The legacy `true` spelling is accepted and normalized like an empty object."
-            },
-            "name": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "function"
-              ],
-              "title": "FunctionDynamicToolNamespaceToolType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "description",
-            "inputSchema",
-            "name",
-            "type"
-          ],
-          "title": "FunctionDynamicToolNamespaceTool",
-          "type": "object"
-        }
-      ]
-    },
-    "DynamicToolSpec": {
-      "oneOf": [
-        {
-          "properties": {
-            "deferLoading": {
-              "type": "boolean"
-            },
-            "description": {
-              "type": "string"
-            },
-            "inputSchema": {
-              "anyOf": [
-                {
-                  "additionalProperties": true,
-                  "type": "object"
-                },
-                {
-                  "const": true
-                }
-              ],
-              "description": "JSON Schema object describing the function's arguments. The legacy `true` spelling is accepted and normalized like an empty object."
-            },
-            "name": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "function"
-              ],
-              "title": "FunctionDynamicToolSpecType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "description",
-            "inputSchema",
-            "name",
-            "type"
-          ],
-          "title": "FunctionDynamicToolSpec",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "description": {
-              "type": "string"
-            },
-            "name": {
-              "type": "string"
-            },
-            "tools": {
-              "items": {
-                "$ref": "#/definitions/DynamicToolNamespaceTool"
-              },
-              "type": "array"
-            },
-            "type": {
-              "enum": [
-                "namespace"
-              ],
-              "title": "NamespaceDynamicToolSpecType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "description",
-            "name",
-            "tools",
-            "type"
-          ],
-          "title": "NamespaceDynamicToolSpec",
-          "type": "object"
-        }
-      ]
-    },
     "EnvironmentInfoParams": {
       "properties": {
         "environmentId": {
@@ -1038,6 +947,7 @@
       "type": "object"
     },
     "ExperimentalFeatureListParams": {
+      "additionalProperties": false,
       "properties": {
         "cursor": {
           "description": "Opaque pagination cursor returned by a previous call.",
@@ -1047,9 +957,10 @@
           ]
         },
         "limit": {
-          "description": "Optional page size; defaults to a reasonable server-side value.",
+          "description": "Maximum items on this page. Omit or pass null for all remaining features. Zero is treated as one; limits above the remaining count return the remainder.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -1084,7 +995,66 @@
       },
       "type": "object"
     },
+    "ExternalAgentConfigImportHistoriesListParams": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExternalAgentConfigImportHistorySummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Resume after this ordering key. Omit or pass null to start at the newest entry."
+        },
+        "limit": {
+          "description": "Number of summaries to return, 1–100. Defaults to 50.",
+          "format": "uint32",
+          "maximum": 100.0,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ExternalAgentConfigImportHistoryReadParams": {
+      "additionalProperties": false,
+      "properties": {
+        "importId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "importId"
+      ],
+      "type": "object"
+    },
+    "ExternalAgentConfigImportHistorySummary": {
+      "description": "Ordering key and compact summary for an import history entry.",
+      "properties": {
+        "completedAtMs": {
+          "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "importId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "completedAtMs",
+        "importId"
+      ],
+      "type": "object"
+    },
     "ExternalAgentConfigImportParams": {
+      "additionalProperties": false,
       "properties": {
         "migrationItems": {
           "items": {
@@ -1125,7 +1095,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Import selection or detection metadata for this item's category. Non-empty lists for another category are rejected on import.\n\nPlugins and sessions require details and import the listed entries; a present details object with no matching entries selects none. For other categories, missing, null, or empty details are valid category-level selections. Their lists describe detected entries and do not narrow import."
         },
         "itemType": {
           "$ref": "#/definitions/ExternalAgentConfigMigrationItemType"
@@ -1152,11 +1123,13 @@
       "type": "string"
     },
     "FeedbackUploadParams": {
+      "additionalProperties": false,
       "properties": {
         "classification": {
           "type": "string"
         },
         "extraLogFiles": {
+          "description": "Explicit file attachments, considered in order within the server's attachment-count and byte budgets, even when `includeLogs` is false.",
           "items": {
             "type": "string"
           },
@@ -1166,6 +1139,7 @@
           ]
         },
         "includeLogs": {
+          "description": "Include automatically collected logs and diagnostics. Defaults to false. Explicit `extraLogFiles` are considered independently.",
           "type": "boolean"
         },
         "reason": {
@@ -1194,25 +1168,6 @@
         "classification"
       ],
       "type": "object"
-    },
-    "FileSystemAccessMode": {
-      "description": "Access mode for a filesystem entry.\n\nWhen two equally specific entries target the same path, we compare these by conflict precedence rather than by capability breadth: `deny` beats `write`, and `write` beats `read`.",
-      "oneOf": [
-        {
-          "enum": [
-            "read",
-            "write"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "`none` is a legacy input alias retained temporarily for compatibility.",
-          "enum": [
-            "deny"
-          ],
-          "type": "string"
-        }
-      ]
     },
     "FileSystemPath_for_AbsolutePathBuf": {
       "oneOf": [
@@ -1278,21 +1233,6 @@
           "type": "object"
         }
       ]
-    },
-    "FileSystemSandboxEntry_for_AbsolutePathBuf": {
-      "properties": {
-        "access": {
-          "$ref": "#/definitions/FileSystemAccessMode"
-        },
-        "path": {
-          "$ref": "#/definitions/FileSystemPath_for_AbsolutePathBuf"
-        }
-      },
-      "required": [
-        "access",
-        "path"
-      ],
-      "type": "object"
     },
     "FileSystemSpecialPath": {
       "oneOf": [
@@ -1405,6 +1345,7 @@
       ]
     },
     "FsCopyParams": {
+      "additionalProperties": false,
       "description": "Copy a file or directory tree on the host filesystem.",
       "properties": {
         "destinationPath": {
@@ -1413,7 +1354,7 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Absolute destination path."
+          "description": "Absolute destination path. Accepts a native path or a `file:` URI."
         },
         "recursive": {
           "description": "Required for directory copies; ignored for file copies.",
@@ -1425,7 +1366,7 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Absolute source path."
+          "description": "Absolute source path. Accepts a native path or a `file:` URI."
         }
       },
       "required": [
@@ -1435,6 +1376,7 @@
       "type": "object"
     },
     "FsCreateDirectoryParams": {
+      "additionalProperties": false,
       "description": "Create a directory on the host filesystem.",
       "properties": {
         "path": {
@@ -1443,7 +1385,7 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Absolute directory path to create."
+          "description": "Absolute directory path to create. Accepts a native path or a `file:` URI."
         },
         "recursive": {
           "description": "Whether parent directories should also be created. Defaults to `true`.",
@@ -1459,6 +1401,7 @@
       "type": "object"
     },
     "FsGetMetadataParams": {
+      "additionalProperties": false,
       "description": "Request metadata for an absolute path.",
       "properties": {
         "path": {
@@ -1467,7 +1410,7 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Absolute path to inspect."
+          "description": "Absolute path to inspect. Accepts a native path or a `file:` URI."
         }
       },
       "required": [
@@ -1475,16 +1418,54 @@
       ],
       "type": "object"
     },
+    "FsReadDirectoryPageParams": {
+      "additionalProperties": false,
+      "description": "Options for one opt-in directory page.",
+      "properties": {
+        "cursor": {
+          "description": "Opaque cursor from the previous page of this exact path on this server.",
+          "maxLength": 6144,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "description": "Maximum names considered per page, from 1 through 1024; defaults to 256. A name-byte budget and unavailable entries may reduce the returned count. Names that cannot be represented as UTF-8 are not listed. The server may enumerate all direct children to select the next page.",
+          "format": "uint32",
+          "maximum": 1024.0,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "FsReadDirectoryParams": {
+      "additionalProperties": false,
       "description": "List direct child names for a directory.",
       "properties": {
+        "pagination": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FsReadDirectoryPageParams"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set to an object (including `{}`) to opt into lexicographic pages. Omit or set to null for a non-paged listing; exceeding the response budget returns an error."
+        },
         "path": {
           "allOf": [
             {
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Absolute directory path to read."
+          "description": "Absolute directory path to read. Accepts a native path or a `file:` URI."
         }
       },
       "required": [
@@ -1493,15 +1474,26 @@
       "type": "object"
     },
     "FsReadFileParams": {
-      "description": "Read a file from the host filesystem.",
+      "additionalProperties": false,
+      "description": "Read an entire file of up to 10 MiB from the host filesystem. Use `fs/readFileRange` when only part of a file is needed.",
       "properties": {
+        "maxBytes": {
+          "description": "Refuse a file above this many bytes without returning partial data. Defaults to 10 MiB. Zero permits only empty files. A size or revision refusal has error data reason `fileReadLimitOrRevisionChanged`.",
+          "format": "uint",
+          "maximum": 10485760.0,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "path": {
           "allOf": [
             {
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Absolute path to read."
+          "description": "Absolute path to read. Accepts a native path or a `file:` URI."
         }
       },
       "required": [
@@ -1510,6 +1502,7 @@
       "type": "object"
     },
     "FsReadFileRangeParams": {
+      "additionalProperties": false,
       "description": "Read a bounded byte range without transferring the rest of a file.",
       "properties": {
         "expectedRevision": {
@@ -1532,12 +1525,13 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Absolute path to read."
+          "description": "Absolute path to read. Accepts a native path or a `file:` URI."
         },
         "start": {
           "description": "Zero-based starting byte offset.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -1549,6 +1543,7 @@
       "type": "object"
     },
     "FsRemoveParams": {
+      "additionalProperties": false,
       "description": "Remove a file or directory tree from the host filesystem.",
       "properties": {
         "force": {
@@ -1564,7 +1559,7 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Absolute path to remove."
+          "description": "Absolute path to remove. Accepts a native path or a `file:` URI."
         },
         "recursive": {
           "description": "Whether directory removal should recurse. Defaults to `true`.",
@@ -1580,6 +1575,7 @@
       "type": "object"
     },
     "FsUnwatchParams": {
+      "additionalProperties": false,
       "description": "Stop filesystem watch notifications for a prior `fs/watch`.",
       "properties": {
         "watchId": {
@@ -1593,6 +1589,7 @@
       "type": "object"
     },
     "FsWatchParams": {
+      "additionalProperties": false,
       "description": "Start filesystem watch notifications for an absolute path.",
       "properties": {
         "path": {
@@ -1601,7 +1598,7 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Absolute file or directory path to watch."
+          "description": "Absolute file or directory path to watch. Accepts a native path or a `file:` URI."
         },
         "watchId": {
           "description": "Connection-scoped watch identifier used for `fs/unwatch` and `fs/changed`.",
@@ -1615,10 +1612,25 @@
       "type": "object"
     },
     "FsWriteFileParams": {
+      "additionalProperties": false,
       "description": "Write a file on the host filesystem.",
       "properties": {
         "dataBase64": {
-          "description": "File contents encoded as base64. Decoded contents must not exceed 10 MiB.",
+          "anyOf": [
+            {
+              "maxLength": 13981012
+            },
+            {
+              "pattern": "==$"
+            }
+          ],
+          "description": "File contents encoded as standard padded base64. Decoded contents must not exceed 10 MiB.",
+          "maxLength": 13981016,
+          "not": {
+            "pattern": "[^A-Za-z0-9+/=]",
+            "type": "string"
+          },
+          "pattern": "^(?:[A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/][A-Za-z0-9+/])*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
           "type": "string"
         },
         "path": {
@@ -1627,7 +1639,7 @@
               "$ref": "#/definitions/AbsolutePathBuf"
             }
           ],
-          "description": "Absolute path to write."
+          "description": "Absolute path to write. Accepts a native path or a `file:` URI."
         }
       },
       "required": [
@@ -1650,7 +1662,7 @@
       ]
     },
     "FunctionCallOutputContentItem": {
-      "description": "Responses API compatible content items that can be returned by a tool call. This is a subset of ContentItem with the types we support as function call outputs.",
+      "description": "Responses API compatible content items that can be returned by a tool call. `input_text` and `input_image` are also accepted as `ContentItem` variants. `encrypted_content` is specific to function-call output, so this is not a subset of `ContentItem`.",
       "oneOf": [
         {
           "properties": {
@@ -1857,7 +1869,7 @@
           "type": "boolean"
         },
         "optOutNotificationMethods": {
-          "description": "Exact notification method names that should be suppressed for this connection (for example `thread/started`).",
+          "description": "App-server notification method names to suppress for this connection (for example `thread/started`). Matching is exact and case-sensitive. Unrecognized names do not suppress any notification; the server logs their positions. Transport control frames are negotiated separately.",
           "items": {
             "type": "string"
           },
@@ -1944,6 +1956,189 @@
         }
       ]
     },
+    "InputFileSystemAccessMode": {
+      "oneOf": [
+        {
+          "enum": [
+            "read",
+            "write",
+            "deny"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Legacy input alias, decoded as deny.",
+          "enum": [
+            "none"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "InputFileSystemSandboxEntry": {
+      "if": {
+        "properties": {
+          "path": {
+            "properties": {
+              "type": {
+                "const": "glob_pattern"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "properties": {
+        "access": {
+          "$ref": "#/definitions/InputFileSystemAccessMode"
+        },
+        "path": {
+          "$ref": "#/definitions/FileSystemPath_for_AbsolutePathBuf"
+        }
+      },
+      "required": [
+        "access",
+        "path"
+      ],
+      "then": {
+        "properties": {
+          "access": {
+            "enum": [
+              "deny",
+              "none"
+            ]
+          }
+        }
+      },
+      "type": "object"
+    },
+    "InputManagedFileSystemPermissions": {
+      "oneOf": [
+        {
+          "description": "Apply a managed filesystem sandbox from the listed entries.",
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/definitions/InputFileSystemSandboxEntry"
+              },
+              "type": "array"
+            },
+            "glob_scan_max_depth": {
+              "format": "uint",
+              "maximum": 18446744073709551615,
+              "minimum": 1.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "restricted"
+              ],
+              "title": "RestrictedInputManagedFileSystemPermissionsType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entries",
+            "type"
+          ],
+          "title": "RestrictedInputManagedFileSystemPermissions",
+          "type": "object"
+        },
+        {
+          "description": "Apply a managed sandbox that allows all filesystem access.",
+          "properties": {
+            "type": {
+              "enum": [
+                "unrestricted"
+              ],
+              "title": "UnrestrictedInputManagedFileSystemPermissionsType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "UnrestrictedInputManagedFileSystemPermissions",
+          "type": "object"
+        }
+      ]
+    },
+    "InputPermissionProfile": {
+      "oneOf": [
+        {
+          "description": "Codex owns sandbox construction for this profile.",
+          "properties": {
+            "file_system": {
+              "$ref": "#/definitions/InputManagedFileSystemPermissions"
+            },
+            "network": {
+              "$ref": "#/definitions/NetworkSandboxPolicy"
+            },
+            "type": {
+              "enum": [
+                "managed"
+              ],
+              "title": "ManagedInputPermissionProfileType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_system",
+            "network",
+            "type"
+          ],
+          "title": "ManagedInputPermissionProfile",
+          "type": "object"
+        },
+        {
+          "description": "Do not apply an outer sandbox.",
+          "properties": {
+            "type": {
+              "enum": [
+                "disabled"
+              ],
+              "title": "DisabledInputPermissionProfileType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "DisabledInputPermissionProfile",
+          "type": "object"
+        },
+        {
+          "description": "Filesystem isolation is enforced by an external caller.",
+          "properties": {
+            "network": {
+              "$ref": "#/definitions/NetworkSandboxPolicy"
+            },
+            "type": {
+              "enum": [
+                "external"
+              ],
+              "title": "ExternalInputPermissionProfileType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "network",
+            "type"
+          ],
+          "title": "ExternalInputPermissionProfile",
+          "type": "object"
+        }
+      ]
+    },
     "InternalChatMessageMetadataPassthrough": {
       "description": "Internal Responses API passthrough metadata copied into underlying chat messages.\n\nResponses API strongly types this payload. Do not modify it without first getting API approval and making the corresponding Responses API change.",
       "properties": {
@@ -1977,12 +2172,13 @@
               "type": "null"
             }
           ],
-          "description": "Controls how much MCP inventory data to fetch for each server. Defaults to `Full` when omitted."
+          "description": "Controls how much MCP inventory data to fetch for each server. Defaults to `Full` for compatibility. Use `toolsAndAuthOnly` if resources and resource templates are not needed."
         },
         "limit": {
-          "description": "Optional page size; defaults to a server-defined value.",
+          "description": "Maximum servers per page, from 0 to 100. Omission or null means 100; zero is accepted as a one-server page so pagination still makes progress.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 100.0,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -2018,7 +2214,8 @@
             },
             "timeout_ms": {
               "format": "uint64",
-              "minimum": 0.0,
+              "maximum": 18446744073709551615,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -2175,60 +2372,6 @@
       ],
       "type": "string"
     },
-    "ManagedFileSystemPermissions_for_AbsolutePathBuf": {
-      "description": "Filesystem permissions for profiles where Codex owns sandbox construction.",
-      "oneOf": [
-        {
-          "description": "Apply a managed filesystem sandbox from the listed entries.",
-          "properties": {
-            "entries": {
-              "items": {
-                "$ref": "#/definitions/FileSystemSandboxEntry_for_AbsolutePathBuf"
-              },
-              "type": "array"
-            },
-            "glob_scan_max_depth": {
-              "format": "uint",
-              "minimum": 1.0,
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "type": {
-              "enum": [
-                "restricted"
-              ],
-              "title": "RestrictedManagedFileSystemPermissions_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "entries",
-            "type"
-          ],
-          "title": "RestrictedManagedFileSystemPermissions_for_AbsolutePathBuf",
-          "type": "object"
-        },
-        {
-          "description": "Apply a managed sandbox that allows all filesystem access.",
-          "properties": {
-            "type": {
-              "enum": [
-                "unrestricted"
-              ],
-              "title": "UnrestrictedManagedFileSystemPermissions_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "UnrestrictedManagedFileSystemPermissions_for_AbsolutePathBuf",
-          "type": "object"
-        }
-      ]
-    },
     "MarketplaceAddParams": {
       "properties": {
         "refName": {
@@ -2269,6 +2412,7 @@
     "MarketplaceUpgradeParams": {
       "properties": {
         "marketplaceName": {
+          "description": "Select one configured Git marketplace by name. Omit or pass null to select all.",
           "type": [
             "string",
             "null"
@@ -2278,6 +2422,7 @@
       "type": "object"
     },
     "McpResourceReadParams": {
+      "description": "Reads the full resource at the supplied MCP URI. The upstream `resources/read` request has no portable range or continuation fields.",
       "properties": {
         "server": {
           "type": "string"
@@ -2330,7 +2475,10 @@
           ]
         },
         "timeoutSecs": {
+          "description": "OAuth flow lifetime in seconds (0 to 86400). Omission or null means 300 seconds. Zero means one second; it does not disable the timeout.",
           "format": "int64",
+          "maximum": 86400.0,
+          "minimum": 0.0,
           "type": [
             "integer",
             "null"
@@ -2351,8 +2499,22 @@
     },
     "McpServerToolCallParams": {
       "properties": {
-        "_meta": true,
-        "arguments": true,
+        "_meta": {
+          "additionalProperties": true,
+          "description": "Extensible request metadata. Omitted and null mean no custom metadata.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "arguments": {
+          "additionalProperties": true,
+          "description": "Arguments for the selected tool. Omitted and null mean no arguments.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "server": {
           "type": "string"
         },
@@ -2482,9 +2644,10 @@
           ]
         },
         "limit": {
-          "description": "Optional page size; defaults to a reasonable server-side value.",
+          "description": "Page size. Omitted or null means 100, zero means one, and larger values are capped at 1,000. Follow `nextCursor` for additional pages.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -2527,9 +2690,10 @@
           ]
         },
         "limit": {
-          "description": "Optional page size; defaults to the full result set.",
+          "description": "Page size. Omitted or null means 100, zero means one, and larger values are capped at 1,000. Follow `nextCursor` for additional pages.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -2537,74 +2701,6 @@
         }
       },
       "type": "object"
-    },
-    "PermissionProfile_for_AbsolutePathBuf": {
-      "description": "Canonical active runtime permissions for a conversation, turn, or command.",
-      "oneOf": [
-        {
-          "description": "Codex owns sandbox construction for this profile.",
-          "properties": {
-            "file_system": {
-              "$ref": "#/definitions/ManagedFileSystemPermissions_for_AbsolutePathBuf"
-            },
-            "network": {
-              "$ref": "#/definitions/NetworkSandboxPolicy"
-            },
-            "type": {
-              "enum": [
-                "managed"
-              ],
-              "title": "ManagedPermissionProfile_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "file_system",
-            "network",
-            "type"
-          ],
-          "title": "ManagedPermissionProfile_for_AbsolutePathBuf",
-          "type": "object"
-        },
-        {
-          "description": "Do not apply an outer sandbox.",
-          "properties": {
-            "type": {
-              "enum": [
-                "disabled"
-              ],
-              "title": "DisabledPermissionProfile_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "DisabledPermissionProfile_for_AbsolutePathBuf",
-          "type": "object"
-        },
-        {
-          "description": "Filesystem isolation is enforced by an external caller.",
-          "properties": {
-            "network": {
-              "$ref": "#/definitions/NetworkSandboxPolicy"
-            },
-            "type": {
-              "enum": [
-                "external"
-              ],
-              "title": "ExternalPermissionProfile_for_AbsolutePathBufType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "network",
-            "type"
-          ],
-          "title": "ExternalPermissionProfile_for_AbsolutePathBuf",
-          "type": "object"
-        }
-      ]
     },
     "Personality": {
       "enum": [
@@ -2615,6 +2711,27 @@
       "type": "string"
     },
     "PluginInstallParams": {
+      "description": "Select exactly one marketplace. The unused selector may be omitted or null.",
+      "else": {
+        "properties": {
+          "remoteMarketplaceName": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "remoteMarketplaceName"
+        ]
+      },
+      "if": {
+        "properties": {
+          "marketplacePath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "marketplacePath"
+        ]
+      },
       "properties": {
         "marketplacePath": {
           "anyOf": [
@@ -2639,6 +2756,13 @@
       "required": [
         "pluginName"
       ],
+      "then": {
+        "properties": {
+          "remoteMarketplaceName": {
+            "type": "null"
+          }
+        }
+      },
       "type": "object"
     },
     "PluginInstalledParams": {
@@ -2702,6 +2826,27 @@
       "type": "object"
     },
     "PluginReadParams": {
+      "description": "Select exactly one marketplace. The unused selector may be omitted or null.",
+      "else": {
+        "properties": {
+          "remoteMarketplaceName": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "remoteMarketplaceName"
+        ]
+      },
+      "if": {
+        "properties": {
+          "marketplacePath": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "marketplacePath"
+        ]
+      },
       "properties": {
         "marketplacePath": {
           "anyOf": [
@@ -2726,11 +2871,19 @@
       "required": [
         "pluginName"
       ],
+      "then": {
+        "properties": {
+          "remoteMarketplaceName": {
+            "type": "null"
+          }
+        }
+      },
       "type": "object"
     },
     "PluginShareCheckoutParams": {
       "properties": {
         "remotePluginId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -2742,6 +2895,7 @@
     "PluginShareDeleteParams": {
       "properties": {
         "remotePluginId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -2779,18 +2933,22 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "On creation, omit or pass null to leave visibility to the service default. On republishing, omit or pass null to leave visibility unchanged; other values are rejected."
         },
         "pluginPath": {
           "$ref": "#/definitions/AbsolutePathBuf"
         },
         "remotePluginId": {
+          "description": "Omit or pass null to create a share; supply the remote ID to republish its contents.",
+          "minLength": 1,
           "type": [
             "string",
             "null"
           ]
         },
         "shareTargets": {
+          "description": "On creation, omit or pass null to leave targets unspecified, or pass [] to supply no explicit targets. UNLISTED still grants workspace link access. On republishing, omit or pass null to leave targets unchanged; any array is rejected. Identical entries are collapsed; conflicting roles for one principal are rejected.",
           "items": {
             "$ref": "#/definitions/PluginShareTarget"
           },
@@ -2841,12 +2999,19 @@
     "PluginShareUpdateTargetsParams": {
       "properties": {
         "discoverability": {
-          "$ref": "#/definitions/PluginShareUpdateDiscoverability"
+          "allOf": [
+            {
+              "$ref": "#/definitions/PluginShareUpdateDiscoverability"
+            }
+          ],
+          "description": "Supply visibility and targets together; omission does not preserve either value."
         },
         "remotePluginId": {
+          "minLength": 1,
           "type": "string"
         },
         "shareTargets": {
+          "description": "Identical entries are collapsed; conflicting roles for one principal are rejected.",
           "items": {
             "$ref": "#/definitions/PluginShareTarget"
           },
@@ -2863,12 +3028,15 @@
     "PluginSkillReadParams": {
       "properties": {
         "remoteMarketplaceName": {
+          "minLength": 1,
           "type": "string"
         },
         "remotePluginId": {
+          "minLength": 1,
           "type": "string"
         },
         "skillName": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -2882,6 +3050,7 @@
     "PluginUninstallParams": {
       "properties": {
         "pluginId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -2991,6 +3160,18 @@
       "type": "object"
     },
     "ProjectListParams": {
+      "if": {
+        "properties": {
+          "sortDirection": {
+            "not": {
+              "type": "null"
+            }
+          }
+        },
+        "required": [
+          "sortDirection"
+        ]
+      },
       "properties": {
         "cursor": {
           "type": [
@@ -2999,8 +3180,10 @@
           ]
         },
         "limit": {
+          "description": "Defaults to 25 when omitted or null. The server clamps provided values to 1–100.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -3015,7 +3198,7 @@
               "type": "null"
             }
           ],
-          "description": "Requires sortKey. Defaults to asc for position and desc for recencyAt."
+          "description": "A non-null direction requires a non-null sortKey. Defaults to asc for position and desc for recencyAt."
         },
         "sortKey": {
           "anyOf": [
@@ -3028,6 +3211,18 @@
           ],
           "description": "Defaults to position. Recency sorting always places empty projects last."
         }
+      },
+      "then": {
+        "properties": {
+          "sortKey": {
+            "not": {
+              "type": "null"
+            }
+          }
+        },
+        "required": [
+          "sortKey"
+        ]
       },
       "type": "object"
     },
@@ -3062,7 +3257,28 @@
     "ProjectRoot": {
       "properties": {
         "path": {
-          "$ref": "#/definitions/AbsolutePathBuf"
+          "allOf": [
+            {
+              "$ref": "#/definitions/AbsolutePathBuf"
+            },
+            {
+              "not": {
+                "anyOf": [
+                  {
+                    "pattern": "^/(?:[\\s\\S]*/)?\\.{1,2}(?:/|$)"
+                  },
+                  {
+                    "not": {
+                      "pattern": "^\\\\\\\\\\?\\\\"
+                    },
+                    "pattern": "^(?:[A-Za-z]:[\\\\/]|\\\\\\\\)(?:[\\s\\S]*[\\\\/])?\\.{1,2}(?:[\\\\/]|$)"
+                  }
+                ],
+                "type": "string"
+              },
+              "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+            }
+          ]
         }
       },
       "required": [
@@ -3083,12 +3299,14 @@
           "additionalProperties": {
             "type": "string"
           },
+          "description": "Replaces the entire metadata map; an empty object clears it. Omit or pass null to leave metadata unchanged.",
           "type": [
             "object",
             "null"
           ]
         },
         "name": {
+          "description": "Replaces the name after trimming whitespace. A blank name is invalid. Omit or pass null to leave the name unchanged.",
           "type": [
             "string",
             "null"
@@ -3098,6 +3316,7 @@
           "type": "string"
         },
         "roots": {
+          "description": "Replaces all roots; an empty array clears them. Omit or pass null to leave them unchanged.",
           "items": {
             "$ref": "#/definitions/ProjectRoot"
           },
@@ -3118,13 +3337,15 @@
         "cols": {
           "description": "Terminal width in character cells.",
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         },
         "rows": {
           "description": "Terminal height in character cells.",
           "format": "uint16",
-          "minimum": 0.0,
+          "maximum": 65535,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -3226,29 +3447,6 @@
           "type": "string"
         }
       ]
-    },
-    "RemoteControlClientsListOrder": {
-      "enum": [
-        "asc",
-        "desc"
-      ],
-      "type": "string"
-    },
-    "RemoteControlDisableParams": {
-      "properties": {
-        "ephemeral": {
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
-    "RemoteControlEnableParams": {
-      "properties": {
-        "ephemeral": {
-          "type": "boolean"
-        }
-      },
-      "type": "object"
     },
     "RequestId": {
       "anyOf": [
@@ -3570,6 +3768,17 @@
           "type": "object"
         },
         {
+          "else": false,
+          "if": {
+            "properties": {
+              "type": {
+                "const": "function_call_output"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
           "properties": {
             "call_id": {
               "type": "string"
@@ -3666,6 +3875,17 @@
           "type": "object"
         },
         {
+          "else": false,
+          "if": {
+            "properties": {
+              "type": {
+                "const": "custom_tool_call_output"
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
           "properties": {
             "call_id": {
               "type": "string"
@@ -3740,7 +3960,8 @@
             },
             "omitted_result_count": {
               "format": "uint",
-              "minimum": 0.0,
+              "maximum": 18446744073709551615,
+              "minimum": 0,
               "type": [
                 "integer",
                 "null"
@@ -4458,9 +4679,10 @@
           ]
         },
         "limit": {
-          "description": "Optional page size.",
+          "description": "Maximum number of rows to return. Omit or pass null to return all remaining rows. The server treats zero as one.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -4558,6 +4780,46 @@
     },
     "ThreadForkParams": {
       "description": "There are two ways to fork a thread: 1. By thread_id: load the thread from disk by thread_id and fork it into a new thread. 2. By path: load the thread from disk by path and fork it into a new thread.\n\nIf using a non-empty path, the thread_id param will be ignored. Empty string path values are treated as absent.\n\nPrefer using thread_id whenever possible.",
+      "not": {
+        "anyOf": [
+          {
+            "properties": {
+              "permissions": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "sandbox": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "permissions",
+              "sandbox"
+            ]
+          },
+          {
+            "properties": {
+              "permissionProfile": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "permissions": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "permissions",
+              "permissionProfile"
+            ]
+          }
+        ]
+      },
       "properties": {
         "approvalPolicy": {
           "anyOf": [
@@ -4632,7 +4894,7 @@
         "permissionProfile": {
           "anyOf": [
             {
-              "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
+              "$ref": "#/definitions/InputPermissionProfile"
             },
             {
               "type": "null"
@@ -4649,13 +4911,22 @@
           ]
         },
         "runtimeWorkspaceRoots": {
-          "description": "Replace the thread's runtime workspace roots. Paths must be absolute.",
-          "items": {
-            "$ref": "#/definitions/AbsolutePathBuf"
-          },
-          "type": [
-            "array",
-            "null"
+          "allOf": [
+            {
+              "description": "Replace the thread's runtime workspace roots. Paths must be absolute.",
+              "items": {
+                "$ref": "#/definitions/AbsolutePathBuf"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            {
+              "items": {
+                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              }
+            }
           ]
         },
         "sandbox": {
@@ -4749,9 +5020,10 @@
           ]
         },
         "limit": {
-          "description": "Optional item page size.",
+          "description": "Optional item page size; defaults to 25. Zero is treated as 1 and values above 100 as 100. Limits item count, not body size. For lightweight turn history, use `thread/turns/list` with a summary or notLoaded items view.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -4772,7 +5044,7 @@
           "type": "string"
         },
         "turnId": {
-          "description": "Optional turn id to filter by. When omitted, returns items across the thread.",
+          "description": "Optional turn id to filter by. When omitted, returns a flat list across the thread without turn IDs. To group by turn, use `thread/turns/list` or query a known turn and retain its ID with the results.",
           "type": [
             "string",
             "null"
@@ -4798,6 +5070,28 @@
       ]
     },
     "ThreadListParams": {
+      "not": {
+        "anyOf": [
+          {
+            "properties": {
+              "ancestorThreadId": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "parentThreadId": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "parentThreadId",
+              "ancestorThreadId"
+            ]
+          }
+        ]
+      },
       "properties": {
         "ancestorThreadId": {
           "description": "Optional ancestor thread filter. Returns spawned descendants at any depth, excluding the ancestor itself. Mutually exclusive with `parentThreadId`.",
@@ -4834,7 +5128,8 @@
         "limit": {
           "description": "Optional page size; defaults to a reasonable server-side value.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -4907,6 +5202,7 @@
       "type": "object"
     },
     "ThreadLoadedListParams": {
+      "additionalProperties": false,
       "properties": {
         "cursor": {
           "description": "Opaque pagination cursor returned by a previous call.",
@@ -4916,9 +5212,10 @@
           ]
         },
         "limit": {
-          "description": "Optional page size; defaults to no limit.",
+          "description": "Optional page size; defaults to no limit. Zero is treated as one.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -4931,6 +5228,7 @@
       "properties": {
         "branch": {
           "description": "Omit to leave the stored branch unchanged, set to `null` to clear it, or provide a non-empty string to replace it.",
+          "minLength": 1,
           "type": [
             "string",
             "null"
@@ -4938,6 +5236,7 @@
         },
         "originUrl": {
           "description": "Omit to leave the stored origin URL unchanged, set to `null` to clear it, or provide a non-empty string to replace it.",
+          "minLength": 1,
           "type": [
             "string",
             "null"
@@ -4945,6 +5244,7 @@
         },
         "sha": {
           "description": "Omit to leave the stored commit unchanged, set to `null` to clear it, or provide a non-empty string to replace it.",
+          "minLength": 1,
           "type": [
             "string",
             "null"
@@ -4978,18 +5278,22 @@
     "ThreadQueueAddParams": {
       "properties": {
         "clientUserMessageId": {
+          "description": "Stable identity within this thread. Retrying the same input returns the existing submission while its entry or bounded receipt is retained; different input conflicts. Supply an ID for retry recovery. Omission requests an unkeyed add, not a safe retry.",
           "type": [
             "string",
             "null"
           ]
         },
         "input": {
+          "description": "Must contain usable input. Text and inline local-path content share a 1,048,576-character limit. The durable queue is limited to 100 entries and 16 MiB of serialized state, including any sealed local image data.",
           "items": {
             "$ref": "#/definitions/UserInput"
           },
+          "minItems": 1,
           "type": "array"
         },
         "threadId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -5001,10 +5305,22 @@
     },
     "ThreadQueueDeleteParams": {
       "properties": {
+        "expectedRevision": {
+          "description": "When present, require this snapshot revision before making a new change.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "queuedSubmissionId": {
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -5023,14 +5339,17 @@
           ]
         },
         "limit": {
+          "description": "Defaults to 100. The server clamps supplied values to 1–100, including zero to one.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
           ]
         },
         "threadId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -5041,14 +5360,27 @@
     },
     "ThreadQueueReorderParams": {
       "properties": {
+        "expectedRevision": {
+          "description": "When present, require this snapshot revision before making a new change.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "queuedSubmissionIds": {
-          "description": "Listed entries move to the front; omitted entries retain their relative order.",
+          "description": "Listed entries move to the front; omitted entries retain their relative order. Listed IDs must be nonempty and unique.",
           "items": {
+            "minLength": 1,
             "type": "string"
           },
-          "type": "array"
+          "type": "array",
+          "uniqueItems": true
         },
         "threadId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -5063,26 +5395,43 @@
         "expectedRevision": {
           "description": "Revision from the same queue snapshot as the selected submission.",
           "format": "uint64",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "input": {
+          "description": "Replacement input must contain usable content.",
           "items": {
             "$ref": "#/definitions/UserInput"
           },
+          "minItems": 1,
           "type": "array"
         },
+        "omitEchoedInput": {
+          "description": "When true, omit input from the acknowledgement without changing the stored submission, revision, or retry identity. Older servers may still echo the full input. Omitted, null or false keeps the legacy response.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "operationId": {
-          "description": "Optional retry identity, formatted as `<expectedRevision>:<canonical lowercase UUID>`.",
+          "description": "Supply and retain this ID before sending if the outcome must be recoverable. Format: `<expectedRevision>:<canonical lowercase UUID>`. The decimal prefix must match `expectedRevision`; omission is supported but cannot be looked up.",
+          "not": {
+            "pattern": "[^0-9a-f:-]",
+            "type": "string"
+          },
+          "pattern": "^(0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|18446744073709550[0-9]{3}|18446744073709551[0-5][0-9]{2}|1844674407370955160[0-9]{1}|1844674407370955161[0-4]|18446744073709551615):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
           "type": [
             "string",
             "null"
           ]
         },
         "queuedSubmissionId": {
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -5098,9 +5447,15 @@
       "properties": {
         "operationId": {
           "description": "Exact operation identity supplied to `thread/queue/replace`.",
+          "not": {
+            "pattern": "[^0-9a-f:-]",
+            "type": "string"
+          },
+          "pattern": "^(0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|18446744073709550[0-9]{3}|18446744073709551[0-5][0-9]{2}|1844674407370955160[0-9]{1}|1844674407370955161[0-4]|18446744073709551615):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
           "type": "string"
         },
         "threadId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -5112,10 +5467,22 @@
     },
     "ThreadQueueStartParams": {
       "properties": {
+        "expectedRevision": {
+          "description": "When present, require this snapshot revision before making a new change. Already accepted starts can still be replayed; no new turn is dispatched on a mismatch.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "queuedSubmissionId": {
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -5127,16 +5494,30 @@
     },
     "ThreadQueueUpdateParams": {
       "properties": {
+        "expectedRevision": {
+          "description": "When present, require this snapshot revision before making a new change.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "input": {
+          "description": "Replacement input must contain usable content.",
           "items": {
             "$ref": "#/definitions/UserInput"
           },
+          "minItems": 1,
           "type": "array"
         },
         "queuedSubmissionId": {
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -5178,7 +5559,8 @@
         "limit": {
           "description": "Optional turn page size.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5200,6 +5582,46 @@
     },
     "ThreadResumeParams": {
       "description": "There are three ways to resume a thread: 1. By thread_id: load the thread from disk by thread_id and resume it. 2. By history: instantiate the thread from memory and resume it. 3. By path: load the thread from disk by path and resume it.\n\nFor non-running threads, the precedence is: history > non-empty path > thread_id. If using history or a non-empty path for a non-running thread, the thread_id param will be ignored.\n\nIf thread_id identifies a running thread, app-server rejoins that thread and treats a non-empty path as a consistency check against the active rollout path. Empty string path values are treated as absent.\n\nRejoining a subscribed or busy thread ignores stale legacy `approvalPolicy` and `sandbox` hints and returns its active permissions without changing them. Conflicting exact `permissionProfile` and other typed overrides are rejected. Cold resume still applies configuration overrides.\n\nPrefer using thread_id whenever possible.",
+      "not": {
+        "anyOf": [
+          {
+            "properties": {
+              "permissions": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "sandbox": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "permissions",
+              "sandbox"
+            ]
+          },
+          {
+            "properties": {
+              "permissionProfile": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "permissions": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "permissions",
+              "permissionProfile"
+            ]
+          }
+        ]
+      },
       "properties": {
         "approvalPolicy": {
           "anyOf": [
@@ -5285,7 +5707,7 @@
         "permissionProfile": {
           "anyOf": [
             {
-              "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
+              "$ref": "#/definitions/InputPermissionProfile"
             },
             {
               "type": "null"
@@ -5312,13 +5734,22 @@
           ]
         },
         "runtimeWorkspaceRoots": {
-          "description": "Replace the thread's runtime workspace roots. Paths must be absolute.",
-          "items": {
-            "$ref": "#/definitions/AbsolutePathBuf"
-          },
-          "type": [
-            "array",
-            "null"
+          "allOf": [
+            {
+              "description": "Replace the thread's runtime workspace roots. Paths must be absolute.",
+              "items": {
+                "$ref": "#/definitions/AbsolutePathBuf"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            {
+              "items": {
+                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              }
+            }
           ]
         },
         "sandbox": {
@@ -5352,6 +5783,7 @@
         "numTurns": {
           "description": "The number of turns to drop from the end of the thread. Must be >= 1.\n\nThis only modifies the thread's history and does not revert local file changes that have been made by the agent. Clients are responsible for reverting these changes.",
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 1.0,
           "type": "integer"
         },
@@ -5382,9 +5814,10 @@
           ]
         },
         "limit": {
-          "description": "Optional page size; defaults to a reasonable server-side value.",
+          "description": "Optional page size; defaults to 25. Zero is treated as 1 and values above 100 as 100.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5490,6 +5923,46 @@
       "type": "string"
     },
     "ThreadStartParams": {
+      "not": {
+        "anyOf": [
+          {
+            "properties": {
+              "permissions": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "sandbox": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "permissions",
+              "sandbox"
+            ]
+          },
+          {
+            "properties": {
+              "permissionProfile": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "permissions": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "permissions",
+              "permissionProfile"
+            ]
+          }
+        ]
+      },
       "properties": {
         "allowProviderModelFallback": {
           "description": "Allow a provider with an authoritative static model catalog to replace an unavailable requested model with its default. Requested `gpt-5.6-sol` models remain pinned to Sol.",
@@ -5576,7 +6049,7 @@
         "permissionProfile": {
           "anyOf": [
             {
-              "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
+              "$ref": "#/definitions/InputPermissionProfile"
             },
             {
               "type": "null"
@@ -5603,13 +6076,22 @@
           ]
         },
         "runtimeWorkspaceRoots": {
-          "description": "Replace the thread's runtime workspace roots. Paths must be absolute.",
-          "items": {
-            "$ref": "#/definitions/AbsolutePathBuf"
-          },
-          "type": [
-            "array",
-            "null"
+          "allOf": [
+            {
+              "description": "Replace the thread's runtime workspace roots. Paths must be absolute.",
+              "items": {
+                "$ref": "#/definitions/AbsolutePathBuf"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            {
+              "items": {
+                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              }
+            }
           ]
         },
         "sandbox": {
@@ -5696,9 +6178,10 @@
           "description": "How much item detail to include for each returned turn; defaults to summary."
         },
         "limit": {
-          "description": "Optional turn page size.",
+          "description": "Optional turn page size; defaults to 25. Zero is treated as 1 and values above 100 as 100.",
           "format": "uint32",
-          "minimum": 0.0,
+          "maximum": 4294967295,
+          "minimum": 0,
           "type": [
             "integer",
             "null"
@@ -5802,6 +6285,46 @@
       ]
     },
     "TurnStartParams": {
+      "not": {
+        "anyOf": [
+          {
+            "properties": {
+              "permissions": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "sandboxPolicy": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "permissions",
+              "sandboxPolicy"
+            ]
+          },
+          {
+            "properties": {
+              "permissionProfile": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "permissions": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "permissions",
+              "permissionProfile"
+            ]
+          }
+        ]
+      },
       "properties": {
         "additionalContext": {
           "additionalProperties": {
@@ -5890,17 +6413,56 @@
           ]
         },
         "outputSchema": {
-          "additionalProperties": true,
-          "description": "Optional JSON Schema object used to constrain the final assistant message for this turn. Omit it or set it to null to leave the answer unconstrained.",
-          "type": [
-            "object",
-            "null"
+          "allOf": [
+            {
+              "additionalProperties": true,
+              "description": "Optional JSON Schema object used to constrain the final assistant message for this turn. Omit it or set it to null to leave the answer unconstrained.",
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            {
+              "properties": {
+                "type": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "array",
+                        "boolean",
+                        "integer",
+                        "null",
+                        "number",
+                        "object",
+                        "string"
+                      ]
+                    },
+                    {
+                      "items": {
+                        "enum": [
+                          "array",
+                          "boolean",
+                          "integer",
+                          "null",
+                          "number",
+                          "object",
+                          "string"
+                        ]
+                      },
+                      "minItems": 1,
+                      "type": "array",
+                      "uniqueItems": true
+                    }
+                  ]
+                }
+              }
+            }
           ]
         },
         "permissionProfile": {
           "anyOf": [
             {
-              "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
+              "$ref": "#/definitions/InputPermissionProfile"
             },
             {
               "type": "null"
@@ -5938,13 +6500,22 @@
           ]
         },
         "runtimeWorkspaceRoots": {
-          "description": "Replace the thread's runtime workspace roots for this turn and subsequent turns. Paths must be absolute.",
-          "items": {
-            "$ref": "#/definitions/AbsolutePathBuf"
-          },
-          "type": [
-            "array",
-            "null"
+          "allOf": [
+            {
+              "description": "Replace the thread's runtime workspace roots for this turn and subsequent turns. Paths must be absolute.",
+              "items": {
+                "$ref": "#/definitions/AbsolutePathBuf"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            {
+              "items": {
+                "pattern": "^(?:/|[A-Za-z]:[\\\\/]|\\\\\\\\(?:[^\\\\/]+)[\\\\/](?:[^\\\\/]+))"
+              }
+            }
           ]
         },
         "sandboxPolicy": {
@@ -5999,13 +6570,14 @@
           ]
         },
         "clientUserMessageId": {
+          "description": "Optional retry identity scoped to this thread and `expectedTurnId`. While an acceptance receipt is retained, retrying the same steering contents returns the original turn ID without appending input again. Reusing the identity with different contents is rejected. Requests without an identity are not deduplicated.",
           "type": [
             "string",
             "null"
           ]
         },
         "expectedTurnId": {
-          "description": "Required active turn id precondition. The request fails when it does not match the currently active turn.",
+          "description": "Required turn ID. New steering requires this to match the active turn. A retry with a retained acceptance receipt can return that turn's ID even if it is no longer active.",
           "type": "string"
         },
         "input": {
@@ -6201,6 +6773,23 @@
         }
       ]
     },
+    "W3cTraceContext": {
+      "properties": {
+        "traceparent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tracestate": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "WindowsSandboxGrantReadRootParams": {
       "properties": {
         "cwd": {
@@ -6230,6 +6819,28 @@
       "type": "string"
     },
     "WindowsSandboxSetupStartParams": {
+      "not": {
+        "anyOf": [
+          {
+            "properties": {
+              "permissionProfile": {
+                "not": {
+                  "type": "null"
+                }
+              },
+              "permissionProfileId": {
+                "not": {
+                  "type": "null"
+                }
+              }
+            },
+            "required": [
+              "permissionProfileId",
+              "permissionProfile"
+            ]
+          }
+        ]
+      },
       "properties": {
         "cwd": {
           "anyOf": [
@@ -6247,16 +6858,16 @@
         "permissionProfile": {
           "anyOf": [
             {
-              "$ref": "#/definitions/PermissionProfile_for_AbsolutePathBuf"
+              "$ref": "#/definitions/InputPermissionProfile"
             },
             {
               "type": "null"
             }
           ],
-          "description": "Inline permission profile used when setup precedes persisting a preset."
+          "description": "Optional inline profile. Cannot be combined with a non-null profile ID."
         },
         "permissionProfileId": {
-          "description": "Named permission profile to resolve on the app-server before setup.",
+          "description": "Optional named profile. Cannot be combined with a non-null inline profile.",
           "type": [
             "string",
             "null"
@@ -6270,6 +6881,22 @@
     }
   },
   "description": "Request from the client to the server.",
+  "not": {
+    "anyOf": [
+      {
+        "required": [
+          "result"
+        ],
+        "title": "ResultClientRequest"
+      },
+      {
+        "required": [
+          "error"
+        ],
+        "title": "ErrorClientRequest"
+      }
+    ]
+  },
   "oneOf": [
     {
       "properties": {
@@ -8960,6 +9587,54 @@
         },
         "method": {
           "enum": [
+            "externalAgentConfig/import/listHistories"
+          ],
+          "title": "ExternalAgentConfig/import/listHistoriesRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ExternalAgentConfigImportHistoriesListParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "ExternalAgentConfig/import/listHistoriesRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "externalAgentConfig/import/readHistory"
+          ],
+          "title": "ExternalAgentConfig/import/readHistoryRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ExternalAgentConfigImportHistoryReadParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "ExternalAgentConfig/import/readHistoryRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
             "config/value/write"
           ],
           "title": "Config/value/writeRequestMethod",
@@ -9153,5 +9828,18 @@
       "type": "object"
     }
   ],
+  "properties": {
+    "trace": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/W3cTraceContext"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Optional W3C Trace Context for distributed tracing. The tracing adapter ignores invalid parent context without rejecting the RPC request."
+    }
+  },
   "title": "ClientRequest"
 }

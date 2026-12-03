@@ -12,6 +12,7 @@ const POWERSHELL_PROFILES_ENABLED_MODE: &str = "profiles-enabled";
 #[derive(serde::Serialize, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ApprovalCommand {
     RawArgv(Vec<String>),
+    BashArgv(Vec<String>),
     BashScript(Vec<String>),
     PowerShellScript(Vec<String>),
 }
@@ -81,7 +82,11 @@ pub(crate) fn approval_command_for_cache(command: &[String]) -> ApprovalCommand 
     // Determine provenance from the original argv, never from magic strings
     // in the canonical result. Preserve the existing canonicalizer's API.
     if extract_bash_command(command).is_some() {
-        ApprovalCommand::BashScript(canonical)
+        if parse_shell_lc_plain_commands(command).is_some_and(|commands| commands.len() == 1) {
+            ApprovalCommand::BashArgv(canonical)
+        } else {
+            ApprovalCommand::BashScript(canonical)
+        }
     } else if extract_powershell_command(command)
         .is_some_and(|(shell, _)| is_trusted_powershell_executable(shell))
     {

@@ -256,7 +256,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
                         message: "Falling back from WebSockets to HTTPS transport after an early message-size rejection.".into(),
                     }),
                 ),
-                wait_deadline,
+                Some(tokio::time::Instant::now()),
                 cancellation_token,
             )
             .await?;
@@ -352,7 +352,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
                     retry_state.visible_budget(turn_context)),
                 err,
             ),
-            wait_deadline,
+            Some(wait_deadline.map_or(retry_at, |deadline| deadline.min(retry_at))),
             cancellation_token,
         )
         .await?;
@@ -410,7 +410,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
         };
         send_retry_notice_until(
             sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message })),
-            wait_deadline,
+            Some(tokio::time::Instant::now()),
             cancellation_token,
         )
         .await?;
@@ -451,6 +451,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
         );
         // A lost connection does not burn the provider attempt count, but the shared
         // interactive deadline prevents an outage from keeping this request alive forever.
+        let retry_at = tokio::time::Instant::now() + retry_delay;
         send_retry_notice_until(
             sess.notify_stream_error(
                 turn_context,
@@ -461,12 +462,12 @@ pub(crate) async fn handle_retryable_response_stream_error(
                 ),
                 err,
             ),
-            wait_deadline,
+            Some(wait_deadline.map_or(retry_at, |deadline| deadline.min(retry_at))),
             cancellation_token,
         )
         .await?;
         wait_for_response_retry_deadline(
-            tokio::time::Instant::now() + retry_delay,
+            retry_at,
             wait_deadline,
             false,
             sess,
@@ -511,7 +512,7 @@ pub(crate) async fn handle_retryable_response_stream_error(
                     retry_state.visible_budget(turn_context)),
                 err,
             ),
-            wait_deadline,
+            Some(wait_deadline.map_or(retry_at, |deadline| deadline.min(retry_at))),
             cancellation_token,
         )
         .await?;
@@ -889,7 +890,9 @@ async fn send_retry_notice_until(
     tokio::select! {
         biased;
         _ = cancellation_token.cancelled() => Err(CodexErr::TurnAborted),
-        // The enclosing retry path still decides what an elapsed cutoff means.
+        () = notice => Ok(()),
+        // Poll the notice once even on immediate fallback. If it cannot be
+        // delivered now, it must not hold retry admission.
         _ = async {
             match cutoff {
                 Some(cutoff) if cutoff > tokio::time::Instant::now() => {
@@ -899,7 +902,6 @@ async fn send_retry_notice_until(
                 None => std::future::pending().await,
             }
         } => Ok(()),
-        () = notice => Ok(()),
     }
 }
 

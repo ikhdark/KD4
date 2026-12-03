@@ -59,6 +59,7 @@ pub(super) fn wrapped_patch_rejection(
     tool_name: &ToolName,
     payload: &ToolPayload,
     apply_patch_available: bool,
+    cwd: &codex_utils_path_uri::PathUri,
 ) -> Option<String> {
     if !apply_patch_available {
         return None;
@@ -67,7 +68,7 @@ pub(super) fn wrapped_patch_rejection(
     if !command
         .iter()
         .any(|part| part.contains(APPLY_PATCH_ENVELOPE_MARKER))
-        || is_native_apply_patch_invocation(&command)
+        || is_native_apply_patch_invocation(&command, cwd)
         || !is_wrapped_apply_patch_invocation(&command)
     {
         return None;
@@ -115,35 +116,13 @@ fn is_wrapped_apply_patch_invocation(command: &[String]) -> bool {
         })
 }
 
-/// Plain `apply_patch` heredoc forms are intercepted natively without a
-/// process spawn; only wrapped or piped envelopes are rejected.
-fn is_native_apply_patch_invocation(command: &[String]) -> bool {
-    fn script_starts_with_apply_patch(script: &str) -> bool {
-        let script = script.trim_start();
-        script
-            .strip_prefix("apply_patch")
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    }
-    fn program_stem(program: &str) -> String {
-        if program.chars().any(char::is_whitespace) {
-            return String::new();
-        }
-        std::path::Path::new(program)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or(program)
-            .to_ascii_lowercase()
-    }
-    match command {
-        [script] => script_starts_with_apply_patch(script),
-        [program, ..] if program_stem(program) == "apply_patch" => true,
-        [shell, flag, script]
-            if matches!(program_stem(shell).as_str(), "bash" | "sh" | "zsh")
-                && matches!(flag.as_str(), "-lc" | "-c") =>
-        {
-            script_starts_with_apply_patch(script)
-        }
-        _ => false,
+/// Exempt only invocations the native patch parser recognizes as complete.
+fn is_native_apply_patch_invocation(command: &[String], cwd: &codex_utils_path_uri::PathUri) -> bool {
+    if let [script] = command {
+        let argv = ["bash".to_owned(), "-c".to_owned(), script.clone()];
+        codex_apply_patch::apply_patch_command_cwd(&argv, cwd).is_some()
+    } else {
+        codex_apply_patch::apply_patch_command_cwd(command, cwd).is_some()
     }
 }
 

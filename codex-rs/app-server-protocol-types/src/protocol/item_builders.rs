@@ -220,20 +220,32 @@ pub fn command_actions_for_path_uri(
 }
 
 pub fn convert_patch_changes(changes: &HashMap<PathBuf, FileChange>) -> Vec<FileUpdateChange> {
-    let mut converted: Vec<FileUpdateChange> = changes
+    let mut ordered: Vec<_> = changes
         .iter()
-        .map(|(path, change)| FileUpdateChange {
-            path: path.to_string_lossy().into_owned(),
+        .map(|(path, change)| (path.to_string_lossy(), path, change))
+        .collect();
+    // Preserve display order, but do not let the input map order decide ties:
+    // the remote preview spends its text budget in this order.
+    ordered.sort_unstable_by(|(a_display, a_path, _), (b_display, b_path, _)| {
+        a_display
+            .cmp(b_display)
+            .then_with(|| a_path.as_os_str().cmp(b_path.as_os_str()))
+    });
+    ordered
+        .into_iter()
+        .map(|(display, path, change)| FileUpdateChange {
+            path: display.into_owned(),
             path_uri: if path.to_str().is_none() {
                 codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path_checked(path)
-                    .ok().map(|path| PathUri::from_abs_path(&path))
-            } else { None },
+                    .ok()
+                    .map(|path| PathUri::from_abs_path(&path))
+            } else {
+                None
+            },
             kind: map_patch_change_kind(change),
             diff: format_file_change_diff(change),
         })
-        .collect();
-    converted.sort_by(|a, b| a.path.cmp(&b.path));
-    converted
+        .collect()
 }
 
 fn map_patch_change_kind(change: &FileChange) -> PatchChangeKind {

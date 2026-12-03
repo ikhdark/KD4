@@ -20,9 +20,12 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::catalog::CatalogEntryRef;
+use crate::catalog::MAX_QUALIFIED_SKILL_NAME_CHARS;
+use crate::catalog::SharedSkillCatalog;
 use crate::catalog::SkillAuthority;
-use crate::catalog::SkillCatalog;
 use crate::catalog::SkillCatalogEntry;
+use crate::catalog::SkillEntriesCheckpoint;
 use crate::render::truncate_catalog_skill_description;
 use crate::render::truncate_utf8_to_bytes;
 
@@ -38,6 +41,10 @@ use super::skill_tool_name;
 
 const TOOL_NAME: &str = "list";
 const MAX_WARNINGS: usize = 4;
+const MAX_QUERY_BYTES: usize = 256;
+// Every qualified name supported by the provider fits, even when each
+// Unicode scalar occupies four bytes in UTF-8.
+const MAX_EXACT_NAME_BYTES: usize = MAX_QUALIFIED_SKILL_NAME_CHARS * 4;
 const MAX_WARNING_BYTES: usize = 256;
 const MAX_LIST_RESPONSE_BYTES: usize = 8_000;
 const MAX_CACHED_PROJECTIONS: usize = 4;
@@ -80,6 +87,9 @@ struct ListResponse<'a> {
     discovery_blocked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     discovery_incomplete: Option<bool>,
+    /// Enabled inventory entries omitted because no ordinary list page can represent them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entries_omitted: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -110,14 +120,12 @@ impl ToolExecutor<ToolCall> for ListTool {
         Box::pin(async move {
             let args: ListArgs = parse_args(&call)?;
             if (args.name.is_some() && args.query.is_some())
-                || [&args.name, &args.query]
-                    .into_iter()
-                    .flatten()
-                    .any(|value| value.trim().is_empty() || value.len() > 256)
+                || args.name.as_ref().is_some_and(|name| name.trim().is_empty() || name.len() > MAX_EXACT_NAME_BYTES)
+                || args.query.as_ref().is_some_and(|query| query.trim().is_empty() || query.len() > MAX_QUERY_BYTES)
             {
-                return Err(FunctionCallError::RespondToModel(
-                    "skills.list accepts either name or query, each nonempty and at most 256 bytes".to_string(),
-                ));
+                return Err(FunctionCallError::RespondToModel(format!(
+                    "skills.list accepts either a nonempty name (at most {MAX_EXACT_NAME_BYTES} bytes) or a nonempty query (at most {MAX_QUERY_BYTES} bytes)"
+                )));
             }
             // Reject malformed cursors before even inspecting the discovery cache.
             let cursor = args.cursor.as_deref().map(parse_cursor).transpose()?;
@@ -141,7 +149,7 @@ impl ToolExecutor<ToolCall> for ListTool {
                 if start > projection.rows.len() {
                     return Err(invalid_cursor());
                 }
-                if !projection.matches_cursor(&catalog, &args, cursor) {
+                if !projection.matches_cursor(&args, cursor) {
                     return Err(stale_cursor());
                 }
             }
@@ -154,6 +162,8 @@ impl ToolExecutor<ToolCall> for ListTool {
                 if current_generation() != snapshot_generation {
                     return Err(stale_cursor());
                 }
+                // Release this view so the cache can consume its append-only index.
+                drop(projection);
                 let continued = self.context.continue_catalog(&call.turn_id, &catalog).await;
                 if current_generation() != snapshot_generation {
                     return Err(stale_cursor());
@@ -162,13 +172,13 @@ impl ToolExecutor<ToolCall> for ListTool {
                 catalog = continued;
                 projection = projections.get(&catalog, &args, &authority);
                 if let Some(cursor) = cursor
-                    && !projection.matches_cursor(&catalog, &args, cursor)
+                    && !projection.matches_cursor(&args, cursor)
                 {
                     return Err(stale_cursor());
                 }
             }
             let search_complete = (args.name.is_some() || args.query.is_some())
-                .then_some(catalog.is_complete() && projection.all_handles_listable);
+                .then_some(catalog.is_complete() && projection.entries_omitted == 0);
             let budget = call.response_byte_budget(MAX_LIST_RESPONSE_BYTES);
             let response = page_response(
                 &catalog, &projection, start, budget, search_complete, report_warnings,
@@ -228,9 +238,10 @@ fn parse_cursor(cursor: &str) -> Result<ListCursor, FunctionCallError> {
 pub(crate) struct ListProjections(Mutex<VecDeque<CachedProjection>>);
 
 struct CachedProjection {
-    // Do not retain a stale catalog or keep an immutable snapshot alive just
-    // for listing. The weak identity cannot alias a replacement snapshot.
-    catalog: Weak<SkillCatalog>,
+    // Weak catalog identity is enough for exact cache hits. The entry checkpoint
+    // can be reused after that catalog is dropped if its prefix is still shared.
+    catalog: Weak<SharedSkillCatalog>,
+    checkpoint: SkillEntriesCheckpoint,
     authority: SkillToolAuthority,
     name: Option<String>,
     query: Option<String>,
@@ -238,47 +249,65 @@ struct CachedProjection {
 }
 
 impl CachedProjection {
-    fn matches(&self, catalog: &Weak<SkillCatalog>, args: &ListArgs) -> bool {
-        self.catalog.ptr_eq(catalog)
-            && self.authority == args.authority
-            && self.name == args.name
-            && self.query == args.query
+    fn matches_args(&self, args: &ListArgs) -> bool {
+        self.authority == args.authority && self.name == args.name && self.query == args.query
     }
 }
 
 impl ListProjections {
     fn get(
         &self,
-        catalog: &Arc<SkillCatalog>,
+        catalog: &Arc<SharedSkillCatalog>,
         args: &ListArgs,
         authority: &SkillAuthority,
     ) -> Arc<ListProjection> {
         let identity = Arc::downgrade(catalog);
-        let cached = |cache: &VecDeque<CachedProjection>| {
+        let exact = |cache: &VecDeque<CachedProjection>| {
             cache
                 .iter()
-                .find(|entry| entry.matches(&identity, args))
+                .find(|entry| entry.catalog.ptr_eq(&identity) && entry.matches_args(args))
                 .map(|entry| Arc::clone(&entry.projection))
         };
-        {
-            let cache = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(projection) = cached(&cache) {
+        let prior = {
+            let mut cache = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(projection) = exact(&cache) {
                 return projection;
             }
-        }
+            // Newest compatible prefix for these exact filters, from this
+            // lineage only. A different generation or a fork cannot reuse it.
+            let prior = cache.iter().position(|entry| {
+                entry.matches_args(args) && catalog.entries.suffix(&entry.checkpoint).is_some()
+            });
+            prior.and_then(|index| cache.remove(index))
+        };
 
-        // Never hold the cache lock while projecting a potentially large catalog.
-        let projection = Arc::new(ListProjection::build(catalog, args, authority));
+        // Never hold the cache lock while projecting or hashing inventory.
+        let projection = match prior {
+            Some(prior) => {
+                let mut projection = Arc::unwrap_or_clone(prior.projection);
+                // Chosen under the cache lock from this immutable lineage.
+                let suffix = catalog.entries.suffix(&prior.checkpoint)
+                    .expect("compatible list prefix");
+                projection.append(suffix, args, authority);
+                projection
+            }
+            None => {
+                let mut projection = ListProjection::new(args);
+                projection.append(catalog.entries.iter_refs(), args, authority);
+                projection
+            }
+        };
+        let projection = Arc::new(projection);
         let mut cache = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(projection) = cached(&cache) {
+        if let Some(projection) = exact(&cache) {
             return projection;
         }
-        cache.retain(|entry| entry.catalog.strong_count() != 0);
         if cache.len() == MAX_CACHED_PROJECTIONS {
             cache.pop_back();
         }
         cache.push_front(CachedProjection {
             catalog: identity,
+            checkpoint: catalog.entries.checkpoint(),
             authority: args.authority,
             name: args.name.clone(),
             query: args.query.clone(),
@@ -288,47 +317,46 @@ impl ListProjections {
     }
 }
 
+#[derive(Clone)]
 struct ListProjection {
-    rows: Vec<usize>,
-    warning_rows: Vec<usize>,
-    warning_count: usize,
+    rows: Vec<CatalogEntryRef>,
+    hasher: DefaultHasher,
     // Element N fingerprints the first N visible rows for these exact filters.
     prefix: Vec<u64>,
-    all_handles_listable: bool,
+    entries_omitted: usize,
 }
 
 impl ListProjection {
-    fn build(catalog: &SkillCatalog, args: &ListArgs, authority: &SkillAuthority) -> Self {
+    fn new(args: &ListArgs) -> Self {
+        let mut hasher = DefaultHasher::new();
+        (args.authority, args.name.as_deref(), args.query.as_deref()).hash(&mut hasher);
+        Self {
+            rows: Vec::new(),
+            prefix: vec![hasher.finish()],
+            hasher,
+            entries_omitted: 0,
+        }
+    }
+
+    fn append<'a>(
+        &mut self,
+        entries: impl IntoIterator<Item = &'a CatalogEntryRef>,
+        args: &ListArgs,
+        authority: &SkillAuthority,
+    ) {
         let contains = |text: &str, query: &str| {
             text.as_bytes()
                 .windows(query.len())
                 .any(|part| part.eq_ignore_ascii_case(query.as_bytes()))
         };
-        let mut hasher = DefaultHasher::new();
-        (args.authority, args.name.as_deref(), args.query.as_deref()).hash(&mut hasher);
-        let mut seen_warnings = HashSet::new();
-        let mut warning_rows = Vec::new();
-        for (index, warning) in catalog.warnings.iter().enumerate() {
-            if seen_warnings.insert(warning.as_str()) && warning_rows.len() < MAX_WARNINGS {
-                warning_rows.push(index);
-            }
-        }
-        let mut projection = Self {
-            rows: Vec::new(),
-            warning_rows,
-            warning_count: seen_warnings.len(),
-            prefix: vec![hasher.finish()],
-            all_handles_listable: true,
-        };
-
-        for (index, entry) in catalog.entries.iter().enumerate() {
+        for entry in entries {
             if !entry.enabled || &entry.authority != authority {
                 continue;
             }
             if !is_listable(entry) {
-                // Even an unreturnable entry outside the known matches means a
-                // negative search cannot be represented as definitive.
-                projection.all_handles_listable = false;
+                // Even an unreturnable entry outside known matches makes a
+                // negative search or a supposedly complete inventory unsound.
+                self.entries_omitted += 1;
                 continue;
             }
             if args.name.as_ref().is_some_and(|name| entry.name != *name)
@@ -343,21 +371,20 @@ impl ListProjection {
             {
                 continue;
             }
-            projection.rows.push(index);
-            listed_skill(entry).hash(&mut hasher);
-            projection.prefix.push(hasher.finish());
+            self.rows.push(entry.clone());
+            listed_skill(entry).hash(&mut self.hasher);
+            self.prefix.push(self.hasher.finish());
         }
-        projection
     }
 
-    fn matches_cursor(&self, catalog: &SkillCatalog, args: &ListArgs, cursor: ListCursor) -> bool {
+    fn matches_cursor(&self, args: &ListArgs, cursor: ListCursor) -> bool {
         if cursor.legacy {
             // The prior opaque format hashed a slice with a length prefix.
             // Keep old cursors usable, but only newly issued ones use the table.
             return self.rows.get(..cursor.offset).is_some_and(|prefix| {
                 let listed = prefix
                     .iter()
-                    .map(|&index| listed_skill(&catalog.entries[index]))
+                    .map(|entry| listed_skill(entry))
                     .collect::<Vec<_>>();
                 super::read::value_fingerprint(&(
                     args.name.as_deref(),
@@ -371,29 +398,40 @@ impl ListProjection {
 }
 
 fn page_response<'a>(
-    catalog: &'a SkillCatalog,
-    projection: &ListProjection,
+    catalog: &'a SharedSkillCatalog,
+    projection: &'a ListProjection,
     start: usize,
     budget: usize,
     search_complete: Option<bool>,
     report_warnings: bool,
 ) -> Result<ListResponse<'a>, FunctionCallError> {
     let count = projection.rows.len();
-    let incomplete = catalog.continuation.is_some();
+    let can_continue = catalog.continuation.is_some();
+    let entries_omitted = (projection.entries_omitted != 0).then_some(projection.entries_omitted);
+    let mut seen_warnings = HashSet::new();
+    let mut warning_rows = Vec::new();
+    if report_warnings {
+        for warning in &catalog.warnings {
+            if seen_warnings.insert(warning.as_str()) && warning_rows.len() < MAX_WARNINGS {
+                warning_rows.push(warning);
+            }
+        }
+    }
     let mut response = ListResponse {
         skills: Vec::new(),
         warnings: Vec::new(),
-        warnings_omitted: if report_warnings { projection.warning_count } else { 0 },
+        warnings_omitted: seen_warnings.len(),
         next_cursor: None,
         search_complete,
         discovery_blocked: catalog.discovery_blocked().then_some(true),
-        discovery_incomplete: (!catalog.is_complete()).then_some(true),
+        discovery_incomplete: (!catalog.is_complete() || entries_omitted.is_some()).then_some(true),
+        entries_omitted,
     };
     // Start with the real response envelope, then account for each new JSON
     // value, comma and decimal-width change without re-escaping prior rows.
     let envelope_bytes = serialized_len(&response)?;
     let cursor_extra = |end| {
-        if end < count || incomplete {
+        if end < count || can_continue {
             // The fixed ASCII cursor grows only with the offset. Replacing
             // JSON null with the quoted string adds this many bytes.
             CURSOR_HASH_DIGITS + 1 + decimal_digits(end) + 2 - 4
@@ -402,8 +440,8 @@ fn page_response<'a>(
         }
     };
     let mut rows_bytes = 0_usize;
-    for (index, &entry) in projection.rows.iter().enumerate().skip(start) {
-        let mut skill = listed_skill(&catalog.entries[entry]);
+    for (index, entry) in projection.rows.iter().enumerate().skip(start) {
+        let mut skill = listed_skill(entry);
         let comma = usize::from(!response.skills.is_empty());
         let page_without_row = envelope_bytes + rows_bytes + comma + cursor_extra(index + 1);
         let mut skill_bytes = serialized_len(&skill)?;
@@ -432,8 +470,7 @@ fn page_response<'a>(
         ));
     }
     // Pack warnings only after the complete skill rows, not before each row.
-    for &index in projection.warning_rows.iter().filter(|_| report_warnings) {
-        let warning = &catalog.warnings[index];
+    for warning in warning_rows {
         let warning = if warning.len() <= MAX_WARNING_BYTES {
             warning.clone()
         } else {
@@ -453,7 +490,7 @@ fn page_response<'a>(
         response.warnings_omitted = omitted;
         used_bytes = candidate_bytes;
     }
-    response.next_cursor = (end < count || incomplete).then(|| {
+    response.next_cursor = (end < count || can_continue).then(|| {
         let fingerprint = projection.prefix[end];
         format!("{fingerprint:016x}{CURSOR_SEPARATOR}{end}")
     });
@@ -465,9 +502,36 @@ fn decimal_digits(value: usize) -> usize {
 }
 
 fn is_listable(entry: &SkillCatalogEntry) -> bool {
-    SkillToolAuthority::from_authority(&entry.authority).is_some()
-        && is_bounded_handle(&entry.id.0, MAX_HANDLE_BYTES)
-        && is_bounded_handle(entry.main_prompt.as_str(), MAX_HANDLE_BYTES)
+    if entry.name.len() > MAX_LIST_RESPONSE_BYTES
+        || SkillToolAuthority::from_authority(&entry.authority).is_none()
+        || !is_bounded_handle(&entry.id.0, MAX_HANDLE_BYTES)
+        || !is_bounded_handle(entry.main_prompt.as_str(), MAX_HANDLE_BYTES)
+    {
+        return false;
+    }
+
+    // A singleton must fit at the standard budget even with a full cursor and
+    // diagnostics. Descriptions may be elided; opaque fields must remain intact.
+    static MAX_ENVELOPE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        serialized_len(&ListResponse {
+            skills: Vec::new(),
+            warnings: Vec::new(),
+            warnings_omitted: usize::MAX,
+            next_cursor: Some(format!("ffffffffffffffff{CURSOR_SEPARATOR}{}", usize::MAX)),
+            search_complete: Some(false),
+            discovery_blocked: Some(true),
+            discovery_incomplete: Some(true),
+            entries_omitted: Some(usize::MAX),
+        }).expect("list envelope must serialize")
+    });
+    let row = ListedSkill {
+        authority: SkillToolAuthority::Orchestrator,
+        package: &entry.id.0,
+        name: &entry.name,
+        description: Cow::Borrowed(""),
+        main_resource: entry.main_prompt.as_str(),
+    };
+    serialized_len(&row).is_ok_and(|bytes| bytes <= MAX_LIST_RESPONSE_BYTES - *MAX_ENVELOPE)
 }
 
 fn listed_skill(entry: &SkillCatalogEntry) -> ListedSkill<'_> {

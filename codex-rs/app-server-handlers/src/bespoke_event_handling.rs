@@ -18,6 +18,7 @@ use codex_app_server_protocol_types::AdditionalPermissionProfile as V2Additional
 use codex_app_server_protocol_types::CodexErrorInfo as V2CodexErrorInfo;
 use codex_app_server_protocol_types::CommandAction as V2ParsedCommand;
 use codex_app_server_protocol_types::CommandExecutionApprovalDecision;
+use codex_app_server_protocol_types::CommandExecutionOutputDeltaNotification;
 use codex_app_server_protocol_types::CommandExecutionRequestApprovalParams;
 use codex_app_server_protocol_types::CommandExecutionRequestApprovalResponse;
 use codex_app_server_protocol_types::CommandExecutionSource;
@@ -92,6 +93,8 @@ use codex_protocol::protocol::CodexErrorInfo as CoreCodexErrorInfo;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecApprovalRequestEvent;
+use codex_protocol::protocol::ExecCommandOutputDeltaEvent;
+use codex_protocol::protocol::ExecOutputStream;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SubAgentActivityKind;
@@ -142,6 +145,100 @@ fn mcp_tool_call_progress_notification(
     })
 }
 
+/// A thread listener owns the decoder for exactly one event stream generation.
+#[derive(Default)]
+pub(crate) struct CommandOutputDecoder {
+    // Only incomplete UTF-8 suffixes (at most three bytes) are retained.
+    suffixes: HashMap<(String, String, bool), Vec<u8>>,
+}
+
+impl CommandOutputDecoder {
+    fn push(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: String,
+        event: ExecCommandOutputDeltaEvent,
+    ) -> Option<ServerNotification> {
+        let ExecCommandOutputDeltaEvent { call_id, stream, chunk } = event;
+        let key = (turn_id, call_id, stream == ExecOutputStream::Stderr);
+        let mut bytes = match self.suffixes.remove(&key) {
+            Some(mut suffix) => {
+                suffix.extend(chunk);
+                suffix
+            }
+            None => chunk,
+        };
+        let (delta, decoding_lossy) = match String::from_utf8(bytes) {
+            Ok(delta) => (delta, false),
+            Err(error) => {
+                let mut invalid = error.utf8_error();
+                bytes = error.into_bytes();
+                let mut offset = 0;
+                let mut decoding_lossy = false;
+                loop {
+                    offset += invalid.valid_up_to();
+                    let Some(len) = invalid.error_len() else {
+                        let incomplete = bytes.split_off(offset);
+                        if bytes.is_empty() {
+                            self.suffixes.insert(key, incomplete);
+                            return None;
+                        }
+                        self.suffixes.insert(key.clone(), incomplete);
+                        break;
+                    };
+                    decoding_lossy = true;
+                    offset += len;
+                    match std::str::from_utf8(&bytes[offset..]) {
+                        Ok(_) => break,
+                        Err(next) => invalid = next,
+                    }
+                }
+                (String::from_utf8_lossy(&bytes).into_owned(), decoding_lossy)
+            }
+        };
+        Some(Self::notification(thread_id, key.0, key.1, stream, delta, decoding_lossy))
+    }
+
+    async fn finish(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: &str,
+        call_id: &str,
+        outgoing: &ThreadScopedOutgoingMessageSender,
+    ) {
+        if self.suffixes.is_empty() {
+            return;
+        }
+        for stream in [ExecOutputStream::Stdout, ExecOutputStream::Stderr] {
+            let key = (turn_id.to_owned(), call_id.to_owned(), stream == ExecOutputStream::Stderr);
+            if let Some(bytes) = self.suffixes.remove(&key) {
+                outgoing.send_server_notification(Self::notification(
+                    thread_id, key.0, key.1, stream,
+                    String::from_utf8_lossy(&bytes).into_owned(), /*decoding_lossy*/ true,
+                )).await;
+            }
+        }
+    }
+
+    fn notification(
+        thread_id: ThreadId,
+        turn_id: String,
+        item_id: String,
+        stream: ExecOutputStream,
+        delta: String,
+        decoding_lossy: bool,
+    ) -> ServerNotification {
+        ServerNotification::CommandExecutionOutputDelta(CommandExecutionOutputDeltaNotification {
+            thread_id: thread_id.to_string(),
+            turn_id,
+            item_id,
+            delta,
+            stream: Some(stream),
+            decoding_lossy: Some(decoding_lossy),
+        })
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct CommandExecutionCompletionItem {
     command: String,
@@ -165,6 +262,7 @@ pub(crate) async fn apply_bespoke_event_handling(
     thread_list_state_permit: Arc<crate::request_processors::ThreadListState>,
     fallback_model_provider: String,
     queue_pause_error: Option<JSONRPCErrorError>,
+    command_output: &mut CommandOutputDecoder,
 ) {
     let Event {
         id: event_turn_id,
@@ -612,6 +710,10 @@ pub(crate) async fn apply_bespoke_event_handling(
             });
         }
         EventMsg::ElicitationRequest(request) => {
+            let lifetime = conversation.mcp_elicitation_lifetime(&request.server_name, &request.id);
+            if lifetime.as_ref().is_some_and(|lifetime| lifetime.is_cancelled()) {
+                return;
+            }
             let permission_guard = thread_watch_manager
                 .note_permission_requested(&conversation_id.to_string())
                 .await;
@@ -658,8 +760,29 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .send_request(ServerRequestPayload::McpServerElicitationRequest(params))
                 .await;
             tokio::spawn(async move {
+                let result = tokio::select! {
+                    biased;
+                    () = async {
+                        match lifetime {
+                            Some(lifetime) => lifetime.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if let Some(pending_request_id) = pending_request_id {
+                            outgoing.cancel_request_sync(&pending_request_id);
+                            if let Err(error) = resolve_server_request_on_thread_listener(
+                                &thread_state,
+                                pending_request_id,
+                            ).await {
+                                error!(?error, "failed to retire a cancelled MCP elicitation");
+                            }
+                        }
+                        return;
+                    }
+                    result = rx => result,
+                };
                 let response =
-                    mcp_server_elicitation_response_from_client_result(rx.await, response_mode);
+                    mcp_server_elicitation_response_from_client_result(result, response_mode);
                 on_mcp_server_elicitation_response(
                     request.server_name,
                     request.id,
@@ -755,13 +878,17 @@ pub(crate) async fn apply_bespoke_event_handling(
         | EventMsg::CollabResumeEnd(_)
         | EventMsg::SubAgentActivity(_)
         | EventMsg::ExecCommandBegin(_)
-        | EventMsg::ExecCommandEnd(_)
         | EventMsg::EnteredReviewMode(_)
         | EventMsg::ExitedReviewMode(_) => {
             // Deprecated item lifecycle events are still fanned out for raw-event and rollout
             // compatibility consumers.
             // App-server v2 receives TurnItem lifecycle instead, and dispatches dynamic tool
             // requests from DynamicToolCall starts.
+        }
+        EventMsg::ExecCommandEnd(event) => {
+            // Older producers may only emit the legacy terminal. When both
+            // terminals are present, the first one drains the suffix.
+            command_output.finish(conversation_id, &event.turn_id, &event.call_id, &outgoing).await;
         }
         EventMsg::McpToolCallProgress(event) => {
             outgoing
@@ -959,6 +1086,9 @@ pub(crate) async fn apply_bespoke_event_handling(
             }
         }
         EventMsg::ItemCompleted(event) => {
+            if let CoreTurnItem::CommandExecution(item) = &event.item {
+                command_output.finish(conversation_id, &event.turn_id, &item.id, &outgoing).await;
+            }
             apply_canonical_item_completed_side_effects(
                 &thread_manager,
                 &thread_watch_manager,
@@ -1022,9 +1152,23 @@ pub(crate) async fn apply_bespoke_event_handling(
             };
             if notification.run.output_exceeds_inline_limit() {
                 let artifact_path = match serde_json::to_vec(&notification.run) {
-                    Ok(bytes) => codex_hooks::retain_hook_completion_output(conversation_id, &bytes)
-                        .await
-                        .ok(),
+                    Ok(bytes) => {
+                        match codex_hooks::retain_hook_completion_output(conversation_id, &bytes)
+                            .await
+                        {
+                            Ok(path) => Some(path),
+                            Err(error) => {
+                                tracing::warn!(
+                                    thread_id = %conversation_id,
+                                    run_id = %notification.run.id,
+                                    error_kind = ?error.kind(),
+                                    os_error = ?error.raw_os_error(),
+                                    "could not retain hook completion for recovery"
+                                );
+                                None
+                            }
+                        }
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "could not serialize hook completion for recovery");
                         None
@@ -1051,12 +1195,11 @@ pub(crate) async fn apply_bespoke_event_handling(
             // v2 clients receive the canonical FileChange item instead.
         }
         EventMsg::ExecCommandOutputDelta(exec_command_output_delta_event) => {
-            let notification = item_event_to_server_notification(
-                EventMsg::ExecCommandOutputDelta(exec_command_output_delta_event),
-                &conversation_id.to_string(),
-                &event_turn_id,
-            );
-            outgoing.send_server_notification(notification).await;
+            if let Some(notification) =
+                command_output.push(conversation_id, event_turn_id, exec_command_output_delta_event)
+            {
+                outgoing.send_server_notification(notification).await;
+            }
         }
         // If this is a TurnAborted, reply to any pending interrupt requests.
         EventMsg::TurnAborted(turn_aborted_event) => {
@@ -1097,6 +1240,9 @@ pub(crate) async fn apply_bespoke_event_handling(
             };
 
             if let Some(request_id) = pending {
+                let delivery_key = thread_list_state_permit
+                    .acquire_thread_delivery_key(conversation_id)
+                    .await;
                 let thread_list_state_guard = thread_list_state_permit.acquire().await;
                 let fallback_cwd = conversation.config_snapshot().await.cwd().clone();
                 let stored_thread = match conversation
@@ -1108,6 +1254,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                     Ok(stored_thread) => stored_thread,
                     Err(err) => {
                         drop(thread_list_state_guard);
+                        drop(delivery_key);
                         outgoing
                             .send_error(
                                 request_id.clone(),
@@ -1125,6 +1272,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                 // This immutable view is coherent now. Projection and transport
                 // backpressure must not hold up other thread-list consumers.
                 drop(thread_list_state_guard);
+                drop(delivery_key);
                 // Core rejects rollback with an active turn, but admits newer
                 // work once the durable commit releases its task-start permit.
                 let live_turn_id = if matches!(conversation.agent_status().await, AgentStatus::Running) {
@@ -1511,7 +1659,7 @@ async fn handle_turn_complete(
             started_at: turn_summary.started_at,
             completed_at: turn_complete_event.completed_at,
             duration_ms: turn_complete_event.duration_ms,
-            timing: turn_complete_event.timing,
+            timing: turn_complete_event.timing.map(|timing| *timing),
             surfaced_result: turn_complete_event.surfaced_result,
             origin_connection_id: turn_summary.origin_connection_id,
         },
@@ -1544,7 +1692,7 @@ async fn handle_turn_interrupted(
             started_at: turn_summary.started_at,
             completed_at: turn_aborted_event.completed_at,
             duration_ms: turn_aborted_event.duration_ms,
-            timing: turn_aborted_event.timing,
+            timing: turn_aborted_event.timing.map(|timing| *timing),
             surfaced_result: None,
             origin_connection_id: turn_summary.origin_connection_id,
         },
@@ -2170,12 +2318,20 @@ async fn on_command_execution_request_approval_response(
     thread_state: Arc<Mutex<ThreadState>>,
     permission_guard: ThreadWatchActiveGuard,
 ) {
-    let observation = codex_protocol::timing::observations::Span::start(
-        "approval_command_resume", &conversation_id.to_string(), &event_turn_id, &item_id,
-        serde_json::json!({"request_id":pending_request_id,
-            "scope":"client_response_to_core_approval_submission_not_process_start",
-            "policy_deadline":"none_waits_for_user_or_turn_transition"}));
     let response = receiver.await;
+    let observation = codex_protocol::timing::observations::Span::start(
+        "approval_command_resume",
+        &conversation_id.to_string(),
+        &event_turn_id,
+        &item_id,
+        serde_json::json!({
+            "request_id": pending_request_id,
+            "scope": "client_response_to_core_approval_submission_not_process_start",
+            "boundary_version": 2,
+            "policy_deadline": "none_waits_for_user_or_turn_transition",
+            "response_received": matches!(&response, Ok(Ok(_))),
+        }),
+    );
     if let Some(pending_request_id) = pending_request_id
         && let Err(error) =
             resolve_server_request_on_thread_listener(&thread_state, pending_request_id).await

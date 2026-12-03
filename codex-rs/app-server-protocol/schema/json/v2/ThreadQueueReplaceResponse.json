@@ -4,13 +4,17 @@
     "ByteRange": {
       "properties": {
         "end": {
+          "description": "Exclusive UTF-8 byte offset into the parent text. Queue admission checks ordering, bounds and UTF-8 character boundaries; Draft-07 checks the shape only.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         },
         "start": {
+          "description": "Inclusive UTF-8 byte offset into the parent text.",
           "format": "uint",
-          "minimum": 0.0,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -246,13 +250,38 @@
   },
   "properties": {
     "obsoleteModelRequestsPrevented": {
-      "description": "One obsolete queued dispatch prevented if the effective input changed; otherwise zero.",
+      "description": "Deprecated compatibility field; current servers always return zero. Legacy servers could return one; neither value proves a provider request was prevented.",
+      "enum": [
+        0,
+        1
+      ],
       "format": "uint8",
-      "minimum": 0.0,
+      "maximum": 255,
+      "minimum": 0,
       "type": "integer"
     },
+    "pendingSubmissionsSuperseded": {
+      "description": "One pending submission superseded if its effective input changed, otherwise zero. Absent only when reading a response from a legacy server.",
+      "enum": [
+        0,
+        1,
+        null
+      ],
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "queuedSubmission": {
-      "$ref": "#/definitions/QueuedSubmission"
+      "allOf": [
+        {
+          "$ref": "#/definitions/QueuedSubmission"
+        }
+      ],
+      "description": "The stored submission. If `omitEchoedInput` was requested and supported, `input` is empty in this acknowledgement only. Use the queue list for the authoritative input."
     }
   },
   "required": [

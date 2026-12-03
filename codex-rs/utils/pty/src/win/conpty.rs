@@ -30,8 +30,14 @@ use portable_pty::PtySize;
 use portable_pty::PtySystem;
 use portable_pty::SlavePty;
 use portable_pty::cmdbuilder::CommandBuilder;
+use std::io;
+use std::io::Read as _;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use winapi::um::wincon::COORD;
 
 #[derive(Default)]
@@ -93,21 +99,39 @@ impl ConPtySystem {
         size: PtySize,
     ) -> anyhow::Result<(ConPtyMasterPty, ConPtySlavePty)> {
         let (con, writable, readable) = create_conpty_handles(size)?;
+        Ok(Self::owned_pair(con, writable, Some(readable), size))
+    }
 
+    // The managed capture worker must be the only owner of the read endpoint:
+    // on reader failure the console must see a closed pipe, not an idle clone.
+    pub(crate) fn open_managed_owned(
+        &self,
+        size: PtySize,
+    ) -> anyhow::Result<(ConPtyMasterPty, ConPtySlavePty, ConPtyCapture)> {
+        let (con, writable, readable) = create_conpty_handles(size)?;
+        let capture = ConPtyCapture::start(readable)?;
+        let (master, slave) = Self::owned_pair(con, writable, None, size);
+        Ok((master, slave, capture))
+    }
+
+    fn owned_pair(
+        con: PsuedoCon,
+        writable: FileDescriptor,
+        readable: Option<FileDescriptor>,
+        size: PtySize,
+    ) -> (ConPtyMasterPty, ConPtySlavePty) {
         let master = ConPtyMasterPty {
             inner: Arc::new(Mutex::new(Inner {
                 con,
-                readable: Arc::new(Mutex::new(readable)),
+                readable: readable.map(|pipe| Arc::new(Mutex::new(pipe))),
                 writable: Some(writable),
                 size,
             })),
         };
-
         let slave = ConPtySlavePty {
-            inner: master.inner.clone(),
+            inner: Arc::clone(&master.inner),
         };
-
-        Ok((master, slave))
+        (master, slave)
     }
 }
 
@@ -124,7 +148,7 @@ impl PtySystem for ConPtySystem {
 struct Inner {
     // Release our pipe reference before closing the console. A live reader can
     // still drain output; an aborted reader lets the pipe close during teardown.
-    readable: Arc<Mutex<FileDescriptor>>,
+    readable: Option<Arc<Mutex<FileDescriptor>>>,
     writable: Option<FileDescriptor>,
     con: PsuedoCon,
     size: PtySize,
@@ -156,6 +180,81 @@ pub struct ConPtyMasterPty {
 
 pub struct ConPtySlavePty {
     inner: Arc<Mutex<Inner>>,
+}
+
+enum CaptureEvent {
+    Data(Vec<u8>),
+    Eof,
+}
+
+pub(crate) struct ConPtyCapture(mpsc::Receiver<CaptureEvent>);
+
+impl ConPtyCapture {
+    fn start(mut reader: FileDescriptor) -> io::Result<Self> {
+        // The pipe is synchronous on both ends. Give it a single native owner,
+        // outside Tokio's blocking pool, instead of polling with short tasks.
+        // The bridge holds at most one extra chunk under consumer backpressure.
+        let (send, receive) = mpsc::channel(1);
+        std::thread::Builder::new()
+            .name("codex-conpty-reader".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let mut scratch = [0_u8; 8_192];
+                let mut capture = true;
+                loop {
+                    match reader.read(&mut scratch) {
+                        Ok(0) => {
+                            if capture {
+                                let _ = send.blocking_send(CaptureEvent::Eof);
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            if capture {
+                                capture = !send.is_closed()
+                                    && send
+                                        .blocking_send(CaptureEvent::Data(scratch[..n].to_vec()))
+                                        .is_ok();
+                            }
+                            // Aborting capture drops the bridge, independently of an idle
+                            // native read. Keep draining in this same worker until the
+                            // console closes its pipe so live descendants can progress.
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        Ok(Self(receive))
+    }
+
+    pub(crate) fn forward(
+        mut self,
+        output: mpsc::Sender<Vec<u8>>,
+        complete: Arc<AtomicBool>,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let event = tokio::select! {
+                    _ = output.closed() => break,
+                    event = self.0.recv() => event,
+                };
+                match event {
+                    Some(CaptureEvent::Data(bytes)) => {
+                        if output.send(bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(CaptureEvent::Eof) => {
+                        complete.store(true, Ordering::Release);
+                        break;
+                    }
+                    // Worker failure or bridge closure is not evidence of native EOF.
+                    None => break,
+                }
+            }
+        })
+    }
 }
 
 // Serialize clones so the availability check and read cannot race another reader.
@@ -211,9 +310,12 @@ impl MasterPty for ConPtyMasterPty {
     }
 
     fn try_clone_reader(&self) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
-        Ok(Box::new(ConPtyReader(Arc::clone(
-            &self.inner.lock().unwrap().readable,
-        ))))
+        let inner = self.inner.lock().unwrap();
+        let reader = inner
+            .readable
+            .as_ref()
+            .context("managed ConPTY already owns the output reader")?;
+        Ok(Box::new(ConPtyReader(Arc::clone(reader))))
     }
 
     fn take_writer(&self) -> anyhow::Result<Box<dyn std::io::Write + Send>> {

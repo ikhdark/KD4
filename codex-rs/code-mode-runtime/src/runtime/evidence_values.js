@@ -65,14 +65,23 @@
 
   // JSON would otherwise silently omit or change some JS values. Inspect data
   // descriptors before stringifying, and keep the original references in cells.
-  function jsonData(value, active, depth = 0) {
-    if (value === null) return true;
+  function chargeProjection(budget, value) {
+    if (!budget) return true;
+    // Refuse large individual strings without materializing their JSON.
+    if (typeof value === "string" && value.length > budget.bytes) return false;
+    budget.bytes -= encode(stringify(value)).length;
+    return budget.bytes >= 0;
+  }
+
+  function jsonData(value, active, depth = 0, budget) {
+    if (budget && --budget.visits < 0) return false;
+    if (value === null) return chargeProjection(budget, value);
     switch (typeof value) {
       case "string":
       case "boolean":
-        return true;
+        return chargeProjection(budget, value);
       case "number":
-        return Number.isFinite(value) && !Object.is(value, -0);
+        return Number.isFinite(value) && !Object.is(value, -0) && chargeProjection(budget, value);
       case "object":
         break;
       default:
@@ -85,8 +94,12 @@
     if (array ? !denseArray(value) : !keys) return false;
     active.add(value);
     const length = array ? value.length : keys.length;
+    if (budget && (length > budget.visits ||
+        (budget.bytes -= 2 + Math.max(0, length - 1) + (array ? 0 : length)) < 0)) return false;
     for (let i = 0; i < length; i++) {
-      if (!jsonData(field(value, array ? i : keys[i]).value, active, depth + 1)) return false;
+      const key = array ? i : keys[i];
+      if ((!array && !chargeProjection(budget, key)) ||
+          !jsonData(field(value, key).value, active, depth + 1, budget)) return false;
     }
     active.delete(value);
     return true;
@@ -217,16 +230,24 @@
     if (!arrayData(rows) || rows.length < 2 || rows.length > maxRows || !denseArray(rows)) return rows;
     const schema = recordKeys(field(rows, 0).value);
     if (!schema?.length || schema.length > maxColumns) return rows;
+    // This is an optional projection; bound expanded work even when the
+    // input is a small DAG. Repeated references consume budget at every use.
+    const budget = {visits: 65536, bytes: 1024 * 1024};
+    budget.bytes -= 2 + rows.length - 1;
+    budget.bytes -= 25 + schema.length; // Candidate wrapper and schema separators.
+    for (const key of schema) if (!chargeProjection(budget, key)) return rows;
     const table = [];
     for (let i = 0; i < rows.length; i++) {
       const row = field(rows, i).value;
       const keys = recordKeys(row);
       if (!keys || keys.length !== schema.length) return rows;
       const values = [];
+      budget.bytes -= 1 + 2 * schema.length; // Original row braces, commas, and colons.
       for (let j = 0; j < schema.length; j++) {
         if (keys[j] !== schema[j]) return rows;
         const value = field(row, schema[j]).value;
-        if (!jsonData(value)) return rows;
+        if (!chargeProjection(budget, schema[j]) ||
+            !jsonData(value, undefined, 0, budget)) return rows;
         push(values, value);
       }
       push(table, values);

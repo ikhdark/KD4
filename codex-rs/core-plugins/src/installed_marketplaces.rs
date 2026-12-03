@@ -158,15 +158,26 @@ pub fn installed_marketplace_roots_from_layer_stack(
     codex_home: &Path,
 ) -> Vec<AbsolutePathBuf> {
     let default_install_root = marketplace_install_root(codex_home);
+    let mut budget = MarketplacePublicationReadBudget::default();
     let mut roots = configured_marketplace_entries(config_layer_stack, codex_home)
         .into_iter()
         .filter_map(|(marketplace_name, marketplace)| {
-            let path = resolve_configured_marketplace_root(
-                &marketplace_name,
-                &marketplace,
-                &default_install_root,
-            )?;
-            find_marketplace_manifest_path(&path).map(|_| path)
+            let read_root = || {
+                let path = resolve_configured_marketplace_root(
+                    &marketplace_name, &marketplace, &default_install_root,
+                )?;
+                find_marketplace_manifest_path(&path).map(|_| path)
+            };
+            if marketplace.get("source_type").and_then(toml::Value::as_str) != Some("git") {
+                return read_root();
+            }
+            match with_marketplace_publication_read(&default_install_root, &marketplace_name, &mut budget, read_root) {
+                Ok(root) => root,
+                Err(error) => {
+                    warn!(marketplace_name, %error, "could not read installed marketplace during publication");
+                    None
+                }
+            }
         })
         .filter_map(|path| AbsolutePathBuf::try_from(path).ok())
         .collect::<Vec<_>>();

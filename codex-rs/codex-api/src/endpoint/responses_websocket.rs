@@ -9,6 +9,7 @@ use crate::endpoint::responses_websocket_probe::probe_tracking_headers;
 use crate::endpoint::responses_websocket_silence::ConnectionEnd;
 use crate::endpoint::responses_websocket_silence::LinkProbe;
 use crate::endpoint::responses_websocket_silence::SilenceMonitor;
+use crate::endpoint::session::run_blocking_json;
 use crate::error::ApiError;
 use crate::provider::Provider;
 use crate::response_event_channel::ResponseEventSender;
@@ -23,20 +24,26 @@ use codex_client::TransportError;
 use codex_http_client::{EncodedJsonBody, HttpClientFactory};
 use codex_websocket_client::WebSocketConnection;
 use codex_websocket_client::WebSocketConnector;
+use futures::FutureExt;
+use futures::Sink;
 use futures::SinkExt;
-use futures::StreamExt;
+use futures::Stream;
 use http::HeaderMap;
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::map::Map as JsonMap;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio::sync::MutexGuard;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -62,7 +69,6 @@ struct WsStream {
     retired: Arc<AtomicBool>,
     handshake_metadata_emitted: bool,
     tx_command: mpsc::Sender<WsCommand>,
-    link: LinkProbe,
     rx_message: WsIngressReceiver,
     rx_failure: Option<oneshot::Receiver<WsError>>,
     pending_failure: Option<WsError>,
@@ -75,6 +81,7 @@ const WEBSOCKET_INGRESS_MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 const WEBSOCKET_DISPATCH_ADMISSION_TIMEOUT: Duration = Duration::from_secs(15);
 const WEBSOCKET_REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const WEBSOCKET_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const WEBSOCKET_PROBE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 /// The socket task only has to read local state to answer.
 const WEBSOCKET_OBSERVE_TIMEOUT: Duration = Duration::from_secs(1);
 const WEBSOCKET_INGRESS_OVERFLOW_MESSAGE: &str =
@@ -191,9 +198,17 @@ enum WsCommand {
         receipt: WsSendReceipt,
     },
     /// Ask a quiet connection to prove it is alive.
-    Ping,
+    Ping(LinkProbe),
     /// Refresh the TCP state behind the probe and prove this task is running.
-    Observe(oneshot::Sender<()>),
+    Observe(LinkProbe, oneshot::Sender<()>),
+}
+
+struct PendingProbePing {
+    id: u64,
+    /// Still waiting for the sink to accept the message; the sink owns it after that.
+    message: Option<Message>,
+    /// None after the diagnostic timed out with a Ping still in the sink buffer.
+    deadline: Option<Instant>,
 }
 
 /// Dropping a queued command proves it was never handed to the socket. Dropping
@@ -245,14 +260,20 @@ impl WsStream {
             WEBSOCKET_INGRESS_MAX_QUEUED_BYTES,
         );
         let (tx_failure, rx_failure) = oneshot::channel();
-        let link = LinkProbe::default();
-        let pump_link = link.clone();
-
         let pump_task = tokio::spawn(async move {
             let mut inner = inner;
             let mut tx_failure = Some(tx_failure);
             let mut pending_message = None;
+            let mut active_probe: Option<LinkProbe> = None;
+            // Monotonic for the socket, so a late Pong cannot answer a new response's probe.
+            let mut last_ping_id = 0u64;
+            let mut pending_ping: Option<PendingProbePing> = None;
+            let mut pong_deadline: Option<Instant> = None;
             loop {
+                let control_deadline = pong_deadline
+                    .into_iter()
+                    .chain(pending_ping.as_ref().and_then(|ping| ping.deadline))
+                    .min();
                 tokio::select! {
                     command = rx_command.recv() => {
                         let Some(command) = command else {
@@ -262,12 +283,27 @@ impl WsStream {
                             WsCommand::Send { message, dispatch_guard, receipt } => {
                                 (message, dispatch_guard, receipt)
                             }
-                            WsCommand::Ping => {
-                                pump_link.ping(&mut inner).await;
+                            WsCommand::Ping(probe) => {
+                                if pending_ping.is_none() && probe.is_active() {
+                                    last_ping_id += 1;
+                                    let message = probe.start_ping(last_ping_id, &inner);
+                                    active_probe = Some(probe);
+                                    pending_ping = Some(PendingProbePing {
+                                        id: last_ping_id,
+                                        message: Some(message),
+                                        deadline: Some(Instant::now() + WEBSOCKET_PROBE_WRITE_TIMEOUT),
+                                    });
+                                } else if probe.is_active() {
+                                    // An existing Ping already owns the sink; the
+                                    // task still serviced this newer probe command.
+                                    probe.request_serviced();
+                                }
                                 continue;
                             }
-                            WsCommand::Observe(observed) => {
-                                pump_link.observe(&inner);
+                            WsCommand::Observe(probe, observed) => {
+                                if probe.is_active() {
+                                    probe.observe(&inner);
+                                }
                                 let _ = observed.send(());
                                 continue;
                             }
@@ -281,7 +317,13 @@ impl WsStream {
                             continue;
                         }
                         receipt.dispatch_started = true;
-                        pump_link.request_starting(&inner);
+                        // A generation write flushes the sink. End any previous
+                        // diagnostic attempt and restore the normal resend limit.
+                        pending_ping = None;
+                        pong_deadline = None;
+                        if active_probe.take().is_some() {
+                            inner.set_tcp_resend_limit(None);
+                        }
                         let result = codex_http_client::with_dispatch_guard(dispatch_guard,
                             codex_http_client::admit_dispatch(inner.send(message))).await
                             .map_err(WsSendError::Admission)
@@ -320,26 +362,63 @@ impl WsStream {
                             Err(WsIngressSendError::Closed) => break,
                         }
                     }
-                    message = inner.next(), if pending_message.is_none() => {
+                    message = std::future::poll_fn(|cx| {
+                        let mut socket = Pin::new(&mut inner);
+                        // Poll both halves with the same waker. In particular, a
+                        // Pending flush must not park reads behind writable I/O.
+                        if let Some(ping) = pending_ping.as_mut()
+                            && ping.message.is_some()
+                            && let Poll::Ready(ready) = socket.as_mut().poll_ready(cx)
+                        {
+                            let result = ready.and_then(|()| {
+                                socket.as_mut().start_send(ping.message.take().expect("unsent Ping"))
+                            });
+                            if result.is_err() {
+                                if let Some(probe) = &active_probe {
+                                    probe.ping_finished(ping.id, false);
+                                }
+                                pending_ping = None;
+                            }
+                        }
+                        if (pong_deadline.is_some()
+                            || pending_ping.as_ref().is_some_and(|ping| ping.message.is_none()))
+                            && let Poll::Ready(result) = socket.as_mut().poll_flush(cx)
+                        {
+                            if let Some(ping) = pending_ping.take() {
+                                if ping.message.is_some() {
+                                    // This flush serviced a Pong but did not queue our Ping.
+                                    pending_ping = Some(ping);
+                                    cx.waker().wake_by_ref();
+                                } else if ping.deadline.is_some()
+                                    && let Some(probe) = &active_probe
+                                {
+                                    probe.ping_finished(ping.id, result.is_ok());
+                                }
+                            }
+                            if pong_deadline.take().is_some() && let Err(error) = result {
+                                return Poll::Ready(Some(Err(error)));
+                            }
+                        }
+                        if pending_message.is_none() {
+                            socket.poll_next(cx)
+                        } else {
+                            Poll::Pending
+                        }
+                    }) => {
                         let Some(message) = message else {
                             pump_retired.store(true, Ordering::Release);
                             break;
                         };
                         match message {
-                            Ok(Message::Ping(payload)) => {
-                                let result = tokio::time::timeout(
-                                    WEBSOCKET_CONTROL_WRITE_TIMEOUT, inner.send(Message::Pong(payload)),
-                                ).await.unwrap_or_else(|_| Err(WsError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut, "websocket pong write timed out",
-                                ))));
-                                if let Err(err) = result {
-                                    if let Some(tx_failure) = tx_failure.take() {
-                                        let _ = tx_failure.send(err);
-                                    }
-                                    break;
+                            Ok(Message::Ping(_)) => {
+                                // Tungstenite has already queued the mandatory reply.
+                                pong_deadline.get_or_insert_with(|| Instant::now() + WEBSOCKET_CONTROL_WRITE_TIMEOUT);
+                            }
+                            Ok(Message::Pong(payload)) => {
+                                if let Some(probe) = &active_probe && probe.is_active() {
+                                    probe.pong(&payload, &inner);
                                 }
                             }
-                            Ok(Message::Pong(payload)) => pump_link.pong(&payload, &inner),
                             Ok(message @ (Message::Text(_)
                             | Message::Binary(_)
                             | Message::Close(_)
@@ -363,6 +442,36 @@ impl WsStream {
                             }
                         }
                     }
+                    () = async {
+                        if let Some(deadline) = control_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if control_deadline.is_some() => {
+                        let now = Instant::now();
+                        if pong_deadline.is_some_and(|deadline| now >= deadline) {
+                            if let Some(tx_failure) = tx_failure.take() {
+                                let _ = tx_failure.send(WsError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut, "websocket pong write timed out",
+                                )));
+                            }
+                            break;
+                        }
+                        if let Some(ping) = pending_ping.as_mut()
+                            && ping.deadline.is_some_and(|deadline| now >= deadline)
+                        {
+                            if let Some(probe) = &active_probe {
+                                probe.ping_finished(ping.id, false);
+                            }
+                            if ping.message.is_some() {
+                                pending_ping = None;
+                            } else {
+                                // An already queued frame cannot be removed. Keep
+                                // flushing it without blocking reads or queuing
+                                // another diagnostic Ping behind it.
+                                ping.deadline = None;
+                            }
+                        }
+                    }
                 }
             }
             pump_retired.store(true, Ordering::Release);
@@ -372,7 +481,6 @@ impl WsStream {
             retired,
             handshake_metadata_emitted: false,
             tx_command,
-            link,
             rx_message,
             rx_failure: Some(rx_failure),
             pending_failure: None,
@@ -423,17 +531,17 @@ impl WsStream {
     }
 
     /// Never waits: a full queue already shows that the socket task is not draining it.
-    fn request_ping(&self) {
-        self.link.requested();
-        let _ = self.tx_command.try_send(WsCommand::Ping);
+    fn request_ping(&self, probe: &LinkProbe) {
+        probe.requested();
+        let _ = self.tx_command.try_send(WsCommand::Ping(probe.clone()));
     }
 
     /// Queue a diagnostic snapshot without borrowing the response reader while it runs. The
     /// receiver resolves once it was taken, or at once if it cannot be queued.
-    fn request_link_observation(&self) -> oneshot::Receiver<()> {
+    fn request_link_observation(&self, probe: &LinkProbe) -> oneshot::Receiver<()> {
         let (tx_observed, rx_observed) = oneshot::channel();
-        self.link.requested();
-        let _ = self.tx_command.try_send(WsCommand::Observe(tx_observed));
+        probe.requested();
+        let _ = self.tx_command.try_send(WsCommand::Observe(probe.clone(), tx_observed));
         rx_observed
     }
 
@@ -479,6 +587,23 @@ impl WsStream {
 impl Drop for WsStream {
     fn drop(&mut self) {
         self.pump_task.abort();
+    }
+}
+
+/// Retire while still holding exclusive access unless the response completed
+/// cleanly or the send was never polled.
+struct ResponseConnectionLease<'a> {
+    stream: MutexGuard<'a, Option<WsStream>>,
+    retired: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for ResponseConnectionLease<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.retired.store(true, Ordering::Release);
+            drop(self.stream.take());
+        }
     }
 }
 
@@ -692,15 +817,14 @@ impl ResponsesWebsocketConnection {
         let metadata = self.metadata.clone();
         let upstream_request_id = metadata.upstream_request_id().map(str::to_string);
         let telemetry = request_telemetry.or_else(|| self.telemetry.clone());
-        let (request_text, digest) = if capture_digest {
-            let (body, digest) = EncodedJsonBody::encode_with_sha256(request)
-                .map_err(|err| ApiError::Stream(format!("failed to encode websocket request: {err}")))?;
-            let text = Utf8Bytes::try_from(body.shared_bytes())
-                .map_err(|err| ApiError::Stream(format!("failed to encode websocket request: {err}")))?;
-            (text, Some(digest))
-        } else {
-            (serialize_websocket_request(request)?, None)
-        };
+        // The serialized size is not known without traversing the request (an
+        // individual item may carry a large tool result or data URL). Admit the
+        // job before taking its owned snapshot; request history is shared.
+        let (request_text, digest) = run_blocking_json(|| {
+            let request = request.clone();
+            move || serialize_websocket_request(&request, capture_digest)
+        })
+        .await?;
         let encoded_request: Bytes = request_text.clone().into();
         let (tx_send_complete, rx_send_complete) = oneshot::channel();
         queue_started();
@@ -712,83 +836,99 @@ impl ResponsesWebsocketConnection {
                 reason = "the guard serializes exclusive use of the websocket stream for the lifetime of the response stream"
             )]
             async move {
-                let mut guard = tokio::select! {
-                    biased;
-                    _ = tx_event.closed() => return,
-                    guard = tokio::time::timeout(idle_timeout.min(WEBSOCKET_DISPATCH_ADMISSION_TIMEOUT), stream.lock()) => {
-                        match guard {
-                            Ok(guard) => guard,
-                            Err(_) => {
-                                // Nothing was sent: do not retire the active connection or
-                                // turn local contention into a provider replay/fallback.
-                                let _ = tx_send_complete.send(());
-                                let _ = tx_event.send(Err(ApiError::Transport(
-                                    TransportError::PreDispatch(
-                                        "timeout waiting for websocket dispatch queue".to_string(),
-                                    ),
-                                ))).await;
-                                return;
-                            }
+                let mut send_polled = false;
+                let mut tx_send_complete = Some(tx_send_complete);
+                let request_task = async {
+                    let mut notify_send_complete = || {
+                        if let Some(sender) = tx_send_complete.take() {
+                            let _ = sender.send(Ok(()));
                         }
-                    },
-                };
-                // Abandon queued work without invalidating an unused connection.
-                if tx_event.is_closed() {
-                    return;
-                }
-                // Queue admission may outlive logout/account replacement. Check
-                // after the exclusive socket wait, not when setup was prepared.
-                if let Some(auth) = dispatch_auth
-                    && let Err(err) = auth.validate_auth_scope()
-                {
-                    let _ = tx_send_complete.send(());
-                    let _ = tx_event
-                        .send(Err(ApiError::Transport(TransportError::from(err))))
-                        .await;
-                    return;
-                }
-                let result = 'response: {
-                    let Some(ws_stream) = guard.as_mut() else {
-                        let _ = tx_send_complete.send(());
+                    };
+                    let guard = tokio::select! {
+                        biased;
+                        _ = tx_event.closed() => return,
+                        guard = tokio::time::timeout(idle_timeout.min(WEBSOCKET_DISPATCH_ADMISSION_TIMEOUT), stream.lock()) => {
+                            match guard {
+                                Ok(guard) => guard,
+                                Err(_) => {
+                                    // Nothing was sent: do not retire the active connection or
+                                    // turn local contention into a provider replay/fallback.
+                                    notify_send_complete();
+                                    let _ = tx_event.send(Err(ApiError::Transport(
+                                        TransportError::PreDispatch(
+                                            "timeout waiting for websocket dispatch queue".to_string(),
+                                        ),
+                                    ))).await;
+                                    return;
+                                }
+                            }
+                        },
+                    };
+                    // Abandon queued work without invalidating an unused connection.
+                    if tx_event.is_closed() {
+                        return;
+                    }
+                    // Queue admission may outlive logout/account replacement. Check
+                    // after the exclusive socket wait, not when setup was prepared.
+                    if let Some(auth) = dispatch_auth
+                        && let Err(err) = auth.validate_auth_scope()
+                    {
+                        notify_send_complete();
+                        let _ = tx_event
+                            .send(Err(ApiError::Transport(TransportError::from(err))))
+                            .await;
+                        return;
+                    }
+                    if guard.is_none() {
+                        notify_send_complete();
                         let _ = tx_event
                             .send(Err(websocket_closed_before_dispatch()))
                             .await;
                         return;
-                    };
+                    }
 
+                    // This callback still cannot have dispatched a message.
                     dispatch_ready(encoded_request, digest);
-                    let mut send_polled = false;
-                    let send_result = tokio::select! {
-                        biased;
-                        _ = tx_event.closed() => {
-                            // An unpolled send cannot have reached the pump.
+                    let mut lease = ResponseConnectionLease {
+                        stream: guard,
+                        retired: &retired,
+                        armed: true,
+                    };
+                    let ws_stream = lease.stream.as_mut().expect("admitted websocket stream");
+                    let result = 'response: {
+                        let send_result = tokio::select! {
+                            biased;
+                            _ = tx_event.closed() => None,
+                            result = async {
+                                send_polled = true;
+                                codex_http_client::with_dispatch_guard(dispatch_guard, async {
+                                    codex_http_client::admit_dispatch(send_websocket_request(
+                                        ws_stream,
+                                        request_text,
+                                        idle_timeout,
+                                        telemetry.as_ref(),
+                                        connection_reused,
+                                        transport_attempt.as_deref(),
+                                    )).await.map_err(|error| ApiError::Transport(TransportError::Build(error)))?
+                                }).await
+                            } => Some(result),
+                        };
+                        let Some(send_result) = send_result else {
                             if !send_polled {
+                                lease.armed = false;
                                 return;
                             }
-                            Err(ApiError::Stream("response event consumer dropped".to_string()))
-                        },
-                        result = async {
-                            send_polled = true;
-                            codex_http_client::with_dispatch_guard(dispatch_guard, async {
-                                codex_http_client::admit_dispatch(send_websocket_request(
-                                    ws_stream,
-                                    request_text,
-                                    idle_timeout,
-                                    telemetry.as_ref(),
-                                    connection_reused,
-                                    transport_attempt.as_deref(),
-                                )).await.map_err(|error| ApiError::Transport(TransportError::Build(error)))?
-                            }).await
-                        } => result,
-                    };
-                    let send_succeeded = send_result.is_ok();
-                    if send_succeeded {
-                        stream_established();
-                    }
-                    let _ = tx_send_complete.send(());
-                    if let Err(err) = send_result {
-                        Err(err)
-                    } else {
+                            break 'response Err(ApiError::Stream(
+                                "response event consumer dropped".to_string(),
+                            ));
+                        };
+                        if send_result.is_ok() {
+                            stream_established();
+                        }
+                        notify_send_complete();
+                        if let Err(err) = send_result {
+                            break 'response Err(err);
+                        }
                         let initial_events = if ws_stream.handshake_metadata_emitted {
                             metadata.reused_websocket_initial_events()
                         } else {
@@ -812,27 +952,33 @@ impl ResponsesWebsocketConnection {
                             turn_state,
                         )
                         .await
+                    };
+
+                    if let Err(err) = result {
+                        // Abort without waiting for a graceful close or holding
+                        // the connection lock across the terminal event send.
+                        drop(lease);
+                        let _ = tx_event.send(Err(err)).await;
+                    } else if !lease.stream.as_ref().is_some_and(WsStream::is_closed) {
+                        lease.armed = false;
                     }
                 };
-
-                if let Err(err) = result {
-                    // A terminal stream error should reach the caller immediately. Waiting for a
-                    // graceful close handshake here can stall indefinitely and mask the error.
-                    retired.store(true, Ordering::Release);
-                    let failed_stream = guard.take();
-                    drop(guard);
-                    drop(failed_stream);
-                    let _ = tx_event.send(Err(err)).await;
-                } else if guard.as_ref().is_some_and(WsStream::is_closed) {
-                    retired.store(true, Ordering::Release);
-                    let failed_stream = guard.take();
-                    drop(guard);
-                    drop(failed_stream);
+                // The lease has already retired an in-flight socket on unwind.
+                // Surface observer failure even if the caller already received its stream.
+                if AssertUnwindSafe(request_task).catch_unwind().await.is_err() {
+                    let error = websocket_response_task_failed(send_polled);
+                    if let Some(sender) = tx_send_complete.take() {
+                        let _ = sender.send(Err(error));
+                    } else {
+                        let _ = tx_event.send(Err(error)).await;
+                    }
                 }
             }
             .instrument(current_span),
         );
-        let _ = rx_send_complete.await;
+        rx_send_complete
+            .await
+            .map_err(|_| websocket_response_task_failed(/*send_may_have_started*/ true))??;
 
         Ok(ResponseStream {
             rx_event,
@@ -904,12 +1050,6 @@ impl ResponsesWebsocketClient {
         Self { provider, auth }
     }
 
-    #[instrument(
-        name = "responses_websocket.connect",
-        level = "info",
-        skip_all,
-        fields(transport = "responses_websocket", api.path = "responses")
-    )]
     pub async fn connect(
         &self,
         http_client_factory: &HttpClientFactory,
@@ -917,6 +1057,53 @@ impl ResponsesWebsocketClient {
         default_headers: HeaderMap,
         turn_state: Option<Arc<OnceLock<String>>>,
         telemetry: Option<Arc<dyn WebsocketTelemetry>>,
+    ) -> Result<ResponsesWebsocketConnection, ApiError> {
+        self.connect_inner(
+            http_client_factory,
+            extra_headers,
+            default_headers,
+            turn_state,
+            telemetry,
+            /*setup_deadline*/ None,
+        )
+        .await
+    }
+
+    /// Opens the connection using the caller's absolute setup deadline for the dial.
+    pub async fn connect_with_deadline(
+        &self,
+        http_client_factory: &HttpClientFactory,
+        extra_headers: HeaderMap,
+        default_headers: HeaderMap,
+        turn_state: Option<Arc<OnceLock<String>>>,
+        telemetry: Option<Arc<dyn WebsocketTelemetry>>,
+        deadline: Instant,
+    ) -> Result<ResponsesWebsocketConnection, ApiError> {
+        self.connect_inner(
+            http_client_factory,
+            extra_headers,
+            default_headers,
+            turn_state,
+            telemetry,
+            Some(deadline),
+        )
+        .await
+    }
+
+    #[instrument(
+        name = "responses_websocket.connect",
+        level = "info",
+        skip_all,
+        fields(transport = "responses_websocket", api.path = "responses")
+    )]
+    async fn connect_inner(
+        &self,
+        http_client_factory: &HttpClientFactory,
+        extra_headers: HeaderMap,
+        default_headers: HeaderMap,
+        turn_state: Option<Arc<OnceLock<String>>>,
+        telemetry: Option<Arc<dyn WebsocketTelemetry>>,
+        setup_deadline: Option<Instant>,
     ) -> Result<ResponsesWebsocketConnection, ApiError> {
         let ws_url = self
             .provider
@@ -935,7 +1122,13 @@ impl ResponsesWebsocketClient {
 
         let connected = codex_http_client::with_dispatch_guard(
             self.auth.dispatch_guard(),
-            connect_websocket(ws_url, headers, http_client_factory, turn_state.clone()),
+            connect_websocket(
+                ws_url,
+                headers,
+                http_client_factory,
+                turn_state.clone(),
+                setup_deadline,
+            ),
         )
         .await
         .map_err(|failure| *failure.error)?;
@@ -963,6 +1156,44 @@ impl ResponsesWebsocketClient {
         default_headers: HeaderMap,
         immediate_close_timeout: Duration,
     ) -> Result<ResponsesWebsocketProbe, ResponsesWebsocketProbeError> {
+        self.probe_handshake_inner(
+            http_client_factory,
+            extra_headers,
+            default_headers,
+            immediate_close_timeout,
+            /*setup_deadline*/ None,
+        )
+        .await
+    }
+
+    /// Uses the caller's absolute setup deadline for the dial. The caller can still
+    /// bound the entire probe, including its post-upgrade observation.
+    pub async fn probe_handshake_with_deadline(
+        &self,
+        http_client_factory: &HttpClientFactory,
+        extra_headers: HeaderMap,
+        default_headers: HeaderMap,
+        immediate_close_timeout: Duration,
+        deadline: Instant,
+    ) -> Result<ResponsesWebsocketProbe, ResponsesWebsocketProbeError> {
+        self.probe_handshake_inner(
+            http_client_factory,
+            extra_headers,
+            default_headers,
+            immediate_close_timeout,
+            Some(deadline),
+        )
+        .await
+    }
+
+    async fn probe_handshake_inner(
+        &self,
+        http_client_factory: &HttpClientFactory,
+        extra_headers: HeaderMap,
+        default_headers: HeaderMap,
+        immediate_close_timeout: Duration,
+        setup_deadline: Option<Instant>,
+    ) -> Result<ResponsesWebsocketProbe, ResponsesWebsocketProbeError> {
         let ws_url = self
             .provider
             .websocket_url_for_path("responses")
@@ -986,6 +1217,7 @@ impl ResponsesWebsocketClient {
                 headers,
                 http_client_factory,
                 /*turn_state*/ None,
+                setup_deadline,
             ),
         )
         .await?;
@@ -1057,9 +1289,11 @@ fn merge_request_headers(
 ) -> HeaderMap {
     let mut headers = provider_headers.clone();
     headers.extend(extra_headers);
-    for (name, value) in &default_headers {
-        if let http::header::Entry::Vacant(entry) = headers.entry(name) {
-            entry.insert(value.clone());
+    for name in default_headers.keys() {
+        if !headers.contains_key(name) {
+            for value in default_headers.get_all(name) {
+                headers.append(name, value.clone());
+            }
         }
     }
     headers
@@ -1076,6 +1310,7 @@ async fn connect_websocket(
     headers: HeaderMap,
     http_client_factory: &HttpClientFactory,
     turn_state: Option<Arc<OnceLock<String>>>,
+    setup_deadline: Option<Instant>,
 ) -> Result<ConnectedWebsocket, ResponsesWebsocketProbeError> {
     info!("connecting to responses websocket");
 
@@ -1102,7 +1337,14 @@ async fn connect_websocket(
                 )
             })?
             .with_tcp_nodelay();
-    let response = connector.connect(request, websocket_config()).await;
+    let response = match setup_deadline {
+        Some(deadline) => {
+            connector
+                .connect_with_deadline(request, websocket_config(), deadline)
+                .await
+        }
+        None => connector.connect(request, websocket_config()).await,
+    };
 
     let (stream, response) = match response {
         Ok((stream, response)) => {
@@ -1125,10 +1367,16 @@ async fn connect_websocket(
                 }
                 _ => ResponsesWebsocketProbeFailureStage::Unknown,
             };
-            return Err(ResponsesWebsocketProbeError::before_upgrade(
-                map_ws_error(err, &url),
-                stage,
-            ));
+            // The dialer can finish with the same timeout before the caller's
+            // outer timer is polled. Keep that failure in the timeout category.
+            let error = if matches!(&err, WsError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut)
+                && setup_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                ApiError::Transport(TransportError::ConnectionTimeout)
+            } else {
+                map_ws_error(err, &url)
+            };
+            return Err(ResponsesWebsocketProbeError::before_upgrade(error, stage));
         }
     };
 
@@ -1313,7 +1561,7 @@ async fn run_websocket_response_stream(
     let mut progress_deadline = tokio::time::Instant::now() + idle_timeout;
     let mut received_text = false;
     let mut response_accepted = false;
-    let mut silence = SilenceMonitor::new(ws_stream.link.clone(), idle_timeout);
+    let mut silence = telemetry.as_ref().map(|_| SilenceMonitor::new(idle_timeout));
     let report_silence = |evidence| {
         if let (Some(telemetry), Some(evidence)) = (telemetry.as_ref(), evidence) {
             telemetry.on_response_silence(evidence);
@@ -1321,19 +1569,21 @@ async fn run_websocket_response_stream(
     };
     loop {
         if tokio::time::Instant::now() >= progress_deadline {
-            report_silence(Some(silence.timed_out()));
+            report_silence(silence.as_ref().map(SilenceMonitor::timed_out));
             return Err(ApiError::Stream(
                 "model progress timeout waiting for websocket".into(),
             ));
         }
         let poll_start = Instant::now();
         let response = loop {
-            let wake_at = silence.arm(progress_deadline.min(silence.next_probe_at()));
+            let wake_at = silence.as_mut().map_or(progress_deadline, |silence| {
+                silence.arm(progress_deadline.min(silence.next_probe_at()))
+            });
             // Waking to probe only drops a wait. The read holds no message across an await.
             let polled = tokio::select! {
                 biased;
                 _ = tx_event.closed() => {
-                    report_silence(silence.response_ended(/*end*/ None));
+                    report_silence(silence.as_ref().and_then(|silence| silence.response_ended(None)));
                     return Err(ApiError::Stream(
                         "response event consumer dropped".to_string(),
                     ));
@@ -1343,32 +1593,34 @@ async fn run_websocket_response_stream(
             if let Ok(message) = polled {
                 break Ok(message);
             }
-            silence.timer_fired();
-            if Instant::now() < progress_deadline {
-                silence.arm(progress_deadline);
-                let observation = ws_stream.request_link_observation();
-                // Keep consuming frames and honoring cancellation and the original
-                // watchdog while the socket task services the optional diagnostic.
-                tokio::select! {
-                    biased;
-                    _ = tx_event.closed() => {
-                        report_silence(silence.response_ended(/*end*/ None));
-                        return Err(ApiError::Stream("response event consumer dropped".into()));
-                    }
-                    response = tokio::time::timeout_at(progress_deadline, ws_stream.next()) => {
-                        if let Ok(message) = response {
-                            break Ok(message);
+            if let Some(silence) = silence.as_mut() {
+                silence.timer_fired();
+                if Instant::now() < progress_deadline {
+                    silence.arm(progress_deadline);
+                    let observation = ws_stream.request_link_observation(silence.link());
+                    // Keep consuming frames and honoring cancellation and the original
+                    // watchdog while the socket task services the optional diagnostic.
+                    tokio::select! {
+                        biased;
+                        _ = tx_event.closed() => {
+                            report_silence(silence.response_ended(/*end*/ None));
+                            return Err(ApiError::Stream("response event consumer dropped".into()));
                         }
-                        silence.timer_fired();
-                    }
-                    _ = tokio::time::timeout(WEBSOCKET_OBSERVE_TIMEOUT, observation) => {
-                        report_silence(silence.probe_due());
-                        ws_stream.request_ping();
-                        continue;
-                    }
-                };
+                        response = tokio::time::timeout_at(progress_deadline, ws_stream.next()) => {
+                            if let Ok(message) = response {
+                                break Ok(message);
+                            }
+                            silence.timer_fired();
+                        }
+                        _ = tokio::time::timeout(WEBSOCKET_OBSERVE_TIMEOUT, observation) => {
+                            report_silence(silence.probe_due());
+                            ws_stream.request_ping(silence.link());
+                            continue;
+                        }
+                    };
+                }
+                report_silence(Some(silence.timed_out()));
             }
-            report_silence(Some(silence.timed_out()));
             break Err(ApiError::Stream(format!(
                 "idle timeout waiting for websocket after {}ms",
                 idle_timeout.as_millis()
@@ -1388,19 +1640,21 @@ async fn run_websocket_response_stream(
         });
         // Before the poll telemetry: a `tracing::enabled!` check there can make a filtered
         // subscriber drop the next event on this thread.
-        match (&response, received_at) {
-            (Ok(Some(Ok(Message::Text(_) | Message::Binary(_)))), Some(received_at)) => {
-                report_silence(silence.frame_received(received_at));
+        if let Some(silence) = silence.as_mut() {
+            match (&response, received_at) {
+                (Ok(Some(Ok(Message::Text(_) | Message::Binary(_)))), Some(received_at)) => {
+                    report_silence(silence.frame_received(received_at));
+                }
+                (Ok(Some(Ok(Message::Close(_)))), _) => {
+                    report_silence(silence.response_ended(Some(ConnectionEnd::Closed)));
+                }
+                (Ok(Some(Err(error))), _) => {
+                    report_silence(silence.response_ended(ConnectionEnd::from_error(error)));
+                }
+                (Ok(None), _) => report_silence(silence.response_ended(/*end*/ None)),
+                // A timeout has already been reported.
+                (Ok(Some(Ok(_))) | Err(_), _) => {}
             }
-            (Ok(Some(Ok(Message::Close(_)))), _) => {
-                report_silence(silence.response_ended(Some(ConnectionEnd::Closed)));
-            }
-            (Ok(Some(Err(error))), _) => {
-                report_silence(silence.response_ended(ConnectionEnd::from_error(error)));
-            }
-            (Ok(None), _) => report_silence(silence.response_ended(/*end*/ None)),
-            // A timeout has already been reported.
-            (Ok(Some(Ok(_))) | Err(_), _) => {}
         }
         if let Some(t) = telemetry.as_ref() {
             t.on_ws_event_with_ingress(
@@ -1437,6 +1691,11 @@ async fn run_websocket_response_stream(
                     &text,
                     |envelope, interpreter| map_wrapped_websocket_error_event(envelope, &text, interpreter),
                     observe,
+                    |kind| {
+                        if let Some(silence) = silence.as_mut() {
+                            silence.retain_frame_type(kind);
+                        }
+                    },
                 ) {
                     Ok(events) => events,
                     Err(ResponsesEventError::Parse(error)) => {
@@ -1492,7 +1751,6 @@ async fn run_websocket_response_stream(
                     ws_stream.response_history = interpreter.into_connection_history();
                     return Ok(());
                 }
-                silence.retain_frame(text);
             }
             Message::Binary(_) => {
                 return Err(ApiError::invalid_response(
@@ -1522,6 +1780,19 @@ async fn run_websocket_response_stream(
             Message::Frame(_) => {}
             Message::Ping(_) | Message::Pong(_) => {}
         }
+    }
+}
+
+fn websocket_response_task_failed(send_may_have_started: bool) -> ApiError {
+    if send_may_have_started {
+        ApiError::ProviderFailure {
+            code: Some("dispatch_outcome_unknown".into()),
+            message: "The websocket response task failed after send began; automatic replay was stopped to avoid duplicate generation.".into(),
+        }
+    } else {
+        ApiError::Transport(TransportError::PreDispatch(
+            "the websocket response task failed before send".into(),
+        ))
     }
 }
 
@@ -1576,8 +1847,19 @@ async fn send_websocket_request(
     Ok(())
 }
 
-fn serialize_websocket_request(request: &ResponsesWsRequest) -> Result<Utf8Bytes, ApiError> {
-    serde_json::to_string(request)
-        .map(Utf8Bytes::from)
-        .map_err(|err| ApiError::Stream(format!("failed to encode websocket request: {err}")))
+fn serialize_websocket_request(
+    request: &ResponsesWsRequest,
+    capture_digest: bool,
+) -> Result<(Utf8Bytes, Option<String>), ApiError> {
+    let encode_error = |err| ApiError::Stream(format!("failed to encode websocket request: {err}"));
+    if capture_digest {
+        let (body, digest) = EncodedJsonBody::encode_with_sha256(request).map_err(encode_error)?;
+        let text = Utf8Bytes::try_from(body.shared_bytes())
+            .map_err(|err| ApiError::Stream(format!("failed to encode websocket request: {err}")))?;
+        Ok((text, Some(digest)))
+    } else {
+        serde_json::to_string(request)
+            .map(|text| (Utf8Bytes::from(text), None))
+            .map_err(encode_error)
+    }
 }

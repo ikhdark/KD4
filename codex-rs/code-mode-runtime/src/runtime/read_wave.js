@@ -14,6 +14,41 @@
     return failure ? { tool_failure: failure } : {};
   }
 
+  // Keep each wave below the host's combined tool/notification callback
+  // ceiling; account for other in-flight work at the native admission gate.
+  const waveConcurrency = 16;
+  const scheduleTimeout = globalThis.setTimeout;
+  const callbackCapacity = typeof canAdmitCallback === "function" ? canAdmitCallback : null;
+  let admissionPause;
+  async function withCallbackSlot(run, item) {
+    while (callbackCapacity && !callbackCapacity()) {
+      // Share one timer across all waiters in this cell while the host is full.
+      admissionPause ??= new Promise(resolve => scheduleTimeout(resolve, 10))
+        .finally(() => { admissionPause = undefined; });
+      await admissionPause;
+    }
+    // No yield between the capacity check and the native dispatch. A rejected
+    // call is recorded, never attempted again by this dispatch queue.
+    return run(item);
+  }
+
+  async function settleWaveCalls(items, run) {
+    const results = new Array(items.length);
+    let next = 0;
+    async function worker() {
+      while (next < items.length) {
+        const i = next++;
+        try {
+          results[i] = { status: "fulfilled", value: await withCallbackSlot(run, items[i]) };
+        } catch (reason) {
+          results[i] = { status: "rejected", reason };
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(waveConcurrency, items.length) }, worker));
+    return results;
+  }
+
   Object.defineProperty(globalThis, "spawn_read_wave", {
     value: async function spawn_read_wave(requests) {
       if (!Array.isArray(requests) || requests.length < 1 || requests.length > 256)
@@ -48,8 +83,8 @@
       }
       const spawn = tool("spawn_agent");
       const producers = [...messages.keys()];
-      const calls = await Promise.allSettled(producers.map(async task_name =>
-        spawn({ task_name, message: messages.get(task_name) })));
+      const calls = await settleWaveCalls(producers, task_name =>
+        spawn({ task_name, message: messages.get(task_name) }));
       const admitted = [], unresolved = [];
       for (const [i, call] of calls.entries()) {
         const producer = producers[i];
@@ -67,14 +102,14 @@
 
   // The compact V1 payload is a worker claim, never an acceptance result.
   // Do not parse non-completed or blocked receipts as successful handoffs.
-  function structuredHandoff(receipt) {
+  function structuredHandoff(receipt, summary) {
     if (receipt.status !== "completed" || !Array.isArray(receipt.blockers) || receipt.blockers.length)
       return { state: "unavailable", reason: "receipt_not_completed_and_unblocked" };
 
     const invalid = { state: "invalid", reason: "invalid_compact_v1_handoff" };
     let payload;
     try {
-      payload = JSON.parse(receipt.summary);
+      payload = JSON.parse(summary);
     } catch {
       return invalid;
     }
@@ -95,16 +130,20 @@
   }
 
   async function collect(wave, { timeout_ms, completion_mode, structured = true }, checkpointed) {
-    const { rows, admitted, unresolved } = wave;
+    const { rows, admitted, unresolved, receipt_lookups = [] } = wave;
     if (typeof structured !== "boolean")
       throw new TypeError("collect_read_wave structured must be a boolean");
     const mode = completion_mode ?? (checkpointed ? "ready" : "all");
     if (mode !== "all" && mode !== "any" && mode !== "ready")
       throw new TypeError('collect_read_wave completion_mode must be "all", "any", or "ready"');
     const reports = [], unavailable = [], indices = new Map();
-    let pending = [], reason = null, attempts = new Map();
+    // A completed wait pins the attempt. Later collections retry only its
+    // exact receipt lookup; an attempt that has not settled still needs a wait.
+    const ready = [...receipt_lookups], left = [], retry = [];
+    let pending = [], reason = null;
     if (admitted.length) {
-      const { completion } = await tool("wait_agent")({
+      const wait = tool("wait_agent");
+      const { completion } = await withCallbackSlot(wait, {
         targets: admitted.map(a => a.target), completion_mode: mode,
         ...(timeout_ms === undefined ? {} : { timeout_ms }),
       });
@@ -112,27 +151,38 @@
       // Before attempt pinning, only the admitted target and assignment are known.
       pending = completion.pending ?? admitted.filter(a => completion.unresolved_targets?.includes(a.target))
         .map(a => ({ agent_path: a.target, assignment_id: a.assignment_id }));
-      attempts = new Map(completion.outcomes.map(o => [o.assignment_id, o.attempt_id]));
-      const ready = admitted.filter(a => attempts.get(a.assignment_id));
-      if (ready.length) {
-        const lookup = resolve_tool("agents.get_agent_task");
-        const reads = await Promise.allSettled(ready.map(async ({ assignment_id }) => {
-          if (typeof lookup !== "function") throw new TypeError("required tool unavailable: agents.get_agent_task");
-          return lookup({ assignment_id, attempt_id: attempts.get(assignment_id) });
-        }));
-        for (const [i, read] of reads.entries()) {
-          const { producer, assignment_id } = ready[i], attempt_id = attempts.get(assignment_id);
-          const receipt = read.status === "fulfilled" ? read.value?.receipt : null;
-          if (receipt?.assignment_id === assignment_id && receipt.attempt_id === attempt_id) {
-            indices.set(producer, reports.length);
-            reports.push({
-              producer, assignment_id, attempt_id, status: receipt.status, summary: receipt.summary,
-              ...(structured ? { handoff: structuredHandoff(receipt) } : {}),
-            });
-          } else {
-            unavailable.push({ producer, assignment_id, attempt_id, outcome: read.status === "rejected"
-              ? String(read.reason) : "Exact terminal receipt unavailable", ...nativeFailure(read) });
-          }
+      const attempts = new Map(completion.outcomes.map(o => [o.assignment_id, o.attempt_id]));
+      for (const admission of admitted) {
+        const attempt_id = attempts.get(admission.assignment_id);
+        if (attempt_id) ready.push({ ...admission, attempt_id });
+        else left.push(admission);
+      }
+    }
+    if (ready.length) {
+      const lookup = resolve_tool("agents.get_agent_task");
+      const reads = await settleWaveCalls(ready, ({ assignment_id, attempt_id }) => {
+        if (typeof lookup !== "function") throw new TypeError("required tool unavailable: agents.get_agent_task");
+        return lookup({ assignment_id, attempt_id, ...(structured ? {} : { compact_handoff: false }) });
+      });
+      for (const [i, read] of reads.entries()) {
+        const pin = ready[i], { producer, assignment_id, attempt_id } = pin;
+        const receipt = read.status === "fulfilled" ? read.value?.receipt : null;
+        const compact = receipt && read.value.compact_handoff;
+        // The native compact view omits receipt.summary but carries the
+        // parsed V1 payload. The ordinary view still returns the exact text.
+        const summary = typeof receipt?.summary === "string" ? receipt.summary
+          : compact?.v === 1 ? JSON.stringify(compact) : undefined;
+        if (receipt?.assignment_id === assignment_id && receipt.attempt_id === attempt_id &&
+            nonemptyString(receipt.status) && summary !== undefined) {
+          indices.set(producer, reports.length);
+          reports.push({
+            producer, assignment_id, attempt_id, status: receipt.status, summary,
+            ...(structured ? { handoff: structuredHandoff(receipt, summary) } : {}),
+          });
+        } else {
+          retry.push(pin);
+          unavailable.push({ producer, assignment_id, attempt_id, outcome: read.status === "rejected"
+            ? String(read.reason) : "Exact terminal receipt unavailable", ...nativeFailure(read) });
         }
       }
     }
@@ -140,12 +190,13 @@
       results: rows.map(({ id, producer }) => ({ id, producer, report_index: indices.get(producer) ?? null })),
       reports, unresolved, unavailable, pending, reason,
     };
-    // Keep a resumable wave after a partial wait, including the default "all"
-    // mode when a deadline or interruption returns before all attempts settle.
-    const left = admitted.filter(a => !attempts.get(a.assignment_id));
-    if (mode !== "all" || checkpointed || left.length) {
-      const names = new Set(left.map(a => a.producer));
-      collected.remaining = { rows: rows.filter(row => names.has(row.producer)), admitted: left, unresolved: [] };
+    // Keep a resumable wave after either a partial wait or a failed exact lookup.
+    if (mode !== "all" || checkpointed || left.length || retry.length) {
+      const names = new Set([...left, ...retry].map(a => a.producer));
+      collected.remaining = {
+        rows: rows.filter(row => names.has(row.producer)), admitted: left, unresolved: [],
+        ...(retry.length ? { receipt_lookups: retry } : {}),
+      };
     }
     return collected;
   }
@@ -160,7 +211,7 @@
         new Set(dispositions).size !== dispositions.length)
       throw new TypeError("read-wave checkpoint requires finding IDs by request and distinct dispositions");
 
-    const { rows, admitted, unresolved } = wave;
+    const { rows, admitted, unresolved, receipt_lookups } = wave;
     const scope = new Map();
     if (rows.length !== Object.keys(findings_by_request).length)
       throw new TypeError("declare finding IDs for exactly the wave's request IDs");
@@ -175,7 +226,8 @@
     store(key, {
       kind: "read_wave_checkpoint_v1", rows, admitted, findings_by_request, dispositions,
       scope: Object.fromEntries([...scope].map(([producer, ids]) => [producer, [...ids]])),
-      unresolved, remaining: { rows, admitted, unresolved: [] }, findings: {}, issues: {},
+      unresolved, remaining: { rows, admitted, unresolved: [], ...(receipt_lookups ? { receipt_lookups } : {}) },
+      findings: {}, issues: {},
     });
   }
 
@@ -243,9 +295,11 @@
     try {
       const batch = await collect(state.remaining, options, true);
       const { changes, issues } = applyClaims(state, batch);
-      if (state.remaining.admitted.length) {
+      if (state.remaining.admitted.length || state.remaining.receipt_lookups?.length) {
+        const priorIssues = { ...state.issues };
+        for (const { producer } of batch.reports) delete priorIssues[producer];
         store(key, {
-          ...state, remaining: batch.remaining, issues: { ...state.issues, ...issues },
+          ...state, remaining: batch.remaining, issues: { ...priorIssues, ...issues },
         });
       }
       return { ...batch, claims_recorded: changes, issues };

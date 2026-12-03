@@ -21,7 +21,6 @@ use tracing::warn;
 
 use crate::mcp::LEGACY_MCP_TOOL_NAME_PREFIX;
 use crate::mcp::MCP_TOOL_NAME_DELIMITER;
-use crate::mcp::sanitize_responses_api_tool_name;
 
 pub(crate) const MCP_TOOLS_CACHE_WRITE_DURATION_METRIC: &str =
     "codex.mcp.tools.cache_write.duration_ms";
@@ -115,19 +114,21 @@ impl ToolFilter {
 /// Returns the model-visible view of a tool while preserving the raw metadata used by execution.
 /// Declared file parameters are presented as local file paths; execution later uploads those files
 /// and replaces the paths with the uploaded-file objects expected by the app.
-pub(crate) fn tool_with_model_visible_input_schema(tool: &Tool) -> Tool {
+pub(crate) fn tool_with_model_visible_input_schema(tool: &Tool) -> Option<Tool> {
     let file_params = declared_openai_file_input_param_names(tool.meta.as_deref());
     if file_params.is_empty() {
-        return tool.clone();
+        return Some(tool.clone());
     }
 
     let mut tool = tool.clone();
     let mut input_schema = JsonValue::Object(tool.input_schema.as_ref().clone());
-    rewrite_input_schema_for_local_file_paths(&mut input_schema, &file_params);
+    if !rewrite_input_schema_for_local_file_paths(&mut input_schema, &file_params) {
+        return None;
+    }
     if let JsonValue::Object(input_schema) = input_schema {
         tool.input_schema = Arc::new(input_schema);
     }
-    tool
+    Some(tool)
 }
 
 pub(crate) fn filter_tools(tools: Vec<ToolInfo>, filter: &ToolFilter) -> Vec<ToolInfo> {
@@ -189,7 +190,7 @@ where
             tool.callable_namespace,
             tool.connector_id.as_deref().unwrap_or_default()
         );
-        let sanitized_namespace = sanitize_responses_api_tool_name(&tool.callable_namespace);
+        let sanitized_namespace = legacy_callable_identifier(&tool.callable_namespace);
         let mut namespace =
             callable_namespace_with_prefix(&sanitized_namespace, prefix_mcp_tool_names);
         // Hash lossy identities even in singleton catalogs. Adding another
@@ -200,7 +201,7 @@ where
         {
             namespace = append_namespace_hash_suffix(&namespace, &raw_namespace_identity);
         }
-        let mut name = sanitize_responses_api_tool_name(&tool.callable_name);
+        let mut name = legacy_callable_identifier(&tool.callable_name);
         if name != tool.callable_name || tool.callable_name != tool.tool.name {
             name = append_hash_suffix(&name, &raw_tool_identity);
         }
@@ -232,6 +233,17 @@ where
     candidates
 }
 
+// Keep existing durable dispatch names and JS aliases stable. The raw
+// identity is hashed separately whenever this stricter projection is lossy.
+fn legacy_callable_identifier(name: &str) -> String {
+    if name.is_empty() {
+        return "_".into();
+    }
+    name.chars().map(|ch| {
+        if ch.is_ascii_alphanumeric() || ch == '_' { ch } else { '_' }
+    }).collect()
+}
+
 const MAX_TOOL_NAME_LENGTH: usize = 64;
 const CALLABLE_NAME_HASH_LEN: usize = 12;
 const META_OPENAI_FILE_PARAMS: &str = "openai/fileParams";
@@ -243,7 +255,9 @@ const MAX_INLINE_FILE_SCHEMA_REFS: usize = 256;
 struct FileSchemaRefs<'a> {
     document: &'a JsonValue,
     active: Vec<*const JsonValue>,
+    resources: Vec<&'a JsonValue>,
     remaining: usize,
+    unsupported: bool,
 }
 
 impl<'a> FileSchemaRefs<'a> {
@@ -269,8 +283,18 @@ impl<'a> FileSchemaRefs<'a> {
         } else {
             fragment.to_owned()
         };
-        // Only document-local JSON Pointers are expanded; never retrieve external schemas.
-        let target = self.document.pointer(&pointer)?;
+        // Resolve only this resource. Never fetch external schemas.
+        let resource = self.resources.last().copied().unwrap_or(self.document);
+        let target = if pointer.is_empty() || pointer.starts_with('/') {
+            local_schema_pointer(resource, &pointer)?
+        } else {
+            let mut budget = MAX_INLINE_FILE_SCHEMA_REFS;
+            let mut result = None;
+            if !find_file_schema_anchor(resource, &pointer, true, &mut budget, &mut result) {
+                return None;
+            }
+            result?
+        };
         let identity = std::ptr::from_ref(target);
         if self.remaining == 0 || self.active.contains(&identity) {
             return None;
@@ -283,42 +307,118 @@ impl<'a> FileSchemaRefs<'a> {
     }
 }
 
-fn rewrite_input_schema_for_local_file_paths(input_schema: &mut JsonValue, file_params: &[String]) {
+fn local_schema_pointer<'a>(resource: &'a JsonValue, pointer: &str) -> Option<&'a JsonValue> {
+    let mut target = resource;
+    if !pointer.is_empty() {
+        for token in pointer.strip_prefix('/')?.split('/') {
+            let token = token.replace("~1", "/").replace("~0", "~");
+            target = match target {
+                JsonValue::Object(object) => object.get(&token)?,
+                JsonValue::Array(array) => array.get(token.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+            // A pointer traversing into a distinct resource needs that
+            // resource's base URI. Do not silently resolve against the parent.
+            if target.get("$id").is_some() {
+                return None;
+            }
+        }
+    }
+    Some(target)
+}
+
+fn find_file_schema_anchor<'a>(
+    schema: &'a JsonValue,
+    anchor: &str,
+    root: bool,
+    budget: &mut usize,
+    result: &mut Option<&'a JsonValue>,
+) -> bool {
+    let Some(object) = schema.as_object() else { return true; };
+    if !root && object.contains_key("$id") {
+        return true;
+    }
+    let Some(remaining) = budget.checked_sub(1) else { return false; };
+    *budget = remaining;
+    if object.get("$anchor").and_then(JsonValue::as_str) == Some(anchor)
+        && result.replace(schema).is_some()
+    {
+        return false;
+    }
+    for (keyword, value) in object {
+        let valid = match keyword.as_str() {
+            "$defs" | "definitions" | "properties" | "patternProperties" | "dependentSchemas" | "dependencies" =>
+                value.as_object().is_none_or(|map| map.values().all(|child|
+                    find_file_schema_anchor(child, anchor, false, budget, result))),
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" =>
+                value.as_array().is_none_or(|list| list.iter().all(|child|
+                    find_file_schema_anchor(child, anchor, false, budget, result))),
+            "items" if value.is_array() => value.as_array().is_some_and(|list| list.iter().all(|child|
+                find_file_schema_anchor(child, anchor, false, budget, result))),
+            "items" | "additionalItems" | "unevaluatedItems" | "contains" | "additionalProperties" |
+            "unevaluatedProperties" | "propertyNames" | "if" | "then" | "else" | "not" =>
+                find_file_schema_anchor(value, anchor, false, budget, result),
+            _ => true,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    true
+}
+
+fn rewrite_input_schema_for_local_file_paths(input_schema: &mut JsonValue, file_params: &[String]) -> bool {
     let mut refs = FileSchemaRefs {
         document: input_schema,
         active: Vec::new(),
+        resources: Vec::new(),
         remaining: MAX_INLINE_FILE_SCHEMA_REFS,
+        unsupported: false,
     };
     let file_params = file_params
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    if let Some(lowered) = rewrite_file_properties(input_schema, &file_params, &mut refs) {
+    let lowered = rewrite_file_properties(input_schema, &file_params, &mut refs);
+    if refs.unsupported {
+        return false;
+    }
+    if let Some(lowered) = lowered {
         *input_schema = lowered;
     }
+    true
 }
 
-fn rewrite_file_properties(
-    schema: &JsonValue,
+fn rewrite_file_properties<'a>(
+    schema: &'a JsonValue,
     file_params: &HashSet<&str>,
-    refs: &mut FileSchemaRefs<'_>,
+    refs: &mut FileSchemaRefs<'a>,
+) -> Option<JsonValue> {
+    let new_resource = schema.get("$id").is_some();
+    if new_resource {
+        refs.resources.push(schema);
+    }
+    let result = rewrite_file_properties_inner(schema, file_params, refs);
+    if new_resource {
+        refs.resources.pop();
+    }
+    result
+}
+
+fn rewrite_file_properties_inner<'a>(
+    schema: &'a JsonValue,
+    file_params: &HashSet<&str>,
+    refs: &mut FileSchemaRefs<'a>,
 ) -> Option<JsonValue> {
     let source = schema.as_object()?;
-    // A nested $id changes the document for fragment references. Leave such
-    // resources untouched rather than resolve their references against the wrong root.
-    if source.contains_key("$id") && !std::ptr::eq(schema, refs.document) {
-        return None;
-    }
     let mut schema = source.clone();
-    if let Some(properties) = schema
-        .get_mut("properties")
-        .and_then(JsonValue::as_object_mut)
-    {
-        for (name, property) in properties {
+    if let Some(properties) = source.get("properties").and_then(JsonValue::as_object) {
+        for (name, original) in properties {
             if !file_params.contains(name.as_str()) {
                 continue;
             }
-            *property = lower_file_schema(property, refs, true);
+            let property = &mut schema["properties"][name];
+            *property = lower_file_schema(original, refs, true);
             if let Some(property) = property.as_object_mut()
                 && property.get("type").is_none_or(|kind| kind != "null")
             {
@@ -346,44 +446,126 @@ fn rewrite_file_properties(
             }
         }
     }
-    for keyword in ["anyOf", "oneOf", "allOf"] {
-        if let Some(branches) = schema.get_mut(keyword).and_then(JsonValue::as_array_mut) {
-            // Keep root exclusivity; only collapse equivalent branches newly
-            // created by lowering independently unique root alternatives.
-            let distinct_before = keyword == "oneOf"
-                && branches
-                    .iter()
-                    .enumerate()
-                    .all(|(i, branch)| !branches[..i].contains(branch));
-            let mut changed = false;
-            for branch in branches.iter_mut() {
-                if let Some(lowered) = rewrite_file_properties(branch, file_params, refs) {
-                    *branch = lowered;
-                    changed = true;
-                }
+    for keyword in ["if", "then", "else", "not"] {
+        if let Some(original) = source.get(keyword) {
+            if matches!(keyword, "if" | "not") && root_file_predicate_erases_content(original, file_params) {
+                refs.unsupported = true;
             }
-            if distinct_before && changed {
-                let mut unique = Vec::with_capacity(branches.len());
-                for branch in std::mem::take(branches) {
-                    if !unique.contains(&branch) {
-                        unique.push(branch);
-                    }
-                }
-                *branches = unique;
+            if let Some(lowered) = rewrite_file_properties(original, file_params, refs) {
+                schema.insert(keyword.into(), lowered);
             }
         }
     }
-    if let Some(reference) = source.get("$ref").and_then(JsonValue::as_str)
-        && let Some(Some(lowered)) = refs.with_local_ref(reference, |refs, target| {
-            rewrite_file_properties(target, file_params, refs)
-        })
-    {
-        // Specialize this occurrence, not its reusable definition: a non-file
-        // property may reference the same definition.
-        schema.remove("$ref");
-        add_file_schema_constraint(&mut schema, lowered);
+    for keyword in ["dependentSchemas", "dependencies"] {
+        if let Some(dependencies) = source.get(keyword).and_then(JsonValue::as_object) {
+            for (name, child) in dependencies {
+                if let Some(lowered) = rewrite_file_properties(child, file_params, refs) {
+                    schema[keyword][name] = lowered;
+                }
+            }
+        }
+    }
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        if let Some(branches) = source.get(keyword).and_then(JsonValue::as_array) {
+            let mut changed = false;
+            let rewritten: Vec<_> = branches.iter().map(|branch| {
+                rewrite_file_properties(branch, file_params, refs).map_or_else(
+                    || branch.clone(),
+                    |lowered| { changed = true; lowered },
+                )
+            }).collect();
+            if keyword == "oneOf" && changed {
+                // Disjoint non-file tag values still distinguish alternatives.
+                // When they share the same non-file predicate, only erased
+                // file constraints can create new overlap.
+                let base = without_file_properties(&branches[0], file_params);
+                let same_nonfile = branches.iter().all(|branch| without_file_properties(branch, file_params) == base);
+                let distinct_before = branches.iter().enumerate().all(|(i, branch)|
+                    !branches[..i].iter().any(|previous| strip_schema_annotations(previous) == strip_schema_annotations(branch)));
+                if same_nonfile && distinct_before {
+                    schema.remove(keyword);
+                    add_file_schema_constraint(&mut schema, serde_json::json!({"anyOf": rewritten}));
+                    continue;
+                }
+                if !disjoint_schema_tags(branches, file_params) {
+                    refs.unsupported = true;
+                }
+            }
+            if changed {
+                schema.insert(keyword.into(), JsonValue::Array(rewritten));
+            }
+        }
+    }
+    if let Some(reference) = source.get("$ref").and_then(JsonValue::as_str) {
+        match refs.with_local_ref(reference, |refs, target| rewrite_file_properties(target, file_params, refs)) {
+            Some(Some(lowered)) => {
+                schema.remove("$ref");
+                add_file_schema_constraint(&mut schema, lowered);
+            }
+            Some(None) => {}
+            None => refs.unsupported = true,
+        }
     }
     (schema != *source).then_some(JsonValue::Object(schema))
+}
+
+fn strip_schema_annotations(schema: &JsonValue) -> JsonValue {
+    let JsonValue::Object(object) = schema else { return schema.clone(); };
+    JsonValue::Object(object.iter().filter(|(key, _)|
+        !matches!(key.as_str(), "title" | "description" | "examples" | "$comment" | "default")
+    ).map(|(key, value)| (key.clone(), value.clone())).collect())
+}
+
+fn without_file_properties(schema: &JsonValue, file_params: &HashSet<&str>) -> JsonValue {
+    let mut schema = strip_schema_annotations(schema);
+    if let Some(properties) = schema.get_mut("properties").and_then(JsonValue::as_object_mut) {
+        properties.retain(|name, _| !file_params.contains(name.as_str()));
+    }
+    schema
+}
+
+fn disjoint_schema_tags(branches: &[JsonValue], file_params: &HashSet<&str>) -> bool {
+    let tag = |branch: &JsonValue, name: &str| {
+        if branch.get("required")?.as_array()?.iter().any(|key| key == name) {
+            branch.get("properties")?.get(name)?.get("const").cloned()
+        } else {
+            None
+        }
+    };
+    branches.iter().enumerate().all(|(i, branch)| {
+        branches[..i].iter().all(|other| {
+            branch.get("properties").and_then(JsonValue::as_object).is_some_and(|properties| {
+                properties.keys().any(|name| !file_params.contains(name.as_str())
+                    && tag(branch, name).zip(tag(other, name)).is_some_and(|(a, b)| a != b))
+            })
+        })
+    })
+}
+
+fn root_file_predicate_erases_content(schema: &JsonValue, file_params: &HashSet<&str>) -> bool {
+    schema.get("$ref").is_some()
+        || schema.get("properties").and_then(JsonValue::as_object).is_some_and(|props| {
+            props.iter().any(|(name, value)| file_params.contains(name.as_str()) && file_predicate_erases_content(value))
+        })
+        || ["allOf", "anyOf", "oneOf"].iter().any(|key| schema.get(key).and_then(JsonValue::as_array)
+            .is_some_and(|branches| branches.iter().any(|child| root_file_predicate_erases_content(child, file_params))))
+        || ["if", "then", "else", "not"].iter().any(|key| schema.get(key)
+            .is_some_and(|child| root_file_predicate_erases_content(child, file_params)))
+}
+
+fn file_predicate_erases_content(schema: &JsonValue) -> bool {
+    let Some(object) = schema.as_object() else { return false; };
+    object.iter().any(|(key, value)| match key.as_str() {
+        "description" | "title" | "$comment" | "minItems" | "maxItems" | "minContains" | "maxContains" => false,
+        "type" => !(value == "array" || value == "null" || value.as_array()
+            .is_some_and(|types| types.iter().all(|kind| kind == "array" || kind == "null"))),
+        "items" | "prefixItems" | "contains" | "additionalItems" | "unevaluatedItems"
+        | "anyOf" | "allOf" | "oneOf" | "not" | "if" | "then" | "else" => {
+            value.as_array().map_or_else(|| file_predicate_erases_content(value),
+                |children| children.iter().any(file_predicate_erases_content))
+        }
+        _ => true,
+    })
 }
 
 fn add_file_schema_constraint(schema: &mut Map<String, JsonValue>, constraint: JsonValue) {
@@ -476,9 +658,25 @@ fn file_schema_mentions_array(schema: &Map<String, JsonValue>) -> bool {
     })
 }
 
-fn lower_file_schema(
-    schema: &JsonValue,
-    refs: &mut FileSchemaRefs<'_>,
+fn lower_file_schema<'a>(
+    schema: &'a JsonValue,
+    refs: &mut FileSchemaRefs<'a>,
+    value_position: bool,
+) -> JsonValue {
+    let new_resource = schema.get("$id").is_some();
+    if new_resource {
+        refs.resources.push(schema);
+    }
+    let lowered = lower_file_schema_inner(schema, refs, value_position);
+    if new_resource {
+        refs.resources.pop();
+    }
+    lowered
+}
+
+fn lower_file_schema_inner<'a>(
+    schema: &'a JsonValue,
+    refs: &mut FileSchemaRefs<'a>,
     value_position: bool,
 ) -> JsonValue {
     let Some(source) = schema.as_object() else {
@@ -597,6 +795,9 @@ fn lower_file_schema(
     if explicit_array || source.get("type").is_some_and(|kind| kind == "array") {
         for keyword in ["not", "if", "then", "else"] {
             if let Some(child) = source.get(keyword) {
+                if matches!(keyword, "not" | "if") && file_predicate_erases_content(child) {
+                    refs.unsupported = true;
+                }
                 lowered.insert(keyword.into(), lower_file_schema(child, refs, false));
             }
         }
@@ -622,13 +823,11 @@ fn lower_file_schema(
             }
         }
     }
-    if let Some(reference) = source.get("$ref").and_then(JsonValue::as_str)
-        && (!source.contains_key("$id") || std::ptr::eq(schema, refs.document))
-        && let Some(target) = refs.with_local_ref(reference, |refs, target| {
-            lower_file_schema(target, refs, false)
-        })
-    {
-        add_file_schema_constraint(&mut lowered, target);
+    if let Some(reference) = source.get("$ref").and_then(JsonValue::as_str) {
+        match refs.with_local_ref(reference, |refs, target| lower_file_schema(target, refs, false)) {
+            Some(target) => add_file_schema_constraint(&mut lowered, target),
+            None => refs.unsupported = true,
+        }
     }
     if let Some(values) = source.get("enum").and_then(JsonValue::as_array) {
         let mut unique = Vec::new();

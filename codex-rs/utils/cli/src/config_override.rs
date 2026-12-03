@@ -134,13 +134,12 @@ fn split_override(raw: &str) -> Option<(&str, &str)> {
 
 fn parse_toml_value(raw: &str) -> Result<Value, toml::de::Error> {
     let wrapped = format!("_x_ = {raw}");
-    let table: toml::Table = toml::from_str(&wrapped)?;
+    let mut table: toml::Table = toml::from_str(&wrapped)?;
     if table.len() != 1 {
         return Err(SerdeError::custom("expected a single TOML value"));
     }
     table
-        .get("_x_")
-        .cloned()
+        .remove("_x_")
         .ok_or_else(|| SerdeError::custom("missing sentinel key"))
 }
 

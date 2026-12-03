@@ -27,6 +27,21 @@ pub fn parse_argument_comment_within(text: &str, first_byte: usize) -> Option<&s
     None
 }
 
+pub fn argument_comment_ranges(source: &str) -> Vec<(usize, usize)> {
+    let mut offset = 0;
+    tokenize(source, FrontmatterAllowed::No).filter_map(|token| {
+        let start = offset;
+        offset += token.len as usize;
+        if matches!(token.kind, TokenKind::BlockComment { doc_style: None, terminated: true })
+            && is_ident(&source[start + 2..offset - 2])
+        {
+            Some((start, offset))
+        } else {
+            None
+        }
+    }).collect()
+}
+
 pub fn parse_argument_comment_prefix(text: &str) -> Option<&str> {
     let trimmed = text.trim_start();
     let comment = trimmed.strip_prefix("/*")?;

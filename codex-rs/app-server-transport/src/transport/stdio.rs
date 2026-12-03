@@ -1,8 +1,11 @@
 use super::CHANNEL_CAPACITY;
 use super::ConnectionOrigin;
 use super::ControlReserveSender;
+use super::MalformedRpc;
 use super::TransportEvent;
+use super::count_ingress_message_bytes;
 use super::enqueue_incoming_message_with_admission;
+use super::inspect_malformed_rpc;
 use super::next_connection_id;
 use super::reject_malformed_rpc;
 use crate::outgoing_message::ConnectionId;
@@ -27,6 +30,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -42,6 +46,10 @@ use tracing::warn;
 // Bound allocation before JSON parsing and request-queue admission can run.
 const MAX_STDIN_LINE_BYTES: usize = 32 * 1024 * 1024;
 const STDIN_READ_AHEAD: usize = 1;
+const STDIN_INLINE_JSON_BYTES: usize = 64 * 1024;
+// Each offloaded job owns at most one MAX_STDIN_LINE_BYTES input. Acquire
+// before spawning and keep the slot even if the awaiting connection cancels.
+static STDIN_JSON_JOBS: Semaphore = Semaphore::const_new(2);
 const MAX_STDOUT_BATCH_MESSAGES: usize = 64;
 const STDOUT_BATCH_TARGET_BYTES: usize = 64 * 1024;
 const STDOUT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -91,15 +99,20 @@ pub async fn start_stdio_connection(
     if let Err(error) = codex_utils_build_info::windows_process::initialize_stdio_peer() {
         tracing::debug!(%error, "Windows stdio peer identity is unavailable");
     }
-    start_stdio_connection_with_io(
+    let stdout = NativeStdout::new()?;
+    let (connection, stdin_lines) =
+        open_stdio_connection(&transport_event_tx, &shutdown_token, spawn_stdin_line_reader).await?;
+    let (drain_tx, drain_rx) = oneshot::channel();
+    stdio_handles.push(tokio::spawn(serve_stdio_connections(
         transport_event_tx,
-        stdio_handles,
         initialize_client_name_tx,
         shutdown_token,
-        spawn_stdin_line_reader()?,
-        NativeStdout::new()?,
-    )
-    .await
+        stdin_lines,
+        stdout,
+        connection,
+        drain_tx,
+    )));
+    Ok(drain_rx)
 }
 
 enum NativeOutputOperation {
@@ -330,31 +343,6 @@ fn read_stdin_lines(
     }
 }
 
-async fn start_stdio_connection_with_io<W>(
-    transport_event_tx: ControlReserveSender<TransportEvent>,
-    stdio_handles: &mut Vec<JoinHandle<()>>,
-    initialize_client_name_tx: oneshot::Sender<String>,
-    shutdown_token: CancellationToken,
-    stdin_lines: StdinLines,
-    stdout: W,
-) -> IoResult<oneshot::Receiver<ConnectionId>>
-where
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let connection = open_stdio_connection(&transport_event_tx, &shutdown_token).await?;
-    let (drain_tx, drain_rx) = oneshot::channel();
-    stdio_handles.push(tokio::spawn(serve_stdio_connections(
-        transport_event_tx,
-        initialize_client_name_tx,
-        shutdown_token,
-        stdin_lines,
-        stdout,
-        connection,
-        drain_tx,
-    )));
-    Ok(drain_rx)
-}
-
 struct OpenStdioConnection {
     connection_id: crate::outgoing_message::ConnectionId,
     cancellation: CancellationToken,
@@ -363,40 +351,56 @@ struct OpenStdioConnection {
     state: Arc<StdioConnectionState>,
 }
 
-async fn open_stdio_connection(
+async fn open_stdio_connection<T>(
     transport_event_tx: &ControlReserveSender<TransportEvent>,
     shutdown_token: &CancellationToken,
-) -> IoResult<OpenStdioConnection> {
+    prepare_native_input: impl FnOnce() -> IoResult<T>,
+) -> IoResult<(OpenStdioConnection, T)> {
+    let reservation = timeout(
+        STDIO_CONNECTION_OPEN_TIMEOUT,
+        transport_event_tx.reserve_unreserved(),
+    );
+    let permit = tokio::select! {
+        biased;
+        _ = shutdown_token.cancelled() => {
+            return Err(std::io::Error::new(ErrorKind::Interrupted, "stdio transport shutting down"));
+        }
+        result = reservation => result
+            .map_err(|_| std::io::Error::new(ErrorKind::TimedOut, "stdio connection registration timed out"))?
+            .map_err(|_| std::io::Error::new(ErrorKind::BrokenPipe, "processor unavailable"))?,
+    };
     let connection_id = next_connection_id();
     let state = Arc::new(StdioConnectionState::register(connection_id));
     let cancellation = shutdown_token.child_token();
     let (writer_tx, writer_rx) = mpsc::channel::<QueuedOutgoingMessage>(CHANNEL_CAPACITY);
     let writer_tx_for_reader = writer_tx.clone();
-    let publication = timeout(
-        STDIO_CONNECTION_OPEN_TIMEOUT,
-        transport_event_tx.send_unreserved(TransportEvent::ConnectionOpened {
-            connection_id,
-            origin: ConnectionOrigin::Stdio,
-            writer: writer_tx,
-            disconnect_sender: Some(cancellation.clone()),
-        }),
-    );
-    tokio::select! {
-        biased;
-        _ = shutdown_token.cancelled() => {
-            return Err(std::io::Error::new(ErrorKind::Interrupted, "stdio transport shutting down"));
-        }
-        result = publication => result
-            .map_err(|_| std::io::Error::new(ErrorKind::TimedOut, "stdio connection registration timed out"))?
-            .map_err(|_| std::io::Error::new(ErrorKind::BrokenPipe, "processor unavailable"))?,
+
+    if cancellation.is_cancelled() {
+        return Err(std::io::Error::new(
+            ErrorKind::Interrupted,
+            "stdio transport shutting down",
+        ));
     }
-    Ok(OpenStdioConnection {
+    // Only claim native stdin once publication can succeed without another
+    // await or fallible send. If thread creation fails, the reservation drops
+    // without publishing an open that would need to be closed.
+    let native_input = prepare_native_input()?;
+    permit.send(TransportEvent::ConnectionOpened {
         connection_id,
-        cancellation,
-        writer_tx_for_reader,
-        writer_rx,
-        state,
-    })
+        origin: ConnectionOrigin::Stdio,
+        writer: writer_tx,
+        disconnect_sender: Some(cancellation.clone()),
+    });
+    Ok((
+        OpenStdioConnection {
+            connection_id,
+            cancellation,
+            writer_tx_for_reader,
+            writer_rx,
+            state,
+        },
+        native_input,
+    ))
 }
 
 /// Reattachment state shared by the two halves of one stdio connection.
@@ -552,8 +556,10 @@ async fn serve_stdio_connections<W>(
         stdout = kept_stdout;
         // Register the replacement before the retired connection closes, so a
         // server whose only client is this one never counts zero connections.
-        let replacement = match open_stdio_connection(&transport_event_tx, &shutdown_token).await {
-            Ok(replacement) => replacement,
+        let replacement =
+            open_stdio_connection(&transport_event_tx, &shutdown_token, || Ok(())).await;
+        let replacement = match replacement {
+            Ok((replacement, ())) => replacement,
             Err(error) => {
                 warn!(?connection_id, %error, "failed to register replacement stdio connection");
                 drop(stdin_lines);
@@ -671,41 +677,55 @@ fn spawn_stdio_reader(
             };
             match line {
                 Some(Ok(line)) => {
-                    let message = match serde_json::from_str::<JSONRPCMessage>(&line) {
-                        Ok(message) => message,
-                        Err(err) => {
+                    let prepared = tokio::select! {
+                        biased;
+                        _ = cancellation_for_reader.cancelled() => break,
+                        prepared = prepare_stdio_frame(line) => prepared,
+                    };
+                    if cancellation_for_reader.is_cancelled() {
+                        break;
+                    }
+                    let (message, bytes, client_name) = match prepared {
+                        Ok(PreparedStdioFrame::Message {
+                            message,
+                            bytes,
+                            client_name,
+                        }) => (message, bytes, client_name),
+                        Ok(PreparedStdioFrame::Separator) => {
                             faulted = true;
-                            // Empty stdio separators do not have an RPC caller;
-                            // keep accepting valid frames after them.
-                            if line.trim_matches([' ', '\t', '\r', '\n']).is_empty()
-                                || reject_malformed_rpc(
-                                    &transport_event_tx_for_reader,
-                                    connection_id,
-                                    &line,
-                                    &err,
-                                )
-                            {
+                            // Empty separators do not have an RPC caller.
+                            continue;
+                        }
+                        Ok(PreparedStdioFrame::Malformed(malformed)) => {
+                            faulted = true;
+                            if reject_malformed_rpc(
+                                &transport_event_tx_for_reader,
+                                connection_id,
+                                malformed,
+                            ) {
                                 continue;
                             }
                             state.transport_ended.store(true, Ordering::Release);
                             break;
                         }
+                        Err(err) => {
+                            warn!(?connection_id, %err, "stdio JSON preparation failed");
+                            state.transport_ended.store(true, Ordering::Release);
+                            break;
+                        }
                     };
-                    let initialize = stdio_initialize_params(&message);
-                    let (forwarded, admitted) = tokio::select! {
-                        _ = cancellation_for_reader.cancelled() => break,
-                        forwarded = enqueue_incoming_message_with_admission(
-                            &transport_event_tx_for_reader,
-                            &writer_tx_for_reader,
-                            connection_id,
-                            message,
-                        ) => forwarded,
-                    };
+                    let (forwarded, admitted) = enqueue_incoming_message_with_admission(
+                        &transport_event_tx_for_reader,
+                        &writer_tx_for_reader,
+                        connection_id,
+                        message,
+                        bytes,
+                    );
                     if admitted
-                        && let Some(initialize) = initialize
+                        && let Some(client_name) = client_name
                         && let Some(sender) = initialize_client_name_tx.take()
                     {
-                        let _ = sender.send(initialize.client_info.name);
+                        let _ = sender.send(client_name);
                     }
                     if !forwarded {
                         state.transport_ended.store(true, Ordering::Release);
@@ -713,7 +733,6 @@ fn spawn_stdio_reader(
                     }
                 }
                 Some(Err(err)) => {
-                    faulted = true;
                     error!("Failed reading stdin: {err}");
                     // Invalid UTF-8 cannot supply a safely correlatable RPC ID.
                     state.transport_ended.store(true, Ordering::Release);
@@ -745,6 +764,54 @@ fn spawn_stdio_reader(
             normal_eof,
         }
     })
+}
+
+enum PreparedStdioFrame {
+    Message {
+        message: JSONRPCMessage,
+        bytes: usize,
+        client_name: Option<String>,
+    },
+    Separator,
+    Malformed(MalformedRpc),
+}
+
+async fn prepare_stdio_frame(line: String) -> IoResult<PreparedStdioFrame> {
+    if line.len() <= STDIN_INLINE_JSON_BYTES {
+        return Ok(decode_stdio_frame(&line));
+    }
+
+    let slot = STDIN_JSON_JOBS
+        .acquire()
+        .await
+        .map_err(std::io::Error::other)?;
+    AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let prepared = decode_stdio_frame(&line);
+        drop(line);
+        prepared
+    }))
+    .await
+    .map_err(std::io::Error::other)
+}
+
+fn decode_stdio_frame(line: &str) -> PreparedStdioFrame {
+    match serde_json::from_str::<JSONRPCMessage>(line) {
+        Ok(message) => {
+            let bytes = count_ingress_message_bytes(&message);
+            let client_name =
+                stdio_initialize_params(&message).map(|params| params.client_info.name);
+            PreparedStdioFrame::Message {
+                message,
+                bytes,
+                client_name,
+            }
+        }
+        Err(_) if line.trim_matches([' ', '\t', '\r', '\n']).is_empty() => {
+            PreparedStdioFrame::Separator
+        }
+        Err(err) => PreparedStdioFrame::Malformed(inspect_malformed_rpc(line, &err)),
+    }
 }
 
 /// Retains stdout and the cut-frame flag only for reattachment.

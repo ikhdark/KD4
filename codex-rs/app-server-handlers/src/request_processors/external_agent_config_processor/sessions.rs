@@ -14,7 +14,6 @@ use std::path::PathBuf;
 
 pub use detect::detect_recent_sessions;
 use export::load_session_for_import_with_content_sha256;
-use records::summarize_session;
 
 const SESSION_TITLE_MAX_LEN: usize = 120;
 
@@ -50,45 +49,48 @@ pub struct ImportedExternalAgentSession {
     pub rollout_items: Vec<RolloutItem>,
 }
 
-#[derive(Debug, Clone)]
-pub struct PendingSessionImport {
-    pub source_path: PathBuf,
-    pub source_content_sha256: String,
-    pub imported_thread_id: codex_protocol::ThreadId,
-    pub recovery_required: bool,
-    pub session: ImportedExternalAgentSession,
+struct PendingSessionImport {
+    source_path: PathBuf,
+    source_content_sha256: String,
+    session: ImportedExternalAgentSession,
+}
+
+impl PendingSessionImport {
+    fn fingerprint(&self) -> ledger::SessionFingerprint<'_> {
+        (&self.source_path, &self.source_content_sha256)
+    }
 }
 
 fn prepare_validated_session_import(
-    ledger: &mut ledger::SessionImportLedgerGuard,
+    ledger: &ledger::SessionImportLedgerGuard,
+    projects_root: &Path,
     session: ExternalAgentSessionMigration,
     cancellation: &tokio_util::sync::CancellationToken,
 ) -> io::Result<Option<PendingSessionImport>> {
-    if ledger.contains_source(&session.path) {
-        let content_sha256 = ledger::session_content_sha256_with_cancellation(&session.path, Some(cancellation))?;
-        if ledger.contains_fingerprint(&session.path, &content_sha256) {
+    if ledger.contains_source(&session.path)? {
+        let content_sha256 =
+            records::session_content_sha256(projects_root, &session.path, cancellation)?;
+        if ledger.contains_fingerprint(&session.path, &content_sha256)? {
             return Ok(None);
         }
     }
-    let Some(mut pending) = load_importable_session(&session.path, cancellation)? else {
+    let Some(pending) = load_importable_session(projects_root, &session.path, cancellation)? else {
         return Ok(None);
     };
-    if ledger.contains_fingerprint(&pending.source_path, &pending.source_content_sha256) {
+    if ledger.contains_fingerprint(&pending.source_path, &pending.source_content_sha256)? {
         return Ok(None);
     }
-    let (thread_id, recovery_required) = ledger.reserve(
-        &pending.source_path,
-        &pending.source_content_sha256,
-    )?;
-    pending.imported_thread_id = thread_id;
-    pending.recovery_required = recovery_required;
+    super::files::check_cancel(cancellation)?;
     Ok(Some(pending))
 }
 
-fn load_importable_session(path: &Path, cancellation: &tokio_util::sync::CancellationToken) -> io::Result<Option<PendingSessionImport>> {
-    let source_path = std::fs::canonicalize(path)?;
+fn load_importable_session(
+    projects_root: &Path,
+    source_path: &Path,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> io::Result<Option<PendingSessionImport>> {
     let Some((imported_session, source_content_sha256)) =
-        load_session_for_import_with_content_sha256(&source_path, cancellation)?
+        load_session_for_import_with_content_sha256(projects_root, source_path, cancellation)?
     else {
         return Ok(None);
     };
@@ -96,10 +98,8 @@ fn load_importable_session(path: &Path, cancellation: &tokio_util::sync::Cancell
         .cwd
         .is_dir()
         .then_some(PendingSessionImport {
-            source_path,
+            source_path: source_path.to_path_buf(),
             source_content_sha256,
-            imported_thread_id: codex_protocol::ThreadId::new(),
-            recovery_required: false,
             session: imported_session,
         }))
 }
@@ -214,9 +214,15 @@ impl ExternalAgentConfigRequestProcessor {
             },
         };
         let external_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".claude");
+        let mut unpublished: Option<UnpublishedSessionImport> = None;
         for session in selected {
-            if cancellation.is_cancelled() {
-                result.failures.push(failure(&item, "session_prepare", "session import cancelled".to_string(), Some(session.path.display().to_string())));
+            if cancellation.is_cancelled() && unpublished.is_none() {
+                result.failures.push(failure(
+                    &item,
+                    "session_prepare",
+                    "session import cancelled".to_string(),
+                    Some(session.path.display().to_string()),
+                ));
                 continue;
             }
             let session = session.clone();
@@ -224,48 +230,93 @@ impl ExternalAgentConfigRequestProcessor {
             let source = session.path.display().to_string();
             let token = cancellation.clone();
             let canonical_selection = selection.canonical.clone();
+            let previous = unpublished.take();
+            let previous_record = previous.as_ref().map(|previous| previous.record.clone());
             let prepared = tokio::task::spawn_blocking(move || {
                 let prepared = (|| {
+                    if token.is_cancelled() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "session import cancelled",
+                        ));
+                    }
                     let mut session = session;
                     let path = std::fs::canonicalize(&session.path)?;
                     let root = std::fs::canonicalize(external_home.join("projects"))?;
-                    if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") || !path.starts_with(root) {
-                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "external agent session was not detected beneath .claude/projects"));
-                    }
+                    records::validate_session_source(&root, &path)?;
                     // Request aliases must be rejected before parsing/conversion.
-                    if !canonical_selection.lock()
+                    if !canonical_selection
+                        .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(path.clone())
                     {
                         return Ok(None);
                     }
                     session.path = path;
-                    prepare_validated_session_import(&mut ledger, session, &token)
+                    prepare_validated_session_import(&ledger, &root, session, &token)
                 })();
-                (ledger, prepared)
-            }).await;
+                let next = prepared.as_ref().ok().and_then(Option::as_ref);
+                // The previous thread is already durable. Publish its
+                // completion even if preparing the next session failed or
+                // shutdown has cancelled the rest of the selection.
+                let (recorded, reserved) = ledger.publish(
+                    previous_record.as_ref().map(SessionImportRecord::completion),
+                    next.map(PendingSessionImport::fingerprint),
+                );
+                let prepared = prepared.and_then(|pending| match pending {
+                    None => Ok(None),
+                    Some(pending) => {
+                        let (thread_id, recovery_required) = reserved?.ok_or_else(|| {
+                            io::Error::other("session import did not reserve a thread")
+                        })?;
+                        Ok(Some((pending, thread_id, recovery_required)))
+                    }
+                });
+                (ledger, recorded, prepared)
+            })
+            .await;
             let prepared = match prepared {
-                Ok((returned_ledger, prepared)) => {
+                Ok((returned_ledger, recorded, prepared)) => {
                     ledger = returned_ledger;
+                    if let Some(previous) = previous {
+                        previous.report(&item, &mut result, recorded);
+                    }
                     prepared
-                },
+                }
                 Err(err) => {
-                    result.failures.push(failure(&item, "session_prepare", format!("session preparation task failed: {err}"), Some(source)));
+                    if let Some(previous) = previous {
+                        previous.report(
+                            &item,
+                            &mut result,
+                            Err(io::Error::other(format!("session ledger task failed: {err}"))),
+                        );
+                    }
+                    result.failures.push(failure(
+                        &item,
+                        "session_prepare",
+                        format!("session preparation task failed: {err}"),
+                        Some(source),
+                    ));
                     return result;
-                },
+                }
             };
-            let pending = match prepared {
+            let (pending, thread_id, recovery_required) = match prepared {
                 Ok(Some(pending)) => pending,
                 Ok(None) => continue,
                 Err(err) => {
-                    result.failures.push(failure(&item, "session_prepare", err.to_string(), Some(source)));
+                    result.failures.push(failure(
+                        &item,
+                        "session_prepare",
+                        err.to_string(),
+                        Some(source),
+                    ));
                     continue;
-                },
+                }
             };
-            let persisted = if pending.recovery_required {
+            let persisted = if recovery_required {
                 self.persist_or_recover_session(
                     thread_store,
-                    pending.imported_thread_id,
+                    thread_id,
                     &pending.source_content_sha256,
                     pending.session,
                 )
@@ -273,7 +324,7 @@ impl ExternalAgentConfigRequestProcessor {
             } else {
                 self.persist_session(
                     thread_store,
-                    pending.imported_thread_id,
+                    thread_id,
                     &pending.source_content_sha256,
                     pending.session,
                 )
@@ -284,40 +335,27 @@ impl ExternalAgentConfigRequestProcessor {
                 Err(message) => {
                     result.failures.push(failure(&item, "session_persist", message, Some(source)));
                     continue;
-                },
+                }
             };
+            unpublished = Some(UnpublishedSessionImport {
+                source,
+                record: SessionImportRecord {
+                    source_path: pending.source_path,
+                    content_sha256: pending.source_content_sha256,
+                    thread_id: persisted.thread_id,
+                },
+                shutdown_warning: persisted.shutdown_warning,
+            });
+        }
+        if let Some(unpublished) = unpublished {
+            let record = unpublished.record.clone();
             let recorded = tokio::task::spawn_blocking(move || {
-                // Once the thread is durable, shutdown cancellation must not
-                // turn successful persistence into a rollback or a new identity.
-                let recorded = ledger.complete(
-                    pending.source_path,
-                    pending.source_content_sha256,
-                    persisted.thread_id,
-                );
-                (ledger, recorded, persisted)
-            }).await;
-            match recorded {
-                Ok((returned_ledger, recorded, persisted)) => {
-                    ledger = returned_ledger;
-                    match recorded {
-                        Ok(()) => {
-                            result.successes.push(ExternalAgentConfigImportItemTypeSuccess { item_type: item.item_type, cwd: item.cwd.clone(), source: Some(source.clone()), target: Some(persisted.thread_id.to_string()) });
-                            if let Some(warning) = persisted.shutdown_warning {
-                                result.failures.push(failure(&item, "session_shutdown", warning, Some(source)));
-                            }
-                        },
-                        Err(err) => {
-                            // The durable reservation still owns this exact thread.
-                            // A retry reconciles it; never delete a published thread.
-                            result.failures.push(failure(&item, "session_ledger_update", format!("failed to record imported session {}: {err}; retry will reconcile the reserved thread", persisted.thread_id), Some(source)));
-                        },
-                    }
-                },
-                Err(err) => {
-                    result.failures.push(failure(&item, "session_ledger_update", format!("session ledger task failed: {err}; the durable reservation is retained"), Some(source)));
-                    return result;
-                },
-            }
+                ledger.publish(Some(record.completion()), None).0
+            })
+            .await
+            .map_err(|err| io::Error::other(format!("session ledger task failed: {err}")))
+            .and_then(|result| result);
+            unpublished.report(&item, &mut result, recorded);
         }
         result
     }
@@ -619,6 +657,61 @@ async fn preserve_failed_import(
 ) -> String {
     let released = thread_store.discard_thread(thread_id).await;
     format!("{failure}; writer release: {released:?}; the reserved thread was preserved for retry")
+}
+
+#[derive(Clone)]
+struct SessionImportRecord {
+    source_path: PathBuf,
+    content_sha256: String,
+    thread_id: ThreadId,
+}
+
+impl SessionImportRecord {
+    fn completion(&self) -> (ledger::SessionFingerprint<'_>, ThreadId) {
+        ((&self.source_path, &self.content_sha256), self.thread_id)
+    }
+}
+
+struct UnpublishedSessionImport {
+    source: String,
+    record: SessionImportRecord,
+    shutdown_warning: Option<String>,
+}
+
+impl UnpublishedSessionImport {
+    fn report(
+        self,
+        item: &ExternalAgentConfigMigrationItem,
+        result: &mut ExternalAgentConfigImportTypeResult,
+        recorded: io::Result<()>,
+    ) {
+        let thread_id = self.record.thread_id;
+        match recorded {
+            Ok(()) => {
+                result.successes.push(ExternalAgentConfigImportItemTypeSuccess {
+                    item_type: item.item_type,
+                    cwd: item.cwd.clone(),
+                    source: Some(self.source.clone()),
+                    target: Some(thread_id.to_string()),
+                });
+                if let Some(warning) = self.shutdown_warning {
+                    result.failures.push(failure(item, "session_shutdown", warning, Some(self.source)));
+                }
+            }
+            Err(err) => {
+                // A retry reconciles the durable reservation or observes its
+                // already-published completion. Never delete a published thread.
+                result.failures.push(failure(
+                    item,
+                    "session_ledger_update",
+                    format!(
+                        "failed to record imported session {thread_id}: {err}; retry will reconcile the reserved thread"
+                    ),
+                    Some(self.source),
+                ));
+            }
+        }
+    }
 }
 
 struct PersistedSession {

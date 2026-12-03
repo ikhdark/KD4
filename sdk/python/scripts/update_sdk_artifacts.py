@@ -783,6 +783,7 @@ def _retain_experimental_notifications(
     variants = notifications["oneOf"]
     by_method = {_notification_method(variant): variant for variant in variants}
     retained_methods: set[str] = set()
+    retained_payloads: set[str] = set()
     insert_before: dict[str, list[dict[str, Any]]] = {}
     for anchor, additions in contract["insert_before"].items():
         for variant in additions:
@@ -800,9 +801,11 @@ def _retain_experimental_notifications(
                 if current_ref != ref or name not in definitions:
                     raise RuntimeError(f"Changed payload for retained notification: {method}")
                 continue
-            if name in definitions:
-                raise RuntimeError(f"Retained experimental notification payload collides: {name}")
-            definitions[name] = contract["definitions"][name]
+            if name not in retained_payloads:
+                if name in definitions:
+                    raise RuntimeError(f"Retained experimental notification payload collides: {name}")
+                definitions[name] = contract["definitions"][name]
+                retained_payloads.add(name)
             insert_before.setdefault(anchor, []).append(variant)
 
     if missing_anchors := insert_before.keys() - by_method.keys():
@@ -881,12 +884,101 @@ def _preserve_inline_scalar_titles(schema: Any) -> None:
         _preserve_inline_scalar_titles(schema.get(key))
 
 
+def _preserve_schema_assertion_field_types(definitions: dict[str, Any]) -> None:
+    """Keep SDK types for properties whose wire schemas add assertion-only conjuncts."""
+    fields_by_type = {
+        "CapabilityRootLocation": ("path",),
+        "ConfigWriteResponse": ("filePath",),
+        "HookCompletedRunSummary": ("sourcePath",),
+        "HookMetadata": ("sourcePath",),
+        "HookRunSummary": ("sourcePath",),
+        "InitializeResponse": ("codexHome",),
+        "ProjectRoot": ("path",),
+        "ServerPackageLayout": ("packageDir", "binDir", "resourcesDir", "pathDir"),
+        "ServerRuntimeInfo": ("executablePath", "expectedLocalBinaryPath"),
+        "SkillInterface": ("iconLarge", "iconSmall"),
+        "SkillMetadata": ("path",),
+        "ThreadBackgroundTerminal": ("cwd",),
+        "ThreadForkParams": ("runtimeWorkspaceRoots",),
+        "ThreadListResponse": ("data",),
+        "ThreadMetadataUpdateResponse": ("thread",),
+        "ThreadResumeParams": ("runtimeWorkspaceRoots",),
+        "ThreadSearchResponse": ("data",),
+        "ThreadSearchResult": ("thread",),
+        "ThreadStartedNotification": ("thread",),
+        "ThreadStartParams": ("runtimeWorkspaceRoots",),
+        "ThreadStartResponse": ("thread",),
+        "ThreadUnarchiveResponse": ("thread",),
+        "TurnStartParams": ("runtimeWorkspaceRoots",),
+    }
+    for name, fields in fields_by_type.items():
+        definition = definitions.get(name, {})
+        for model in (definition, *definition.get("oneOf", ())):
+            properties = model.get("properties", {})
+            if isinstance(model.get("allOf"), list):
+                # Some output contracts attach a property-only conjunct at
+                # the enclosing object rather than on the field itself.
+                remaining = [
+                    clause for clause in model["allOf"]
+                    if not (
+                        isinstance(clause, dict)
+                        and set(clause) == {"properties"}
+                        and isinstance(clause["properties"], dict)
+                        and clause["properties"]
+                        and clause["properties"].keys() <= properties.keys() & set(fields)
+                        and all(
+                            isinstance(assertion, dict)
+                            and isinstance(assertion.get("pattern"), str)
+                            for assertion in clause["properties"].values()
+                        )
+                    )
+                ]
+                if remaining:
+                    model["allOf"] = remaining
+                else:
+                    model.pop("allOf")
+            for field in fields:
+                prop = properties.get(field, {})
+                clauses = prop.get("allOf")
+                if not isinstance(clauses, list) or len(clauses) != 2:
+                    continue
+                base, assertion = clauses
+                if not isinstance(base, dict) or not isinstance(assertion, dict):
+                    continue
+                if ("pattern" not in assertion
+                        and not assertion.keys() <= {"items", "properties", "anyOf"}):
+                    continue
+                # The runtime and published JSON Schema keep the assertions.
+                # Python codegen does not project these intersections reliably:
+                # it can invent wrappers or replace the base field with Any.
+                properties[field] = {
+                    **{key: value for key, value in prop.items() if key != "allOf"},
+                    **base,
+                }
+
+
+def _preserve_patterned_url_strings(definitions: dict[str, Any]) -> None:
+    """Use constrained strings where URL annotations would drop wire patterns."""
+    for name, fields in (
+        ("LoginAccountResponse", {"authUrl", "verificationUrl"}),
+        ("PluginSource", {"registry"}),
+    ):
+        for variant in definitions.get(name, {}).get("oneOf", ()):
+            for field, schema in variant.get("properties", {}).items():
+                if field in fields and schema.get("format") == "uri" and schema.get("pattern"):
+                    # Pydantic AnyUrl does not apply pattern, and SDK callers
+                    # expect the original wire string, not an AnyUrl instance.
+                    schema.pop("format")
+
+
 def _normalized_schema_bundle_text(schema_dir: Path) -> str:
     """Normalize the schema bundle before feeding it to the Python type generator."""
     schema = json.loads(schema_bundle_path(schema_dir).read_text())
     _merge_legacy_goal_definitions(schema)
     definitions = schema["definitions"]
+    _preserve_patterned_url_strings(definitions)
     _retain_experimental_notifications(definitions["ServerNotification"], definitions)
+    _preserve_schema_assertion_field_types(definitions)
     _make_chatgpt_account_email_nullable(schema)
     # Older app servers can omit the nullable project ID.
     for model_name in ("Thread", "ThreadProjectUpdatedNotification"):
@@ -967,7 +1059,15 @@ def _preserve_numeric_timing_map_values(out_path: Path) -> None:
     """Keep native int map values with the generated nonnegative constraint."""
     source = out_path.read_text()
     tree = ast.parse(source)
-    expected = ast.parse("Annotated[int, Field(ge=0)]", mode="eval").body
+    # Accept only the known native integer bounds; retain whichever wire
+    # constraint the schema emitted instead of dropping the u64 maximum.
+    accepted = {
+        ast.dump(ast.parse(annotation, mode="eval").body)
+        for annotation in (
+            "Annotated[int, Field(ge=0)]",
+            "Annotated[int, Field(ge=0, le=18446744073709551615)]",
+        )
+    }
     for name in (
         "ExclusiveNsAdditionalProperty",
         "UnionsNsAdditionalProperty",
@@ -993,10 +1093,10 @@ def _preserve_numeric_timing_map_values(out_path: Path) -> None:
             or not isinstance(alias.value.func, ast.Name)
             or alias.value.func.id != "TypeAliasType"
             or len(alias.value.args) != 2
-            or ast.dump(alias.value.args[1]) != ast.dump(expected)
+            or ast.dump(alias.value.args[1]) not in accepted
         ):
             raise RuntimeError(f"Unexpected generated timing map value: {name}")
-        source = source.replace(annotation, "dict[str, Annotated[int, Field(ge=0)]]")
+        source = source.replace(annotation, f"dict[str, {ast.unparse(alias.value.args[1])}]")
     out_path.write_text(source)
 
 
@@ -1341,6 +1441,16 @@ def _notification_turn_id_specs(
     if not isinstance(definitions, dict):
         return ([], [])
 
+    def references_turn(schema: object) -> bool:
+        if not isinstance(schema, dict):
+            return False
+        if schema.get("$ref") == "#/definitions/Turn":
+            return True
+        # A described or narrowed Turn is wrapped in allOf so that Draft 7
+        # does not ignore sibling assertions next to a direct reference.
+        conjuncts = schema.get("allOf")
+        return isinstance(conjuncts, list) and any(references_turn(part) for part in conjuncts)
+
     direct: list[str] = []
     nested: list[str] = []
     for _, class_name in specs:
@@ -1353,8 +1463,7 @@ def _notification_turn_id_specs(
         if "turnId" in props:
             direct.append(class_name)
             continue
-        turn = props.get("turn")
-        if isinstance(turn, dict) and turn.get("$ref") == "#/definitions/Turn":
+        if references_turn(props.get("turn")):
             nested.append(class_name)
 
     return (sorted(set(direct)), sorted(set(nested)))

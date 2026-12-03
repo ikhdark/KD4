@@ -55,16 +55,25 @@ struct RolledBackWaitIds {
 }
 
 impl RolledBackWaitIds {
-    fn extend(&mut self, ids: impl IntoIterator<Item = String>) {
-        for id in ids {
-            if self.ids.insert(id.clone()) {
-                self.order.push_back(id);
-            }
+    fn record_removed_turn(&mut self, items: &[ThreadItem]) {
+        // The index keeps item ids unique within a turn. Select the newest
+        // eligible ids against the pre-turn set so a duplicate does not get
+        // refreshed merely because its older entry is evicted by this turn.
+        let recent_ids = items
+            .iter()
+            .rev()
+            .map(ThreadItem::id)
+            .filter(|id| !self.ids.contains(*id))
+            .take(MAX_ROLLED_BACK_WAIT_IDS)
+            .collect::<Vec<_>>();
+        let excess = (self.order.len() + recent_ids.len()).saturating_sub(MAX_ROLLED_BACK_WAIT_IDS);
+        for forgotten in self.order.drain(..excess) {
+            self.ids.remove(&forgotten);
         }
-        while self.order.len() > MAX_ROLLED_BACK_WAIT_IDS {
-            if let Some(forgotten) = self.order.pop_front() {
-                self.ids.remove(&forgotten);
-            }
+        for id in recent_ids.into_iter().rev() {
+            let id = id.to_owned();
+            self.ids.insert(id.clone());
+            self.order.push_back(id);
         }
     }
 
@@ -93,18 +102,17 @@ pub(crate) enum TurnStartClaim {
 /// that start was answered. After that the same request is new input.
 const TURN_START_RESEND_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The direct turn/start that owns a thread's in-flight claim. A client that
-/// stopped waiting for a slow start sends the same request again under a new
-/// clientUserMessageId; this is what that re-send is matched against.
+/// Readiness of a claimed start, plus the retry fingerprint of direct starts.
+/// Queued work has its own acceptance identity and never folds by fingerprint.
 struct InFlightTurnRequest {
-    identity: String,
+    identity: Option<String>,
     turn_id: String,
     answered: watch::Sender<Option<std::time::Instant>>,
 }
 
 impl InFlightTurnRequest {
     fn repeated_by(&self, identity: &str) -> bool {
-        self.identity == identity
+        self.identity.as_deref() == Some(identity)
             && self
                 .answered
                 .borrow()
@@ -998,15 +1006,15 @@ impl ThreadState {
         prepared: Result<PreparedTurnIndex, ()>,
         expected_generation: u64,
     ) -> Result<(), ()> {
+        if self.turn_index.initialized && !self.turn_index_source_partial {
+            return Ok(());
+        }
         let Ok(PreparedTurnIndex(index)) = prepared else {
             if self.turn_index_rollback_generation == expected_generation {
                 self.turn_index_source_partial = true;
             }
             return Err(());
         };
-        if self.turn_index.initialized && !self.turn_index_source_partial {
-            return Ok(());
-        }
         if !self.history_seed_is_current(expected_generation) {
             return Err(());
         }
@@ -1108,6 +1116,7 @@ impl ThreadState {
 
     pub(crate) fn track_current_turn_event_with_reconciled_wait_items(
         &mut self,
+        thread_id: ThreadId,
         event_turn_id: &str,
         event: &EventMsg,
     ) -> Vec<ThreadHistoryItemChange> {
@@ -1128,7 +1137,7 @@ impl ThreadState {
             // idle reducer reset must not revive a removed review owner.
             return Vec::new();
         }
-        self.active_stream_replay.track(event_turn_id, event);
+        self.active_stream_replay.track(thread_id, event_turn_id, event);
         if let EventMsg::TurnStarted(payload) = event {
             if self.turn_summary_id.as_deref() != Some(event_turn_id) {
                 let previous = std::mem::take(&mut self.turn_summary);
@@ -1163,12 +1172,8 @@ impl ThreadState {
                     self.turn_summary_id = None;
                     self.turn_summary = TurnSummary::default();
                 }
-                self.rolled_back_wait_ids.extend(
-                    self.turn_index.turns[turn_id]
-                        .items
-                        .iter()
-                        .map(|item| item.id().to_string()),
-                );
+                self.rolled_back_wait_ids
+                    .record_removed_turn(&self.turn_index.turns[turn_id].items);
             }
             self.current_turn_history.handle_event(event);
             self.turn_index.apply_changes(ThreadHistoryChangeSet {
@@ -1307,13 +1312,15 @@ impl ThreadState {
         if self.listener_generation != listener_generation || self.listener_command_tx.is_none() {
             return false;
         }
+        // Prepared current-turn history can be stale even if another reader
+        // already initialized the index. Fence both consumers of the snapshot.
+        if !self.history_seed_is_current(history_generation) {
+            return false;
+        }
         if !self.turn_index.initialized || self.turn_index_source_partial {
             let Some(index) = prepared.turn_index else {
                 return false;
             };
-            if !self.history_seed_is_current(history_generation) {
-                return false;
-            }
             self.install_turn_index(index, false);
         }
         // Persisted history can lag events already consumed by this listener.
@@ -1627,9 +1634,10 @@ impl ThreadStateManager {
     pub(crate) async fn resendable_turn_start(&self, thread_id: ThreadId) -> Option<(String, String)> {
         let state = self.state.lock().await;
         let request = state.in_flight_turn_requests.get(&thread_id)?;
+        let identity = request.identity.as_ref()?;
         request
-            .repeated_by(&request.identity)
-            .then(|| (request.identity.clone(), request.turn_id.clone()))
+            .repeated_by(identity)
+            .then(|| (identity.clone(), request.turn_id.clone()))
     }
 
     /// Records that the start owning `turn_id` was answered; opens its re-send window.
@@ -1710,19 +1718,11 @@ impl ThreadStateManager {
             state.in_flight_client_submissions.insert(thread_id,
                 (client_id.to_owned(), fingerprint.to_owned(), turn_id.to_owned()));
         }
-        match request_identity {
-            Some(identity) => {
-                state.in_flight_turn_requests.insert(thread_id, InFlightTurnRequest {
-                    identity: identity.to_owned(),
-                    turn_id: turn_id.to_owned(),
-                    answered: watch::channel(None).0,
-                });
-            }
-            // Queued work is distinct by its acceptance identity and never folds.
-            None => {
-                state.in_flight_turn_requests.remove(&thread_id);
-            }
-        }
+        state.in_flight_turn_requests.insert(thread_id, InFlightTurnRequest {
+            identity: request_identity.map(str::to_owned),
+            turn_id: turn_id.to_owned(),
+            answered: watch::channel(None).0,
+        });
         if let Some(fingerprint) = fingerprint {
             state.in_flight_tasks.insert(
                 fingerprint.to_string(),

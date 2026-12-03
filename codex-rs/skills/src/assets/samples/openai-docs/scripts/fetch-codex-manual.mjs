@@ -2,15 +2,16 @@
 import {
   access,
   mkdir,
+  mkdtemp,
   readFile,
   rename,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, realpathSync } from "node:fs";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
@@ -49,7 +50,9 @@ const proxyConfigured = () =>
   process.env.HTTP_PROXY ||
   process.env.HTTPS_PROXY ||
   process.env.http_proxy ||
-  process.env.https_proxy;
+  process.env.https_proxy ||
+  process.env.ALL_PROXY ||
+  process.env.all_proxy;
 
 const responseHeaders = (headers) => ({
   get(name) {
@@ -62,7 +65,7 @@ const makeResponse = ({ body, headers, status, url }) => ({
   headers: responseHeaders(headers),
   ok: status >= 200 && status < 300,
   status,
-  async text() {
+  async bytes() {
     return body;
   },
 });
@@ -92,7 +95,11 @@ const parseCurlHeaders = (rawHeaders) => {
     if (separator === -1) return;
     const name = line.slice(0, separator).trim().toLowerCase();
     const value = line.slice(separator + 1).trim();
-    headers.set(name, value);
+    if (headers.has(name) && ["cache-control", "vary"].includes(name)) {
+      headers.set(name, `${headers.get(name)}, ${value}`);
+    } else {
+      headers.set(name, value);
+    }
   });
 
   return {
@@ -144,7 +151,8 @@ const requestManualWithCurl = async (url, { cacheDir, method, timeoutMs, conditi
       const { stdout: effectiveUrl } = await execFileAsync(curlName, args, { windowsHide: true });
       const { headers, status } = parseCurlHeaders(await readFile(headerPath, "utf8"));
       // curl may not create an output file when the server sends no body.
-      const body = status === 304 ? "" : await readFile(bodyPath, "utf8");
+      const body = method === "HEAD" || status < 200 || status >= 300
+        ? Buffer.alloc(0) : await readFile(bodyPath);
       return makeResponse({ body, headers, status, url: effectiveUrl });
     } catch (error) {
       lastError = error;
@@ -181,9 +189,18 @@ const requestManualWithFetch = async (url, { method, timeoutMs, conditional }) =
         headers: { "User-Agent": USER_AGENT, ...(conditional ? Object.fromEntries([conditional]) : {}) },
         signal,
       });
+      // A received HTTP status is authoritative. Do not turn an HTTP error
+      // into a transport failure by reading an unused error body.
+      if (!response.ok || method === "HEAD") {
+        await response.body?.cancel().catch(() => {});
+        return makeResponse({
+          body: Buffer.alloc(0), headers: response.headers,
+          status: response.status, url: response.url,
+        });
+      }
       // Fetch resolves at headers; keep the deadline active through the body.
       return makeResponse({
-        body: await response.text(),
+        body: Buffer.from(await response.arrayBuffer()),
         headers: response.headers,
         status: response.status,
         url: response.url,
@@ -194,30 +211,25 @@ const requestManualWithFetch = async (url, { method, timeoutMs, conditional }) =
 };
 
 const requestManual = async (url, { cacheDir, method, timeoutMs, conditional }) => {
-  const preferCurl = Boolean(proxyConfigured()) || typeof fetch !== "function";
-  const transports = preferCurl
-    ? [
-        () => requestManualWithCurl(url, { cacheDir, method, timeoutMs, conditional }),
-        () => requestManualWithFetch(url, { method, timeoutMs, conditional }),
-      ]
-    : [
-        () => requestManualWithFetch(url, { method, timeoutMs, conditional }),
-        () => requestManualWithCurl(url, { cacheDir, method, timeoutMs, conditional }),
-      ];
-
+  const curl = () => requestManualWithCurl(url, { cacheDir, method, timeoutMs, conditional });
+  const native = () => requestManualWithFetch(url, { method, timeoutMs, conditional });
+  // Do not try a connection that can bypass a configured proxy.
+  const transports = proxyConfigured() || typeof fetch !== "function" ? [curl] : [native, curl];
   let lastError;
   for (const transport of transports) {
+    let response;
     try {
-      const response = await transport();
-      if (!response.ok && !(conditional && response.status === 304)) {
-        throw new ManualFetchError(
-          `${method} ${url} failed with HTTP ${response.status}.`
-        );
-      }
-      return response;
+      response = await transport();
     } catch (error) {
       lastError = error;
+      continue;
     }
+    if (!response.ok && !(conditional && response.status === 304)) {
+      throw new ManualFetchError(`${method} ${url} failed with HTTP ${response.status}.`, {
+        kind: "http",
+      });
+    }
+    return response;
   }
 
   throw new ManualFetchError(`${method} ${url} could not be fetched.`, {
@@ -309,9 +321,16 @@ const resolveCacheDir = async (cacheDir) => {
   return null;
 };
 
-const cacheFilePath = (cacheDir) => path.join(cacheDir, CACHE_FILE_NAME);
-
-const outlineFilePath = (cacheDir) => path.join(cacheDir, OUTLINE_FILE_NAME);
+const MANUAL_GENERATION = /^manual-v2-[a-f0-9]{64}(?:-[a-f0-9-]{36})?$/;
+const generationName = (sha) => `manual-v2-${sha}`;
+const generationPaths = (cacheDir, generation) => {
+  const directory = path.join(cacheDir, generation);
+  return {
+    directory,
+    manualPath: path.join(directory, CACHE_FILE_NAME),
+    outlinePath: path.join(directory, OUTLINE_FILE_NAME),
+  };
+};
 
 const manualLines = (manual) => {
   const lines = manual.replace(/\r\n/g, "\n").split("\n");
@@ -325,38 +344,38 @@ const sectionTitle = (rawTitle) =>
 const buildOutline = (manual) => {
   const lines = manualLines(manual);
   const headings = [];
-  let inFence = false;
+  let fence = null;
+  const openHeadings = [];
 
   lines.forEach((line, index) => {
-    if (/^\s*(```|~~~)/.test(line)) {
-      inFence = !inFence;
+    if (fence) {
+      const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (closing && closing[1][0] === fence[0] && closing[1].length >= fence.length) {
+        fence = null;
+      }
       return;
     }
-    if (inFence) return;
-
-    const match = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
-    if (!match) return;
-
-    const level = match[1].length;
-    if (level < 2 || level > 3) return;
-
-    headings.push({
-      level,
-      title: sectionTitle(match[2]),
-      startLine: index + 1,
-      endLine: lines.length,
-    });
-  });
-
-  for (let index = 0; index < headings.length; index += 1) {
-    const heading = headings[index];
-    for (let next = index + 1; next < headings.length; next += 1) {
-      if (headings[next].level <= heading.level) {
-        heading.endLine = headings[next].startLine - 1;
-        break;
-      }
+    const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (opening && (opening[1][0] === "~" || !opening[2].includes("`"))) {
+      fence = opening[1];
+      return;
     }
-  }
+
+    const match = /^ {0,3}(#{1,6})[ \t]+(.+?)[ \t]*$/.exec(line);
+    if (!match) return;
+    const level = match[1].length;
+    while (openHeadings.at(-1)?.level >= level) {
+      openHeadings.pop().endLine = index;
+    }
+    if (level === 2 || level === 3) {
+      const heading = {
+        level, title: sectionTitle(match[2]),
+        startLine: index + 1, endLine: lines.length,
+      };
+      headings.push(heading);
+      openHeadings.push(heading);
+    }
+  });
 
   if (headings.length === 0) {
     return {
@@ -366,7 +385,7 @@ const buildOutline = (manual) => {
     };
   }
 
-  const minLevel = Math.min(...headings.map((heading) => heading.level));
+  const minLevel = headings.reduce((min, heading) => Math.min(min, heading.level), 3);
   return {
     headingCount: headings.length,
     lineCount: lines.length,
@@ -395,33 +414,50 @@ const formatResult = ({ status, outlineText }) =>
     outlineText,
   ].join("\n");
 
-const readCachedManual = async (cacheDir, expectedSha256) => {
+const readCachedManual = async (cacheDir, expectedSha256, generation) => {
+  const candidate = generation
+    ? generationPaths(cacheDir, generation).manualPath
+    : path.join(cacheDir, CACHE_FILE_NAME); // Reuse bytes from a legacy cache.
   try {
-    const manual = await readFile(cacheFilePath(cacheDir), "utf8");
+    const manual = await readFile(candidate);
     return sha256(manual) === expectedSha256 ? manual : null;
   } catch {
     return null;
   }
 };
 
-const writeCachedManual = async (cacheDir, manual) => {
-  await mkdir(cacheDir, { recursive: true });
-  const tmpPath = tempFilePath(cacheDir, `.${CACHE_FILE_NAME}.tmp`);
-  await writeFile(tmpPath, manual, "utf8");
-  await rename(tmpPath, cacheFilePath(cacheDir));
-};
-
-const writeOutline = async (cacheDir, outlineText) => {
+// Once a generation is visible it is never rewritten: returned paths continue
+// to name the exact manual and outline that were verified together.
+const publishGeneration = async (cacheDir, sha, manual, outlineText, preferred) => {
+  let generation = preferred ?? generationName(sha);
+  const matches = async (candidate) => {
+    const cached = await readCachedManual(cacheDir, sha, candidate);
+    if (cached === null) return false;
+    try {
+      const outline = await readFile(generationPaths(cacheDir, candidate).outlinePath, "utf8");
+      return outline === outlineText;
+    } catch {
+      return false;
+    }
+  };
+  if (await matches(generation)) return generation;
+  const staged = await mkdtemp(path.join(cacheDir, ".manual-stage-"));
   try {
-    const existing = await readFile(outlineFilePath(cacheDir));
-    if (existing.equals(Buffer.from(outlineText, "utf8"))) return;
-  } catch {
-    // Preserve the existing replacement/repair path for missing or unreadable output.
+    await writeFile(path.join(staged, CACHE_FILE_NAME), manual);
+    await writeFile(path.join(staged, OUTLINE_FILE_NAME), outlineText, "utf8");
+    try {
+      await rename(staged, generationPaths(cacheDir, generation).directory);
+    } catch (error) {
+      if (await matches(generation)) return generation;
+      // A damaged generation is left untouched for any prior users of its paths.
+      if (!["EEXIST", "ENOTEMPTY", "EPERM", "EISDIR", "ENOTDIR"].includes(error.code)) throw error;
+      generation = `${generationName(sha)}-${randomUUID()}`;
+      await rename(staged, generationPaths(cacheDir, generation).directory);
+    }
+    return generation;
+  } finally {
+    await rm(staged, { recursive: true, force: true }).catch(() => {});
   }
-  await mkdir(cacheDir, { recursive: true });
-  const tmpPath = tempFilePath(cacheDir, `.${OUTLINE_FILE_NAME}.tmp`);
-  await writeFile(tmpPath, outlineText, "utf8");
-  await rename(tmpPath, outlineFilePath(cacheDir));
 };
 
 const validatorPath = (cacheDir) => path.join(cacheDir, VALIDATOR_FILE_NAME);
@@ -438,14 +474,17 @@ const readValidator = async (cacheDir, url) => {
   try {
     const record = JSON.parse(await readFile(validatorPath(cacheDir), "utf8"));
     return record.url === url && typeof record.effectiveUrl === "string" &&
-      /^[a-f0-9]{64}$/.test(record.sha) && conditionalHeader(record) ? record : null;
+      /^[a-f0-9]{64}$/.test(record.sha) &&
+      (!record.generation || (MANUAL_GENERATION.test(record.generation) &&
+        record.generation.startsWith(generationName(record.sha)))) &&
+      conditionalHeader(record) ? record : null;
   } catch {
     return null;
   }
 };
 
-const mayStoreValidator = (response) => {
-  const policy = (response.headers.get("cache-control") ?? "").split(",")
+const mayStoreValidator = (response, prior) => {
+  const policy = (response.headers.get("cache-control") ?? (prior ? "public" : "")).split(",")
     .map((part) => part.trim().split("=")[0].toLowerCase());
   const vary = (response.headers.get("vary") ?? "").split(",")
     .map((part) => part.trim().toLowerCase());
@@ -454,16 +493,16 @@ const mayStoreValidator = (response) => {
     vary.every((name) => !name || name === "accept");
 };
 
-const updateValidator = async (cacheDir, url, response, sha, outline, prior) => {
+const updateValidator = async (cacheDir, url, response, sha, generation, outline, prior) => {
   const target = validatorPath(cacheDir);
   const record = {
-    url, effectiveUrl: response.url, sha,
+    url, effectiveUrl: response.url, sha, generation,
     etag: response.headers.get("etag") ?? prior?.etag ?? null,
     lastModified: response.headers.get("last-modified") ?? prior?.lastModified ?? null,
     outlineSha: sha256(outline.text), lineCount: outline.lineCount,
     headingCount: outline.headingCount,
   };
-  if (!response.url || !mayStoreValidator(response) || !conditionalHeader(record)) {
+  if (!response.url || !mayStoreValidator(response, response.status === 304 ? prior : null) || !conditionalHeader(record)) {
     await rm(target, { force: true }).catch(() => {});
     return;
   }
@@ -480,7 +519,8 @@ const updateValidator = async (cacheDir, url, response, sha, outline, prior) => 
 
 const readValidatedOutline = async (cacheDir, prior) => {
   try {
-    const file = await readFile(outlineFilePath(cacheDir), "utf8");
+    if (!prior.generation) return null;
+    const file = await readFile(generationPaths(cacheDir, prior.generation).outlinePath, "utf8");
     const text = file.slice("# Codex Manual Outline\n\n".length, -1);
     if (file !== outlineMarkdown({text}) || sha256(text) !== prior.outlineSha ||
         !Number.isSafeInteger(prior.lineCount) || prior.lineCount < 1 ||
@@ -493,12 +533,15 @@ const readValidatedOutline = async (cacheDir, prior) => {
 
 const revalidateManual = async (cacheDir, url, timeoutMs, prior) => {
   if (!prior) return null;
-  const cached = await readCachedManual(cacheDir, prior.sha);
+  const cached = await readCachedManual(cacheDir, prior.sha, prior.generation);
   if (cached === null) return null;
   const conditional = conditionalHeader(prior);
   const response = await requestManual(url, {
     cacheDir, method: "GET", timeoutMs, conditional,
-  }).catch(() => null);
+  }).catch((error) => {
+    if (error.kind === "http") throw error;
+    return null;
+  });
   if (!response || response.url !== prior.effectiveUrl) return null;
 
   if (response.status === 304) {
@@ -513,11 +556,11 @@ const revalidateManual = async (cacheDir, url, timeoutMs, prior) => {
   if (response.status !== 200) return null;
   const expectedSha256 = readHeaderSha(response);
   if (expectedSha256 === prior.sha) {
-    const body = await response.text();
+    const body = await response.bytes();
     if (sha256(body) !== expectedSha256) return null;
     return { response, expectedSha256, manualText: cached, cacheStatus: "hit" };
   }
-  return { response, expectedSha256, manualText: await response.text(),
+  return { response, expectedSha256, manualText: await response.bytes(),
     cacheStatus: "updated" };
 };
 
@@ -542,7 +585,8 @@ const fetchCodexManual = async ({
   if (!retrieved) {
     const headResponse = await requestManual(manualUrl, { ...options, method: "HEAD" });
     const expectedSha256 = readHeaderSha(headResponse);
-    const cached = await readCachedManual(resolvedCacheDir, expectedSha256);
+    const cached = await readCachedManual(resolvedCacheDir, expectedSha256, generationName(expectedSha256))
+      ?? await readCachedManual(resolvedCacheDir, expectedSha256);
     if (cached !== null) {
       retrieved = { response: headResponse, expectedSha256, manualText: cached, cacheStatus: "hit" };
     } else {
@@ -550,7 +594,7 @@ const fetchCodexManual = async ({
       if (readHeaderSha(response) !== expectedSha256) {
         throw new ManualFetchError(`${HASH_HEADER} changed between HEAD and GET for ${manualUrl}.`);
       }
-      retrieved = { response, expectedSha256, manualText: await response.text(), cacheStatus: "updated" };
+      retrieved = { response, expectedSha256, manualText: await response.bytes(), cacheStatus: "updated" };
     }
   }
 
@@ -561,15 +605,15 @@ const fetchCodexManual = async ({
   if (actualSha256 !== expectedSha256) {
     throw new ManualFetchError(`${HASH_HEADER} did not match the fetched manual body for ${manualUrl}.`);
   }
-  if (cacheStatus === "updated") await writeCachedManual(resolvedCacheDir, manualText);
   const validated = prior ? await readValidatedOutline(resolvedCacheDir, prior) : null;
-  const outline = validated ?? buildOutline(manualText);
+  const outline = validated ?? buildOutline(new TextDecoder("utf-8", { fatal: true }).decode(manualText));
   const outlineText = outlineMarkdown(outline);
-  if (!validated) await writeOutline(resolvedCacheDir, outlineText);
-  await updateValidator(resolvedCacheDir, manualUrl, response, expectedSha256, outline, prior);
+  const generation = validated ? prior.generation : await publishGeneration(
+    resolvedCacheDir, expectedSha256, manualText, outlineText, prior?.generation,
+  );
+  await updateValidator(resolvedCacheDir, manualUrl, response, expectedSha256, generation, outline, prior);
 
-  const manualPath = cacheFilePath(resolvedCacheDir);
-  const outlinePath = outlineFilePath(resolvedCacheDir);
+  const { manualPath, outlinePath } = generationPaths(resolvedCacheDir, generation);
   const checkedAt = new Date().toISOString();
   const manualHashMatches = true;
 
@@ -599,14 +643,22 @@ const parseArgs = (argv) => {
     statusJson: false,
   };
 
+  function operand(index) {
+    const value = argv[index + 1];
+    if (!value || value.startsWith("--")) {
+      throw new ManualFetchError(`${argv[index]} requires a value.`);
+    }
+    return value;
+  }
+
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--manual-url") {
-      args.manualUrl = argv[++index];
+      args.manualUrl = operand(index++);
     } else if (arg === "--cache-dir") {
-      args.cacheDir = argv[++index];
+      args.cacheDir = operand(index++);
     } else if (arg === "--timeout-ms") {
-      args.timeoutMs = Number(argv[++index]);
+      args.timeoutMs = Number(operand(index++));
     } else if (arg === "--status-json") {
       args.statusJson = true;
     } else {
@@ -674,7 +726,12 @@ const isCliEntrypoint = () => {
     return false;
   }
 
-  return pathToFileURL(entrypoint).href === import.meta.url;
+  try {
+    return pathToFileURL(realpathSync(entrypoint)).href ===
+      pathToFileURL(realpathSync(new URL(import.meta.url))).href;
+  } catch {
+    return false;
+  }
 };
 
 if (isCliEntrypoint()) {

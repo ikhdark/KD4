@@ -48,9 +48,11 @@ impl UnixListener {
     /// Binds a new listener at `socket_path`.
     ///
     /// Use a private pathname, serialized against other writers during bind.
-    /// After success the caller is responsible for pathname cleanup.
+    /// On success the caller takes responsibility for pathname cleanup.
+    /// Named binds require usable cleanup access before publishing a listener;
+    /// this also protects callers that cancel before receiving the listener.
     pub async fn bind(socket_path: impl AsRef<Path>) -> IoResult<Self> {
-        platform::bind_listener(socket_path.as_ref(), (), false)
+        platform::bind_listener(socket_path.as_ref(), ())
             .await
             .map(|(inner, _)| Self { inner })
     }
@@ -72,7 +74,7 @@ impl UnixListener {
                 "a named socket path is required",
             ));
         }
-        let (inner, endpoint) = platform::bind_listener(path, admission_guard, true).await?;
+        let (inner, endpoint) = platform::bind_listener(path, admission_guard).await?;
         let endpoint = endpoint.ok_or_else(|| std::io::Error::other("socket file was not pinned"))?;
         Ok((Self { inner }, endpoint))
     }
@@ -131,9 +133,11 @@ mod platform {
     use std::os::windows::io::AsRawSocket;
     use std::os::windows::io::AsSocket;
     use std::os::windows::io::BorrowedSocket;
+    use std::os::windows::io::FromRawHandle;
     use std::os::windows::io::FromRawSocket;
     use std::path::Path;
     use std::pin::Pin;
+    use std::sync::Mutex;
     use std::sync::OnceLock;
     use std::task::Context;
     use std::task::Poll;
@@ -146,6 +150,7 @@ mod platform {
     use tokio::task;
     use tokio_util::compat::Compat;
     use tokio_util::compat::FuturesAsyncReadCompatExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Networking::WinSock;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TAG_INFO;
@@ -166,14 +171,13 @@ mod platform {
     pub(super) async fn bind_listener(
         socket_path: &Path,
         admission_guard: impl Send + 'static,
-        require_socket_file: bool,
     ) -> IoResult<(Listener, Option<super::SocketFile>)> {
         let socket_path = socket_path.to_path_buf();
         let (pending, _admission_guard) = spawn_blocking_io(move || {
             // Keep admission through rollback, including when the job's result
             // is dropped instead of delivered. Tuple fields drop in order.
             Ok((
-                PendingListener::bind(&socket_path, require_socket_file)?,
+                PendingListener::bind(&socket_path)?,
                 admission_guard,
             ))
         })
@@ -188,8 +192,12 @@ mod platform {
     }
 
     impl PendingListener {
-        fn bind(socket_path: &Path, require_socket_file: bool) -> IoResult<Self> {
+        fn bind(socket_path: &Path) -> IoResult<Self> {
             let (address, len) = socket_address(socket_path)?;
+            let named = !socket_path.as_os_str().is_empty();
+            if named {
+                check_socket_directory_cleanup(socket_path)?;
+            }
             let socket = new_socket()?;
             // SAFETY: new_socket returned a fresh socket and transfers its ownership here.
             let listener = unsafe { uds_windows::UnixListener::from_raw_socket(socket as _) };
@@ -205,32 +213,35 @@ mod platform {
                 return Err(winsock_error());
             }
 
-            // Arm rollback before listen or async registration can fail. The
-            // startup admission owner excludes other binders until we pin the
-            // newly created generation. Never resolve the pathname for deletion.
-            let endpoint = if socket_path.as_os_str().is_empty() {
-                None
-            } else {
-                match super::SocketFile::open(socket_path) {
-                    Ok(endpoint) => Some(endpoint),
-                    // Preserve plain bind in directories that allow creating a
-                    // socket but not opening it with DELETE access.
-                    Err(error)
-                        if !require_socket_file && error.kind() == io::ErrorKind::PermissionDenied =>
-                    {
-                        None
+            // While the caller's admission is held, capture this generation
+            // independently of DELETE access. If upgrading to a cleanup pin
+            // fails, rollback can retry after closing Winsock, using this
+            // exact object rather than opening the public pathname again.
+            let mut endpoint = if named {
+                match BoundSocketFile::capture(socket_path) {
+                    Ok(endpoint) => BindRollback(Some(endpoint)),
+                    Err(error) => {
+                        drop(listener);
+                        return Err(bind_rollback_error(socket_path, "capture socket generation", error, None));
                     }
-                    Err(error) => return Err(error),
                 }
+            } else {
+                BindRollback(None)
             };
-            let endpoint = BindRollback(endpoint);
+
+            if let Err(error) = endpoint.pin() {
+                drop(listener);
+                return Err(endpoint.fail(socket_path, "pin socket generation", error));
+            }
             // SAFETY: listener still owns the bound socket. Preserve uds_windows' backlog.
             if unsafe { WinSock::listen(listener.as_raw_socket() as _, 128) } == WinSock::SOCKET_ERROR {
                 let error = winsock_error();
                 drop(listener);
-                return Err(error);
+                return Err(endpoint.fail(socket_path, "listen", error));
             }
-            let listener = Async::new(WindowsUnixListener::from(listener))?;
+            // Async::new takes ownership and closes its socket if registration fails.
+            let listener = Async::new(WindowsUnixListener::from(listener))
+                .map_err(|error| endpoint.fail(socket_path, "register async listener", error))?;
             Ok(Self { listener, endpoint })
         }
 
@@ -240,16 +251,155 @@ mod platform {
                 mut endpoint,
             } = self;
             // Successful bind transfers pathname cleanup to the caller.
-            (Listener(listener), endpoint.0.take())
+            (Listener(listener), endpoint.0.take().and_then(|file| file.pin))
         }
     }
 
-    struct BindRollback(Option<super::SocketFile>);
+    fn bind_rollback_error(
+        path: &Path,
+        stage: &str,
+        original: io::Error,
+        cleanup: Option<io::Error>,
+    ) -> io::Error {
+        let detail = cleanup.map_or_else(
+            || "no generation could be captured; the rendezvous may remain".to_string(),
+            |error| format!("generation-owned removal also failed; the rendezvous may remain: {error}"),
+        );
+        io::Error::new(original.kind(), format!(
+            "AF_UNIX {stage} failed for {}: {original}; {detail}",
+            path.display()
+        ))
+    }
+
+    struct BoundSocketFile {
+        // Drop the metadata handle before the DELETE pin so delete-pending
+        // changes settle as the final handle closes.
+        generation: std::fs::File,
+        pin: Option<super::SocketFile>,
+    }
+
+    impl BoundSocketFile {
+        fn capture(path: &Path) -> IoResult<Self> {
+            let generation = std::fs::OpenOptions::new()
+                .access_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)?;
+            if reparse_tag_for_file(&generation)? != Some(IO_REPARSE_TAG_AF_UNIX) {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "bound path does not name an AF_UNIX endpoint"));
+            }
+            Ok(Self { generation, pin: None })
+        }
+
+        fn pin(&mut self) -> IoResult<&super::SocketFile> {
+            use windows_sys::Win32::Storage::FileSystem::{
+                DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
+            };
+            if self.pin.is_none() {
+                // SAFETY: the original handle remains live. ReOpenFile opens
+                // that filesystem object, not whatever now occupies its name.
+                let handle = unsafe {
+                    ReOpenFile(
+                        self.generation.as_raw_handle(),
+                        DELETE | FILE_READ_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                    )
+                };
+                if handle == INVALID_HANDLE_VALUE {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: ReOpenFile returned a fresh, owned file handle.
+                let file = unsafe { std::fs::File::from_raw_handle(handle) };
+                if reparse_tag_for_file(&file)? != Some(IO_REPARSE_TAG_AF_UNIX) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "socket generation is no longer an AF_UNIX endpoint"));
+                }
+                self.pin = Some(super::SocketFile(file));
+            }
+            self.pin.as_ref().ok_or_else(|| io::Error::other("socket generation was not pinned"))
+        }
+    }
+
+    fn check_socket_directory_cleanup(socket_path: &Path) -> IoResult<()> {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+        };
+
+        static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
+        let parent = socket_path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "socket path has no directory")
+        })?;
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        for _ in 0..8 {
+            let ordinal = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
+            let probe = parent.join(format!(".codex-uds-{}-{ordinal}.tmp", std::process::id()));
+            // The first handle controls cleanup even when a later open cannot
+            // obtain DELETE on the inherited ACL; never delete a looked-up path.
+            let _cleanup = match std::fs::OpenOptions::new()
+                .write(true)
+                .access_mode(FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE)
+                .share_mode(share)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .create_new(true)
+                .open(&probe)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            };
+            let _reopened = std::fs::OpenOptions::new()
+                .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+                .share_mode(share)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&probe)
+                .map_err(|error| io::Error::new(error.kind(), format!(
+                    "socket directory {} does not permit reopening a newly created entry for cleanup: {error}",
+                    parent.display()
+                )))?;
+            return Ok(());
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not reserve a socket cleanup probe"))
+    }
+
+    struct BindRollback(Option<BoundSocketFile>);
+
+    impl BindRollback {
+        fn pin(&mut self) -> IoResult<()> {
+            if let Some(endpoint) = self.0.as_mut() {
+                endpoint.pin()?;
+            }
+            Ok(())
+        }
+
+        fn clean(&mut self) -> IoResult<()> {
+            if let Some(endpoint) = self.0.as_mut() {
+                remove_socket_file(&endpoint.pin()?.0)?;
+                self.0 = None;
+            }
+            Ok(())
+        }
+
+        fn fail(&mut self, path: &Path, stage: &str, original: io::Error) -> io::Error {
+            // Retry once through the same captured generation: closing the
+            // Winsock socket or a transient sharing conflict can unblock pinning.
+            match self.clean().or_else(|_| self.clean()) {
+                Ok(()) => original,
+                Err(cleanup) => {
+                    self.0 = None;
+                    bind_rollback_error(path, stage, original, Some(cleanup))
+                }
+            }
+        }
+    }
 
     impl Drop for BindRollback {
         fn drop(&mut self) {
-            if let Some(file) = self.0.take() {
-                let _ = file.remove();
+            // A cancelled observer cannot receive an error. Record any residual
+            // failure while the blocking worker still owns admission.
+            if let Err(error) = self.clean().or_else(|_| self.clean()) {
+                tracing::warn!(%error, "could not roll back abandoned AF_UNIX socket generation");
             }
         }
     }
@@ -334,14 +484,19 @@ mod platform {
 
     fn new_socket() -> IoResult<WinSock::SOCKET> {
         // Keep a process-lifetime Winsock reference, as uds_windows does.
-        static STARTUP: OnceLock<i32> = OnceLock::new();
-        let result = *STARTUP.get_or_init(|| {
-            let mut data = std::mem::MaybeUninit::<WinSock::WSADATA>::uninit();
-            // SAFETY: WSAStartup writes to the supplied WSADATA storage.
-            unsafe { WinSock::WSAStartup(0x0202, data.as_mut_ptr()) }
-        });
-        if result != 0 {
-            return Err(io::Error::from_raw_os_error(result));
+        static STARTED: OnceLock<()> = OnceLock::new();
+        static STARTING: Mutex<()> = Mutex::new(());
+        if STARTED.get().is_none() {
+            let _starting = STARTING.lock().unwrap_or_else(|error| error.into_inner());
+            if STARTED.get().is_none() {
+                let mut data = std::mem::MaybeUninit::<WinSock::WSADATA>::uninit();
+                // SAFETY: WSAStartup writes to the supplied WSADATA storage.
+                let result = unsafe { WinSock::WSAStartup(0x0202, data.as_mut_ptr()) };
+                if result != 0 {
+                    return Err(io::Error::from_raw_os_error(result));
+                }
+                STARTED.get_or_init(|| ());
+            }
         }
         // SAFETY: Winsock is initialized. A null protocol pointer selects the default.
         let socket = unsafe {

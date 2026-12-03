@@ -231,16 +231,10 @@ pub(crate) async fn run_pre_tool_use_hooks(
         .filter(|reason| !reason.trim().is_empty())
         .unwrap_or("no reason was provided by the hook");
 
-    let message = if (tool_name.name() == "Bash" || tool_name.name() == "apply_patch")
-        && let Some(command) = tool_input.get("command").and_then(Value::as_str)
-    {
-        format!("Command blocked by PreToolUse hook: {reason}. Command: {command}")
-    } else {
-        format!(
-            "Tool call blocked by PreToolUse hook: {reason}. Tool: {}",
-            tool_name.name()
-        )
-    };
+    let message = format!(
+        "Tool call blocked by PreToolUse hook: {reason}. Tool: {}",
+        tool_name.name()
+    );
     // An optional context failure must not mask the hook's policy decision.
     let message = match context_error {
         Some(error) => format!("{message}\nCould not record hook context: {error}"),
@@ -360,56 +354,34 @@ pub(crate) async fn run_turn_stop_hooks(
     stop_hook_active: bool,
     last_assistant_message: Option<String>,
 ) -> TurnStopHookOutcome {
-    // Root turns run Stop; thread-spawned child turns run SubagentStop.
-    let (target, transcript_path) = match &turn_context.session_source {
+    // Matching uses only the target/event identity and run gate; transcript
+    // lookup is needed only when at least one command or MCP hook can run.
+    let (target, parent_thread_id) = match &turn_context.session_source {
         SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
             agent_role,
             parent_thread_id,
             ..
         }) => {
             let context = subagent_hook_context(sess, agent_role);
-            let agent_transcript_path = sess.hook_transcript_path().await;
-            let parent_transcript_path = match sess
-                .services
-                .thread_store
-                .read_thread(ReadThreadParams {
-                    thread_id: *parent_thread_id,
-                    include_archived: true,
-                    include_history: false,
-                })
-                .await
-            {
-                Ok(thread) => thread.rollout_path,
-                Err(error) => {
-                    tracing::warn!(
-                        parent_thread_id = %parent_thread_id,
-                        error = %error,
-                        "failed to resolve parent transcript path for subagent hook"
-                    );
-                    None
-                }
-            };
             (
                 StopHookTarget::SubagentStop {
                     agent_id: context.agent_id,
                     agent_type: context.agent_type,
-                    agent_transcript_path,
+                    agent_transcript_path: None,
                 },
-                parent_transcript_path,
+                Some(*parent_thread_id),
             )
         }
         SessionSource::SubAgent(_) => {
-            return TurnStopHookOutcome {
-                stop: StopOutcome::default(),
-            };
+            return TurnStopHookOutcome { stop: StopOutcome::default() };
         }
-        _ => (StopHookTarget::Stop, sess.hook_transcript_path().await),
+        _ => (StopHookTarget::Stop, None),
     };
-    let request = codex_hooks::StopRequest {
+    let mut request = codex_hooks::StopRequest {
         session_id: sess.session_id().into(),
         turn_id: turn_context.sub_id.clone(),
         cwd: turn_context.cwd().clone(),
-        transcript_path,
+        transcript_path: None,
         model: turn_context.model_info.slug.clone(),
         permission_mode: hook_permission_mode(turn_context),
         stop_hook_active,
@@ -417,6 +389,31 @@ pub(crate) async fn run_turn_stop_hooks(
         target,
     };
     let preview_runs = hooks.preview_stop(&request, dispatched_mcp_servers);
+    if preview_runs.is_empty() {
+        return TurnStopHookOutcome { stop: StopOutcome::default() };
+    }
+    if let (Some(parent_thread_id), StopHookTarget::SubagentStop { agent_transcript_path, .. }) =
+        (parent_thread_id, &mut request.target)
+    {
+        *agent_transcript_path = sess.hook_transcript_path().await;
+        request.transcript_path = match sess.services.thread_store.read_thread(ReadThreadParams {
+            thread_id: parent_thread_id,
+            include_archived: true,
+            include_history: false,
+        }).await {
+            Ok(thread) => thread.rollout_path,
+            Err(error) => {
+                tracing::warn!(
+                    %parent_thread_id,
+                    %error,
+                    "failed to resolve parent transcript path for subagent hook"
+                );
+                None
+            }
+        };
+    } else {
+        request.transcript_path = sess.hook_transcript_path().await;
+    }
     emit_hook_started_events(sess, turn_context, preview_runs).await;
 
     let mut outcome = hooks.run_stop(request, dispatched_mcp_servers).await;
@@ -904,50 +901,54 @@ pub(crate) fn dedupe_existing_developer_contexts(
     existing: &[ResponseItem],
     candidates: Vec<ResponseItem>,
 ) -> Vec<ResponseItem> {
-    let mut retained = Vec::new();
-    for candidate in candidates {
-        // A single hook snapshot can repeat a body at multiple positions. Do
-        // not charge that duplicate against the shared admission budget twice.
-        if single_developer_input_text(&candidate).is_some_and(|text| {
-            retained
-                .iter()
-                .any(|item| single_developer_input_text(item) == Some(text))
-        }) {
-            continue;
+    let mut latest_by_id = std::collections::HashMap::new();
+    let mut latest_developer = None;
+    let mut latest_legacy = None;
+    for item in existing {
+        if let ResponseItem::Message { role, id, .. } = item
+            && role == "developer"
+        {
+            latest_developer = Some(item);
+            if let Some(id) = id {
+                latest_by_id.insert(id, item);
+            }
+            if id.as_ref().is_none_or(|id| !id.as_str().starts_with("msg_startup_context_")) {
+                latest_legacy = Some(item);
+            }
         }
-        let source = match &candidate {
+    }
+
+    let mut bodies = HashSet::new();
+    let mut kept = Vec::with_capacity(candidates.len());
+    for candidate in &candidates {
+        let text = single_developer_input_text(candidate);
+        let source = match candidate {
             ResponseItem::Message { id, .. } => id.as_ref(),
             _ => None,
         };
-        let latest = existing
-            .iter()
-            .chain(retained.iter())
-            .rev()
-            .find(|item| {
-                matches!(item, ResponseItem::Message { role, id, .. }
-                if role == "developer" && source.is_none_or(|source| id.as_ref() == Some(source)))
-            })
-            .or_else(|| {
-                // Older rollouts have no startup-source IDs and may group several
-                // fragments into one developer message. Only the newest legacy
-                // message is an effective fallback, never all historical bodies.
-                existing.iter().rev().find(|item| {
-                    matches!(item,
-                ResponseItem::Message { role, id, .. }
-                    if role == "developer" && id.as_ref().is_none_or(|id|
-                        !id.as_str().starts_with("msg_startup_context_")))
-                })
-            });
-        if single_developer_input_text(&candidate).is_none_or(|text| {
-            !matches!(latest, Some(ResponseItem::Message { content, .. })
-                if content.iter().any(|part| matches!(part,
-                    codex_protocol::models::ContentItem::InputText { text: existing }
-                        if existing == text)))
-        }) {
-            retained.push(candidate);
+        let latest = source.map_or(latest_developer, |id| latest_by_id.get(id).copied())
+            .or(latest_legacy);
+        let keep = text.is_none_or(|text| {
+            !bodies.contains(text)
+                && !matches!(latest, Some(ResponseItem::Message { content, .. })
+                    if content.iter().any(|part| matches!(part,
+                        codex_protocol::models::ContentItem::InputText { text: existing }
+                            if existing == text)))
+        });
+        kept.push(keep);
+        if keep {
+            bodies.extend(text);
+            if let ResponseItem::Message { role, id, .. } = candidate
+                && role == "developer"
+            {
+                latest_developer = Some(candidate);
+                if let Some(id) = id {
+                    latest_by_id.insert(id, candidate);
+                }
+            }
         }
     }
-    retained
+    candidates.into_iter().zip(kept).filter_map(|(item, keep)| keep.then_some(item)).collect()
 }
 
 fn single_developer_input_text(item: &ResponseItem) -> Option<&str> {

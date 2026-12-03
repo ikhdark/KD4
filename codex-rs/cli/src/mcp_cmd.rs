@@ -6,6 +6,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 use clap::ArgGroup;
+use codex_config::load_global_mcp_server_names;
 use codex_config::types::AppToolApproval;
 use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerOAuthConfig;
@@ -16,7 +17,6 @@ use codex_core::config::ConfigBuilder;
 use codex_core::config::LoaderOverrides;
 use codex_core::config::edit::ConfigEdit;
 use codex_core::config::edit::ConfigEditsBuilder;
-use codex_core::config::load_global_mcp_servers;
 use codex_core_plugins::PluginsManager;
 use codex_exec_server::EnvironmentManager;
 use codex_login::AuthManager;
@@ -417,11 +417,11 @@ async fn run_remove(config: &Config, remove_args: RemoveArgs) -> Result<()> {
     validate_server_name(&name)?;
 
     let codex_home = &config.codex_home;
-    let mut servers = load_global_mcp_servers(codex_home)
+    let server_names = load_global_mcp_server_names(codex_home)
         .await
         .with_context(|| format!("failed to load MCP servers from {}", codex_home.display()))?;
 
-    let removed = servers.remove(&name).is_some();
+    let removed = server_names.contains(&name);
 
     if removed {
         ConfigEditsBuilder::new(codex_home)

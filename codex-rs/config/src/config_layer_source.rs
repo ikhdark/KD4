@@ -54,11 +54,49 @@ impl ConfigLayerSource {
     }
 }
 
-/// Compares [`ConfigLayerSource`] by precedence, so `A < B` means settings
-/// from layer `A` will be overridden by settings from layer `B`.
+/// Compares precedence first and breaks ties by source identity.
 impl PartialOrd for ConfigLayerSource {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.precedence().cmp(&other.precedence()))
+        use std::cmp::Ordering;
+
+        let precedence = self.precedence().cmp(&other.precedence());
+        if precedence != Ordering::Equal {
+            return Some(precedence);
+        }
+
+        // Order within a tier only for source comparisons, not for stacking.
+        Some(match (self, other) {
+            (
+                Self::Mdm { domain, key },
+                Self::Mdm { domain: rhs_domain, key: rhs_key },
+            ) => (domain, key).cmp(&(rhs_domain, rhs_key)),
+            (Self::System { file }, Self::System { file: rhs })
+            | (
+                Self::LegacyManagedConfigTomlFromFile { file },
+                Self::LegacyManagedConfigTomlFromFile { file: rhs },
+            ) => file.cmp(rhs),
+            (Self::CloudBaseline { id, name }, Self::CloudBaseline { id: rhs_id, name: rhs_name })
+            | (
+                Self::EnterpriseManaged { id, name },
+                Self::EnterpriseManaged { id: rhs_id, name: rhs_name },
+            )
+            | (
+                Self::CloudSystemOverlay { id, name },
+                Self::CloudSystemOverlay { id: rhs_id, name: rhs_name },
+            ) => (id, name).cmp(&(rhs_id, rhs_name)),
+            (
+                Self::User { file, profile },
+                Self::User { file: rhs_file, profile: rhs_profile },
+            ) => (file, profile).cmp(&(rhs_file, rhs_profile)),
+            (Self::Project { dot_codex_folder }, Self::Project { dot_codex_folder: rhs }) => {
+                dot_codex_folder.cmp(rhs)
+            }
+            (Self::SessionFlags, Self::SessionFlags)
+            | (Self::LegacyManagedConfigTomlFromMdm, Self::LegacyManagedConfigTomlFromMdm) => {
+                Ordering::Equal
+            }
+            _ => return None,
+        })
     }
 }
 

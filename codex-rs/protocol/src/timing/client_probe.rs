@@ -132,10 +132,14 @@ fn probe() -> Option<&'static Probe> {
             if !directory.is_absolute() || !directory.is_dir() {
                 return None;
             }
+            let clock_domain = super::process_clock_domain_id();
             let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(directory.join(format!("client-probe-{}.jsonl", std::process::id())))
+                .open(directory.join(format!(
+                    "client-probe-{}-{clock_domain}.jsonl",
+                    std::process::id(),
+                )))
                 .ok()?;
             let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
             let (finished_tx, finished) = mpsc::channel();
@@ -148,7 +152,7 @@ fn probe() -> Option<&'static Probe> {
                 file,
                 sequence: 0,
                 bytes: 0,
-                domain: key(super::process_clock_domain_id()),
+                domain: key(clock_domain),
             };
             thread::Builder::new()
                 .name("client-probe-observations".into())

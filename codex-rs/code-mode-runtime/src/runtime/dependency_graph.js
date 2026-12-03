@@ -5,8 +5,7 @@ const observeGraph = globalThis.__codex_graph_observation;
 const monotonicNow = globalThis.__codex_monotonic_now;
 const originalResolveTool = globalThis.resolve_tool;
 delete globalThis.__codex_graph_observation;
-Object.defineProperty(globalThis, "run_graph", {
-  value: async function run_graph(nodes, { concurrency = 4, targets } = {}) {
+async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerObservation) {
     if (!Array.isArray(nodes) || nodes.length === 0 || nodes.length > 256) {
       throw new TypeError("run_graph requires 1–256 nodes");
     }
@@ -51,9 +50,22 @@ Object.defineProperty(globalThis, "run_graph", {
       receipt.exit_code === 1 && receipt.search_no_match === true &&
       receipt.execution_state === "exited" && receipt.process_exited === true &&
       receipt.output_drained === true;
+    // Read and graph batches settle independently; resolution of the batch
+    // does not mean every member succeeded. Match the helpers' row shapes,
+    // not arbitrary domain values that happen to have a status field.
+    const isFailedBatchRow = (item) =>
+      (item?.status === "rejected" || item?.status === "skipped") &&
+      Object.hasOwn(item, "reason") &&
+      ((item.status === "rejected" && typeof item.path === "string" && item.file_complete === false) ||
+        (Number.isSafeInteger(item.input_index) && item.input_index >= 0 &&
+          (item.status === "rejected" || Array.isArray(item.blocked_by))));
     const resultsSucceeded = (value) =>
-      (Array.isArray(value) ? value : [value]).every((item) => {
-        if (item?.success === false || isProcessSubscription(item) ||
+      (Array.isArray(value) ? value : [value]).every((result) => {
+        // Display helpers return the original owner receipt when they cannot
+        // project it faithfully. Classify that receipt, not the display shell.
+        const item = result?.kind === "unprojected" && Object.hasOwn(result, "receipt") &&
+          Object.keys(result).length === 2 ? result.receipt : result;
+        if (item?.success === false || isFailedBatchRow(item) || isProcessSubscription(item) ||
             isGroupedProcessObservation(item) ||
             (item?.completion_recovered === true && item.success !== true) ||
             // A managed-build wait acknowledgment has no command lifecycle fields.
@@ -312,6 +324,7 @@ Object.defineProperty(globalThis, "run_graph", {
     // Give native provenance exact names once and graph-local edge indexes.
     const observation = observeGraph?.("graph", admissionOrder,
       admissionOrder.map((id) => graph.get(id).deps.map((dep) => priority.get(dep))));
+    registerObservation(observation);
     const remainingDeps = new Map(
       admissionOrder.map((id) => [id, graph.get(id).deps.length]),
     );
@@ -532,12 +545,21 @@ Object.defineProperty(globalThis, "run_graph", {
       throw error;
     }
     return ordered;
-  },
-});
+}
 
-const runGraph = globalThis.run_graph;
-Object.defineProperty(runGraph, "each", {
-  value: async function each(items, run, { concurrency } = {}) {
+function bindObservation(start) {
+  let observation;
+  const promise = start(id => { observation = id; });
+  if (observation !== undefined) observeGraph?.("graph_bind", observation, promise);
+  return promise;
+}
+
+function run_graph(nodes, options) {
+  return bindObservation(register => executeGraph(nodes, options, register));
+}
+Object.defineProperty(globalThis, "run_graph", { value: run_graph });
+
+async function executeEach(items, run, { concurrency } = {}, registerObservation) {
     if (!Array.isArray(items) || items.length < 1 || items.length > 256) {
       throw new TypeError("run_graph.each requires 1–256 items");
     }
@@ -549,11 +571,15 @@ Object.defineProperty(runGraph, "each", {
       run: () => run(item, index),
     }));
     try {
-      return Object.values(await runGraph(nodes, { concurrency }));
+      return Object.values(await executeGraph(nodes, { concurrency }, registerObservation));
     } catch (error) {
       if (!error?.results) throw error;
       return Object.values(error.results);
     }
+}
+Object.defineProperty(run_graph, "each", {
+  value: function each(items, run, options) {
+    return bindObservation(register => executeEach(items, run, options, register));
   },
 });
 })();

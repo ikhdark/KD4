@@ -115,6 +115,7 @@ impl LocalAgentTaskStore {
         root_session_id: &str,
         sender_thread_id: &str,
     ) -> StoreResult<Vec<FollowupSettlement>> {
+        let mut tx = self.pool.begin().await?;
         let rows = sqlx::query(
             "SELECT f.turn_id, f.call_id, f.message_id, f.consumed_turn_id,
                     f.assignment_id, f.attempt_id
@@ -127,38 +128,48 @@ impl LocalAgentTaskStore {
         .bind(root_session_id)
         .bind(sender_thread_id)
         .bind(encode(&AttemptState::Completed)?)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         let mut results = Vec::with_capacity(rows.len());
+        let mut seals = HashMap::new();
         for row in rows {
             let assignment_id = AssignmentId::parse(row.try_get::<&str, _>("assignment_id")?)?;
             let attempt_id = AttemptId::parse(row.try_get::<&str, _>("attempt_id")?)?;
-            let mut tx = self.pool.begin().await?;
-            let assignment = load_assignment_tx(&mut tx, assignment_id).await?;
-            let attempt = load_attempt_tx(&mut tx, attempt_id).await?;
-            if attempt.assignment_id != assignment_id {
-                return Err(StoreError::CorruptData(
-                    "follow-up coverage attempt belongs to another assignment".into(),
-                ));
-            }
-            let receipt = load_receipt_tx(&mut tx, &attempt).await?;
-            let required = assignment.effective_criteria(attempt.amendment.as_ref());
-            tx.commit().await?;
+            let seal = match seals.entry((assignment_id, attempt_id)) {
+                hash_map::Entry::Occupied(entry) => *entry.get(),
+                hash_map::Entry::Vacant(entry) => {
+                    let assignment = load_assignment_tx(&mut tx, assignment_id).await?;
+                    let attempt = load_attempt_tx(&mut tx, attempt_id).await?;
+                    if attempt.assignment_id != assignment_id {
+                        return Err(StoreError::CorruptData(
+                            "follow-up coverage attempt belongs to another assignment".into(),
+                        ));
+                    }
+                    let receipt = load_receipt_tx(&mut tx, &attempt).await?;
+                    let required = assignment.effective_criteria(attempt.amendment.as_ref());
+                    let seal = receipt
+                        .filter(|(receipt, _)| {
+                            assignment.admission_origin == AssignmentAdmissionOrigin::Typed
+                                && attempt.state == AttemptState::Completed
+                                && receipt.status == AgentStatusClaim::Completed
+                                && receipt.blockers.is_empty()
+                                && !required.is_empty()
+                                && receipt.criterion_results.len() == required.len()
+                                && required.iter().all(|criterion| {
+                                    receipt.criterion_results.iter().any(|result| {
+                                        result.criterion_id == criterion.id
+                                            && result.status == CriterionStatus::Passed
+                                    })
+                                })
+                        })
+                        .map(|(receipt, _)| (assignment.role, receipt.criterion_results.len()));
+                    *entry.insert(seal)
+                }
+            };
             let message_id: String = row.try_get("message_id")?;
             let consumed_turn_id: String = row.try_get("consumed_turn_id")?;
-            let evidence = receipt.filter(|(receipt, _)|
-                assignment.admission_origin == AssignmentAdmissionOrigin::Typed
-                    && attempt.state == AttemptState::Completed
-                    && receipt.status == AgentStatusClaim::Completed
-                    && receipt.blockers.is_empty()
-                    && !required.is_empty()
-                    && receipt.criterion_results.len() == required.len()
-                    && required.iter().all(|criterion|
-                        receipt.criterion_results.iter().any(|result|
-                            result.criterion_id == criterion.id && result.status == CriterionStatus::Passed))
-            ).map(|(receipt, _)| format!(
-                "Worker assignment {assignment_id} attempt {attempt_id} durably consumed follow-up {message_id} in receiver turn {consumed_turn_id} before sealing a completed receipt with all {} criteria passed.",
-                receipt.criterion_results.len(),
+            let evidence = seal.map(|(role, criterion_count)| format!(
+                "{role:?} assignment {assignment_id} attempt {attempt_id} durably consumed follow-up {message_id} in receiver turn {consumed_turn_id} before sealing a completed receipt with all {criterion_count} criteria passed.",
             ));
             results.push(FollowupSettlement {
                 turn_id: row.try_get("turn_id")?,
@@ -167,6 +178,7 @@ impl LocalAgentTaskStore {
                 evidence,
             });
         }
+        tx.commit().await?;
         Ok(results)
     }
 

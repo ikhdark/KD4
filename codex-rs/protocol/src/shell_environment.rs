@@ -1,14 +1,26 @@
 use crate::config_types::EnvironmentVariablePattern;
 use crate::config_types::ShellEnvironmentPolicy;
 use crate::config_types::ShellEnvironmentPolicyInherit;
+#[cfg(windows)]
+use std::cmp::Ordering;
+#[cfg(windows)]
+use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::collections::BTreeSet;
 use std::collections::HashMap;
+#[cfg(windows)]
+use std::ffi::OsStr;
 use std::ffi::OsString;
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::sync::LazyLock;
 
 pub const CODEX_THREAD_ID_ENV_VAR: &str = "CODEX_THREAD_ID";
 pub const EXEC_SERVER_AUTH_TOKEN_ENV_VAR: &str = "CODEX_EXEC_SERVER_AUTH_TOKEN";
 
 /// Apply an explicit overlay after an earlier environment layer.
-/// Windows names are ASCII case-insensitive. Within a layer, the
+/// Windows names use ordinal case-insensitive identity. Within a layer, the
 /// lexicographically last spelling wins; across layers, the overlay wins.
 /// On other platforms, case-distinct names remain independent.
 pub fn apply_env_overlay(env: &mut HashMap<String, String>, overlay: HashMap<String, String>) {
@@ -22,21 +34,97 @@ pub fn apply_env_overlay(env: &mut HashMap<String, String>, overlay: HashMap<Str
     env.extend(overlay);
 }
 
+/// The identity of a Windows environment name, with its UTF-16 representation
+/// prepared once for ordered lookups.
 #[cfg(windows)]
-struct WindowsEnvironment(HashMap<String, (String, String)>);
+pub struct WindowsEnvironmentKey(Vec<u16>);
+
+#[cfg(windows)]
+impl WindowsEnvironmentKey {
+    pub fn new(name: &OsStr) -> Self {
+        Self(name.encode_wide().collect())
+    }
+
+    pub fn utf16_len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+#[cfg(windows)]
+impl Ord for WindowsEnvironmentKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (left, right) = (&self.0, &other.0);
+        if left.is_empty() || right.is_empty() {
+            return left.cmp(right);
+        }
+        let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+        else {
+            // Names this long cannot enter a Windows environment block.
+            return left.cmp(right);
+        };
+        // SAFETY: Both UTF-16 buffers remain live and are passed with their exact lengths.
+        let order = unsafe {
+            windows_sys::Win32::Globalization::CompareStringOrdinal(
+                left.as_ptr(),
+                left_len,
+                right.as_ptr(),
+                right_len,
+                1,
+            )
+        };
+        match order {
+            1 => Ordering::Less,
+            2 => Ordering::Equal,
+            3 => Ordering::Greater,
+            _ => left.cmp(right),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl PartialOrd for WindowsEnvironmentKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(windows)]
+impl PartialEq for WindowsEnvironmentKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+#[cfg(windows)]
+impl Eq for WindowsEnvironmentKey {}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WindowsEnvironment(BTreeMap<WindowsEnvironmentKey, (String, String)>);
 
 #[cfg(windows)]
 impl WindowsEnvironment {
     fn from_layer(layer: impl IntoIterator<Item = (String, String)>) -> Self {
-        let mut indexed: HashMap<String, (String, String)> = HashMap::new();
+        Self::from_filtered_layer(layer, |_| true)
+    }
+
+    fn from_filtered_layer(
+        layer: impl IntoIterator<Item = (String, String)>,
+        mut keep: impl FnMut(&WindowsEnvironmentKey) -> bool,
+    ) -> Self {
+        let mut indexed: BTreeMap<WindowsEnvironmentKey, (String, String)> = BTreeMap::new();
         for (key, value) in layer {
-            match indexed.entry(key.to_ascii_lowercase()) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
+            let identity = WindowsEnvironmentKey::new(key.as_ref());
+            if !keep(&identity) {
+                continue;
+            }
+            match indexed.entry(identity) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
                     if key >= entry.get().0 {
                         entry.insert((key, value));
                     }
                 }
-                std::collections::hash_map::Entry::Vacant(entry) => {
+                std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert((key, value));
                 }
             }
@@ -50,11 +138,17 @@ impl WindowsEnvironment {
     }
 
     fn insert(&mut self, key: String, value: String) {
-        self.0.insert(key.to_ascii_lowercase(), (key, value));
+        self.0
+            .insert(WindowsEnvironmentKey::new(key.as_ref()), (key, value));
     }
 
     fn contains_key(&self, key: &str) -> bool {
-        self.0.contains_key(&key.to_ascii_lowercase())
+        self.0
+            .contains_key(&WindowsEnvironmentKey::new(key.as_ref()))
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.0.remove(&WindowsEnvironmentKey::new(key.as_ref()));
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
@@ -101,6 +195,21 @@ where
 {
     // Step 1 - determine the starting set of variables based on the
     // `inherit` strategy.
+    #[cfg(windows)]
+    let mut env_map = match policy.inherit {
+        ShellEnvironmentPolicyInherit::All => WindowsEnvironment::from_layer(vars),
+        ShellEnvironmentPolicyInherit::None => WindowsEnvironment::default(),
+        ShellEnvironmentPolicyInherit::Core => {
+            static CORE_KEYS: LazyLock<BTreeSet<WindowsEnvironmentKey>> = LazyLock::new(|| {
+                WINDOWS_CORE_ENV_VARS
+                    .iter()
+                    .map(|&name| WindowsEnvironmentKey::new(OsStr::new(name)))
+                    .collect()
+            });
+            WindowsEnvironment::from_filtered_layer(vars, |key| CORE_KEYS.contains(key))
+        }
+    };
+    #[cfg(not(windows))]
     let mut env_map: HashMap<String, String> = match policy.inherit {
         ShellEnvironmentPolicyInherit::All => vars.into_iter().collect(),
         ShellEnvironmentPolicyInherit::None => HashMap::new(),
@@ -117,9 +226,10 @@ where
     // The loopback capability belongs to the launcher and authorized peers,
     // not commands spawned by those peers. Scope this to inheritance: a
     // launcher can still explicitly grant a fresh capability to its child.
-    env_map.retain(|key, _| !key.eq_ignore_ascii_case(EXEC_SERVER_AUTH_TOKEN_ENV_VAR));
     #[cfg(windows)]
-    let mut env_map = WindowsEnvironment::from_layer(env_map);
+    env_map.remove(EXEC_SERVER_AUTH_TOKEN_ENV_VAR);
+    #[cfg(not(windows))]
+    env_map.retain(|key, _| !key.eq_ignore_ascii_case(EXEC_SERVER_AUTH_TOKEN_ENV_VAR));
 
     // Windows command lookup needs PATHEXT, but the policy's explicit exclude
     // and include-only filters remain authoritative.

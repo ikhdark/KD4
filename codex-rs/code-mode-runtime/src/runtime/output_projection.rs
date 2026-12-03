@@ -1,12 +1,13 @@
 //! Model-only serialization of unmodified tool return objects. Weak keys avoid
 //! retaining results after JavaScript releases them. Trusted display recipes
 //! travel only with their values through the existing store/load path.
+use codex_code_mode_protocol::OutputAttribution;
 use serde_json::Value;
 
 use super::RuntimeState;
 use super::value::json_to_v8;
 
-const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
+const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool, isNativeError) => {
   const stringify = JSON.stringify;
   const parse = JSON.parse;
   const rawJSON = JSON.rawJSON;
@@ -36,6 +37,60 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
   const prototype = Object.getPrototypeOf;
   const objectPrototype = Object.prototype;
   const arrayPrototype = Array.prototype;
+  // The display algorithm predates attribution and uses ordinary realm
+  // intrinsics. Keep its behavior for customized realms, but do not type the
+  // output of a traversal that can call replaced methods or prototype hooks.
+  const ownKeys = Reflect.ownKeys;
+  const global = globalThis;
+  const globalNames = ['Object', 'Array', 'Map', 'Set', 'Math', 'Number'];
+  const globalFields = globalNames.map(name => descriptor(global, name));
+  const arrayIterator = prototype([][Symbol.iterator]());
+  const displayIntrinsics = [
+    objectPrototype, arrayPrototype, Function.prototype, Map.prototype,
+    Set.prototype, RegExp.prototype, BigInt.prototype, String.prototype,
+    arrayIterator, prototype(arrayIterator),
+  ].map(object => {
+    const names = ownKeys(object);
+    return {object, parent: prototype(object), names, fields: names.map(name => descriptor(object, name))};
+  });
+  const displayStatics = [[Object, 'create'], [Object, 'defineProperty'],
+    [Array, 'isArray'], [Array, Symbol.species], [Math, 'max'], [Number, 'MAX_SAFE_INTEGER']]
+    .map(([object, name]) => ({object, name, field: descriptor(object, name)}));
+  function sameField(actual, expected) {
+    return actual && actual.enumerable === expected.enumerable &&
+      actual.configurable === expected.configurable &&
+      (hasOwn(expected, 'value')
+        ? hasOwn(actual, 'value') && actual.writable === expected.writable && actual.value === expected.value
+        : !hasOwn(actual, 'value') && actual.get === expected.get && actual.set === expected.set);
+  }
+  let attributionQuarantined = false;
+  function originalDisplayRealm() {
+    try {
+      for (let i = 0; i < globalNames.length; ++i)
+        if (!sameField(descriptor(global, globalNames[i]), globalFields[i])) return false;
+      // Global lexical bindings can shadow a property on the global object.
+      const bindings = [Object, Array, Map, Set, Math, Number];
+      for (let i = 0; i < bindings.length; ++i)
+        if (bindings[i] !== globalFields[i].value) return false;
+      for (let i = 0; i < displayIntrinsics.length; ++i) {
+        const {object, parent, names, fields} = displayIntrinsics[i];
+        if (prototype(object) !== parent || ownKeys(object).length !== names.length) return false;
+        for (let j = 0; j < names.length; ++j)
+          if (!sameField(descriptor(object, names[j]), fields[j])) return false;
+      }
+      for (let i = 0; i < displayStatics.length; ++i) {
+        const {object, name, field} = displayStatics[i];
+        if (!sameField(descriptor(object, name), field)) return false;
+      }
+      return true;
+    } catch { return false; }
+  }
+  function attributionRealmIntact() {
+    // A replaced intrinsic could have retained a cached recipe. Restoring
+    // prototypes does not re-authenticate data across that boundary.
+    if (!attributionQuarantined && !originalDisplayRealm()) attributionQuarantined = true;
+    return !attributionQuarantined;
+  }
   const projections = new WeakMap();
   // Native response identity is independent of display eligibility. A clone or
   // caller-selected formatter must never manufacture extraction provenance.
@@ -141,6 +196,7 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
   // before changing a key; display overflow uses canonical cell-output custody.
   // Only uncaught-graph recovery supplies an omission counter. Ordinary
   // canonical transport/storage remains strict and never silently drops data.
+  let cloneWork;
   function canonicalError(error, display = false, omissions) {
     const active = new Set();
     const completed = new WeakMap();
@@ -156,16 +212,23 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
       if (typeof value === 'function' || typeof value === 'symbol')
         return unsupported('Unsupported canonical error evidence value');
       if (value === null || typeof value !== 'object') return value;
-      if (display && unmodifiedNativeEvidence(value)) return value;
       if (depth >= 128 || isProxy(value) || active.has(value))
         return unsupported('Canonical error evidence is cyclic, proxied, or too deep');
-      if (!display && completed.has(value)) return completed.get(value);
-      const isError = value instanceof NativeError;
+      if (completed.has(value)) return completed.get(value);
+      takeCloneWork();
+      if (display && unmodifiedNativeEvidence(value)) {
+        completed.set(value, value);
+        return value;
+      }
+      const isError = isNativeError(value);
       // Diagnostic causes can be circular or arbitrarily deep. Preserve the
       // graph's complete node/value map while keeping those diagnostics bounded.
       // Canonical transport/storage never accepts this lossy fallback.
-      if (display && depth > 0 && isError && !descriptor(value, 'results'))
-        return errorProjection(value);
+      if (display && depth > 0 && isError && !descriptor(value, 'results')) {
+        const projected = errorProjection(value);
+        completed.set(value, projected);
+        return projected;
+      }
       // Nested graph errors share this clone's active/depth guards. Restarting
       // canonicalError here allowed mutually nested graphs to recurse forever.
       const proto = prototype(value);
@@ -179,10 +242,12 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
         const names = isError ? [...new Set(['name', 'message', 'cause', 'evidence', 'results',
           ...keys(value).filter(key => key !== 'stack')])] : keys(value);
         const command = commandEvidenceOf(value);
+        takeCloneWork(names.length);
         for (const key of names) {
           if (array && key === 'length') continue;
           let field = descriptor(value, key);
-          if (!field && isError && key === 'name') field = descriptor(proto, key);
+          if (!field && isError && key === 'name' && proto !== null && !isProxy(proto))
+            field = descriptor(proto, key);
           if (!field) continue;
           // Do not invoke getters or omit caller edits to the built-in wrapper.
           if (command && !field.enumerable && field.configurable &&
@@ -195,7 +260,7 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
           Object.defineProperty(result, key, {value: content,
             enumerable: true, writable: true, configurable: true});
         }
-        if (!display) completed.set(value, result);
+        completed.set(value, result);
         return result;
       } finally { active.delete(value); }
     }
@@ -205,65 +270,137 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
   // diagnostic preview. Encode each native node/value independently. Only an
   // unsupported field receives an explicit marker; exact siblings stay exact.
   function graphEvidence(value, maxBytes, encode) {
-    if (!value || typeof value !== 'object' || isProxy(value)) return null;
-    const omitted = reason => '{"code_mode_evidence_omitted":true,"reason":' + stringify(reason) + '}';
-    const attempt = (item, key) => {
-      try { return {json: encode(item, key)}; }
-      catch { return {failed: true}; }
-    };
+    if (!value || typeof value !== 'object' || isProxy(value) || maxBytes < 2) return null;
+    let remaining = maxBytes - 2; // Outer braces
     const rows = [];
-    for (const id of keys(value)) {
-      const node = descriptor(value, id);
-      let encoded;
-      if (node && 'value' in node && node.value && typeof node.value === 'object' &&
-          !isProxy(node.value) && [null, objectPrototype].includes(prototype(node.value))) {
-        // Native graph records are descriptor-only wrappers. Encode each field
-        // once: a later failed reason must not re-run a successful value's
-        // serializer or discard its already-encoded receipt.
-        const fields = [], incomplete = [];
-        let omissionCount = 0;
-        for (const key of keys(node.value)) {
-          const field = descriptor(node.value, key);
-          let part = field && 'value' in field ? attempt(field.value, key) : {failed: true};
-          if (part.failed && field && 'value' in field) {
-            const omissions = {count: 0};
-            try { part = attempt(canonicalError(field.value, false, omissions), key); }
-            catch { part = {failed: true}; }
-            omissionCount += omissions.count;
-            if (omissions.count) incomplete.push(key);
-          }
-          if (typeof part.json !== 'string') {
-            part.json = omitted(part.failed ? 'unserializable_field' : 'canonical_byte_limit');
-            ++omissionCount;
-            incomplete.push(key);
-          }
-          fields.push(stringify(key) + ':' + part.json);
-        }
-        if (incomplete.length) {
-          fields.push('"_codex_evidence":{"complete":false,"incomplete_fields":[' +
-            incomplete.map(key => stringify(key)).join(',') + '],"omission_count":' + omissionCount + '}');
-        }
-        encoded = {json: '{' + fields.join(',') + '}'};
-      } else {
-        encoded = node && 'value' in node ? attempt(node.value, id) : {failed: true};
-        if (typeof encoded.json !== 'string')
-          encoded.json = '{"_codex_evidence":{"complete":false},"value":' + omitted('unsupported_node') + '}';
+    const take = bytes => {
+      if (bytes > remaining) throw budgetExceeded;
+      remaining -= bytes;
+    };
+    const quote = key => {
+      take(jsonStringBytes(key, true, remaining));
+      return stringify(key);
+    };
+    const omitted = reason => '{"code_mode_evidence_omitted":true,"reason":' + stringify(reason) + '}';
+    const attempt = (item, key, allowance) => {
+      try {
+        const json = encode(item, key, allowance);
+        return json === null ? {reason: 'canonical_byte_limit'} :
+          json === '{}' ? {omitted: true} : {field: stringSlice(json, 1, -1)};
+      } catch (error) {
+        return {reason: error === cloneWorkExceeded ? 'canonical_work_limit' : 'unserializable_field'};
       }
-      rows.push(stringify(id) + ':' + encoded.json);
+    };
+    try {
+      for (const id of keys(value)) {
+        if (rows.length) take(1);
+        const node = descriptor(value, id);
+        if (node && 'value' in node && node.value && typeof node.value === 'object' &&
+            !isProxy(node.value) && [null, objectPrototype].includes(prototype(node.value))) {
+          take(3); // Colon and node braces
+          const name = quote(id);
+          const status = descriptor(node.value, 'status')?.value;
+          const fields = [], incomplete = [];
+          let omissionCount = 0;
+          const evidencePrefix = '"_codex_evidence":{"complete":false,"incomplete_fields":[';
+          const evidenceSuffix = '],"omission_count":';
+          // Admit each field once, with the key and its comma charged to the
+          // same budget as its content. Reserve metadata when first needed.
+          for (const key of keys(node.value)) {
+            const field = descriptor(node.value, key);
+            const allowance = Math.max(0, remaining - Number(fields.length !== 0));
+            let part = field && 'value' in field ? attempt(field.value, key, allowance) :
+              {reason: 'unserializable_field'};
+            let losses = 0;
+            if (part.reason === 'unserializable_field' && field && 'value' in field) {
+              const omissions = {count: 0};
+              try {
+                const canonical = withCloneWork(allowance,
+                  () => canonicalError(field.value, false, omissions));
+                part = attempt(canonical, key, allowance);
+              } catch (error) {
+                if (error === cloneWorkExceeded) part = {reason: 'canonical_work_limit'};
+              }
+              if (part.field !== undefined) losses = omissions.count;
+            }
+            if (part.omitted) {
+              // Optional fields follow JSON object semantics. Keep essential
+              // settlement slots actionable with explicit, non-budget causes.
+              if (!(key === 'status' || (key === 'value' && status === 'fulfilled') ||
+                    (key === 'reason' && status === 'rejected'))) continue;
+              part.reason = typeof field.value === 'function' || typeof field.value === 'symbol'
+                ? 'unsupported_value' : 'json_undefined';
+            }
+            if (fields.length) take(1);
+            if (part.field !== undefined) {
+              take(utf8Size(part.field));
+              fields.push(part.field);
+            } else {
+              const marker = omitted(part.reason);
+              take(marker.length + 1);
+              fields.push(quote(key) + ':' + marker);
+              ++losses;
+            }
+            if (losses) {
+              if (!incomplete.length) {
+                // Don't overwrite a custom node's field with recovery metadata.
+                if (hasOwn(node.value, '_codex_evidence')) return null;
+                take(evidencePrefix.length + evidenceSuffix.length + 2); // comma and final brace
+              } else take(1);
+              const prevDigits = omissionCount ? String(omissionCount).length : 0;
+              omissionCount += losses;
+              take(String(omissionCount).length - prevDigits);
+              incomplete.push(quote(key));
+            }
+          }
+          if (incomplete.length)
+            fields.push(evidencePrefix + incomplete.join(',') + evidenceSuffix + omissionCount + '}');
+          rows.push(name + ':{' + fields.join(',') + '}');
+        } else {
+          const part = node && 'value' in node ? attempt(node.value, id, remaining) :
+            {reason: 'unsupported_node'};
+          if (part.field !== undefined) {
+            take(utf8Size(part.field));
+            rows.push(part.field);
+          } else {
+            const marker = '{"_codex_evidence":{"complete":false},"value":' +
+              omitted(part.reason || 'json_undefined') + '}';
+            take(marker.length + 1);
+            rows.push(quote(id) + ':' + marker);
+          }
+        }
+      }
+      return '{' + rows.join(',') + '}';
+    } catch (error) {
+      // If even a truthful marker cannot be admitted, let the caller use
+      // bounded control recovery. Don't silently claim a partial graph.
+      if (error === budgetExceeded) return null;
+      throw error;
     }
-    const json = '{' + rows.join(',') + '}';
-    return utf8Size(json) <= maxBytes ? json : null;
   }
   let canonicalSerialization = false;
-  // A native failure's message is its tool_failure as JSON, and a first attempt's history
-  // names only this call; both print with no new fact. Scripts keep the original fields.
-  function repeatsToolFailure(owner, key, value) {
-    if (key === 'message')
-      return owner instanceof NativeError && typeof value === 'string' &&
-        value.startsWith('{"tool_failure":') && Boolean(descriptor(owner, 'tool_failure'));
-    return key === 'operation_history' && value !== null && typeof value === 'object' &&
-      value.previous_attempt_count === 0 && (value.last_unsuccessful_attempt ?? null) === null &&
-      value.recovery_required !== true;
+  const nativeFailureMessages = new WeakMap();
+  const nativeFailureMessageOf = nativeFailureMessages.get.bind(nativeFailureMessages);
+  const setNativeFailureMessage = nativeFailureMessages.set.bind(nativeFailureMessages);
+  // Only the bridge can register its canonical, single-field failure envelope.
+  // Reverify the actual caught error rather than trusting its current shape.
+  function registerNativeFailureMessage(error, message) {
+    if (message.length > 4096) return;
+    const failure = descriptor(error, 'tool_failure')?.value;
+    const snapshot = parseExact(message);
+    if (keys(snapshot).length === 1 && hasOwn(snapshot, 'tool_failure') &&
+        same(failure, snapshot.tool_failure)) {
+      setNativeFailureMessage(error, {message, failure, snapshot: snapshot.tool_failure, names: keys(error)});
+    }
+  }
+  function repeatsToolFailure(owner, value) {
+    const registered = nativeFailureMessageOf(owner);
+    if (!registered || registered.message !== value) return false;
+    const names = keys(owner);
+    const failure = descriptor(owner, 'tool_failure')?.value;
+    return failure === registered.failure && names.length === registered.names.length &&
+      names.every((name, index) => name === registered.names[index]) &&
+      same(failure, registered.snapshot);
   }
   // Display-only: retain native errors in scripts, but never print opaque {}.
   function errorProjection(error, remaining = 16384, controlsFirst = true) {
@@ -273,8 +410,6 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
     const code = nativeFailure ? descriptor(failure, 'code')?.value : undefined;
     const message = nativeFailure ? descriptor(failure, 'message')?.value : undefined;
     const details = nativeFailure ? descriptor(failure, 'details')?.value : undefined;
-    const failureDetails = code === 'invalid_input' && typeof message === 'string' &&
-      message.endsWith('tool_failure.details.selector_branches.') ? details : null;
     // Caught errors are projected here rather than as native tool results. Use
     // the same verified duplicate-reason rule on just the bounded message, not
     // on the original failure or its recovery fields.
@@ -293,15 +428,17 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
       }
       if (value === null || typeof value !== 'object') return value;
       if (unmodifiedNativeEvidence(value)) return value;
+      if (isProxy(value)) return '[error evidence unavailable]';
       if (seen.has(value)) return "[circular error evidence]";
       seen.add(value);
       const array = Array.isArray(value);
       const result = Object.create(null);
       const fields = array ? (result.entries = Object.create(null)) : result;
+      const nativeError = isNativeError(value);
       let names;
       try {
         if (array) result.original_length = descriptor(value, 'length')?.value;
-        names = value instanceof NativeError ? [...new Set(['name', 'message', 'cause', 'evidence', 'results',
+        names = nativeError ? [...new Set(['name', 'message', 'cause', 'evidence', 'results',
           ...keys(value).filter(key => key !== 'stack')])] :
           keys(value).filter(key => !(array && key === 'length'));
       } catch { return '[error evidence unavailable]'; }
@@ -316,17 +453,18 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
       }
       const selectedNames = names.slice(0, 64);
       for (const [index, key] of selectedNames.entries()) {
-        if (value === failureDetails && key === 'selector_branches') continue;
         if (remaining <= 0) { result.details_omitted = true; break; }
         if (key.length > 512 || key.length + 8 > remaining) { result.details_omitted = true; continue; }
         remaining -= key.length + 8;
         // Diagnostic getters must not prevent successful siblings from printing.
         try {
           let field = descriptor(value, key);
-          if (!field && value instanceof NativeError && key === 'name') {
-            field = descriptor(prototype(value), key);
+          if (!field && nativeError && key === 'name') {
+            const proto = prototype(value);
+            if (proto !== null && !isProxy(proto)) field = descriptor(proto, key);
           }
-          if (field && 'value' in field && repeatsToolFailure(value, key, field.value)) continue;
+          if (key === 'message' && field && 'value' in field &&
+              repeatsToolFailure(value, field.value)) continue;
           if (field) {
             // A caught graph Error goes through toJSON before the replacer.
             // Partition its existing budget instead of letting an early body
@@ -337,7 +475,7 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
             const displayValue = value === failure && key === 'message' && syntaxMessage !== undefined
               ? syntaxMessage : field.value;
             fields[key] = 'value' in field ? bounded(displayValue, depth + 1,
-              value instanceof NativeError && key === 'results') : '[accessor omitted]';
+              nativeError && key === 'results') : '[accessor omitted]';
             if (settledNodes) remaining = available - (allowance - remaining);
           }
         } catch { fields[key] = '[error evidence unavailable]'; }
@@ -701,6 +839,39 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
     return undefined;
   }
   const budgetExceeded = new NativeError('Canonical JSON byte budget exceeded');
+  const cloneWorkExceeded = new NativeError('Error evidence exceeds the bounded clone work allowance');
+  function takeCloneWork(units = 1) {
+    if (cloneWork !== undefined && (cloneWork -= units) < 0) throw cloneWorkExceeded;
+  }
+  function withCloneWork(limit, render) {
+    const previous = cloneWork;
+    // A descriptor or object consumes at least one work unit, independent
+    // of how often its completed clone is later visited by JSON.stringify.
+    // Allow minimum diagnostic overhead for very small output limits.
+    cloneWork = Math.max(128, limit);
+    try { return render(); }
+    finally { cloneWork = previous; }
+  }
+  function jsonStringBytes(text, quoted, allowance) {
+    let bytes = quoted ? 2 : 0;
+    if (bytes + text.length > allowance) throw budgetExceeded;
+    for (let i = 0; i < text.length; ++i) {
+      const cp = charCodeAt(text, i);
+      if (quoted && (cp === 34 || cp === 92)) bytes += 2;
+      else if (quoted && cp < 32)
+        bytes += (cp === 8 || cp === 9 || cp === 10 || cp === 12 || cp === 13) ? 2 : 6;
+      else if (cp < 128) ++bytes;
+      else if (cp < 2048) bytes += 2;
+      else if (cp >= 0xd800 && cp <= 0xdfff) {
+        const next = charCodeAt(text, i + 1);
+        if (cp <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4; ++i;
+        } else bytes += quoted ? 6 : 3;
+      } else bytes += 3;
+      if (bytes > allowance) throw budgetExceeded;
+    }
+    return bytes;
+  }
   function canonicalReplacer(maxBytes) {
     let remaining = maxBytes, root = true;
     const parents = [];
@@ -714,30 +885,15 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
       remaining -= bytes;
     };
     const stringBytes = (text, quoted) => {
+      // Don't hash a huge string for the cache before rejecting its lower bound.
+      if (text.length + (quoted ? 2 : 0) > remaining) throw budgetExceeded;
       const cached = quoted && text.length >= 512 ? stringCosts?.get(text) : undefined;
       if (cached !== undefined) { take(cached); return; }
-      const before = remaining;
-      if (quoted) take(2);
-      // Every UTF-16 code unit needs at least one encoded byte. Reject a giant
-      // primitive before allocating another escaped copy of it.
-      if (text.length > remaining) throw budgetExceeded;
-      for (let i = 0; i < text.length; ++i) {
-        const cp = charCodeAt(text, i);
-        if (quoted && (cp === 34 || cp === 92)) take(2);
-        else if (quoted && cp < 32)
-          take([8, 9, 10, 12, 13].includes(cp) ? 2 : 6);
-        else if (cp < 128) take(1);
-        else if (cp < 2048) take(2);
-        else if (cp >= 0xd800 && cp <= 0xdfff) {
-          const next = charCodeAt(text, i + 1);
-          if (cp <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
-            take(4); ++i;
-          } else take(quoted ? 6 : 3);
-        } else take(3);
-      }
+      const bytes = jsonStringBytes(text, quoted, remaining);
+      take(bytes);
       if (quoted && text.length >= 512 && (stringCosts?.size || 0) < 256 &&
           cachedChars + text.length <= 4 * 1024 * 1024) {
-        (stringCosts ??= new Map()).set(text, before - remaining);
+        (stringCosts ??= new Map()).set(text, bytes);
         cachedChars += text.length;
       }
     };
@@ -904,20 +1060,147 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
       source: identity, selection: options, pointers}}));
   }
   function registerSourceRows(value, root, results) {
+    const trustedFrame = attributionRealmIntact();
     const rows = (values, path) => {
-      set(values, {recipeRoot: root, path, fragment: 'rows', root: value});
+      set(values, {recipeRoot: root, path, fragment: 'rows', root: value, trustedFrame});
       values.forEach((row, i) => {
         if (row === null || typeof row !== 'object') return;
         const rowPath = [...path, i];
-        set(row, {recipeRoot: root, path: rowPath, fragment: 'row', root: value});
+        set(row, {recipeRoot: root, path: rowPath, fragment: 'row', root: value, trustedFrame});
         if (row.selector?.kind === 'search' && isArray(row.value?.hydrated_ranges))
           rows(row.value.hydrated_ranges, [...rowPath, 'value', 'hydrated_ranges']);
       });
     };
     rows(results, ['results']);
   }
+  // Search transformations consume structured rows, never final [source ...]
+  // frames. Leave unchanged children at their original identities so the
+  // normal display traversal can still attribute and frame their bodies.
+  function registerSearchDisplay(value, original, context) {
+    if (!isArray(original?.files) || !inert(value, new Set()) || !same(value, original)) return;
+    const paged = hasOwn(original, 'pagination');
+    const multipattern = isArray(original.pattern);
+    const files = value.files.map(file => {
+      if (file === null || typeof file !== 'object' || isArray(file)) return file;
+      const display = {...file};
+      let changed = false;
+      if (paged && isSafeInteger(context) && context >= 0 &&
+          file.hydration?.complete === true && file.source?.complete === true &&
+          file.source.delivered_selection_complete === true) {
+        const source = projectPageSource(file, context);
+        if (source !== undefined) { display.source = source; changed = true; }
+      }
+      if (multipattern && isArray(file.pattern_counts)) {
+        display.pattern_counts = file.pattern_counts.map(item => {
+          if (!item || typeof item !== 'object' || !hasOwn(item, 'pattern')) return item;
+          const {pattern, ...count} = item;
+          changed = true;
+          return count;
+        });
+      }
+      if (original.complete === true && projectSearchLineRanges(display)) {
+        changed = true;
+        if (!paged) projectUniformSearchPreviews(display);
+      }
+      return changed ? display : file;
+    });
+    if (files.some((file, index) => file !== value.files[index]))
+      set(value, {original, projected: {...value, files}, searchContext: context});
+  }
+  function projectPageSource(file, context) {
+    if (!isArray(file.lines) || !file.lines.length) return undefined;
+    const hits = file.lines.map(row => row?.line);
+    if (!hits.every(line => isSafeInteger(line) && line > 0)) return undefined;
+    const source = file.source;
+    const entry = get(source);
+    const native = entry && entry.sourceFragments && same(source, entry.original);
+    const baseline = native ? entry.original : source;
+    const display = native ? sourceDisplay(entry.projected, baseline) : source;
+    const rows = display.results;
+    // Do not trim errors, mixed selectors, or references to other bodies.
+    if (!isArray(rows) || !isArray(baseline.results) || rows.length !== baseline.results.length ||
+        !rows.every(row => row && typeof row.text === 'string' && !hasOwn(row, 'shared') &&
+          (!hasOwn(row, 'status') || row.status === 'ok') &&
+          (!hasOwn(row, 'complete') || row.complete === true) &&
+          row.selector?.kind === 'lines' && isSafeInteger(row.selector.start) &&
+          isSafeInteger(row.selector.end))) return undefined;
+    const selectors = rows.map(row => row.selector);
+    if (hits.some(hit => !selectors.some(({start, end}) => start <= hit && hit <= end)))
+      return undefined;
+    const retained = [];
+    for (const [index, {start, end}] of selectors.entries()) {
+      if (hits.some(hit => start - hit <= context && hit - end <= context))
+        retained.push(index);
+    }
+    if (retained.length === rows.length) return undefined;
+    const trimmed = {...display, results: retained.map(index => rows[index]),
+      display_omitted_search_context_rows: rows.length - retained.length};
+    if (native) {
+      // This private view has no extraction identity. Pair each retained row
+      // with its own native coordinates; never reinterpret renumbered rows.
+      const frameOriginal = {...baseline, results: retained.map(index => baseline.results[index])};
+      set(trimmed, {original: trimmed, projected: trimmed, sourceFragments: true, frameOriginal});
+    }
+    return trimmed;
+  }
+  function projectSearchLineRanges(file) {
+    if (hasOwn(file, 'line_ranges') || !isArray(file.lines) || file.lines.length < 16) return false;
+    const ranges = [];
+    for (const row of file.lines) {
+      const line = row?.line;
+      if (!isSafeInteger(line) || line <= 0) return false;
+      const last = ranges[ranges.length - 1];
+      if (last) {
+        if (line <= last[1]) return false;
+        if (line === last[1] + 1) { last[1] = line; continue; }
+      }
+      ranges.push([line, line]);
+      if (ranges.length > Math.floor(file.lines.length / 4)) return false;
+    }
+    file.lines = file.lines.map(({line, ...row}) => row);
+    file.line_ranges = ranges;
+    return true;
+  }
+  function projectUniformSearchPreviews(file) {
+    if (['source', 'hydration', 'line_texts', 'line_pattern_counts'].some(key => hasOwn(file, key)))
+      return;
+    const counts = file.lines[0]?.pattern_counts;
+    if (!isArray(counts) || !file.lines.every(row =>
+        keys(row).length === 2 && typeof row.text === 'string' && same(row.pattern_counts, counts)))
+      return;
+    file.line_texts = file.lines.map(row => row.text);
+    file.line_pattern_counts = counts;
+    delete file.lines;
+  }
+  // This shape is a real read-file search selector, not the script-visible
+  // search_files helper's reassembled object. Keep the original match count
+  // even when the native display recipe packs the hit coordinates.
+  function wholeNativeSearch(entry, value, rendered) {
+    if (entry?.extractionSource !== true || entry.namespace !== null ||
+        entry.toolName !== 'read_file' || !same(value, entry.original)) return undefined;
+    const {path, results} = entry.original;
+    if (typeof path !== 'string' || !path.length || path.length > 1024 ||
+        utf8Size(path) > 1024 || !isArray(results) || results.length !== 1) return undefined;
+    const row = results[0], search = row?.value;
+    if (row?.selector?.kind !== 'search' || row.selector.start_byte > 0 ||
+        row.status !== 'ok' || row.complete !== true || !search ||
+        search.coverage_complete !== true || search.search_exhausted !== true ||
+        search.remaining_match_count !== 0 || !isArray(search.matches) ||
+        search.total_matches !== search.matches_returned ||
+        search.matches.length !== search.matches_returned || !search.matches.length) return undefined;
+    return {start: 0, end: utf8Size(rendered), path, hits: search.matches.length};
+  }
   return function project(value, original, projected, sourceFragments) {
     if (arguments.length === 0) return registerCommandEvidence;
+    if (arguments.length === 4 && original === 'search_display') {
+      attributionRealmIntact();
+      registerSearchDisplay(value, projected, sourceFragments);
+      return;
+    }
+    if (arguments.length === 3 && original === 'native_failure_message') {
+      registerNativeFailureMessage(value, projected);
+      return;
+    }
     if (arguments.length === 3 && original === 'native_file_results') {
       const root = lookup(value);
       if (root?.sourceFragments && isArray(projected)) registerSourceRows(value, root, projected);
@@ -945,6 +1228,7 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
     // Keep a small edit recipe, not a second copy of source text. Arbitrary
     // lookalike JSON never gains tool provenance.
     if (arguments.length === 2 && original === 'capture_presentation') {
+      attributionRealmIntact();
       if (!inert(value, new Set(), 0, true)) return [];
       const records = [];
       const delta = (before, after, path = [], edits = []) => {
@@ -974,7 +1258,12 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
         if (source && same(item, sourceSnapshot(source)))
           records.push({path, extractionTool: source.tool, extractionCallId: source.callId});
         const entry = get(item);
-        if (entry && same(item, entry.original) && (!entry.root || same(entry.root, entry.rootOriginal))) {
+        const unchanged = entry && same(item, entry.original) && (!entry.root || same(entry.root, entry.rootOriginal));
+        if (unchanged && hasOwn(entry, 'searchContext')) {
+          // Restore this recipe after its children. Storing the whole projected
+          // envelope here would lose the identities of its native sources.
+          records.push({path, searchContext: entry.searchContext});
+        } else if (unchanged) {
           const display = entry.fragment ? standaloneFragment(entry.projected, entry.rootOriginal) : entry.projected;
           const source = entry.rootOriginal;
           records.push({path, edits: delta(item, display), fragment: entry.fragment,
@@ -995,11 +1284,17 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
       return records;
     }
     if (arguments.length === 3 && original === 'restore_presentation') {
+      attributionRealmIntact();
       const clone = item => project(project(item, 'serialize'), 'parse');
+      const searches = [];
       for (const record of projected) {
         let target = value;
         for (const key of record.path) target = descriptor(target, key)?.value;
         if (!target || typeof target !== 'object') continue;
+        if (hasOwn(record, 'searchContext')) {
+          searches.push([target, record.searchContext]);
+          continue;
+        }
         if (record.commandOutput) {
           if (isArray(descriptor(target, 'observations')?.value) &&
               descriptor(target, 'terminal') && !descriptor(target, 'output'))
@@ -1028,27 +1323,32 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
           project(root, clone(root), shown, true);
         } else project(target, clone(target), display, record.sourceFragments);
       }
+      for (const [target, context] of searches.reverse())
+        registerSearchDisplay(target, clone(target), context);
       return;
     }
-    if (arguments.length === 3 && original === 'extract_result') return extractResult(value, projected);
+    if (arguments.length === 3 && original === 'extract_result') {
+      attributionRealmIntact();
+      return extractResult(value, projected);
+    }
     // The transport codec shares this cell-owned, captured serializer, not
     // script-overridable JSON methods. BigInt never silently becomes Number.
     if (arguments.length === 3 && original === 'graph_evidence') {
-      return graphEvidence(value, projected, (item, key) => {
+      return graphEvidence(value, projected, (item, key, allowance) => {
         // Preserve toJSON's original property-key argument while isolating
         // fields. This private wrapper cannot invoke a prototype serializer.
         const wrapper = Object.create(null);
         wrapper[key] = item;
-        const json = project(wrapper, 'canonical', projected);
-        if (typeof json !== 'string' || json === '{}') return undefined;
-        return stringSlice(json, stringify(key).length + 2, -1);
+        return project(wrapper, 'canonical', allowance + 2); // Private braces
       });
     }
-    if (arguments.length === 2 || (arguments.length === 3 && original === 'canonical')) {
+    if (arguments.length === 2 ||
+        (arguments.length === 3 && (original === 'canonical' || original === 'helper_evidence'))) {
       if (original === 'helper_evidence') {
         // Reserve exact controls globally, recursively, before optional body
         // previews. A coordinating node must not divide its leaves' allowance.
-        let remaining = 1024 * 1024, items = 0;
+        const limit = projected ?? 1024 * 1024;
+        let remaining = Math.min(1024 * 1024, limit), items = 0;
         const active = new Set();
         const body = new Set(['output', 'stdout', 'stderr', 'text', 'content', 'body', 'stack']);
         const controls = new Set(['status', 'results', 'reason', 'value', 'evidence',
@@ -1057,7 +1357,14 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
         const exact = (item, depth = 0) => {
           if (++items > 16384 || depth >= 64 || remaining < 32) return {details_omitted:true};
           if (item === null || typeof item !== 'object') {
-            const size = typeof item === 'string' ? stringify(item).length * 3 : 32;
+            let size = 32;
+            if (typeof item === 'string') {
+              try { size = jsonStringBytes(item, true, remaining); }
+              catch (error) {
+                if (error === budgetExceeded) return {details_omitted:true};
+                throw error;
+              }
+            }
             if (size > remaining) return {details_omitted:true};
             remaining -= size;
             return typeof item === 'bigint' ? {$bigint:item.toString()} : item;
@@ -1084,9 +1391,17 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
           return {key: name.length > 512 ? '[node identity omitted]' : name,
             value: field && 'value' in field ? exact(field.value) : '[accessor omitted]'};
         });
-        return stringify({bounded_helper_evidence: true, entries,
-          omitted_entries: Math.max(0, names.filter(name => name !== 'length').length - entries.length)},
-          (_key, item) => typeof item === 'bigint' ? {$bigint:item.toString()} : item);
+        const preview = {bounded_helper_evidence: true, entries,
+          omitted_entries: Math.max(0, names.filter(name => name !== 'length').length - entries.length)};
+        const charge = canonicalReplacer(limit);
+        try {
+          return stringify(preview, function(key, item) {
+            return charge.call(this, key, displayReplacer(key, item));
+          });
+        } catch (error) {
+          if (error === budgetExceeded) return null;
+          throw error;
+        }
       }
       if (original === 'parse') {
         return parseExact(value);
@@ -1095,8 +1410,12 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
       if (original === 'canonical') canonicalSerialization = true;
       try {
         if (arguments.length === 3 && original === 'canonical') {
-          try { return stringify(value, canonicalReplacer(projected)); }
-          catch (error) { if (error === budgetExceeded) return null; throw error; }
+          try {
+            return withCloneWork(projected, () => stringify(value, canonicalReplacer(projected)));
+          } catch (error) {
+            if (error === budgetExceeded) return null;
+            throw error;
+          }
         }
         return stringify(value, (_key, item) => {
           if (typeof item !== 'bigint') return item;
@@ -1129,15 +1448,18 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
     // Display uses its own budget while retaining its projection/framing
     // semantics. Charge within the same native traversal: never replay getters
     // or toJSON merely to estimate the eventual representation's size.
-    const displayLimit = arguments.length === 3 && original === 'display' ? projected : undefined;
+    const wantAttribution = arguments.length === 3 && original === 'display_attributed';
+    const displayLimit = arguments.length === 3 && (original === 'display' || wantAttribution)
+      ? projected : undefined;
     const render = (item, replace = displayReplacer) => {
       if (displayLimit === undefined) return stringify(item, replace);
       const charge = canonicalReplacer(displayLimit);
-      return stringify(item, function(key, value) {
+      return withCloneWork(displayLimit, () => stringify(item, function(key, value) {
         return charge.call(this, key, replace(key, value));
-      });
+      }));
     };
     try {
+    const stableRealm = wantAttribution && attributionRealmIntact();
     // A small unchanged command has no source body to frame or share.
     const direct = value !== null && typeof value === 'object' ? get(value) : undefined;
     if (direct && !direct.root && typeof direct.projected?.output === 'string' &&
@@ -1150,10 +1472,11 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
     let fragmentCache, framedBodies;
     const equalBodies = new Map();
     let internedChars = 0;
-    const append = (raw, owner) => {
+    const append = (raw, owner, trustedFrame) => {
       if (raw.texts.every(body => body.text.length < 512)) {
         for (const body of raw.texts) {
           if (body.header) body.header.body = texts.length + 1;
+          if (trustedFrame && trustedBodies.size < 256) trustedBodies.add(texts.length);
           texts.push(body);
         }
         return;
@@ -1167,6 +1490,7 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
         // Exact string-key equality shares rendering, never source identity.
         // Content interning is restricted to inert packets and bounded below;
         // all source labels and the existing mutation opt-outs remain intact.
+        if (trustedFrame && trustedBodies.size < 256) trustedBodies.add(texts.length);
         if (first !== undefined && body.text.length >= 512 && texts[first].text === body.text) {
           texts.push({...body, same_as_body: first + 1});
         } else {
@@ -1182,6 +1506,10 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
       });
     };
     const roots = inert(value, new Set()) ? new Map() : undefined;
+    // No attribution is shared across renders, even when a getter, proxy or
+    // other serializer invokes a different display before this one finishes.
+    const attribute = wantAttribution && stableRealm && roots !== undefined;
+    const trustedBodies = attribute ? new Set() : undefined;
     // No getters, proxies or user serializers can run in an inert batch.
     // Repeated registered objects therefore share framing within this call only.
     const frames = roots ? new Map() : undefined;
@@ -1193,7 +1521,7 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
     };
     const rendered = render(value, (_key, item) => {
       if (typeof item === 'bigint') return displayReplacer(_key, item);
-      if (item instanceof NativeError) return errorProjection(item);
+      if (isNativeError(item)) return errorProjection(item);
       const command = commandEvidenceOf(item);
       if (command?.terminal && descriptor(item, 'terminal')?.value === command.terminal &&
           descriptor(item, 'observations')?.value === command.observations &&
@@ -1233,10 +1561,14 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
       }
       const entry = item !== null && typeof item === 'object' ? get(item) : undefined;
       if (!entry) return item;
+      // With custom callbacks in this traversal, even a later sibling can
+      // expose cached recipes to replaced prototype methods.
+      if (!roots) attributionQuarantined = true;
+      const trustedFrame = attribute && (entry.extractionSource === true || entry.trustedFrame === true);
       if (frames?.has(item)) {
         const {raw, display} = frames.get(item);
         if (raw === undefined) return display;
-        append(raw, entry.original);
+        append(raw, entry.original, trustedFrame);
         return raw.envelope;
       }
       if (!same(item, entry.original)) {
@@ -1263,18 +1595,28 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
         return raw.envelope;
       }
       if (!unchangedRoot(entry)) return item;
+      const frameOriginal = entry.frameOriginal || entry.original;
       const display = entry.fragment ? standaloneFragment(entry.projected, entry.rootOriginal,
         fragmentCache ??= new Map()) : entry.sourceFragments
-          ? sourceDisplay(entry.projected, entry.original) : entry.projected;
-      const raw = rawText(display, entry.fragment, entry.rootOriginal || entry.original, entry.original);
+          ? sourceDisplay(entry.projected, frameOriginal) : entry.projected;
+      const raw = rawText(display, entry.fragment, entry.rootOriginal || frameOriginal, frameOriginal);
       frames?.set(item, {raw, display});
       if (raw === undefined) return display;
-      append(raw, entry.original);
+      append(raw, entry.original, trustedFrame);
       return raw.envelope;
     });
-    if (!texts.length) return rendered;
+    let search;
+    if (attribute && !attributionQuarantined && typeof rendered === 'string')
+      search = wholeNativeSearch(direct, value, rendered);
+    const finish = (text, source_frames) => {
+      if ((!source_frames.length && !search) || !attributionRealmIntact()) return text;
+      // This private return value is consumed only by the native display
+      // callback. User output can be a string, never this tuple.
+      return [text, stringify({source_frames, search_records: search ? [search] : []})];
+    };
+    if (!texts.length) return search ? finish(rendered, []) : rendered;
     let used = utf8Size(rendered) + 1;
-    const outputFrames = [];
+    const outputFrames = [], sourceFrames = [];
     for (const [index, body] of texts.entries()) {
       const label = render({body: index + 1, ...body.source, same_as_body: body.same_as_body});
       const raw = body.same_as_body === undefined ? body.text : '';
@@ -1283,11 +1625,15 @@ const PROJECTOR: &str = r#"((isProxy, boxedKind, projectTool) => {
       // and the complete frame before allocating any concatenated copy.
       if (displayLimit !== undefined && used + framingBytes + raw.length > displayLimit)
         throw budgetExceeded;
-      used += framingBytes + utf8Size(raw);
+      const labelStart = used + (index ? 1 : 0);
+      const bodyStart = used + framingBytes;
+      used = bodyStart + utf8Size(raw);
       if (displayLimit !== undefined && used > displayLimit) throw budgetExceeded;
+      if (!attributionQuarantined && trustedBodies?.has(index))
+        sourceFrames.push({label_start: labelStart, body_start: bodyStart, body_end: used});
       outputFrames.push('[source ' + label + ']\n' + raw);
     }
-    return rendered + '\n' + outputFrames.join('\n');
+    return finish(rendered + '\n' + outputFrames.join('\n'), sourceFrames);
     } catch (error) {
       if (displayLimit !== undefined && error === budgetExceeded) return null;
       throw error;
@@ -1608,6 +1954,14 @@ fn is_proxy_callback(
     retval.set_bool(args.get(0).is_proxy());
 }
 
+fn is_native_error_callback(
+    _scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut retval: v8::ReturnValue,
+) {
+    retval.set_bool(args.get(0).is_native_error());
+}
+
 fn boxed_value_kind_callback(
     _scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
@@ -1641,9 +1995,20 @@ pub(super) fn prepare(
         .ok_or_else(|| "failed to install JSON wrapper brand checks".to_string())?;
     let project_tool = v8::Function::new(scope, project_tool_callback)
         .ok_or_else(|| "failed to install lazy output projection".to_string())?;
+    let is_native_error = v8::Function::new(scope, is_native_error_callback)
+        .ok_or_else(|| "failed to install error brand check".to_string())?;
     let receiver = v8::undefined(scope).into();
     let function = factory
-        .call(scope, receiver, &[is_proxy.into(), boxed_kind.into(), project_tool.into()])
+        .call(
+            scope,
+            receiver,
+            &[
+                is_proxy.into(),
+                boxed_kind.into(),
+                project_tool.into(),
+                is_native_error.into(),
+            ],
+        )
         .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok())
         .ok_or_else(|| "failed to initialize output projector".to_string())?;
     Ok(v8::Global::new(scope, function))
@@ -1774,147 +2139,20 @@ pub(super) fn register_search_projection_callback(
 ) {
     let value = args.get(0);
     let Ok(Some(raw)) = super::value::v8_value_to_json(scope, value) else { return };
-    // Extend the existing display, including nested source recipes. Building
-    // from raw bytes would discard their already-verified compaction benefits.
-    let Some(display) = stringify(scope, value) else { return };
-    let Ok(mut projected) = serde_json::from_str::<Value>(&display.to_rust_string_lossy(scope)) else { return };
-    let Some(files) = projected.get_mut("files").and_then(Value::as_array_mut) else { return };
-    let context_lines = args.get(1).uint32_value(scope).map(u64::from);
-    let paged = raw.get("pagination").is_some();
-    let multipattern = raw.get("pattern").is_some_and(Value::is_array);
-    let mut changed = false;
-    for (index, file) in files.iter_mut().enumerate() {
-        let complete_source = raw.pointer(&format!("/files/{index}")).is_some_and(|original| {
-            original.get("path") == file.get("path")
-                && original.pointer("/hydration/complete") == Some(&Value::Bool(true))
-                && original.pointer("/source/complete") == Some(&Value::Bool(true))
-                && original.pointer("/source/delivered_selection_complete") == Some(&Value::Bool(true))
-        });
-        if paged && complete_source && let Some(context) = context_lines {
-            changed |= project_page_source(file, context);
-        }
-        if multipattern && let Some(counts) = file.get_mut("pattern_counts").and_then(Value::as_array_mut) {
-            for count in counts {
-                if let Some(fields) = count.as_object_mut() {
-                    changed |= fields.remove("pattern").is_some();
-                }
-            }
-        }
-    }
-    if raw.get("complete") == Some(&Value::Bool(true)) {
-        for file in files {
-            if project_search_line_ranges(file) {
-                changed = true;
-                if !paged {
-                    project_uniform_search_previews(file);
-                }
-            }
-        }
-    }
-    if changed {
-        let _ = register(scope, value, &raw, &projected, false);
-    }
-}
-
-/// Display-only: omit exactly the integer line field, reconstructible in order
-/// from inclusive ranges. Search cursors, script values and previews are unchanged.
-fn project_search_line_ranges(file: &mut Value) -> bool {
-    let Some(fields) = file.as_object_mut() else { return false };
-    if fields.contains_key("line_ranges") {
-        return false;
-    }
-    let Some(lines) = fields.get_mut("lines").and_then(Value::as_array_mut) else {
-        return false;
+    let Some(original) = json_to_v8(scope, &raw) else { return };
+    let Some(operation) = v8::String::new(scope, "search_display") else { return };
+    let context = match args.get(1).uint32_value(scope) {
+        Some(context) => v8::Integer::new_from_unsigned(scope, context).into(),
+        None => v8::null(scope).into(),
     };
-    if lines.len() < 16 {
-        return false;
-    }
-    let mut ranges = Vec::<[u64; 2]>::new();
-    for line in lines.iter() {
-        let Some(number) = line.get("line").and_then(Value::as_u64) else {
-            return false;
-        };
-        if number == 0 {
-            return false;
-        }
-        if let Some(last) = ranges.last_mut() {
-            if number <= last[1] {
-                return false;
-            }
-            if last[1].checked_add(1) == Some(number) {
-                last[1] = number;
-                continue;
-            }
-        }
-        ranges.push([number, number]);
-        if ranges.len() > lines.len() / 4 {
-            return false;
-        }
-    }
-    for line in lines {
-        if let Some(fields) = line.as_object_mut() {
-            fields.remove("line");
-        }
-    }
-    fields.insert("line_ranges".to_owned(), serde_json::json!(ranges));
-    true
-}
-
-/// Pack only plain previews whose exact per-line pattern counts are uniform.
-fn project_uniform_search_previews(file: &mut Value) {
-    let Some(fields) = file.as_object_mut() else { return };
-    if ["source", "hydration", "line_texts", "line_pattern_counts"]
-        .iter()
-        .any(|field| fields.contains_key(*field))
-    {
-        return;
-    }
-    let Some(lines) = fields.get_mut("lines").and_then(Value::as_array_mut) else { return };
-    let Some(counts) = lines.first().and_then(|line| line.get("pattern_counts")).filter(|v| v.is_array()) else {
+    let Some(function) = scope
+        .get_slot::<RuntimeState>()
+        .map(|state| v8::Local::new(scope, &state.output_projector))
+    else {
         return;
     };
-    if !lines.iter().all(|line| {
-        line.as_object().is_some_and(|row| {
-            row.len() == 2
-                && row.get("text").is_some_and(Value::is_string)
-                && row.get("pattern_counts") == Some(counts)
-        })
-    }) {
-        return;
-    }
-    let counts = counts.clone();
-    let texts = lines.iter_mut().map(|row| row["text"].take()).collect();
-    fields.remove("lines");
-    fields.insert("line_texts".to_owned(), Value::Array(texts));
-    fields.insert("line_pattern_counts".to_owned(), counts);
-}
-
-fn project_page_source(file: &mut Value, context: u64) -> bool {
-    let Some(lines) = file.get("lines").and_then(Value::as_array) else { return false };
-    let hits: Option<Vec<u64>> = lines.iter().map(|line| line.get("line").and_then(Value::as_u64)).collect();
-    let Some(hits) = hits.filter(|hits| !hits.is_empty()) else { return false };
-    let Some(source) = file.get_mut("source") else { return false };
-    let Some(rows) = source.get("results").and_then(Value::as_array) else { return false };
-    // Unknown/error/shared/framed selections retain the full existing display.
-    // Never infer membership from row position or sever a body dependency.
-    let bounds: Option<Vec<(u64,u64)>> = rows.iter().map(|row| {
-        if row.get("shared").is_some() || row.get("text").and_then(Value::as_str).is_none()
-            || row.get("status").is_some_and(|status| status != "ok")
-            || row.get("complete").is_some_and(|complete| complete != true)
-            || row.pointer("/selector/kind")?.as_str()? != "lines" { return None; }
-        Some((row.pointer("/selector/start")?.as_u64()?, row.pointer("/selector/end")?.as_u64()?))
-    }).collect();
-    let Some(bounds) = bounds else { return false };
-    if hits.iter().any(|hit| !bounds.iter().any(|(start,end)| start <= hit && hit <= end)) { return false; }
-    let selected: Vec<Value> = rows.iter().zip(&bounds).filter_map(|(row,(start,end))| {
-        hits.iter().any(|hit| *start <= hit.saturating_add(context) && *end >= hit.saturating_sub(context))
-            .then(|| row.clone())
-    }).collect();
-    if selected.len() == rows.len() { return false; }
-    let omitted = rows.len() - selected.len();
-    source["results"] = Value::Array(selected);
-    source["display_omitted_search_context_rows"] = serde_json::json!(omitted);
-    true
+    let receiver = v8::undefined(scope).into();
+    let _ = function.call(scope, receiver, &[value, operation.into(), original, context]);
 }
 
 pub(super) fn register(
@@ -1969,6 +2207,32 @@ pub(super) fn stringify_with_limit<'s>(
     Ok(value.and_then(|value| v8::Local::<v8::String>::try_from(value).ok()))
 }
 
+pub(super) fn stringify_attributed_with_limit<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'_, v8::Value>,
+    max_bytes: usize,
+) -> Result<Option<(v8::Local<'s, v8::String>, OutputAttribution)>, String> {
+    let Some(rendered) = bounded_json_codec_mode(scope, value, max_bytes, "display_attributed") else {
+        return Ok(None);
+    };
+    if rendered.is_null() {
+        return Err(format!("payload exceeds its limit of {max_bytes} bytes"));
+    }
+    if let Ok(text) = v8::Local::<v8::String>::try_from(rendered) {
+        return Ok(Some((text, OutputAttribution::default())));
+    }
+    Ok((|| {
+        let packet = v8::Local::<v8::Array>::try_from(rendered).ok()?;
+        let text = v8::Local::<v8::String>::try_from(packet.get_index(scope, 0)?).ok()?;
+        let attribution = packet.get_index(scope, 1)
+            .and_then(|json| v8::Local::<v8::String>::try_from(json).ok())
+            .filter(|json| json.utf8_length(scope) <= 24 * 1024)
+            .and_then(|json| serde_json::from_str(&json.to_rust_string_lossy(scope)).ok())
+            .unwrap_or_default();
+        Some((text, attribution))
+    })())
+}
+
 pub(super) fn json_codec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'_, v8::Value>,
@@ -1988,6 +2252,32 @@ pub(super) fn bounded_json_codec<'s>(
     max_bytes: usize,
 ) -> Option<v8::Local<'s, v8::Value>> {
     bounded_json_codec_mode(scope, value, max_bytes, "canonical")
+}
+
+pub(super) fn bounded_helper_evidence_json_codec<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'_, v8::Value>,
+    max_bytes: usize,
+) -> Option<v8::Local<'s, v8::Value>> {
+    bounded_json_codec_mode(scope, value, max_bytes, "helper_evidence")
+}
+
+pub(super) fn register_native_failure_message(
+    scope: &mut v8::PinScope<'_, '_>,
+    error: v8::Local<'_, v8::Value>,
+    message: v8::Local<'_, v8::String>,
+) {
+    let Some(function) = scope
+        .get_slot::<RuntimeState>()
+        .map(|state| v8::Local::new(scope, &state.output_projector))
+    else {
+        return;
+    };
+    let Some(operation) = v8::String::new(scope, "native_failure_message") else {
+        return;
+    };
+    let receiver = v8::undefined(scope).into();
+    let _ = function.call(scope, receiver, &[error, operation.into(), message.into()]);
 }
 
 pub(super) fn bounded_graph_json_codec<'s>(

@@ -22,7 +22,6 @@ use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fs;
 use std::io;
 use std::path::Component;
 use std::path::Path;
@@ -292,7 +291,7 @@ pub fn find_marketplace_plugin(
         }
 
         if let Some(plugin) =
-            resolve_marketplace_plugin_entry(marketplace_path, &marketplace_name, plugin)?
+            resolve_marketplace_plugin_entry(marketplace_path, &marketplace_name, plugin, /*include_metadata*/ true)?
         {
             return Ok(plugin);
         }
@@ -434,7 +433,7 @@ fn read_and_expand_marketplace(
         // Refresh deletion decisions need the declared inventory, including unusable sources.
         declared_names.extend(raw.plugins.iter().map(|plugin| plugin.name.clone()));
     }
-    expand_marketplace(path, &root, source_identity, raw, selected_plugin)
+    expand_marketplace(path, &root, source_identity, raw, selected_plugin, MarketplaceListingMode::Full)
 }
 
 fn read_marketplace_source_identity(
@@ -460,12 +459,32 @@ fn confirm_marketplace_source_identity(
     Ok(())
 }
 
+/// Display listings defer metadata for product-ineligible declarations. The
+/// declaration still participates in first-source precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarketplaceListingMode {
+    Full,
+    ProductFiltered(Option<Product>),
+}
+
+impl MarketplaceListingMode {
+    pub(crate) fn includes_metadata(self, products: Option<&[Product]>) -> bool {
+        match (self, products) {
+            (Self::Full, _) | (_, None) => true,
+            (Self::ProductFiltered(_), Some([])) => false,
+            (Self::ProductFiltered(product), Some(products)) => product
+                .is_some_and(|product| product.matches_product_restriction(products)),
+        }
+    }
+}
+
 fn expand_marketplace(
     path: &AbsolutePathBuf,
     root: &AbsolutePathBuf,
     source_identity: String,
     marketplace: RawMarketplaceManifest,
     selected_plugin: Option<&str>,
+    mode: MarketplaceListingMode,
 ) -> Result<Marketplace, MarketplaceError> {
     let mut plugins = Vec::new();
 
@@ -473,7 +492,10 @@ fn expand_marketplace(
         if selected_plugin.is_some_and(|name| name != plugin.name.as_str()) {
             continue;
         }
-        let plugin = match resolve_marketplace_plugin_entry(path, &marketplace.name, plugin) {
+        let include_metadata = mode.includes_metadata(plugin.policy.products.as_deref());
+        let plugin = match resolve_marketplace_plugin_entry(
+            path, &marketplace.name, plugin, include_metadata,
+        ) {
             Ok(Some(plugin)) => plugin,
             Ok(None) => continue,
             Err(MarketplaceError::InvalidPlugin(message)) => {
@@ -577,14 +599,14 @@ struct MarketplaceSourceSnapshot {
 
 enum MarketplaceCatalogSnapshot {
     Raw(RawMarketplaceManifest),
-    Expanded(Marketplace),
+    Expanded(MarketplaceListingMode, Marketplace),
 }
 
 impl MarketplaceCatalogSnapshot {
     fn name(&self) -> &str {
         match self {
             Self::Raw(raw) => &raw.name,
-            Self::Expanded(marketplace) => &marketplace.name,
+            Self::Expanded(_, marketplace) => &marketplace.name,
         }
     }
 }
@@ -598,11 +620,18 @@ fn read_marketplace_listing(
     path: &AbsolutePathBuf,
     cached: Option<&MarketplaceSourceSnapshot>,
     save_snapshot: bool,
+    mode: MarketplaceListingMode,
     include: &impl Fn(&AbsolutePathBuf, &str) -> bool,
 ) -> Result<MarketplaceListingRead, MarketplaceError> {
     let root = marketplace_root_dir(path)?;
     let source_identity = read_marketplace_source_identity(path, &root)?;
-    let raw = if let Some(cached) = cached.filter(|cached| cached.source_identity == source_identity)
+    let raw = if let Some(cached) = cached.filter(|cached| {
+        cached.source_identity == source_identity
+            && match &cached.catalog {
+                MarketplaceCatalogSnapshot::Raw(_) => true,
+                MarketplaceCatalogSnapshot::Expanded(cached_mode, _) => *cached_mode == mode,
+            }
+    })
     {
         if !include(path, cached.catalog.name()) {
             return Ok(MarketplaceListingRead {
@@ -611,7 +640,7 @@ fn read_marketplace_listing(
             });
         }
         match &cached.catalog {
-            MarketplaceCatalogSnapshot::Expanded(marketplace) => {
+            MarketplaceCatalogSnapshot::Expanded(_, marketplace) => {
                 return Ok(MarketplaceListingRead {
                     marketplace: Some(marketplace.clone()),
                     snapshot: None,
@@ -640,10 +669,11 @@ fn read_marketplace_listing(
         source_identity.clone(),
         raw,
         /*selected_plugin*/ None,
+        mode,
     )?;
     let snapshot = save_snapshot.then(|| MarketplaceSourceSnapshot {
         source_identity,
-        catalog: MarketplaceCatalogSnapshot::Expanded(marketplace.clone()),
+        catalog: MarketplaceCatalogSnapshot::Expanded(mode, marketplace.clone()),
     });
     Ok(MarketplaceListingRead {
         marketplace: Some(marketplace),
@@ -659,6 +689,7 @@ pub(crate) fn list_configured_marketplaces_with_home(
     include: impl Fn(&AbsolutePathBuf, &str) -> bool,
     mut observations: Option<&mut HashMap<AbsolutePathBuf, ConfiguredMarketplaceRootObservation>>,
     discover: bool,
+    mode: MarketplaceListingMode,
     discovery_cache: &mut MarketplaceDiscoveryCache,
 ) -> MarketplaceListOutcome {
     let MarketplaceDiscoveryCache {
@@ -730,7 +761,7 @@ pub(crate) fn list_configured_marketplaces_with_home(
             let found_path = listing_path.is_some();
             let listing = listing_path.filter(|path| !seen.contains(path)).map(|path| {
                 let cached = snapshots.as_ref().and_then(|snapshots| snapshots.get(&path));
-                let result = read_marketplace_listing(&path, cached, snapshots.is_some(), &include);
+                let result = read_marketplace_listing(&path, cached, snapshots.is_some(), mode, &include);
                 (path, result)
             });
             (observation, found_path, listing)
@@ -883,7 +914,7 @@ fn discover_marketplace_path_from_root_with_manifest(
 fn load_raw_marketplace_manifest(
     path: &AbsolutePathBuf,
 ) -> Result<RawMarketplaceManifest, MarketplaceError> {
-    let contents = fs::read_to_string(path.as_path()).map_err(|err| {
+    let contents = crate::manifest::read_manifest_text(path.as_path()).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
             MarketplaceError::MarketplaceNotFound {
                 path: path.to_path_buf(),
@@ -902,6 +933,7 @@ fn resolve_marketplace_plugin_entry(
     marketplace_path: &AbsolutePathBuf,
     marketplace_name: &str,
     plugin: RawMarketplaceManifestPlugin,
+    include_metadata: bool,
 ) -> Result<Option<ResolvedMarketplacePlugin>, MarketplaceError> {
     let RawMarketplaceManifestPlugin {
         name,
@@ -913,6 +945,25 @@ fn resolve_marketplace_plugin_entry(
     let Some(source) = resolve_supported_plugin_source(marketplace_path, &name, source) else {
         return Ok(None);
     };
+    let plugin_id = PluginId::new(name.clone(), marketplace_name.to_string()).map_err(|err| match err {
+        PluginIdError::Invalid(message) => MarketplaceError::InvalidPlugin(message),
+    })?;
+    let policy = MarketplacePluginPolicy {
+        installation: policy.installation,
+        authentication: policy.authentication,
+        products: policy.products,
+    };
+    if !include_metadata {
+        return Ok(Some(ResolvedMarketplacePlugin {
+            plugin_id,
+            source,
+            policy,
+            interface: None,
+            manifest: None,
+            manifest_fallback: marketplace_plugin_manifest_fallback(&name, None, JsonMap::new()),
+        }));
+    }
+
     let manifest_fallback =
         marketplace_plugin_manifest_fallback(&name, category.as_deref(), manifest_fields);
 
@@ -941,15 +992,9 @@ fn resolve_marketplace_plugin_entry(
     );
 
     Ok(Some(ResolvedMarketplacePlugin {
-        plugin_id: PluginId::new(name, marketplace_name.to_string()).map_err(|err| match err {
-            PluginIdError::Invalid(message) => MarketplaceError::InvalidPlugin(message),
-        })?,
+        plugin_id,
         source,
-        policy: MarketplacePluginPolicy {
-            installation: policy.installation,
-            authentication: policy.authentication,
-            products: policy.products,
-        },
+        policy,
         interface,
         manifest,
         manifest_fallback,
@@ -1279,7 +1324,7 @@ fn normalize_optional_npm_registry(
             message: format!("invalid npm plugin source registry: {registry}"),
         });
     }
-    Ok(Some(registry))
+    Ok(Some(parsed.to_string()))
 }
 
 fn normalize_optional_npm_source_field(

@@ -48,6 +48,13 @@ impl OutputDeltaRecovery {
         !state.stopped || state.seen[index] < self.cap
     }
 
+    /// Continue counting after the bounded suffix is full without allocating.
+    pub(super) fn record_unretained(&self, stderr: bool, bytes: usize) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen = &mut state.seen[usize::from(stderr)];
+        *seen = seen.saturating_add(bytes);
+    }
+
     /// Truncation is independent of whether the first-hop event was admitted.
     pub fn cap_reached(&self) -> (bool, bool) {
         let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

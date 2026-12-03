@@ -421,7 +421,8 @@ async fn select_and_deliver(
             } else {
                 command_limit / 2
             };
-            let smaller = smaller.min(command_limit.saturating_sub(1));
+            // Fixed metadata can make a ratio arbitrarily close to one.
+            let smaller = smaller.min(command_limit - command_limit.div_ceil(4));
             if !has_source
                 || (!shrunk && halved_after_stall)
                 || smaller == 0
@@ -1024,7 +1025,7 @@ async fn drain_recovery_snapshot_for_delivery(
             / bytes.max(1);
         let smaller = smaller
             .saturating_sub(margin)
-            .min(token_ceiling.saturating_sub(1));
+            .min(token_ceiling - token_ceiling.div_ceil(4));
         if smaller == 0 || cancellation_token.is_cancelled() {
             return Err(ReadToolOutputError::InvalidRange(
                 "Recovery metadata cannot fit the current delivery budget; request fewer or narrower selectors.".into(),

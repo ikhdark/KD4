@@ -90,15 +90,21 @@ function Ensure-UserPathContains([string] $Segment) {
 }
 
 function Ensure-EnvDefault([string] $Name, [string] $Value) {
-  # Supply a default without overriding a value chosen for this process or user.
-  if (-not [Environment]::GetEnvironmentVariable($Name, 'Process')) {
-    [Environment]::SetEnvironmentVariable($Name, $Value, 'Process')
-  }
+  # Honor Process > User > Machine > the setup default.
+  $processValue = [Environment]::GetEnvironmentVariable($Name, 'Process')
+  $userValue = $null
+  $machineValue = $null
   try {
-    if (-not [Environment]::GetEnvironmentVariable($Name, 'User')) {
+    $userValue = [Environment]::GetEnvironmentVariable($Name, 'User')
+    $machineValue = [Environment]::GetEnvironmentVariable($Name, 'Machine')
+    if (-not $userValue -and -not $machineValue) {
       [Environment]::SetEnvironmentVariable($Name, $Value, 'User')
     }
   } catch {}
+  if (-not $processValue) {
+    $effective = if ($userValue) { $userValue } elseif ($machineValue) { $machineValue } else { $Value }
+    [Environment]::SetEnvironmentVariable($Name, $effective, 'Process')
+  }
 }
 
 function Assert-LastExitCode([string] $Description) {

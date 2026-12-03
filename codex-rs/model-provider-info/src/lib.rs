@@ -497,13 +497,16 @@ impl ModelProviderInfo {
 
     pub fn uses_openai_actor_authorization(&self) -> bool {
         !self.requires_openai_auth
-            && self.http_headers.as_ref().is_some_and(|headers| {
-                headers.iter().any(|(name, value)| {
-                    name.eq_ignore_ascii_case(OPENAI_ACTOR_AUTHORIZATION_HEADER)
-                        && !value.trim().is_empty()
+            && self
+                .build_header_map(/*include_environment_values*/ true)
+                .is_ok_and(|headers| {
+                    headers
+                        .get(OPENAI_ACTOR_AUTHORIZATION_HEADER)
+                        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+                        .is_some_and(|value| !value.trim().is_empty())
                 })
-            })
     }
+
 
     pub fn is_amazon_bedrock(&self) -> bool {
         matches!(self.kind, ProviderKind::AmazonBedrock | ProviderKind::AmazonBedrockRuntime)

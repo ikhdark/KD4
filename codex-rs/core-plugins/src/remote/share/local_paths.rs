@@ -1,4 +1,3 @@
-use codex_file_system::write_atomically;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
 use serde::Serialize;
@@ -19,7 +18,7 @@ static PENDING_UPDATES: Mutex<BTreeMap<PathBuf, VecDeque<LocalPathUpdate>>> =
 
 struct LocalPathUpdate {
     mutation: Option<LocalPathMutation>,
-    completion: oneshot::Sender<()>,
+    completion: oneshot::Sender<io::Result<()>>,
 }
 
 struct LocalPathMutation {
@@ -46,7 +45,7 @@ pub(super) fn enqueue_plugin_share_local_path_update(
     codex_home: &Path,
     remote_plugin_id: String,
     local_plugin_path: Option<AbsolutePathBuf>,
-) -> oneshot::Receiver<()> {
+) -> oneshot::Receiver<io::Result<()>> {
     let path = plugin_share_local_paths_path(codex_home);
     let (completion, wait) = oneshot::channel();
     let mut all_pending = PENDING_UPDATES
@@ -79,7 +78,7 @@ pub(super) fn enqueue_plugin_share_local_path_update(
 // just displaying it. Fence any updates that already own this mapping path.
 pub(super) fn fence_pending_plugin_share_local_path_updates(
     codex_home: &Path,
-) -> Option<oneshot::Receiver<()>> {
+) -> Option<oneshot::Receiver<io::Result<()>>> {
     let path = plugin_share_local_paths_path(codex_home);
     let mut all_pending = PENDING_UPDATES
         .lock()
@@ -100,27 +99,49 @@ struct LocalPathUpdateWorker {
 
 impl LocalPathUpdateWorker {
     fn drain(mut self) {
+        const MAX_UPDATES_PER_COMMIT: usize = 64;
+
         loop {
-            let update = {
+            let batch = {
                 let mut all_pending = PENDING_UPDATES
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match all_pending
-                    .get_mut(&self.path)
-                    .and_then(VecDeque::pop_front)
+                let queue = all_pending.get_mut(&self.path).expect("registered update worker");
+                let Some(first) = queue.pop_front() else {
+                    all_pending.remove(&self.path);
+                    self.registered = false;
+                    return;
+                };
+                if first.mutation.is_none() {
+                    let _ = first.completion.send(Ok(()));
+                    continue;
+                }
+                let mut batch = vec![first];
+                while batch.len() < MAX_UPDATES_PER_COMMIT
+                    && queue.front().is_some_and(|update| update.mutation.is_some())
                 {
-                    Some(update) => update,
-                    None => {
-                        all_pending.remove(&self.path);
-                        self.registered = false;
-                        return;
+                    if let Some(update) = queue.pop_front() {
+                        batch.push(update);
                     }
                 }
+                batch
             };
-            if let Some(mutation) = update.mutation {
-                apply_local_path_mutation(&self.path, mutation);
+            let (mutations, completions): (Vec<_>, Vec<_>) = batch.into_iter()
+                .map(|update| (update.mutation.expect("mutation batch"), update.completion))
+                .unzip();
+            match apply_local_path_mutations(&self.path, mutations) {
+                Ok(results) => {
+                    for (completion, result) in completions.into_iter().zip(results) {
+                        let _ = completion.send(result);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(path = %self.path.display(), "failed to persist share local paths: {error}");
+                    for completion in completions {
+                        let _ = completion.send(Err(io::Error::new(error.kind(), error.to_string())));
+                    }
+                }
             }
-            let _ = update.completion.send(());
         }
     }
 }
@@ -143,57 +164,57 @@ impl Drop for LocalPathUpdateWorker {
     }
 }
 
-fn apply_local_path_mutation(path: &Path, mutation: LocalPathMutation) {
-    let LocalPathMutation {
-        remote_plugin_id,
-        local_plugin_path,
-    } = mutation;
-    if let Some(local_plugin_path) = local_plugin_path {
-        if let Err(err) = record_plugin_share_local_path(path, &remote_plugin_id, local_plugin_path) {
-            tracing::warn!(%remote_plugin_id, "failed to record plugin share local path mapping: {err}");
-        }
-    } else if let Err(err) = remove_plugin_share_local_path(path, &remote_plugin_id) {
-        tracing::warn!(%remote_plugin_id, "failed to remove plugin share local path mapping: {err}");
-    }
-}
-
-fn record_plugin_share_local_path(
+fn apply_local_path_mutations(
     path: &Path,
-    remote_plugin_id: &str,
-    plugin_path: AbsolutePathBuf,
-) -> io::Result<()> {
+    mutations: Vec<LocalPathMutation>,
+) -> io::Result<Vec<io::Result<()>>> {
     let _file_guard = codex_file_system::acquire_atomic_write_lock(path)?;
     let mut mapping = read_plugin_share_local_paths_for_update(path)?;
-    if mapping.get(remote_plugin_id) == Some(&plugin_path) {
-        return Ok(());
+    let mut changed = false;
+    let mut results = Vec::with_capacity(mutations.len());
+    for LocalPathMutation { remote_plugin_id, local_plugin_path } in mutations {
+        if let Some(local_plugin_path) = local_plugin_path {
+            if let Err(error) = check_share_path_owner(&mapping, &local_plugin_path, Some(&remote_plugin_id)) {
+                results.push(Err(error));
+                continue;
+            }
+            if mapping.get(&remote_plugin_id) != Some(&local_plugin_path) {
+                mapping.insert(remote_plugin_id, local_plugin_path);
+                changed = true;
+            }
+        } else {
+            changed |= mapping.remove(&remote_plugin_id).is_some();
+        }
+        results.push(Ok(()));
     }
-    mapping.insert(remote_plugin_id.to_string(), plugin_path);
-    write_plugin_share_local_paths(path, mapping)
+    if changed {
+        write_plugin_share_local_paths(path, mapping)?;
+    }
+    Ok(results)
 }
 
-fn remove_plugin_share_local_path(path: &Path, remote_plugin_id: &str) -> io::Result<()> {
-    let _file_guard = codex_file_system::acquire_atomic_write_lock(path)?;
-    let mapping = match read_plugin_share_local_paths(path) {
-        Ok(mut mapping) => {
-            if mapping.remove(remote_plugin_id).is_none() {
-                return Ok(());
-            }
-            mapping
-        }
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => BTreeMap::new(),
-        Err(err) => return Err(err),
-    };
-    write_plugin_share_local_paths(path, mapping)
+pub(super) fn check_share_path_owner(
+    mapping: &BTreeMap<String, AbsolutePathBuf>,
+    path: &AbsolutePathBuf,
+    remote_plugin_id: Option<&str>,
+) -> io::Result<()> {
+    if mapping.iter().any(|(id, mapped)| mapped == path && Some(id.as_str()) != remote_plugin_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("another remote plugin is already associated with {}", path.display()),
+        ));
+    }
+    Ok(())
 }
 
 fn read_plugin_share_local_paths(path: &Path) -> io::Result<BTreeMap<String, AbsolutePathBuf>> {
-    let contents = match std::fs::read_to_string(path) {
+    let contents = match super::super::cache_io::read(path) {
         Ok(contents) => contents,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(err) => return Err(err),
     };
 
-    let mapping = serde_json::from_str::<PluginShareLocalPaths>(&contents).map_err(|err| {
+    let mapping = serde_json::from_slice::<PluginShareLocalPaths>(&contents).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -229,11 +250,13 @@ fn write_plugin_share_local_paths(
         }
     }
 
-    let contents = serde_json::to_string_pretty(&PluginShareLocalPaths {
-        local_plugin_paths_by_remote_plugin_id: mapping,
-    })
-    .map_err(io::Error::other)?;
-    write_atomically(path, &format!("{contents}\n"))
+    super::super::cache_io::write(
+        path,
+        &PluginShareLocalPaths {
+            local_plugin_paths_by_remote_plugin_id: mapping,
+        },
+        /*pretty*/ true,
+    )
 }
 
 fn plugin_share_local_paths_path(codex_home: &Path) -> PathBuf {

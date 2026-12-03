@@ -35,6 +35,7 @@ from .v2_all import ModelReroutedNotification
 from .v2_all import ModelSafetyBufferingUpdatedNotification
 from .v2_all import ModelVerificationNotification
 from .v2_all import PlanDeltaNotification
+from .v2_all import ProcessExitUnconfirmedNotification
 from .v2_all import ProcessExitedNotification
 from .v2_all import ProcessOutputDeltaNotification
 from .v2_all import ProjectChangedNotification
@@ -96,6 +97,7 @@ GeneratedNotificationPayload: TypeAlias = (
     | ModelSafetyBufferingUpdatedNotification
     | ModelVerificationNotification
     | PlanDeltaNotification
+    | ProcessExitUnconfirmedNotification
     | ProcessExitedNotification
     | ProcessOutputDeltaNotification
     | ProjectChangedNotification
@@ -162,6 +164,7 @@ NOTIFICATION_MODELS: dict[str, type[BaseModel]] = {
     "model/rerouted": ModelReroutedNotification,
     "model/safetyBuffering/updated": ModelSafetyBufferingUpdatedNotification,
     "model/verification": ModelVerificationNotification,
+    "process/exitUnconfirmed": ProcessExitUnconfirmedNotification,
     "process/exited": ProcessExitedNotification,
     "process/outputDelta": ProcessOutputDeltaNotification,
     "project/changed": ProjectChangedNotification,
@@ -216,7 +219,10 @@ DIRECT_TURN_ID_NOTIFICATION_TYPES: tuple[type[BaseModel], ...] = (
     TurnPlanUpdatedNotification,
 )
 
-NESTED_TURN_NOTIFICATION_TYPES: tuple[type[BaseModel], ...] = (TurnStartedNotification,)
+NESTED_TURN_NOTIFICATION_TYPES: tuple[type[BaseModel], ...] = (
+    TurnCompletedNotification,
+    TurnStartedNotification,
+)
 
 
 def notification_turn_id(payload: BaseModel) -> str | None:

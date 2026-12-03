@@ -66,43 +66,47 @@ impl SkillsWatcher {
         }
     }
 
-    pub(crate) async fn register_runtime_extra_roots(
+    pub(crate) async fn set_runtime_extra_roots(
         self: &Arc<Self>,
-        extra_roots: &[AbsolutePathBuf],
+        extra_roots: Vec<AbsolutePathBuf>,
     ) -> Result<(), String> {
-        let roots = extra_roots
-            .iter()
-            .map(|root| WatchPath {
-                path: root.clone().into_path_buf(),
-                recursive: true,
-            })
-            .collect::<Vec<_>>();
         let watcher = Arc::clone(self);
-        tokio::task::spawn_blocking(move || watcher.replace_runtime_extra_roots(roots))
+        // Once started, the blocking owner settles both publications even if
+        // the RPC drops its join future.
+        tokio::task::spawn_blocking(move || watcher.replace_runtime_extra_roots(extra_roots))
             .await
             .map_err(|err| format!("skills roots registration worker failed: {err}"))?
     }
 
-    fn replace_runtime_extra_roots(&self, roots: Vec<WatchPath>) -> Result<(), String> {
-        let registration = if roots.is_empty() {
+    fn replace_runtime_extra_roots(&self, extra_roots: Vec<AbsolutePathBuf>) -> Result<(), String> {
+        let registration = if extra_roots.is_empty() {
             WatchRegistration::default()
         } else {
-            let runtime = self
-                .runtime()?
-                .ok_or_else(|| "skills watcher is shut down".to_string())?;
-            runtime.subscriber.register_paths(roots).map_err(|err| {
+            let roots = extra_roots
+                .iter()
+                .map(|root| WatchPath {
+                    path: root.clone().into_path_buf(),
+                    recursive: true,
+                })
+                .collect();
+            self.runtime()?.subscriber.register_paths(roots).map_err(|err| {
                 self.skills_service.disable_cache_reuse();
                 format!("failed to register runtime skills roots: {err}")
             })?
         };
         self.skills_service
             .invalidate_roots(registration.newly_covered_paths());
-        let mut guard = self
+        let mut current = self
             .runtime_extra_roots_registration
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = std::mem::replace(&mut *guard, registration);
-        drop(guard);
+        if !extra_roots.is_empty() {
+            self.runtime()?;
+        }
+        // The new roots already have coverage. Keep the old coverage until
+        // discovery switches, and serialize both changes with other writers.
+        let previous = std::mem::replace(&mut *current, registration);
+        self.skills_service.set_extra_roots(extra_roots);
         drop(previous);
         Ok(())
     }
@@ -153,9 +157,7 @@ impl SkillsWatcher {
         }
         let watcher = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
-            let runtime = watcher
-                .runtime()?
-                .ok_or_else(|| "skills watcher is shut down".to_string())?;
+            let runtime = watcher.runtime()?;
             let registration = runtime.subscriber.register_paths(roots).map_err(|err| {
                 watcher.skills_service.disable_cache_reuse();
                 format!("failed to register skills roots: {err}")
@@ -163,6 +165,7 @@ impl SkillsWatcher {
             watcher
                 .skills_service
                 .invalidate_roots(registration.newly_covered_paths());
+            watcher.runtime()?;
             Ok(registration)
         })
         .await
@@ -172,9 +175,9 @@ impl SkillsWatcher {
 
 
 
-    fn runtime(&self) -> Result<Option<&SkillsWatcherRuntime>, String> {
+    fn runtime(&self) -> Result<&SkillsWatcherRuntime, String> {
         if self.shutdown_requested.load(Ordering::Acquire) {
-            return Ok(None);
+            return Err("skills watcher is shut down".to_string());
         }
         if self.runtime.get().is_none() {
             // Serialize construction, but retain only success. Bound repeated native
@@ -184,7 +187,7 @@ impl SkillsWatcher {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.shutdown_requested.load(Ordering::Acquire) {
-                return Ok(None);
+                return Err("skills watcher is shut down".to_string());
             }
             if self.runtime.get().is_none() {
                 if let Some((when, error)) = failure.as_ref()
@@ -200,7 +203,7 @@ impl SkillsWatcher {
                         rx,
                         Arc::clone(&self.skills_service),
                         Arc::clone(&self.outgoing),
-                        shutdown_token.child_token(),
+                        shutdown_token.clone(),
                     )?;
                     Ok(SkillsWatcherRuntime {
                         subscriber,
@@ -212,7 +215,7 @@ impl SkillsWatcher {
                     Ok(runtime) => {
                         if self.shutdown_requested.load(Ordering::Acquire) {
                             runtime.shutdown_token.cancel();
-                            return Ok(None);
+                            return Err("skills watcher is shut down".to_string());
                         }
                         let _ = self.runtime.set(runtime);
                         *failure = None;
@@ -233,12 +236,12 @@ impl SkillsWatcher {
         match runtime {
             runtime if self.shutdown_requested.load(Ordering::Acquire) => {
                 runtime.shutdown_token.cancel();
-                Ok(None)
+                Err("skills watcher is shut down".to_string())
             }
             runtime if runtime.shutdown_token.is_cancelled() => {
                 Err("skills observer has terminated".to_string())
             }
-            runtime => Ok(Some(runtime)),
+            runtime => Ok(runtime),
         }
     }
 

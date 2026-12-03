@@ -51,8 +51,10 @@ fn node(id: String, kind: Kind, start: u64, end: u64, deps: Vec<String>) -> Node
     }
 }
 
+const NS_PER_MS: u64 = 1_000_000;
+
 fn ns(ms: Option<u64>) -> Option<u64> {
-    ms.and_then(|ms| ms.checked_mul(1_000_000))
+    ms.and_then(|ms| ms.checked_mul(NS_PER_MS))
 }
 
 pub(super) type Span = (u64, u64);
@@ -195,6 +197,20 @@ impl<'a> Inputs<'a> {
             return call.delivered_at_ms;
         }
         self.nested_row(call)?.get("releasedAtMs")?.as_u64()
+    }
+
+    fn exact_relay_delivery(&self, timing: &TurnTiming, call: &TurnTimingToolCall) -> Option<u64> {
+        let id = call.execution_id.0.as_str();
+        if call.source != TurnTimingToolCallSource::Direct || call.delivered_at_ms.is_none()
+            || !self.tool(id).is_some_and(|retained| std::ptr::eq(retained, call))
+        {
+            return None;
+        }
+        let inventory = timing.measurement_evidence.as_ref()?.get("toolRelayDeliveries")?;
+        if inventory["basis"] != "relay_delivery_turn_monotonic_ns" {
+            return None;
+        }
+        inventory["byExecutionId"].get(id)?.as_u64()
     }
 
     // A stopped local sampling owner supplies a typed cessation, not provider
@@ -377,6 +393,14 @@ impl Lane {
 /// Pair observed HandlerStart/HandlerReturn events. A legacy row without
 /// event history retains the scalar handler interval; a reentered row without
 /// matching pairs cannot stand for a continuous handler envelope.
+pub(super) fn handler_lifecycle_is_partial(timing: &TurnTiming, call: &TurnTimingToolCall) -> bool {
+    timing.measurement_evidence.as_ref()
+        .and_then(|evidence| evidence["toolHandlerLifecycleOmissions"]["byExecutionId"]
+            .get(call.execution_id.0.as_str()))
+        .and_then(Value::as_u64)
+        .is_some_and(|count| count != 0)
+}
+
 pub(super) fn handler_spans(call: &TurnTimingToolCall) -> Option<Vec<Span>> {
     let mut work = Vec::new();
     let mut open = None;
@@ -671,7 +695,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
     {
         reasons.insert("incomplete_request_inventory");
     }
-    if !timing.tool_closure.measurement_available || !timing.tool_closure.complete
+    if !timing.tool_closure.has_complete_coverage()
         || timing.tool_call_timing_overflow != 0
         || timing.tool_calls.len() != timing.tool_closure.accepted_count as usize
     {
@@ -747,6 +771,9 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
             continue;
         }
         let clip = |(a, b): Span| (a.max(start) < b.min(end)).then_some((a.max(start), b.min(end)));
+        if handler_lifecycle_is_partial(timing, call) {
+            reasons.insert("tool_handler_lifecycle_truncated");
+        }
         let handler = match handler_spans(call) {
             Some(spans) => spans.into_iter().filter_map(clip).collect::<Vec<_>>(),
             None => {
@@ -783,13 +810,39 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Option<TurnTimingDependencyGraph>
         if row["basis"] != "runtime_top_level_promise_settled"
             || row["parentExecutionId"].as_str() != Some(parent.execution_id.0.as_str())
             || outer.owner_end || inner.owner_end
-            || !(outer.start <= suspended && suspended < resumed
-                 && inner.end <= resumed && resumed <= outer.end)
+            || !(outer.start <= suspended && suspended < resumed)
         {
+            continue;
+        }
+        let relay_at = inputs.exact_relay_delivery(timing, parent);
+        let child_released_at = inputs.nested_row(child)
+            .and_then(|row| row["releasedAtNs"].as_u64())
+            .filter(|at| *at / NS_PER_MS * NS_PER_MS == inner.end);
+        // Legacy millisecond stamps are lower edges of buckets. A legacy
+        // relay before the exact resume, or a legacy child release at/before
+        // resume in the same bucket, does not establish order on its own.
+        if relay_at.is_none() && outer.end < resumed
+            && resumed - outer.end < NS_PER_MS
+            || child_released_at.is_none() && inner.end <= resumed
+                && resumed - inner.end < NS_PER_MS
+        {
+            reasons.insert("nested_parent_join_endpoint_precision_unavailable");
+            continue;
+        }
+        let delivery = relay_at.unwrap_or(outer.end);
+        let release = child_released_at.unwrap_or(inner.end);
+        if !(release <= resumed && resumed <= delivery && delivery <= timeline.duration_ns) {
             continue;
         }
         let parent_id = parent.execution_id.0.as_str();
         let child_id = child.execution_id.0.as_str();
+        if resumed > outer.end {
+            // A precise owner observation, not a guessed end-of-bucket,
+            // makes room for the resume node in this parent's tool lane.
+            let Some(lane) = lanes.get_mut(parent_id) else { continue; };
+            lane.cuts.insert(delivery);
+            lane.end = delivery;
+        }
         if parent_joins.insert(parent_id, ParentJoin { child: child_id, suspended, resumed }).is_some() {
             reasons.insert("ambiguous_nested_parent_join");
         }

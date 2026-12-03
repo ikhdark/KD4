@@ -90,23 +90,39 @@ fn normalize_toml_schema(schema: &mut Value) {
     };
 
     if schema.get("type").and_then(Value::as_str) == Some("integer") {
-        let bounds = match schema.get("format").and_then(Value::as_str) {
-            Some("int8") => Some((Value::from(i8::MIN), Value::from(i8::MAX))),
-            Some("int16") => Some((Value::from(i16::MIN), Value::from(i16::MAX))),
-            Some("int32") => Some((Value::from(i32::MIN), Value::from(i32::MAX))),
-            Some("int64") => Some((Value::from(i64::MIN), Value::from(i64::MAX))),
-            Some("uint8") => Some((Value::from(0), Value::from(u8::MAX))),
-            Some("uint16") => Some((Value::from(0), Value::from(u16::MAX))),
-            Some("uint32") => Some((Value::from(0), Value::from(u32::MAX))),
-            Some("uint64") => Some((Value::from(0), Value::from(u64::MAX))),
-            // The widths of isize and usize depend on the target.
-            _ => None,
+        let (min, max) = match schema.get("format").and_then(Value::as_str) {
+            Some("int8") => (Value::from(i8::MIN), Value::from(i8::MAX)),
+            Some("int16") => (Value::from(i16::MIN), Value::from(i16::MAX)),
+            Some("int32") => (Value::from(i32::MIN), Value::from(i32::MAX)),
+            Some("uint8") => (Value::from(0), Value::from(u8::MAX)),
+            Some("uint16") => (Value::from(0), Value::from(u16::MAX)),
+            Some("uint32") => (Value::from(0), Value::from(u32::MAX)),
+            Some("uint64") => (Value::from(0), Value::from(i64::MAX)),
+            // Even target-dependent integers must fit in toml::Value.
+            _ => (Value::from(i64::MIN), Value::from(i64::MAX)),
         };
-        if let Some((min, max)) = bounds {
-            // Keep explicit field ranges. Work in JSON rather than the
-            // schemars f64 bounds so the 64-bit endpoints stay exact.
-            schema.entry("minimum").or_insert(min);
-            schema.entry("maximum").or_insert(max);
+        // Keep tighter field ranges. Use exact JSON integers for the TOML
+        // endpoints and compare f64 only when the schema supplied a float.
+        let minimum = schema.entry("minimum").or_insert(min);
+        if minimum
+            .as_f64()
+            .is_some_and(|value| value < i64::MIN as f64)
+        {
+            *minimum = Value::from(i64::MIN);
+        }
+        let maximum = schema.entry("maximum").or_insert(max);
+        let exceeds_toml_maximum = if let Some(value) = maximum.as_u64() {
+            value > i64::MAX as u64
+        } else if maximum.as_i64().is_none() {
+            // i64::MAX rounds up to 2^63 in f64, outside the TOML range.
+            maximum
+                .as_f64()
+                .is_some_and(|value| value >= i64::MAX as f64)
+        } else {
+            false
+        };
+        if exceeds_toml_maximum {
+            *maximum = Value::from(i64::MAX);
         }
     }
 

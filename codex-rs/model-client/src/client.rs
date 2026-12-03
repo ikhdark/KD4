@@ -26,11 +26,13 @@
 mod logical_context_hash;
 mod request_measurements;
 
+use request_measurements::LogicalInputMeasurementCache;
 use request_measurements::MATCHED_TASK_CACHE_COVERAGE_BASELINE_BPS;
 use request_measurements::ModelRequestMeasurements;
 use request_measurements::PostDispatchRequestMeasurements;
 use request_measurements::PromptContextBaseline;
 use request_measurements::SelectedInputRepresentation;
+use request_measurements::SelectedOutputTools;
 use request_measurements::cache_coverage_below_matched_task_baseline;
 use request_measurements::measure_responses_request_after_dispatch;
 use request_measurements::selected_tool_schema_breakdown;
@@ -365,6 +367,14 @@ impl ModelAttemptClock {
         }
         let now_us = self.elapsed_us();
         let mut offsets = self.offsets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if observation.scoped_token_receipt_invalid {
+            let receipts = offsets.token_receipts.get_or_insert_with(|| ModelTokenReceipts {
+                version: 1,
+                basis: "provider_scoped_token_receipts_v1",
+                ..Default::default()
+            });
+            receipts.invalid = true;
+        }
         if let Some(packet) = observation.scoped_token_receipt.as_ref() {
             let expected = offsets.provider_observations.as_ref().filter(|evidence| !evidence.invalid)
                 .and_then(|evidence| evidence.response_id.clone());
@@ -1254,7 +1264,7 @@ impl ModelAttemptGuard {
         outcome: ModelAttemptOutcome,
         input_tokens: Option<i64>,
         cached_input_tokens: Option<i64>,
-        output_items: &[ResponseItem],
+        selected_tools: &SelectedOutputTools,
     ) {
         if self.emitted {
             return;
@@ -1376,7 +1386,7 @@ impl ModelAttemptGuard {
         drop(offsets);
         let producer_selected_context_tokens = self.measurements.producer_selected_context_tokens();
         let tool_schema_breakdown =
-            selected_tool_schema_breakdown(&self.measurements.tool_schema_breakdown, output_items);
+            selected_tool_schema_breakdown(&self.measurements.tool_schema_breakdown, selected_tools);
         let observed_selected_tool_schema_tokens = tool_schema_breakdown
             .iter()
             .filter(|schema| schema.selected_by_model)
@@ -1617,7 +1627,7 @@ fn model_attempt_phase_durations(offsets: &ModelAttemptOffsets) -> (u64, u64, Op
 
 impl Drop for ModelAttemptGuard {
     fn drop(&mut self) {
-        self.finish(ModelAttemptOutcome::Cancelled, None, None, &[]);
+        self.finish(ModelAttemptOutcome::Cancelled, None, None, &SelectedOutputTools::default());
     }
 }
 
@@ -1719,6 +1729,8 @@ impl ModelAttemptState {
             Self::Pending(mut pending) => match (&mut pending.task).await {
                 Ok(mut attempt) => {
                     attempt.details_only = true;
+                    attempt.provider_completed = pending.essential.provider_completed;
+                    attempt.provider_success_recorded = pending.essential.provider_success_recorded;
                     Some(attempt)
                 }
                 Err(err) => {
@@ -1755,11 +1767,9 @@ impl ModelAttemptState {
         outcome: ModelAttemptOutcome,
         response_id: Option<&str>,
         usage: Option<&TokenUsage>,
-        items: &[ResponseItem],
-        provider_completed: bool,
+        selected_tools: &SelectedOutputTools,
     ) {
         let guard = self.completion_guard();
-        guard.provider_completed = provider_completed;
         if !guard.provider_success_recorded {
             guard.observe_terminal_usage(response_id, usage);
         }
@@ -1767,7 +1777,7 @@ impl ModelAttemptState {
             outcome,
             usage.and_then(TokenUsage::known_input),
             usage.and_then(TokenUsage::known_cached_input),
-            items,
+            selected_tools,
         );
     }
 }
@@ -1784,19 +1794,19 @@ async fn resolve_model_attempt(
     attempt.take()?.resolve().await
 }
 
-fn finish_failed_model_attempt(attempt: &mut Option<ModelAttemptState>, items: Vec<ResponseItem>) {
-    finish_failed_model_attempt_with_usage(attempt, items, None, None);
+fn finish_failed_model_attempt(attempt: &mut Option<ModelAttemptState>, selected_tools: SelectedOutputTools) {
+    finish_failed_model_attempt_with_usage(attempt, selected_tools, None, None);
 }
 
 fn finish_failed_model_attempt_with_usage(
     attempt: &mut Option<ModelAttemptState>,
-    items: Vec<ResponseItem>,
+    selected_tools: SelectedOutputTools,
     response_id: Option<String>,
     usage: Option<TokenUsage>,
 ) {
     finish_model_attempt_with_usage(
         attempt,
-        items,
+        selected_tools,
         response_id,
         usage,
         ModelAttemptOutcome::Failed,
@@ -1805,7 +1815,7 @@ fn finish_failed_model_attempt_with_usage(
 
 fn finish_model_attempt_with_usage(
     attempt: &mut Option<ModelAttemptState>,
-    items: impl AsRef<[ResponseItem]> + Send + 'static,
+    selected_tools: SelectedOutputTools,
     response_id: Option<String>,
     usage: Option<TokenUsage>,
     outcome: ModelAttemptOutcome,
@@ -1816,22 +1826,18 @@ fn finish_model_attempt_with_usage(
             outcome,
             response_id.as_deref(),
             usage.as_ref(),
-            items.as_ref(),
-            outcome == ModelAttemptOutcome::Cancelled,
+            &selected_tools,
         );
         // Diagnostics own their lifetime, but never delay transport recovery.
         tokio::spawn(
             async move {
                 if let Some(mut attempt) = attempt.resolve().await {
-                    // A cancelled delivery can still follow an observed provider
-                    // completion. Keep those independent of diagnostic readiness.
-                    attempt.provider_completed = outcome == ModelAttemptOutcome::Cancelled;
                     attempt.observe_terminal_usage(response_id.as_deref(), usage.as_ref());
                     attempt.finish(
                         outcome,
                         usage.as_ref().and_then(TokenUsage::known_input),
                         usage.as_ref().and_then(TokenUsage::known_cached_input),
-                        items.as_ref(),
+                        &selected_tools,
                     );
                 }
             }
@@ -2027,7 +2033,6 @@ struct ModelClientState {
     model_verbosity: Option<VerbosityConfig>,
     enable_request_compression: bool,
     beta_features_header: Option<String>,
-    include_attestation: bool,
     attestation_provider: Option<Arc<dyn AttestationProvider>>,
     agent_identity_session_fallback: AgentIdentitySessionFallback,
     http_clients: RouteAwareClientPool,
@@ -2288,6 +2293,7 @@ struct CurrentClientSetup {
     api_provider: ApiProvider,
     auth_policy_epoch: Option<u64>,
     api_auth: SharedAuthProvider,
+    include_attestation: bool,
     agent_identity_telemetry: Option<AgentIdentityTelemetry>,
 }
 
@@ -2501,6 +2507,7 @@ impl RequestRouteTelemetry {
 #[derive(Debug, Clone)]
 pub struct ModelClient {
     state: Arc<ModelClientState>,
+    expected_managed_auth_epoch: Option<u64>,
     agent_identity_policy: AgentIdentityAuthPolicy,
     http_client_factory: HttpClientFactory,
 }
@@ -2561,6 +2568,7 @@ pub struct ModelClientSession {
     /// replay of that same request can reuse its Initial/Continuation kind.
     last_logical_request_counted: bool,
     logical_context_hash: logical_context_hash::LogicalContextHash,
+    logical_input_measurements: LogicalInputMeasurementCache,
     /// Baseline publication and pending predecessor ownership are thread-scoped together.
     /// A new turn can follow a completed response whose optional diagnostics are still pending.
     prompt_context_measurements: Arc<StdMutex<PromptContextMeasurements>>,
@@ -2917,6 +2925,7 @@ fn responses_request_properties_fingerprint(
 fn websocket_setup_fingerprint(
     provider: &ApiProvider,
     api_auth: &dyn AuthProvider,
+    include_attestation: bool,
 ) -> Option<WebsocketSetupFingerprint> {
     let websocket_url = provider.websocket_url_for_path("responses").ok()?;
     let mut headers = provider.headers.clone();
@@ -2933,6 +2942,7 @@ fn websocket_setup_fingerprint(
 
     let mut hasher = Sha256::new();
     hasher.update(WEBSOCKET_SETUP_FINGERPRINT_DOMAIN);
+    hasher.update([u8::from(include_attestation)]);
     if let Some(identity) = connection_identity {
         hasher.update((identity.len() as u64).to_be_bytes());
         hasher.update(identity);
@@ -3193,7 +3203,6 @@ impl ModelClient {
             .is_some_and(|manager| manager.codex_api_key_env_enabled());
         let auth_env_telemetry =
             collect_auth_env_telemetry(model_provider.info(), codex_api_key_env_enabled);
-        let include_attestation = model_provider.supports_attestation();
         let http_clients = RouteAwareClientPool::with_builder(
             http_client_factory.clone(),
             ClientRouteClass::Api,
@@ -3219,7 +3228,6 @@ impl ModelClient {
                 model_verbosity,
                 enable_request_compression,
                 beta_features_header,
-                include_attestation,
                 attestation_provider,
                 agent_identity_session_fallback: AgentIdentitySessionFallback::default(),
                 http_clients,
@@ -3230,9 +3238,28 @@ impl ModelClient {
                 startup_timing: None,
                 retained_capture: StdMutex::default(),
             }),
+            expected_managed_auth_epoch: None,
             agent_identity_policy,
             http_client_factory,
         }
+    }
+
+    /// Pin auxiliary work to its admitted managed identity. Provider-owned auth
+    /// does not use this fence. Same-identity credential refresh remains allowed.
+    pub fn with_expected_managed_auth_epoch(mut self, epoch: Option<u64>) -> Self {
+        self.expected_managed_auth_epoch = epoch;
+        self
+    }
+
+    fn check_expected_managed_auth_epoch(&self) -> Result<()> {
+        if let Some(epoch) = self.expected_managed_auth_epoch {
+            let manager = self.state.provider.auth_manager().ok_or_else(|| {
+                std::io::Error::other("admitted managed model route has no authentication manager")
+            })?;
+            manager.check_auth_load()?;
+            manager.with_policy_auth_epoch(epoch, || ())?;
+        }
+        Ok(())
     }
 
     /// Install the persistent-session capture owner, shared by normal and auxiliary requests.
@@ -3380,6 +3407,7 @@ impl ModelClient {
             logical_sampling_request_count: 0,
             last_logical_request_counted: false,
             logical_context_hash: logical_context_hash::LogicalContextHash::default(),
+            logical_input_measurements: LogicalInputMeasurementCache::default(),
             prompt_context_measurements: Arc::clone(&self.state.prompt_context_measurements),
             turn_state: Arc::new(OnceLock::new()),
             predecessor_repair_affinity: None,
@@ -3415,6 +3443,7 @@ impl ModelClient {
             logical_sampling_request_count: 0,
             last_logical_request_counted: false,
             logical_context_hash: logical_context_hash::LogicalContextHash::default(),
+            logical_input_measurements: LogicalInputMeasurementCache::default(),
             prompt_context_measurements: Arc::clone(&self.state.prompt_context_measurements),
             turn_state: Arc::new(OnceLock::new()),
             predecessor_repair_affinity: None,
@@ -3538,8 +3567,8 @@ impl ModelClient {
         client_metadata
     }
 
-    async fn generate_attestation_header_for(&self) -> Option<HeaderValue> {
-        if !self.state.include_attestation {
+    async fn generate_attestation_header_for(&self, include_attestation: bool) -> Option<HeaderValue> {
+        if !include_attestation {
             return None;
         }
 
@@ -3640,7 +3669,7 @@ impl ModelClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_responses_request(
+    async fn build_responses_request(
         &self,
         setup: &CurrentClientSetup,
         prompt: &Prompt,
@@ -3660,10 +3689,11 @@ impl ModelClient {
             responses_metadata,
             /* use_stable_context_fallback */ false,
         )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_responses_request_with_input(
+    async fn build_responses_request_with_input(
         &self,
         setup: &CurrentClientSetup,
         prompt: &Prompt,
@@ -3685,10 +3715,11 @@ impl ModelClient {
             use_stable_context_fallback,
             /* use_tool_history_fallback */ false,
         )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_responses_request_with_fallbacks(
+    async fn build_responses_request_with_fallbacks(
         &self,
         setup: &CurrentClientSetup,
         prompt: &Prompt,
@@ -3701,16 +3732,8 @@ impl ModelClient {
         use_tool_history_fallback: bool,
     ) -> Result<ResponsesApiRequest> {
         // The sparse wire projection below owns both downsize and Lite stripping.
-        let mut input = if use_tool_history_fallback {
-            prompt.get_formatted_tool_history_fallback_input_for_request(
-                /*use_responses_lite*/ false,
-                use_stable_context_fallback,
-            )
-        } else if use_stable_context_fallback {
-            prompt.get_formatted_fallback_input_for_request(/*use_responses_lite*/ false)
-        } else {
-            prompt.get_formatted_input_for_request(/*use_responses_lite*/ false)
-        };
+        let (source, formatted) =
+            prompt.formatted_request_projection(use_stable_context_fallback, use_tool_history_fallback);
         // Saved updates remain durable, but must not reach an unsupported model/provider.
         // A remote-v2 compaction request keeps the same effort update item as the sampling
         // requests it summarizes; stripping it moved the first request divergence to the update
@@ -3723,7 +3746,7 @@ impl ModelClient {
                     codex_analytics::CompactionImplementation::ResponsesCompactionV2
                 )
         );
-        if (!self.state.provider.info().is_openai()
+        let strip_configuration_updates = !self.state.provider.info().is_openai()
             || !model_info.use_responses_lite
             || !model_info.supports_reasoning_effort_updates
             || self.state.session_source.is_non_root_agent()
@@ -3733,22 +3756,12 @@ impl ModelClient {
                 || matches!(
                     responses_metadata.request_kind,
                     Some(crate::responses_metadata::CodexResponsesRequestKind::Turn)
-                )))
-            && input
-                .iter()
-                .any(|item| matches!(item, ResponseItem::ConfigurationUpdate { .. }))
-        {
-            input = input
-                .iter()
-                .filter(|item| !matches!(item, ResponseItem::ConfigurationUpdate { .. }))
-                .cloned()
-                .collect();
-        }
+                ));
         if !model_info
             .input_modalities
             .contains(&codex_protocol::openai_models::InputModality::Image)
         {
-            let image_count = crate::image_preparation::image_input_count(&input);
+            let image_count = crate::image_preparation::image_input_count(&source);
             if image_count != 0 {
                 return Err(CodexErr::Fatal(format!(
                     "Model {} cannot receive {image_count} required image attachment(s); select an image-capable model.",
@@ -3756,11 +3769,21 @@ impl ModelClient {
                 )));
             }
         }
-        let mut input = crate::image_preparation::for_model_image_detail(
-            input,
+        let mut input = crate::image_preparation::for_model_image_detail_async(
+            source,
+            formatted,
             model_info.supports_image_detail_original,
             model_info.use_responses_lite,
-        ).map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
+        ).await.map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
+        if strip_configuration_updates
+            && input.iter().any(|item| matches!(item, ResponseItem::ConfigurationUpdate { .. }))
+        {
+            input = input.iter()
+                .filter(|item| !matches!(item, ResponseItem::ConfigurationUpdate { .. }))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+        }
         let is_openai = self.state.provider.info().is_openai();
         if !is_openai {
             input.rewrite_items(|item| {
@@ -3951,13 +3974,16 @@ impl ModelClient {
     }
 
     pub fn startup_websocket_enabled(&self) -> bool {
+        // Synchronous scheduling hint only. The dial checks the actual snapshot
+        // again after async auth resolution, including after unauthorized recovery.
         self.responses_websocket_enabled()
-            && (!self.state.include_attestation
-                || self
-                    .state
-                    .attestation_provider
-                    .as_ref()
-                    .is_none_or(|provider| provider.supports_startup_requests()))
+            && self.startup_attestation_ready(self.state.provider.supports_attestation())
+    }
+
+    fn startup_attestation_ready(&self, include_attestation: bool) -> bool {
+        !include_attestation
+            || self.state.attestation_provider.as_ref()
+                .is_none_or(|provider| provider.supports_startup_requests())
     }
 
     /// Returns auth + provider configuration resolved from the current session auth state.
@@ -3965,6 +3991,7 @@ impl ModelClient {
     /// This centralizes setup used by both prewarm and normal request paths so they stay in
     /// lockstep when auth/provider resolution changes.
     async fn current_client_setup(&self) -> Result<CurrentClientSetup> {
+        self.check_expected_managed_auth_epoch()?;
         let setup = self
             .state
             .provider
@@ -3974,8 +4001,13 @@ impl ModelClient {
                 agent_identity_session_fallback: self.state.agent_identity_session_fallback.clone(),
             })
             .await?;
+        // Setup can await login/refresh. Do not publish results for a new
+        // identity; an accepted managed setup also carries its epoch at send.
+        self.check_expected_managed_auth_epoch()?;
+        let include_attestation = self.state.provider.supports_attestation_for_auth(setup.auth.as_ref());
         Ok(CurrentClientSetup {
             auth: setup.auth,
+            include_attestation,
             api_provider: setup.api_provider,
             api_auth: setup.resolved_auth.auth,
             auth_policy_epoch: setup.resolved_auth.policy_epoch,
@@ -4021,6 +4053,7 @@ impl ModelClient {
         request_route_telemetry: RequestRouteTelemetry,
         routing_hint: Option<HeaderValue>,
         transport_session_id: &str,
+        include_attestation: bool,
         connect_budget: Option<Duration>,
     ) -> std::result::Result<ApiWebSocketConnection, ApiError> {
         let websocket_telemetry = ModelClientSession::build_websocket_telemetry(
@@ -4034,26 +4067,25 @@ impl ModelClient {
         let websocket_connect_timeout =
             connect_budget.map_or(provider_timeout, |budget| budget.min(provider_timeout));
         let start = Instant::now();
-        let result = match tokio::time::timeout(
-            websocket_connect_timeout,
-            async {
-                let mut headers = self
-                    .build_websocket_headers(responses_metadata, transport_session_id)
-                    .await;
-                if let Some(routing_hint) = routing_hint {
-                    headers.insert(X_CODEX_ROUTING_HINT_HEADER, routing_hint);
-                }
-                ApiWebSocketResponsesClient::new(api_provider, api_auth)
-                    .connect(
-                        &self.http_client_factory,
-                        headers,
-                        codex_login::default_client::default_headers(),
-                        /*turn_state*/ None,
-                        Some(websocket_telemetry),
-                    )
-                    .await
-            },
-        )
+        let deadline = tokio::time::sleep(websocket_connect_timeout).deadline();
+        let result = match tokio::time::timeout_at(deadline, async {
+            let mut headers = self
+                .build_websocket_headers(responses_metadata, transport_session_id, include_attestation)
+                .await;
+            if let Some(routing_hint) = routing_hint {
+                headers.insert(X_CODEX_ROUTING_HINT_HEADER, routing_hint);
+            }
+            ApiWebSocketResponsesClient::new(api_provider, api_auth)
+                .connect_with_deadline(
+                    &self.http_client_factory,
+                    headers,
+                    codex_login::default_client::default_headers(),
+                    /*turn_state*/ None,
+                    Some(websocket_telemetry),
+                    deadline,
+                )
+                .await
+        })
         .await
         {
             Ok(result) => result,
@@ -4115,6 +4147,7 @@ impl ModelClient {
         &self,
         responses_metadata: &CodexResponsesMetadata,
         transport_session_id: &str,
+        include_attestation: bool,
     ) -> ApiHeaderMap {
         let mut headers = build_responses_headers(
             self.state.beta_features_header.as_deref(),
@@ -4129,7 +4162,7 @@ impl ModelClient {
             Some(responses_metadata.thread_id.to_string()),
         ));
         headers.extend(self.build_responses_compatibility_headers(responses_metadata));
-        if let Some(header_value) = self.generate_attestation_header_for().await {
+        if let Some(header_value) = self.generate_attestation_header_for(include_attestation).await {
             headers.insert(X_OAI_ATTESTATION_HEADER, header_value);
         }
         headers.insert(
@@ -4251,9 +4284,13 @@ impl ModelClientSession {
             summary,
             service_tier,
             responses_metadata,
-        )?;
+        ).await?;
         let setup_fingerprint =
-            websocket_setup_fingerprint(&client_setup.api_provider, client_setup.api_auth.as_ref());
+            websocket_setup_fingerprint(
+                &client_setup.api_provider,
+                client_setup.api_auth.as_ref(),
+                client_setup.include_attestation,
+            );
         let compatible = prewarmed_session
             .websocket_session
             .is_compatible_startup_prewarm(
@@ -4492,11 +4529,12 @@ impl ModelClientSession {
         transport_session_id: String,
         compression: Compression,
         use_responses_lite: bool,
+        include_attestation: bool,
     ) -> Result<ApiResponsesOptions> {
         // A provider returning no header is distinct from a timed-out provider.
         let attestation = tokio::time::timeout(
             self.client.state.provider.info().websocket_connect_timeout(),
-            self.client.generate_attestation_header_for(),
+            self.client.generate_attestation_header_for(include_attestation),
         )
         .await
         .map_err(|_| CodexErr::RequestTimeout)?;
@@ -4692,13 +4730,13 @@ impl ModelClientSession {
         })
     }
 
-    fn prepare_websocket_request(
+    async fn prepare_websocket_request(
         &mut self,
         mut payload: ResponseCreateWsRequest,
         request: &ResponsesApiRequest,
         prompt: &Prompt,
         mut build_tool_history_fail_open_request: Option<
-            Box<dyn FnOnce() -> Result<ResponsesApiRequest> + '_>,
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResponsesApiRequest>> + Send + '_>>,
         >,
     ) -> Result<(
         ResponsesWsRequest,
@@ -4723,7 +4761,7 @@ impl ModelClientSession {
                         "tool-history fail-open replay is missing its rebuilt request".to_string(),
                     )
                 })?;
-            let fallback_request = build_fallback_request()?;
+            let fallback_request = build_fallback_request.await?;
             payload.input = fallback_request.input.clone();
             logical_request_override = Some(fallback_request);
         }
@@ -4772,7 +4810,7 @@ impl ModelClientSession {
                             "tool-history rebase is missing its fail-open request".to_string(),
                         )
                     })?;
-                let fallback_request = build_fallback_request()?;
+                let fallback_request = build_fallback_request.await?;
                 debug_assert!(
                     !tool_history_substitutions.iter().any(|substitution| {
                         fallback_request.input.iter().any(|item| {
@@ -4931,25 +4969,6 @@ impl ModelClientSession {
         responses_metadata: &CodexResponsesMetadata,
     ) -> impl std::future::Future<Output = Result<Option<WebsocketSession>>> + Send + 'static + use<>
     {
-        // A spawned agent's first turn can start before its thread is attached to an
-        // attestation-capable client; the handshake needs that client.
-        let state = &self.client.state;
-        let attestation_ready = state
-            .attestation_provider
-            .clone()
-            .filter(|provider| {
-                state.session_source.is_non_root_agent()
-                    && state.include_attestation
-                    && !provider.supports_startup_requests()
-            })
-            .map(|provider| {
-                (
-                    provider,
-                    AttestationContext {
-                        thread_id: state.thread_id,
-                    },
-                )
-            });
         let mut session = self.client.new_speculative_session();
         session.startup_timing = self.startup_timing.clone();
         // Share only passive telemetry. The speculative task still owns no
@@ -4961,24 +4980,13 @@ impl ModelClientSession {
         let session_telemetry = session_telemetry.clone();
         let responses_metadata = responses_metadata.clone();
         async move {
-            // Dispatch awaits this task, so an attachment that is not imminent yields to
-            // the connect that dispatch performs anyway.
-            if let Some((provider, context)) = attestation_ready
-                && tokio::time::timeout(
-                    SPAWNED_AGENT_ATTESTATION_WAIT,
-                    provider.wait_until_ready(context),
-                )
-                .await
-                .is_err()
-            {
-                return Ok(None);
-            }
             let result = session
-                .preconnect_websocket(
+                .preconnect_websocket_with_attestation(
                     &model_info,
                     service_tier,
                     &session_telemetry,
                     &responses_metadata,
+                    /*startup*/ false,
                 )
                 .await;
             if result.as_ref().err().is_some_and(|error| {
@@ -4994,10 +5002,9 @@ impl ModelClientSession {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     session.failed_websocket_setup;
             }
-            result?;
-            Ok(Some(
-                std::mem::take(&mut session.websocket_session).into_transport_only(),
-            ))
+            Ok(result?.then(|| {
+                std::mem::take(&mut session.websocket_session).into_transport_only()
+            }))
         }
     }
 
@@ -5236,7 +5243,7 @@ impl ModelClientSession {
         }
     }
 
-    /// Opportunistically preconnects a websocket for this turn-scoped client session.
+    /// Opportunistically preconnects a websocket before the first turn.
     ///
     /// This performs only connection setup; it never sends prompt payloads.
     pub async fn preconnect_websocket(
@@ -5246,9 +5253,28 @@ impl ModelClientSession {
         session_telemetry: &SessionTelemetry,
         responses_metadata: &CodexResponsesMetadata,
     ) -> Result<()> {
+        self.preconnect_websocket_with_attestation(
+            model_info,
+            service_tier,
+            session_telemetry,
+            responses_metadata,
+            /*startup*/ true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn preconnect_websocket_with_attestation(
+        &mut self,
+        model_info: &ModelInfo,
+        service_tier: Option<String>,
+        session_telemetry: &SessionTelemetry,
+        responses_metadata: &CodexResponsesMetadata,
+        startup: bool,
+    ) -> Result<bool> {
         self.finish_websocket_preconnect().await?;
         if !self.client.responses_websocket_enabled() {
-            return Ok(());
+            return Ok(false);
         }
 
         let provider = Arc::clone(&self.client.state.provider);
@@ -5259,6 +5285,28 @@ impl ModelClientSession {
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
             let client_setup = self.client.current_client_setup().await?;
+            if startup {
+                if !self.client.startup_attestation_ready(client_setup.include_attestation) {
+                    return Ok(false);
+                }
+            } else {
+                // A spawned agent may not have its attestation client yet. Give
+                // imminent attachment a bounded grace period before foreground dial.
+                let state = &self.client.state;
+                if client_setup.include_attestation
+                    && state.session_source.is_non_root_agent()
+                    && let Some(provider) = state.attestation_provider.as_ref()
+                    && !provider.supports_startup_requests()
+                    && tokio::time::timeout(
+                        SPAWNED_AGENT_ATTESTATION_WAIT,
+                        provider.wait_until_ready(AttestationContext { thread_id: state.thread_id }),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+            }
             let request_auth_for_recovery = Arc::clone(&client_setup.api_auth);
             let request_auth_snapshot = client_setup.auth.clone();
             let auth_context = AuthRequestTelemetryContext::new(
@@ -5285,6 +5333,7 @@ impl ModelClientSession {
                     session_telemetry,
                     api_provider: client_setup.api_provider,
                     api_auth: client_setup.api_auth,
+                    include_attestation: client_setup.include_attestation,
                     responses_metadata,
                     auth_context,
                     request_route_telemetry: RequestRouteTelemetry::for_endpoint(
@@ -5296,7 +5345,7 @@ impl ModelClientSession {
                 })
                 .await
             {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(true),
                 Err(ApiError::Transport(TransportError::Http {
                     status: status @ (StatusCode::FORBIDDEN | StatusCode::UPGRADE_REQUIRED),
                     ..
@@ -5334,7 +5383,7 @@ impl ModelClientSession {
                         );
                     }
                     self.client.force_http_fallback(session_telemetry);
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(ApiError::Transport(unauthorized_transport))
                     if is_recoverable_authentication_failure(&unauthorized_transport) =>
@@ -5377,6 +5426,7 @@ impl ModelClientSession {
             session_telemetry,
             api_provider,
             api_auth,
+            include_attestation,
             responses_metadata,
             auth_context,
             request_route_telemetry,
@@ -5384,7 +5434,7 @@ impl ModelClientSession {
             transport_session_id,
             preconnect,
         } = params;
-        let setup_fingerprint = websocket_setup_fingerprint(&api_provider, api_auth.as_ref());
+        let setup_fingerprint = websocket_setup_fingerprint(&api_provider, api_auth.as_ref(), include_attestation);
         self.failed_websocket_setup = None;
         let needs_new = match self.websocket_session.connection.as_ref() {
             Some(conn) => {
@@ -5438,6 +5488,7 @@ impl ModelClientSession {
                 request_route_telemetry,
                 routing_hint.clone(),
                 &transport_session_id,
+                include_attestation,
                 connect_budget,
             );
             let (result, preconnected_timing) = if preconnect {
@@ -5592,6 +5643,7 @@ impl ModelClientSession {
                             client_setup.transport_session_id(&model_info.slug, responses_metadata),
                             compression,
                             model_info.use_responses_lite,
+                            client_setup.include_attestation,
                         )
                         .await?;
 
@@ -5623,7 +5675,7 @@ impl ModelClientSession {
                         responses_metadata,
                         selected_representation.stable_context_fallback,
                         selected_representation.tool_history_fallback,
-                    )?;
+                    ).await?;
                     let cache_comparison = self.client.attach_cache_comparison(
                         &client_setup,
                         model_info,
@@ -5654,9 +5706,6 @@ impl ModelClientSession {
                         service_tier.as_deref(),
                     );
                     drop(request_transformation_guard);
-                    let logical_context_hash = self.turn_timing.as_ref().map(|_| {
-                        self.logical_context_hash.start(request.clone())
-                    });
                     let request_session_telemetry =
                         session_telemetry_for_request(session_telemetry, &request);
                     let attempt_identity = new_attempt_identity(sampling_request_id);
@@ -5768,9 +5817,6 @@ impl ModelClientSession {
                             }
                         })
                         .await;
-                    if let (Some(timing), Some(task)) = (&self.turn_timing, logical_context_hash) {
-                        self.logical_context_hash.collect(task, timing).await;
-                    }
                     self.stream_retry_source =
                         request_telemetry.completed_transport_source(None, stream_result.is_err());
                     if stream_result.is_ok() {
@@ -5795,6 +5841,10 @@ impl ModelClientSession {
                         .as_ref()
                         .map(|request| u64::try_from(request.len()).unwrap_or(u64::MAX));
                     let mut attempt = if let Some(permit) = ModelAttemptState::try_diagnostic_permit() {
+                        let logical_context_hash = self.turn_timing.as_ref().map(|_| {
+                            (self.logical_context_hash.begin(), self.stream_retry_source.clone()
+                                .unwrap_or_else(|| attempt_identity.clone()))
+                        });
                         let measurement_cancellation = CancellationToken::new();
                         let measurement_task =
                             AbortOnDropHandle::new(measure_responses_request_after_dispatch(
@@ -5807,6 +5857,8 @@ impl ModelClientSession {
                                 self.turn_timing
                                     .clone()
                                     .map(|timing| (timing, attempt_identity.clone())),
+                                logical_context_hash,
+                                self.logical_input_measurements.begin(),
                                 permit,
                             ));
                         let fallback_stable_context_manifest = prompt.stable_context_manifest.clone();
@@ -5919,6 +5971,7 @@ impl ModelClientSession {
                                 attempt,
                                 /*websocket_success*/ None,
                                 cache_comparison,
+                                /*retain_ancestry*/ false,
                             );
                             stream.pending_capture = pending_capture.take();
                             return Ok(stream);
@@ -5927,7 +5980,7 @@ impl ModelClientSession {
                             if is_recoverable_authentication_failure(&unauthorized_transport) =>
                         {
                             let captured = join_request_capture(pending_capture.take()).await;
-                            finish_failed_model_attempt(&mut attempt, Vec::new());
+                            finish_failed_model_attempt(&mut attempt, SelectedOutputTools::default());
                             captured?;
                             // A refresh failure or next loop's setup error is not this HTTP rejection.
                             let source = self.stream_retry_source.take();
@@ -5949,7 +6002,7 @@ impl ModelClientSession {
                         Err(err) => {
                             let err = self.client.state.provider.map_api_error(err);
                             let captured = join_request_capture(pending_capture.take()).await;
-                            finish_failed_model_attempt(&mut attempt, Vec::new());
+                            finish_failed_model_attempt(&mut attempt, SelectedOutputTools::default());
                             captured?;
                             return Err(err);
                         }
@@ -6035,7 +6088,7 @@ impl ModelClientSession {
                             summary,
                             service_tier.clone(),
                             responses_metadata,
-                        )?;
+                        ).await?;
                         (
                             client_setup,
                             request,
@@ -6060,7 +6113,7 @@ impl ModelClientSession {
                             summary,
                             service_tier.clone(),
                             responses_metadata,
-                        )?;
+                        ).await?;
                         (
                             client_setup,
                             request,
@@ -6175,6 +6228,7 @@ impl ModelClientSession {
                         .transport_session_id(&request.model, responses_metadata),
                     api_provider: client_setup.api_provider.clone(),
                     api_auth: Arc::clone(&client_setup.api_auth),
+                    include_attestation: client_setup.include_attestation,
                     responses_metadata,
                     auth_context: request_auth_context.clone(),
                     request_route_telemetry: RequestRouteTelemetry::for_endpoint(
@@ -6281,13 +6335,13 @@ impl ModelClientSession {
                 .turn_timing
                 .as_ref()
                 .map(|timing| timing.begin_local_phase(TurnLocalPhase::RequestTransformation));
-            // Resolve the predecessor before constructing the synchronous fallback builder.
+            // Resolve the predecessor before constructing the lazy fallback builder.
             self.resolve_pending_websocket_history().await;
             let tool_history_substitutions = prompt.tool_history_substitutions_for_request(
                 /* use_stable_context_fallback */ false,
             );
             let build_tool_history_fail_open_request: Option<
-                Box<dyn FnOnce() -> Result<ResponsesApiRequest> + '_>,
+                std::pin::Pin<Box<dyn std::future::Future<Output = Result<ResponsesApiRequest>> + Send + '_>>,
             > = if tool_history_substitutions.is_empty() {
                 None
             } else {
@@ -6296,7 +6350,7 @@ impl ModelClientSession {
                 let fallback_effort = effort.clone();
                 let fallback_service_tier = service_tier.clone();
                 let comparison_options = request.prompt_cache_options.clone();
-                Some(Box::new(move || {
+                Some(Box::pin(async move {
                     let mut fallback_request = client.build_responses_request_with_fallbacks(
                         fallback_setup,
                         prompt,
@@ -6307,7 +6361,7 @@ impl ModelClientSession {
                         responses_metadata,
                         /* use_stable_context_fallback */ true,
                         /* use_tool_history_fallback */ true,
-                    )?;
+                    ).await?;
                     fallback_request.prompt_cache_options = comparison_options;
                     client.prepare_response_items_for_request(&mut fallback_request.input);
                     Ok(fallback_request)
@@ -6319,7 +6373,7 @@ impl ModelClientSession {
                     &request,
                     prompt,
                     build_tool_history_fail_open_request,
-                )?;
+                ).await?;
             let mut selected_representation = SelectedInputRepresentation::default();
             if let Some(fallback_request) = tool_history_fail_open_override {
                 request = fallback_request;
@@ -6353,7 +6407,7 @@ impl ModelClientSession {
                     service_tier.clone(),
                     responses_metadata,
                     /* use_stable_context_fallback */ true,
-                )?;
+                ).await?;
                 fallback_request.prompt_cache_options = request.prompt_cache_options.clone();
                 self.client
                     .prepare_response_items_for_request(&mut fallback_request.input);
@@ -6395,10 +6449,6 @@ impl ModelClientSession {
                 Some(logical_request)
             };
             drop(request_transformation_guard);
-            // Hash the selected full input, not the transport suffix.
-            let logical_context_hash = self.turn_timing.as_ref()
-                .zip(logical_request_for_measurement.as_ref())
-                .map(|(_, request)| self.logical_context_hash.start(request.clone()));
             let websocket_connection =
                 self.websocket_session.connection.as_ref().ok_or_else(|| {
                     self.client.state.provider.map_api_error(ApiError::Stream(
@@ -6625,9 +6675,6 @@ impl ModelClientSession {
                     response_telemetry,
                 )
                 .await;
-            if let (Some(timing), Some(task)) = (&self.turn_timing, logical_context_hash) {
-                self.logical_context_hash.collect(task, timing).await;
-            }
             // Stream open can return an error event without a send. The socket
             // owner runs this callback after queue/auth checks and before sending.
             let may_have_sent = dispatched_request.get().is_some();
@@ -6651,6 +6698,8 @@ impl ModelClientSession {
                     if let Some(permit) = ModelAttemptState::try_diagnostic_permit()
                         && let Some(essential) = essential_attempt.take()
                     {
+                        let logical_context_hash = self.turn_timing.as_ref()
+                            .map(|_| (self.logical_context_hash.begin(), attempt_identity.clone()));
                         let prompt_cache_key = logical_request.prompt_cache_key.clone();
                         let dispatched_request = dispatched_request.get().cloned();
                         let measurement_cancellation = CancellationToken::new();
@@ -6665,6 +6714,8 @@ impl ModelClientSession {
                                 self.turn_timing
                                     .clone()
                                     .map(|timing| (timing, attempt_identity.clone())),
+                                logical_context_hash,
+                                self.logical_input_measurements.begin(),
                                 permit,
                             ));
                         let fallback_stable_context_manifest =
@@ -6775,7 +6826,7 @@ impl ModelClientSession {
                 Err(err) => {
                     let err = self.client.state.provider.map_api_error(err);
                     let captured = join_request_capture(pending_capture.take()).await;
-                    finish_failed_model_attempt(&mut attempt, Vec::new());
+                    finish_failed_model_attempt(&mut attempt, SelectedOutputTools::default());
                     captured?;
                     return Err(err);
                 }
@@ -6812,10 +6863,11 @@ impl ModelClientSession {
                 attempt,
                 (!warmup).then(|| (self.client.clone(), websocket_epoch)),
                 cache_comparison,
+                /*retain_ancestry*/ may_have_sent,
             );
             stream.pending_capture = pending_capture.take();
             if may_have_sent {
-                self.websocket_session.last_response_rx = Some(last_request_rx);
+                self.websocket_session.last_response_rx = last_request_rx;
             }
             return Ok(WebsocketStreamOutcome::Stream(stream));
         }
@@ -7061,7 +7113,11 @@ impl ModelClientSession {
                         && let Some(failed_setup) = failed_setup
                     {
                         let current = self.client.current_client_setup().await?;
-                        if websocket_setup_fingerprint(&current.api_provider, current.api_auth.as_ref())
+                        if websocket_setup_fingerprint(
+                            &current.api_provider,
+                            current.api_auth.as_ref(),
+                            current.include_attestation,
+                        )
                             == Some(failed_setup)
                         {
                             // Let the ordinary retry/fallback owner charge this
@@ -7316,7 +7372,8 @@ fn map_response_stream(
     attempt: Option<ModelAttemptState>,
     websocket_success: Option<(ModelClient, u64)>,
     cache_comparison: Option<CacheComparisonCompletion>,
-) -> (ResponseStream, oneshot::Receiver<LastResponse>) {
+    retain_ancestry: bool,
+) -> (ResponseStream, Option<oneshot::Receiver<LastResponse>>) {
     let codex_api::ResponseStream {
         mut rx_event,
         upstream_request_id,
@@ -7356,6 +7413,7 @@ fn map_response_stream(
         session_telemetry,
         provider,
         attempt,
+        retain_ancestry,
     )
 }
 
@@ -7365,7 +7423,8 @@ fn map_response_events<S>(
     session_telemetry: SessionTelemetry,
     provider: SharedModelProvider,
     mut attempt: Option<ModelAttemptState>,
-) -> (ResponseStream, oneshot::Receiver<LastResponse>)
+    retain_ancestry: bool,
+) -> (ResponseStream, Option<oneshot::Receiver<LastResponse>>)
 where
     S: futures::Stream
         + Unpin
@@ -7380,7 +7439,13 @@ where
     if let Some(attempt) = attempt.as_ref() {
         attempt.observe_response_queue(&mut rx_event, "mapper_to_turn");
     }
-    let (tx_last_response, rx_last_response) = oneshot::channel::<LastResponse>();
+    let (tx_last_response, rx_last_response) = if retain_ancestry {
+        let (tx, rx) = oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let measure_selected_tools = attempt.is_some() && session_telemetry.model_attempt_telemetry_enabled();
     let consumer_dropped = CancellationToken::new();
     let consumer_dropped_for_stream = consumer_dropped.clone();
     let terminal_delivery_identity = attempt_identity.clone();
@@ -7399,13 +7464,14 @@ where
 
     tokio::spawn(
         async move {
-            let mut tx_last_response = Some(tx_last_response);
+            let mut tx_last_response = tx_last_response;
             let mut delivery = ModelStreamDeliveryObserver::new(
                 terminal_delivery_identity.clone(),
                 attempt_clock.clone(),
                 delivery_turn_timing,
             );
             let mut items_added: Vec<ResponseItem> = Vec::new();
+            let mut selected_tools = SelectedOutputTools::default();
             // Assign missing call item IDs before history and the turn receive
             // separate copies. Otherwise core's local ID breaks the next delta.
             let mut local_call_item_ids: HashMap<String, ResponseItemId> = HashMap::new();
@@ -7532,7 +7598,17 @@ where
                 }
                 match event.event() {
                     Ok(ResponseEvent::OutputItemDone(item)) => {
-                        items_added.push(item.clone());
+                        if let Some(sender) = tx_last_response.as_ref() {
+                            if sender.is_closed() {
+                                tx_last_response = None;
+                                items_added = Vec::new();
+                            } else {
+                                items_added.push(item.clone());
+                            }
+                        }
+                        if measure_selected_tools {
+                            selected_tools.record(item);
+                        }
                         if tx_event
                             .send_charged(event.map_err(|error| provider.map_api_error(error)))
                             .await
@@ -7589,23 +7665,24 @@ where
                             };
                             if !matches!(tokio::time::timeout(std::time::Duration::from_secs(90), observe).await, Ok(Ok(()))) {
                                 tracing::error!("KDR terminal usage rendezvous failed or timed out");
+                                finish_model_attempt_with_usage(
+                                    &mut attempt,
+                                    selected_tools,
+                                    Some(response_id),
+                                    token_usage,
+                                    ModelAttemptOutcome::Cancelled,
+                                );
                                 return;
                             }
                         }
-                        // History and diagnostics share immutable completed output;
-                        // converting the collection does not clone its payloads.
-                        let items_added: Arc<[ResponseItem]> = items_added.into();
-                        // Publish authoritative history before releasing the consumer.
-                        // Optional diagnostics must not hold deferred tools or another
-                        // model request behind token measurement work.
-                        // HTTP discards this receiver. Do not clone a whole output
-                        // history just to send it into an already-closed channel.
+                        // Publish authoritative WebSocket history before releasing
+                        // the consumer. Diagnostics retain selected tool keys only.
                         if let Some(sender) =
                             tx_last_response.take().filter(|sender| !sender.is_closed())
                         {
                             let _ = sender.send(LastResponse {
                                 response_id: response_id.clone(),
-                                items_added: Arc::clone(&items_added),
+                                items_added: items_added.into(),
                             });
                         }
                         if tx_event
@@ -7626,7 +7703,7 @@ where
                             }
                             finish_model_attempt_with_usage(
                                 &mut attempt,
-                                items_added,
+                                selected_tools,
                                 Some(response_id),
                                 token_usage,
                                 ModelAttemptOutcome::Cancelled,
@@ -7641,8 +7718,7 @@ where
                                 ModelAttemptOutcome::Success,
                                 Some(&response_id),
                                 token_usage.as_ref(),
-                                &items_added,
-                                true,
+                                &selected_tools,
                             );
                         }
                         let mut resolved_attempt = resolve_model_attempt(&mut attempt).await;
@@ -7673,7 +7749,7 @@ where
                                 token_usage
                                     .as_ref()
                                     .and_then(TokenUsage::known_cached_input),
-                                &items_added,
+                                &selected_tools,
                             );
                         }
                         // Completion is terminal. Dropping the upstream stream here
@@ -7708,8 +7784,7 @@ where
                                 ModelAttemptOutcome::Failed,
                                 mapped.terminal_response_id(),
                                 mapped.terminal_usage().and_then(Option::as_ref),
-                                &items_added,
-                                false,
+                                &selected_tools,
                             );
                         }
                         session_telemetry.see_event_completed_failed(&mapped);
@@ -7717,7 +7792,7 @@ where
                         let response_id = mapped.terminal_response_id().map(str::to_owned);
                         finish_failed_model_attempt_with_usage(
                             &mut attempt,
-                            items_added,
+                            selected_tools,
                             response_id,
                             terminal_usage,
                         );
@@ -7738,7 +7813,7 @@ where
             session_telemetry.see_event_completed_failed(&mapped);
             let _ = tx_event.send(Err(mapped)).await;
             drop(tx_event);
-            finish_failed_model_attempt(&mut attempt, items_added);
+            finish_failed_model_attempt(&mut attempt, selected_tools);
         }
         .in_current_span(),
     );
@@ -7751,6 +7826,7 @@ where
             text_delivery,
             received_nonempty_text: false,
             pending_capture: None,
+            capture_failed: false,
         },
         rx_last_response,
     )
@@ -7842,6 +7918,7 @@ struct WebsocketConnectParams<'a> {
     session_telemetry: &'a SessionTelemetry,
     api_provider: codex_api::Provider,
     api_auth: SharedAuthProvider,
+    include_attestation: bool,
     responses_metadata: &'a CodexResponsesMetadata,
     auth_context: AuthRequestTelemetryContext,
     request_route_telemetry: RequestRouteTelemetry,

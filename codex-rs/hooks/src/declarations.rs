@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use codex_config::HookHandlerConfig;
-use codex_config::MatcherGroup;
 use codex_config::TomlValue;
 use codex_config::version_for_toml;
 use codex_plugin::PluginHookSource;
@@ -25,10 +24,16 @@ impl HookKeyBuilder {
         matcher: Option<&str>,
         handler: &HookHandlerConfig,
     ) -> Result<String, String> {
-        let identity = MatcherGroup {
-            matcher: crate::events::common::matcher_pattern_for_event(event_name, matcher)
-                .map(str::to_owned),
-            hooks: vec![handler.clone()],
+        // Match MatcherGroup's serialized fields and ordering without cloning
+        // the matcher or handler.
+        #[derive(serde::Serialize)]
+        struct Identity<'a> {
+            matcher: Option<&'a str>,
+            hooks: [&'a HookHandlerConfig; 1],
+        }
+        let identity = Identity {
+            matcher: crate::events::common::matcher_pattern_for_event(event_name, matcher),
+            hooks: [handler],
         };
         let version = if matches!(handler, HookHandlerConfig::McpTool { .. }) {
             // MCP inputs include JSON null/arrays that TOML cannot represent.
@@ -65,8 +70,8 @@ pub fn plugin_hook_declarations(hook_sources: &[PluginHookSource]) -> Vec<Plugin
             source.plugin_id.as_key().as_str(),
             source.source_relative_path.as_str(),
         );
-        for (event_name, groups) in source.hooks.clone().into_matcher_groups() {
-            for group in &groups {
+        for (event_name, groups) in source.hooks.matcher_groups() {
+            for group in groups {
                 for handler in &group.hooks {
                     // Discovery skips the same unkeyable handlers, so both
                     // enumerations keep identical occurrence counts.

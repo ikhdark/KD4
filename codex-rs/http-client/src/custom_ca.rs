@@ -524,9 +524,35 @@ fn build_reqwest_client_with_env(
 
 fn build_reqwest_client_with_env_and_policy(
     env_source: &ProcessEnv,
-    mut builder: reqwest::ClientBuilder,
+    builder: reqwest::ClientBuilder,
     custom_ca_policy: CustomCaPolicy,
 ) -> Result<reqwest::Client, BuildCustomCaTransportError> {
+    finish_reqwest_client_with_env_and_policy(
+        env_source,
+        builder,
+        custom_ca_policy,
+        reqwest::ClientBuilder::build,
+    )
+}
+
+pub(crate) fn validate_reqwest_client_with_custom_ca_policy(
+    builder: reqwest::ClientBuilder,
+    custom_ca_policy: CustomCaPolicy,
+) -> Result<(), BuildCustomCaTransportError> {
+    finish_reqwest_client_with_env_and_policy(
+        &ProcessEnv,
+        builder,
+        custom_ca_policy,
+        reqwest::ClientBuilder::validate_configuration,
+    )
+}
+
+fn finish_reqwest_client_with_env_and_policy<T>(
+    env_source: &ProcessEnv,
+    mut builder: reqwest::ClientBuilder,
+    custom_ca_policy: CustomCaPolicy,
+    finish: impl FnOnce(reqwest::ClientBuilder) -> reqwest::Result<T>,
+) -> Result<T, BuildCustomCaTransportError> {
     if let Some(bundle) = matches!(custom_ca_policy, CustomCaPolicy::HonorProcessEnvironment)
         .then(|| env_source.configured_ca_bundle())
         .flatten()
@@ -543,8 +569,8 @@ fn build_reqwest_client_with_env_and_policy(
         for certificate in certificates.iter().cloned() {
             builder = builder.add_root_certificate(certificate);
         }
-        return match builder.build() {
-            Ok(client) => Ok(client),
+        return match finish(builder) {
+            Ok(result) => Ok(result),
             Err(source) => {
                 warn!(
                     source_env = bundle.source_env,
@@ -572,8 +598,8 @@ fn build_reqwest_client_with_env_and_policy(
         ),
     }
 
-    match builder.build() {
-        Ok(client) => Ok(client),
+    match finish(builder) {
+        Ok(result) => Ok(result),
         Err(source) => match custom_ca_policy {
             CustomCaPolicy::HonorProcessEnvironment => {
                 warn!(

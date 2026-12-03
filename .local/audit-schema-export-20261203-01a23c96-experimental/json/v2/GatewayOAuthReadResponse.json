@@ -1,0 +1,81 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "GatewayOAuthStatus": {
+      "enum": [
+        "notReady",
+        "started",
+        "succeeded",
+        "failed"
+      ],
+      "type": "string"
+    }
+  },
+  "else": {
+    "properties": {
+      "status": {
+        "const": null
+      }
+    },
+    "required": [
+      "status"
+    ]
+  },
+  "if": {
+    "properties": {
+      "required": {
+        "const": true
+      }
+    },
+    "required": [
+      "required"
+    ]
+  },
+  "properties": {
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "providerId": {
+      "type": "string"
+    },
+    "providerName": {
+      "type": "string"
+    },
+    "required": {
+      "description": "Whether the selected provider uses gateway OAuth, even when already signed in.",
+      "type": "boolean"
+    },
+    "status": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/GatewayOAuthStatus"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Null exactly when the effective provider does not use gateway OAuth."
+    }
+  },
+  "required": [
+    "providerId",
+    "providerName",
+    "required",
+    "status"
+  ],
+  "then": {
+    "properties": {
+      "status": {
+        "$ref": "#/definitions/GatewayOAuthStatus"
+      }
+    },
+    "required": [
+      "status"
+    ]
+  },
+  "title": "GatewayOAuthReadResponse",
+  "type": "object"
+}

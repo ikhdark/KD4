@@ -1,6 +1,14 @@
 import { CodexOptions } from "./codexOptions";
-import { ThreadEvent, ThreadError, TurnCompletedEvent, TurnFailedEvent, Usage } from "./events";
-import { CodexExec } from "./exec";
+import {
+  CommandOutputProgress,
+  ItemProgressEvent,
+  ThreadEvent,
+  ThreadError,
+  TurnCompletedEvent,
+  TurnFailedEvent,
+  Usage,
+} from "./events";
+import { CodexExec, throwIfAborted } from "./exec";
 import { ThreadItem } from "./items";
 import { ThreadOptions } from "./threadOptions";
 import { TurnOptions } from "./turnOptions";
@@ -22,7 +30,23 @@ export type Turn = {
 /** Alias for `Turn` to describe the result of `run()`. */
 export type RunResult = Turn;
 
-/** Failed or incomplete turn, including all observations collected before failure. */
+/** Non-authoritative command output received before a command's completed snapshot. */
+export type PartialCommandEvidence = {
+  item_id: string;
+  call_id: string;
+} & CommandOutputProgress;
+
+/** Non-authoritative observations for unfinished items in a failed turn. */
+export type PartialTurnEvidence = {
+  /** Latest provisional text, separate from any answer accepted by the owner. */
+  response: string;
+  /** Agent and MCP progress, in stream order, separate from item snapshots and command progress. */
+  progress: Extract<ItemProgressEvent, { kind: "agent_message" | "mcp" }>[];
+  /** Producer/SDK truncation or dropped progress records; snapshots are unaffected. */
+  progressTruncated: boolean;
+};
+
+/** Failed or incomplete turn, including observations collected before failure. */
 export class TurnRunError extends Error {
   readonly name = "TurnRunError";
   constructor(
@@ -33,6 +57,13 @@ export class TurnRunError extends Error {
     public readonly terminal: TurnFailedEvent | TurnCompletedEvent | undefined,
     public readonly streamError: ThreadError | undefined,
     options?: ErrorOptions,
+    public readonly commandProgress: PartialCommandEvidence[] = [],
+    public readonly commandProgressTruncated = false,
+    public readonly partial: PartialTurnEvidence = {
+      response: "",
+      progress: [],
+      progressTruncated: false,
+    },
   ) {
     super(message, options);
   }
@@ -82,8 +113,7 @@ export class Thread {
     return this._id;
   }
 
-  /* @internal */
-  constructor(
+  private constructor(
     exec: CodexExec,
     options: CodexOptions,
     threadOptions: ThreadOptions,
@@ -93,6 +123,16 @@ export class Thread {
     this._options = options;
     this._id = id;
     this._threadOptions = threadOptions;
+  }
+
+  /** @internal */
+  static create(
+    exec: CodexExec,
+    options: CodexOptions,
+    threadOptions: ThreadOptions,
+    id: string | null = null,
+  ): Thread {
+    return new Thread(exec, options, threadOptions, id);
   }
 
   /** Provides the input to the agent and streams events as they are produced during the turn. */
@@ -109,10 +149,12 @@ export class Thread {
         "A turn is already running on this Thread; finish or close its stream before starting another.",
       );
     }
+    throwIfAborted(turnOptions.signal);
     this._running = true;
     try {
       const { schemaPath, cleanup } = await createOutputSchemaFile(turnOptions.outputSchema);
       try {
+        throwIfAborted(turnOptions.signal);
         const options = this._threadOptions;
         const { prompt, images } = normalizeInput(input);
         const generator = this._exec.run({
@@ -136,6 +178,8 @@ export class Thread {
           additionalDirectories: options?.additionalDirectories,
         });
         let terminalSeen = false;
+        let threadStarted = false;
+        let turnStarted = false;
         let establishedId = this._id === null ? null : canonicalThreadId(this._id);
         for await (const item of generator) {
           let parsed: ThreadEvent;
@@ -162,6 +206,10 @@ export class Thread {
             );
           }
           if (parsed.type === "thread.started") {
+            if (threadStarted || turnStarted) {
+              throw new Error("Invalid turn stream: repeated or late thread.started");
+            }
+            threadStarted = true;
             const identity = canonicalThreadId(parsed.thread_id) ?? parsed.thread_id;
             if (establishedId !== null && establishedId !== identity) {
               throw new Error("Invalid turn stream: thread identity changed");
@@ -169,7 +217,17 @@ export class Thread {
             establishedId = identity;
             this._id = parsed.thread_id;
           }
+          if (parsed.type === "turn.started") {
+            if (turnStarted) throw new Error("Invalid turn stream: repeated turn.started");
+            turnStarted = true;
+          }
+          // A failed bootstrap may have no start events, but it must never be
+          // treated as a successful turn with no resumable thread identity.
+          if (parsed.type === "turn.completed" && (!threadStarted || !turnStarted)) {
+            throw new Error("Invalid turn stream: thread.started and turn.started required before completion");
+          }
           terminalSeen ||= parsed.type === "turn.completed" || parsed.type === "turn.failed";
+          throwIfAborted(turnOptions.signal);
           yield parsed;
         }
         if (!terminalSeen) {
@@ -180,6 +238,7 @@ export class Thread {
       } finally {
         await cleanup();
       }
+      throwIfAborted(turnOptions.signal);
     } finally {
       this._running = false;
     }
@@ -196,8 +255,14 @@ export class Thread {
       signal: controller.signal,
     });
     const items: ThreadItem[] = [];
-    const partialItems = new Map<string, ThreadItem>();
-    let partialResponse = "";
+    const partialItems = new Map<string, { item: ThreadItem; order: number }>();
+    const commandProgress = new ProgressTail<PartialCommandEvidence>();
+    const otherProgress = new ProgressTail<
+      PartialTurnEvidence["progress"][number] & { order: number }
+    >();
+    let order = 0;
+    let partialResponseItemId: string | undefined;
+    let partialPlan = "";
     let finalResponse: string = "";
     let agentMessageSeen = false;
     let explicitFinalSeen = false;
@@ -219,23 +284,70 @@ export class Thread {
           controller.abort();
           break;
         }
+        order += 1;
         if (
           event.type === "item.started" ||
           event.type === "item.updated" ||
           event.type === "item.completed"
         ) {
-          partialItems.set(event.item.id, event.item);
-          if (event.item.type === "agent_message") partialResponse = event.item.text;
+          partialItems.set(event.item.id, { item: event.item, order });
+          if (event.item.type === "agent_message") partialResponseItemId = event.item.id;
         }
-        if (event.type === "item.progress" && event.kind === "agent_message") {
-          const item = partialItems.get(event.item_id);
-          if (item?.type === "agent_message") {
-            const partial = { ...item, text: item.text + event.delta };
-            partialItems.set(event.item_id, partial);
-            partialResponse = partial.text;
+        if (event.type === "item.progress") {
+          const { type, kind, item_id, call_id } = event;
+          switch (kind) {
+            case "agent_message": {
+              const delta = event.delta.slice(-PROGRESS_TEXT_LIMIT);
+              otherProgress.push({
+                type,
+                kind,
+                item_id,
+                call_id,
+                delta,
+                order,
+                truncated: event.truncated || delta.length < event.delta.length,
+              });
+              partialResponseItemId = item_id;
+              break;
+            }
+            case "mcp": {
+              const message = event.message.slice(-PROGRESS_TEXT_LIMIT);
+              otherProgress.push({
+                type,
+                kind,
+                item_id,
+                call_id,
+                message,
+                order,
+                progress: event.progress,
+                total: event.total,
+                truncated: event.truncated || message.length < event.message.length,
+              });
+              break;
+            }
+            case "command_output": {
+              const delta = event.delta.slice(-PROGRESS_TEXT_LIMIT);
+              // Keep command output in its own tail so agent/MCP chatter cannot evict it.
+              const record = {
+                type,
+                kind,
+                item_id,
+                call_id,
+                delta,
+                stream: event.stream,
+                decoding_lossy: event.decoding_lossy,
+                truncated: event.truncated || delta.length < event.delta.length,
+              };
+              commandProgress.push(record);
+              break;
+            }
           }
         }
         if (event.type === "item.completed") {
+          if (event.item.type === "command_execution") commandProgress.complete(event.item.id);
+          else if (event.item.type === "agent_message" || event.item.type === "mcp_tool_call") {
+            otherProgress.complete(event.item.id);
+          }
           if (
             event.item.type === "agent_message" &&
             event.item.interruption === undefined &&
@@ -248,7 +360,8 @@ export class Thread {
             finalResponse = event.item.text;
           } else if (event.item.type === "plan" && !agentMessageSeen) {
             finalResponse = event.item.text;
-            partialResponse = event.item.text;
+            partialResponseItemId = undefined;
+            partialPlan = event.item.text;
           }
           items.push(event.item);
         } else if (event.type === "turn.completed") {
@@ -288,14 +401,40 @@ export class Thread {
               : cause !== undefined
                 ? String(cause)
                 : "Incomplete turn stream: turn.completed event not received"));
+      // Use only deltas after the most recent snapshot of the provisional item.
+      // Never write incomplete text back into a canonical snapshot.
+      let partialResponse = partialPlan;
+      if (partialResponseItemId !== undefined) {
+        const candidate = partialItems.get(partialResponseItemId);
+        const preview = otherProgress.records
+          .flatMap((record) =>
+            record.kind === "agent_message" &&
+            record.item_id === partialResponseItemId &&
+            record.order > (candidate?.order ?? 0)
+              ? [record.delta]
+              : [],
+          )
+          .join("");
+        partialResponse = (candidate?.item.type === "agent_message" ? candidate.item.text : "") + preview;
+      }
       throw new TurnRunError(
         message,
         this._id,
-        [...partialItems.values()],
-        partialResponse || finalResponse,
+        [...partialItems.values()].map(({ item }) => item),
+        terminal?.type === "turn.completed" &&
+          (terminal.surfaced_result !== undefined || terminal.timing?.finalAnswer !== undefined)
+          ? finalResponse
+          : partialResponse || finalResponse,
         terminal,
         streamError,
         { cause },
+        commandProgress.records,
+        commandProgress.truncated,
+        {
+          response: partialResponse,
+          progress: otherProgress.records.map(({ order: _order, ...record }) => record),
+          progressTruncated: otherProgress.truncated,
+        },
       );
     }
     return {
@@ -308,6 +447,31 @@ export class Thread {
         : {}),
       ...(surfacedResult ? { surfacedResult } : {}),
     };
+  }
+}
+
+// Each failure-evidence tail retains at most 128 records and 4,096 UTF-16
+// code units of preview text per record, excluding the original identifiers.
+const PROGRESS_RECORD_LIMIT = 128;
+const PROGRESS_TEXT_LIMIT = 4096;
+
+class ProgressTail<T extends { item_id: string; truncated: boolean }> {
+  readonly records: T[] = [];
+  truncated = false;
+
+  push(record: T): void {
+    if (this.records.length >= PROGRESS_RECORD_LIMIT) {
+      this.records.shift();
+      this.truncated = true;
+    }
+    this.records.push(record);
+    this.truncated ||= record.truncated;
+  }
+
+  complete(itemId: string): void {
+    for (let i = this.records.length - 1; i >= 0; i -= 1) {
+      if (this.records[i]?.item_id === itemId) this.records.splice(i, 1);
+    }
   }
 }
 

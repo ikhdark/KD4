@@ -34,25 +34,31 @@ impl StateRuntime {
         sort_direction: SortDirection,
     ) -> anyhow::Result<ProjectsPage> {
         let mut query = project_list_query(cursor, limit, sort_key, sort_direction)?;
-        let rows = query.build().fetch_all(self.pool.as_ref()).await?;
-        let mut projects: Vec<Project> = Vec::new();
-        let mut has_more = false;
-        for row in rows {
-            let id: String = row.try_get("id")?;
-            if projects.last().is_none_or(|project| project.id != id) {
-                if projects.len() == limit {
-                    has_more = true;
-                    break;
-                }
-                projects.push(project_from_row(&row, Vec::new())?);
+        let mut tx = self.pool.begin().await?;
+        let rows = query.build().fetch_all(&mut *tx).await?;
+        let has_more = rows.len() > limit;
+        let mut projects = rows.iter().take(limit)
+            .map(|row| project_from_row(row, Vec::new()))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if !projects.is_empty() {
+            let ids = serde_json::to_string(&projects.iter().map(|project| &project.id).collect::<Vec<_>>())?;
+            let roots = sqlx::query_as::<_, (String, String)>(
+                "SELECT project_id, path FROM project_roots \
+                 WHERE project_id IN (SELECT value FROM json_each(?)) \
+                 ORDER BY project_id, position",
+            )
+            .bind(ids)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut by_project = BTreeMap::<String, Vec<ProjectRoot>>::new();
+            for (id, path) in roots {
+                by_project.entry(id).or_default().push(ProjectRoot { path });
             }
-            if let Some(path) = row.try_get::<Option<String>, _>("root_path")? {
-                let project = projects
-                    .last_mut()
-                    .ok_or_else(|| anyhow::anyhow!("project missing for root"))?;
-                project.roots.push(ProjectRoot { path });
+            for project in &mut projects {
+                project.roots = by_project.remove(&project.id).unwrap_or_default();
             }
         }
+        tx.commit().await?;
         let next_cursor =
             has_more.then(|| project_cursor(&projects[limit - 1], sort_key, sort_direction));
         Ok(ProjectsPage {
@@ -525,14 +531,19 @@ fn project_list_query(
     // Recency is referenced by the cursor predicate, null ordering and value
     // ordering. Fence it against SQLite flattening to compute it once per
     // project; position sorting can still use the indexed, non-materialized path.
-    let materialized = if sort_key == ProjectSortKey::RecencyAt {
-        "MATERIALIZED "
-    } else {
-        ""
+    let mut query = match sort_key {
+        ProjectSortKey::RecencyAt => QueryBuilder::new(
+            "WITH project_activity AS MATERIALIZED (\
+                 SELECT projects.id, \
+                   (SELECT MAX(recency_at_ms) FROM threads \
+                    WHERE project_id = projects.id AND archived = 0) AS recency_at_ms \
+                 FROM projects\
+             ), page AS (SELECT p.id, p.recency_at_ms FROM project_activity p",
+        ),
+        ProjectSortKey::Position => QueryBuilder::new(
+            "WITH page AS (SELECT p.id, p.position FROM projects p",
+        ),
     };
-    let mut query = QueryBuilder::new(format!(
-        "WITH project_activity AS {materialized}({PROJECT_SELECT}), page AS (SELECT * FROM project_activity p"
-    ));
     if let Some(cursor) = cursor {
         let (value, id) = parse_project_cursor(cursor, sort_key, sort_direction)?;
         if let Some(value) = value {
@@ -558,12 +569,15 @@ fn project_list_query(
     }
     push_project_order(&mut query, sort_key, sort_direction);
     query.push(" LIMIT ").push_bind(query_limit);
-    query.push(
-        ") SELECT p.*, roots.path AS root_path FROM page p \
-        LEFT JOIN project_roots roots ON roots.project_id = p.id",
-    );
+    query.push(") SELECT projects.*, ");
+    match sort_key {
+        ProjectSortKey::RecencyAt => query.push("p.recency_at_ms"),
+        ProjectSortKey::Position => query.push(
+            "(SELECT MAX(recency_at_ms) FROM threads WHERE project_id = p.id AND archived = 0)",
+        ),
+    };
+    query.push(" AS recency_at_ms FROM page p JOIN projects ON projects.id = p.id");
     push_project_order(&mut query, sort_key, sort_direction);
-    query.push(", roots.position ASC");
     Ok(query)
 }
 

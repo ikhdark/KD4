@@ -20,13 +20,11 @@ use codex_analytics::TurnDeliveryStatus;
 use codex_app_server_protocol_types::ClientResponsePayload;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::McpServerElicitationRequest;
-use codex_app_server_protocol_types::RateLimitSnapshot;
 use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::Result;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_protocol_types::ServerRequestPayload;
-use codex_app_server_protocol_types::ThreadTokenUsageUpdatedNotification;
 use codex_app_server_protocol_types::ToolRequestUserInputParams;
 use codex_otel::span_w3c_trace_context;
 use codex_protocol::ThreadId;
@@ -60,16 +58,43 @@ pub const RESOURCE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Reserve output capacity before locking mutable state. Sending a freshly
 /// captured notification through this permit is synchronous, so publication
 /// cannot race a later state transition while waiting for backpressure.
-pub struct ServerNotificationPermit(mpsc::OwnedPermit<OutgoingEnvelope>);
+pub struct ServerNotificationPermit {
+    permit: mpsc::OwnedPermit<OutgoingEnvelope>,
+    deadline: tokio::time::Instant,
+    targets: Vec<(ConnectionId, DeliveryRoute)>,
+    shutdown: CancellationToken,
+}
 
 impl ServerNotificationPermit {
     pub fn send(self, notification: ServerNotification) {
         tracing::trace!("app-server event: {notification}");
-        self.0.send(OutgoingEnvelope::Broadcast {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        if tokio::time::Instant::now() >= self.deadline {
+            for (_, route) in self.targets {
+                route.fail();
+            }
+            warn!("server notification permit expired before publication");
+            return;
+        }
+        self.permit.send(OutgoingEnvelope::Broadcast {
             message: OutgoingMessage::AppServerNotification(notification),
         });
     }
 }
+/// Terminal broadcast queue admission, not transport or peer receipt.
+#[must_use = "handle terminal broadcast failure before a route snapshot was captured"]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminalBroadcastOutcome {
+    Enqueued,
+    /// The deadline or lane prevented admission; the captured routes were retired.
+    FailedWithRouteSnapshot,
+    /// No route-generation snapshot was obtained; no routes were retired.
+    FailedBeforeRouteSnapshot,
+    Shutdown,
+}
+
 const NO_ACTIVE_AUTHORIZED_CONNECTIONS_ERROR: &str =
     "client request canceled because no active authorized connections are available";
 const NO_INITIALIZED_CONNECTIONS_ERROR: &str =
@@ -97,6 +122,7 @@ pub struct RequestContext {
     span: Span,
     parent_trace: Option<W3cTraceContext>,
     work_lease: Option<Arc<RequestWorkLease>>,
+    delivery_route: Option<DeliveryRoute>,
     mobile_observation_id: Option<String>,
     received: std::time::Instant,
 }
@@ -118,6 +144,7 @@ impl RequestContext {
             span,
             parent_trace,
             work_lease: None,
+            delivery_route: None,
             mobile_observation_id: None,
             received: std::time::Instant::now(),
         }
@@ -238,18 +265,49 @@ pub struct OutgoingMessageSender {
     sender: mpsc::Sender<OutgoingEnvelope>,
     notification_sender: Option<mpsc::Sender<OutgoingEnvelope>>,
     active_connections: Arc<Mutex<HashMap<ConnectionId, ActiveConnection>>>,
-    dynamic_tool_owners: Mutex<HashMap<ThreadId, ConnectionId>>,
-    request_id_to_callback: Arc<StdMutex<HashMap<RequestId, PendingCallbackEntry>>>,
+    dynamic_tool_owners: Mutex<DynamicToolOwners>,
+    request_id_to_callback: Arc<StdMutex<PendingCallbackRegistry>>,
     request_publication_stopped: CancellationToken,
     /// Incoming requests that are still waiting on a final response or error.
     /// We keep them here because this is where responses, errors, and
     /// disconnect cleanup all get handled.
-    request_contexts: Mutex<HashMap<ConnectionRequestId, RequestContext>>,
-    component_notification_cache: Mutex<ComponentNotificationCache>,
+    request_contexts: StdMutex<HashMap<ConnectionId, HashMap<RequestId, RequestContext>>>,
+    component_notification_cache: StdMutex<ComponentNotificationCache>,
     analytics_events_client: AnalyticsEventsClient,
     delivery_tasks: TaskTracker,
     delivery_shutdown: CancellationToken,
     delivery_accepting: Mutex<bool>,
+}
+
+#[derive(Default)]
+struct DynamicToolOwners {
+    owner_by_thread: HashMap<ThreadId, ConnectionId>,
+    threads_by_owner: HashMap<ConnectionId, HashSet<ThreadId>>,
+}
+
+impl DynamicToolOwners {
+    fn insert(&mut self, thread_id: ThreadId, connection_id: ConnectionId) {
+        if let Some(old_owner) = self.owner_by_thread.insert(thread_id, connection_id)
+            && old_owner != connection_id
+        {
+            remove_index_value(&mut self.threads_by_owner, &old_owner, &thread_id);
+        }
+        self.threads_by_owner.entry(connection_id).or_default().insert(thread_id);
+    }
+
+    fn remove(&mut self, thread_id: &ThreadId) {
+        if let Some(owner) = self.owner_by_thread.remove(thread_id) {
+            remove_index_value(&mut self.threads_by_owner, &owner, thread_id);
+        }
+    }
+
+    fn remove_connection(&mut self, connection_id: ConnectionId) {
+        if let Some(threads) = self.threads_by_owner.remove(&connection_id) {
+            for thread_id in threads {
+                self.owner_by_thread.remove(&thread_id);
+            }
+        }
+    }
 }
 
 struct ActiveConnection {
@@ -343,149 +401,307 @@ struct ResponseEnqueueCutoff {
 
 struct ResponseEnqueueDeadlineExpired;
 
+/// A dropped terminal send cannot leave its exact incoming request claimed.
+/// The captured route token belongs to this connection generation only.
+struct TerminalRequestDelivery<'a> {
+    outgoing: &'a OutgoingMessageSender,
+    context: Option<&'a RequestContext>,
+    route: &'a DeliveryRoute,
+}
+
+impl TerminalRequestDelivery<'_> {
+    fn finish(mut self) {
+        self.outgoing.finish_request_context(self.context.take());
+    }
+
+    fn transfer(mut self) {
+        self.context = None;
+    }
+}
+
+impl Drop for TerminalRequestDelivery<'_> {
+    fn drop(&mut self) {
+        if let Some(context) = self.context.take() {
+            self.outgoing.remove_request_context(context, || self.route.fail());
+        }
+    }
+}
+
+fn remove_index_value<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash>(
+    index: &mut HashMap<K, HashSet<V>>,
+    key: &K,
+    value: &V,
+) {
+    if let Some(values) = index.get_mut(key) {
+        values.remove(value);
+        if values.is_empty() {
+            index.remove(key);
+        }
+    }
+}
+
 #[derive(Default)]
 struct ComponentNotificationCache {
-    token_usage: HashMap<(ConnectionId, String), ThreadTokenUsageUpdatedNotification>,
-    rate_limits: HashMap<(ConnectionId, String), RateLimitSnapshot>,
-    publications: HashMap<ComponentNotificationKey, ComponentNotificationPublication>,
+    entries: HashMap<ConnectionId, HashMap<ComponentNotificationKey, ComponentNotificationEntry>>,
+    connections_by_thread: HashMap<String, HashSet<ConnectionId>>,
+}
+
+#[derive(Default)]
+struct ComponentNotificationEntry {
+    committed: Option<Arc<ServerNotification>>,
+    pending: Option<ComponentNotificationPublication>,
 }
 
 struct ComponentNotificationPublication {
-    // Drop on replacement, successful publication or cache teardown to remove
-    // the old generation's channel waiter, even in the middle of a fanout.
+    // Replacing or discarding the pending entry wakes its capacity waiter.
     _retire: tokio_util::sync::DropGuard,
-    forced: bool,
+    identity: Arc<()>,
     notification: Arc<ServerNotification>,
 }
 
-impl ComponentNotificationPublication {
-    fn matches(&self, notification: &ServerNotification) -> bool {
-        match (&*self.notification, notification) {
-            (ServerNotification::ThreadTokenUsageUpdated(left), ServerNotification::ThreadTokenUsageUpdated(right)) => left == right,
-            (ServerNotification::AccountRateLimitsUpdated(left), ServerNotification::AccountRateLimitsUpdated(right)) => left.rate_limits == right.rate_limits,
-            _ => false,
-        }
+struct ComponentNotificationOwner<'a> {
+    cache: &'a StdMutex<ComponentNotificationCache>,
+    connection_id: ConnectionId,
+    key_and_identity: Option<(ComponentNotificationKey, Arc<()>)>,
+    generation: CancellationToken,
+}
+
+impl Drop for ComponentNotificationOwner<'_> {
+    fn drop(&mut self) {
+        let Some((key, identity)) = &self.key_and_identity else { return };
+        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_pending(self.connection_id, key, identity);
     }
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 enum ComponentNotificationKey {
-    TokenUsage(ConnectionId, String),
-    RateLimits(ConnectionId, String),
+    TokenUsage(String),
+    RateLimits(String),
 }
 
 impl ComponentNotificationKey {
-    fn new(connection_id: ConnectionId, notification: &ServerNotification) -> Option<Self> {
+    fn new(notification: &ServerNotification) -> Option<Self> {
         match notification {
             ServerNotification::ThreadTokenUsageUpdated(notification) => {
-                Some(Self::TokenUsage(connection_id, notification.thread_id.clone()))
+                Some(Self::TokenUsage(notification.thread_id.clone()))
             }
             ServerNotification::AccountRateLimitsUpdated(notification) => {
-                Some(Self::RateLimits(connection_id, Self::rate_limit_family(&notification.rate_limits)))
+                let family = notification.rate_limits.limit_id.as_deref().map(str::trim)
+                    .filter(|id| !id.is_empty()).unwrap_or("codex")
+                    .to_ascii_lowercase().replace('-', "_");
+                Some(Self::RateLimits(family))
             }
             _ => None,
         }
     }
+}
 
-    fn connection_id(&self) -> ConnectionId {
-        match self {
-            Self::TokenUsage(connection_id, _) | Self::RateLimits(connection_id, _) => *connection_id,
-        }
-    }
-
-    fn rate_limit_family(snapshot: &RateLimitSnapshot) -> String {
-        snapshot.limit_id.as_deref().map(str::trim)
-            .filter(|id| !id.is_empty()).unwrap_or("codex")
-            .to_ascii_lowercase().replace('-', "_")
+fn component_values_equal(left: &ServerNotification, right: &ServerNotification) -> bool {
+    match (left, right) {
+        (ServerNotification::ThreadTokenUsageUpdated(left), ServerNotification::ThreadTokenUsageUpdated(right)) => left == right,
+        (ServerNotification::AccountRateLimitsUpdated(left), ServerNotification::AccountRateLimitsUpdated(right)) => left.rate_limits == right.rate_limits,
+        _ => false,
     }
 }
 
 impl ComponentNotificationCache {
-    fn begin_publication(
+    fn begin_publication<'a>(
         &mut self,
+        cache: &'a StdMutex<Self>,
         connection_id: ConnectionId,
         notification: &ServerNotification,
         force: bool,
         snapshot: &mut Option<Arc<ServerNotification>>,
-    ) -> Option<CancellationToken> {
-        let Some(key) = ComponentNotificationKey::new(connection_id, notification) else {
-            return Some(CancellationToken::new());
-        };
-        if !force && !self.changed(connection_id, notification) {
-            // An identical live update must not cancel an explicit replay
-            // that is still waiting for transport capacity. Otherwise the
-            // committed value is already current: retire obsolete work only.
-            if !self.publications.get(&key).is_some_and(|pending| {
-                pending.forced && pending.matches(notification)
-            }) {
-                self.publications.remove(&key);
-            }
-            return None;
-        }
+    ) -> Option<ComponentNotificationOwner<'a>> {
         let generation = CancellationToken::new();
+        let Some(key) = ComponentNotificationKey::new(notification) else {
+            return Some(ComponentNotificationOwner {
+                cache,
+                connection_id,
+                key_and_identity: None,
+                generation,
+            });
+        };
+        let entry = self.entries.entry(connection_id).or_default().entry(key.clone()).or_default();
+        if !force {
+            if entry.pending.as_ref().is_some_and(|pending| {
+                component_values_equal(&pending.notification, notification)
+            }) {
+                // Preserve the existing waiting owner and deadline, including a forced
+                // snapshot that the attaching peer's lifecycle is still awaiting.
+                return None;
+            }
+            if entry.committed.as_ref().is_some_and(|committed| {
+                component_values_equal(committed, notification)
+            }) {
+                // A return to the committed value supersedes any pending distinct value.
+                entry.pending.take();
+                return None;
+            }
+        }
+        let identity = Arc::new(());
         let notification = snapshot.get_or_insert_with(|| Arc::new(notification.clone()));
-        self.publications.insert(key, ComponentNotificationPublication {
+        entry.pending = Some(ComponentNotificationPublication {
             _retire: generation.clone().drop_guard(),
-            forced: force,
+            identity: Arc::clone(&identity),
             notification: Arc::clone(notification),
         });
-        Some(generation)
+        if let ComponentNotificationKey::TokenUsage(thread_id) = &key {
+            self.connections_by_thread.entry(thread_id.clone()).or_default().insert(connection_id);
+        }
+        Some(ComponentNotificationOwner {
+            cache,
+            connection_id,
+            key_and_identity: Some((key, identity)),
+            generation,
+        })
     }
 
-    fn should_publish(
-        &self,
+    fn record_publication(&mut self, owner: &ComponentNotificationOwner<'_>) {
+        if let Some((key, _)) = &owner.key_and_identity
+            && let Some(entry) = self.entries.get_mut(&owner.connection_id).and_then(|entries| entries.get_mut(key))
+            && let Some(published) = entry.pending.take()
+        {
+            entry.committed = Some(published.notification);
+        }
+    }
+
+    fn remove_pending(
+        &mut self,
         connection_id: ConnectionId,
-        notification: &ServerNotification,
-        generation: &CancellationToken,
-        force: bool,
-    ) -> bool {
-        !generation.is_cancelled() && (force || self.changed(connection_id, notification))
-    }
-
-    fn changed(&self, connection_id: ConnectionId, notification: &ServerNotification) -> bool {
-        match notification {
-            ServerNotification::ThreadTokenUsageUpdated(notification) => {
-                self.token_usage.get(&(connection_id, notification.thread_id.clone())) != Some(notification)
+        key: &ComponentNotificationKey,
+        identity: &Arc<()>,
+    ) {
+        if let Some(entries) = self.entries.get_mut(&connection_id)
+            && let Some(entry) = entries.get_mut(key)
+            && entry.pending.as_ref().is_some_and(|pending| {
+                Arc::ptr_eq(&pending.identity, identity)
+            })
+        {
+            entry.pending.take();
+            if entry.committed.is_none() {
+                entries.remove(key);
+                if entries.is_empty() {
+                    self.entries.remove(&connection_id);
+                }
+                if let ComponentNotificationKey::TokenUsage(thread_id) = key {
+                    remove_index_value(&mut self.connections_by_thread, thread_id, &connection_id);
+                }
             }
-            ServerNotification::AccountRateLimitsUpdated(notification) => {
-                self.rate_limits.get(&(connection_id, ComponentNotificationKey::rate_limit_family(&notification.rate_limits)))
-                    != Some(&notification.rate_limits)
-            }
-            _ => true,
-        }
-    }
-
-    fn record_publication(&mut self, connection_id: ConnectionId, notification: &ServerNotification) {
-        match notification {
-            ServerNotification::ThreadTokenUsageUpdated(notification) => {
-                self.token_usage.insert((connection_id, notification.thread_id.clone()), notification.clone());
-            }
-            ServerNotification::AccountRateLimitsUpdated(notification) => {
-                self.rate_limits.insert(
-                    (connection_id, ComponentNotificationKey::rate_limit_family(&notification.rate_limits)),
-                    notification.rate_limits.clone(),
-                );
-            }
-            _ => {}
-        }
-        if let Some(key) = ComponentNotificationKey::new(connection_id, notification) {
-            self.publications.remove(&key);
         }
     }
 
     fn remove_connection(&mut self, connection_id: ConnectionId) {
-        self.token_usage
-            .retain(|(cached_connection_id, _), _| *cached_connection_id != connection_id);
-        self.rate_limits.retain(|(cached_connection_id, _), _| *cached_connection_id != connection_id);
-        self.publications.retain(|key, _| key.connection_id() != connection_id);
+        if let Some(entries) = self.entries.remove(&connection_id) {
+            for key in entries.into_keys() {
+                if let ComponentNotificationKey::TokenUsage(thread_id) = key {
+                    remove_index_value(&mut self.connections_by_thread, &thread_id, &connection_id);
+                }
+            }
+        }
     }
 
     fn remove_thread(&mut self, thread_id: &str) {
-        self.token_usage
-            .retain(|(_, cached_thread_id), _| cached_thread_id != thread_id);
-        self.publications.retain(|key, _| {
-            !matches!(key, ComponentNotificationKey::TokenUsage(_, cached_thread_id) if cached_thread_id == thread_id)
+        if let Some(connections) = self.connections_by_thread.remove(thread_id) {
+            let key = ComponentNotificationKey::TokenUsage(thread_id.to_owned());
+            for connection_id in connections {
+                if let Some(entries) = self.entries.get_mut(&connection_id) {
+                    entries.remove(&key);
+                    if entries.is_empty() {
+                        self.entries.remove(&connection_id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingCallbackRegistry {
+    entries: HashMap<RequestId, PendingCallbackEntry>,
+    requests_by_connection: HashMap<ConnectionId, HashSet<RequestId>>,
+    requests_by_thread: HashMap<ThreadId, HashSet<RequestId>>,
+}
+
+impl PendingCallbackRegistry {
+    fn insert(&mut self, id: RequestId, entry: PendingCallbackEntry) {
+        for &connection_id in &entry.connection_ids {
+            self.requests_by_connection.entry(connection_id).or_default().insert(id.clone());
+        }
+        if let Some(thread_id) = entry.thread_id {
+            self.requests_by_thread.entry(thread_id).or_default().insert(id.clone());
+        }
+        self.entries.insert(id, entry);
+    }
+
+    fn get(&self, id: &RequestId) -> Option<&PendingCallbackEntry> {
+        self.entries.get(id)
+    }
+
+    fn remove_entry(&mut self, request_id: &RequestId) -> Option<(RequestId, PendingCallbackEntry)> {
+        let (id, entry) = self.entries.remove_entry(request_id)?;
+        for connection_id in &entry.connection_ids {
+            remove_index_value(&mut self.requests_by_connection, connection_id, &id);
+        }
+        if let Some(thread_id) = &entry.thread_id {
+            remove_index_value(&mut self.requests_by_thread, thread_id, &id);
+        }
+        Some((id, entry))
+    }
+
+    fn remove(&mut self, id: &RequestId) -> Option<PendingCallbackEntry> {
+        self.remove_entry(id).map(|(_, entry)| entry)
+    }
+
+    fn remove_connection(
+        &mut self,
+        connection_id: ConnectionId,
+        publication_stopped: bool,
+    ) -> Vec<PendingCallbackEntry> {
+        let mut orphaned = Vec::new();
+        if let Some(ids) = self.requests_by_connection.remove(&connection_id) {
+            for id in ids {
+                let Some(entry) = self.entries.get_mut(&id) else { continue };
+                entry.delivered_connection_ids.remove(&connection_id);
+                entry.connection_ids.remove(&connection_id);
+                // Once publication is frozen, even a picker can no longer reattach.
+                if entry.connection_ids.is_empty()
+                    && (entry.artifact_picker_deadline.is_none() || publication_stopped)
+                    && let Some(entry) = self.remove(&id)
+                {
+                    orphaned.push(entry);
+                }
+            }
+        }
+        orphaned
+    }
+
+    fn remove_thread(&mut self, thread_id: ThreadId) -> Vec<PendingCallbackEntry> {
+        self.requests_by_thread.remove(&thread_id).into_iter().flatten()
+            .filter_map(|id| self.remove(&id)).collect()
+    }
+
+    /// Returns whether the entry exists and no published recipient remains.
+    fn retain_published_recipients(&mut self, id: &RequestId) -> bool {
+        let Some(entry) = self.entries.get_mut(id) else { return false };
+        entry.connection_ids.retain(|connection_id| {
+            let delivered = entry.delivered_connection_ids.contains(connection_id);
+            if !delivered {
+                remove_index_value(&mut self.requests_by_connection, connection_id, id);
+            }
+            delivered
         });
+        entry.connection_ids.is_empty()
+    }
+
+    fn record_replay(&mut self, id: &RequestId, connection_id: ConnectionId) {
+        if let Some(entry) = self.entries.get_mut(id) {
+            if entry.connection_ids.insert(connection_id) {
+                self.requests_by_connection.entry(connection_id).or_default().insert(id.clone());
+            }
+            entry.delivered_connection_ids.insert(connection_id);
+        }
     }
 }
 
@@ -498,9 +714,9 @@ struct PendingCallbackEntry {
     request: Arc<ServerRequest>,
     /// Present only for a host-owned picker; its original turn owns expiry.
     artifact_picker_deadline: Option<tokio::time::Instant>,
-    /// Connections that received this request and may resolve its callback.
+    /// Selected recipients plus replay targets, used for publication and retirement.
     connection_ids: HashSet<ConnectionId>,
-    /// Successful initial or replay publication, shared across fanout owners.
+    /// Successful initial or replay publication; only these peers may settle the callback.
     delivered_connection_ids: HashSet<ConnectionId>,
 }
 
@@ -510,12 +726,6 @@ impl PendingCallbackEntry {
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
     }
 
-    /// Returns whether no published recipient remains.
-    fn retain_published_recipients(&mut self) -> bool {
-        self.connection_ids
-            .retain(|connection_id| self.delivered_connection_ids.contains(connection_id));
-        self.connection_ids.is_empty()
-    }
 }
 
 /// Owning response receiver. Dropping it before settlement removes the callback
@@ -544,7 +754,7 @@ impl Future for PendingClientRequest {
 }
 
 struct PendingCallbackRegistration {
-    callbacks: Arc<StdMutex<HashMap<RequestId, PendingCallbackEntry>>>,
+    callbacks: Arc<StdMutex<PendingCallbackRegistry>>,
     request_id: RequestId,
 }
 
@@ -671,10 +881,14 @@ impl ThreadScopedOutgoingMessageSender {
 
     pub fn new_with_experimental_api_connections(
         outgoing: Arc<OutgoingMessageSender>,
-        connection_ids: Vec<ConnectionId>,
-        experimental_api_connection_ids: Vec<ConnectionId>,
+        mut connection_ids: Vec<ConnectionId>,
+        mut experimental_api_connection_ids: Vec<ConnectionId>,
         thread_id: ThreadId,
     ) -> Self {
+        let mut seen = HashSet::new();
+        connection_ids.retain(|id| seen.insert(*id));
+        seen.clear();
+        experimental_api_connection_ids.retain(|id| seen.insert(*id));
         Self {
             outgoing,
             connection_ids: Arc::new(connection_ids),
@@ -836,8 +1050,8 @@ impl ThreadScopedOutgoingMessageSender {
         let mut context = None;
         let mut route = None;
         let result = tokio::time::timeout_at(deadline, async {
-            context = self.outgoing.request_context(&request_id).await;
-            route = self.outgoing.delivery_route(request_id.connection_id).await;
+            context = self.outgoing.request_context(&request_id);
+            route = self.outgoing.request_delivery_route(&request_id, context.as_ref()).await;
             self.outgoing
                 .send_response_as_inner(
                     request_id.clone(),
@@ -863,7 +1077,7 @@ impl ThreadScopedOutgoingMessageSender {
                 // Connection IDs are allocated once for each connection.
                 self.outgoing.fail_connection_delivery(request_id.connection_id).await;
             }
-            self.outgoing.finish_request_context(context.as_ref()).await;
+            self.outgoing.finish_request_context(context.as_ref());
             observation.finish("deadline_expired", serde_json::Value::Null);
         } else {
             observation.finish("owner_returned", serde_json::Value::Null);
@@ -880,10 +1094,10 @@ impl ThreadScopedOutgoingMessageSender {
         let mut context = None;
         let mut route = None;
         let result = tokio::time::timeout_at(deadline, async {
-            context = self.outgoing.request_context(&request_id).await;
-            route = self.outgoing.delivery_route(request_id.connection_id).await;
+            context = self.outgoing.request_context(&request_id);
+            route = self.outgoing.request_delivery_route(&request_id, context.as_ref()).await;
             let Some(route) = route.clone() else {
-                self.outgoing.finish_request_context(context.as_ref()).await;
+                self.outgoing.finish_request_context(context.as_ref());
                 return Ok(false);
             };
             self.outgoing
@@ -903,7 +1117,7 @@ impl ThreadScopedOutgoingMessageSender {
             } else {
                 self.outgoing.fail_connection_delivery(request_id.connection_id).await;
             }
-            self.outgoing.finish_request_context(context.as_ref()).await;
+            self.outgoing.finish_request_context(context.as_ref());
         }
     }
 
@@ -930,11 +1144,11 @@ impl OutgoingMessageSender {
             sender,
             notification_sender: None,
             active_connections: Arc::new(Mutex::new(HashMap::new())),
-            dynamic_tool_owners: Mutex::new(HashMap::new()),
-            request_id_to_callback: Arc::new(StdMutex::new(HashMap::new())),
+            dynamic_tool_owners: Mutex::new(DynamicToolOwners::default()),
+            request_id_to_callback: Arc::new(StdMutex::new(PendingCallbackRegistry::default())),
             request_publication_stopped: CancellationToken::new(),
-            request_contexts: Mutex::new(HashMap::new()),
-            component_notification_cache: Mutex::new(ComponentNotificationCache::default()),
+            request_contexts: StdMutex::new(HashMap::new()),
+            component_notification_cache: StdMutex::new(ComponentNotificationCache::default()),
             analytics_events_client,
             delivery_tasks: TaskTracker::new(),
             delivery_shutdown: CancellationToken::new(),
@@ -987,10 +1201,6 @@ impl OutgoingMessageSender {
         )
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Register admitted work before connection teardown can purge the connection's contexts"
-    )]
     pub async fn admit_request_work(
         &self,
         context: &mut RequestContext,
@@ -1031,19 +1241,22 @@ impl OutgoingMessageSender {
         else {
             return false;
         };
-        let mut request_contexts = self.request_contexts.lock().await;
-        if request_contexts.get(&context.request_id)
+        let mut contexts = self.request_contexts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let request_contexts = contexts.entry(context.request_id.connection_id).or_default();
+        if request_contexts.get(&context.request_id.request_id)
             .is_some_and(|current| !Arc::ptr_eq(&current.generation, &context.generation))
         {
             return false;
         }
+        context.delivery_route = Some(connection.delivery_route());
         context.work_lease = Some(Arc::new(RequestWorkLease {
             _global: global,
             _connection: local,
             _global_bytes: global_bytes,
             _connection_bytes: local_bytes,
         }));
-        request_contexts.insert(context.request_id.clone(), context.clone());
+        request_contexts.insert(context.request_id.request_id.clone(), context.clone());
         true
     }
 
@@ -1076,15 +1289,18 @@ impl OutgoingMessageSender {
         self.dynamic_tool_owners.lock().await.remove(&thread_id);
     }
 
-    pub async fn register_request_context(&self, request_context: RequestContext) -> bool {
-        if self.active_connections.lock().await
-            .get(&request_context.request_id.connection_id)
-            .is_some_and(|connection| connection.delivery_failure.is_cancelled())
-        {
-            return false;
+    pub async fn register_request_context(&self, mut request_context: RequestContext) -> bool {
+        let active = self.active_connections.lock().await;
+        if let Some(connection) = active.get(&request_context.request_id.connection_id) {
+            if connection.delivery_failure.is_cancelled() {
+                return false;
+            }
+            request_context.delivery_route = Some(connection.delivery_route());
         }
-        let mut request_contexts = self.request_contexts.lock().await;
-        match request_contexts.entry(request_context.request_id.clone()) {
+        let mut contexts = self.request_contexts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let request_contexts = contexts.entry(request_context.request_id.connection_id).or_default();
+        match request_contexts.entry(request_context.request_id.request_id.clone()) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(request_context);
                 true
@@ -1104,7 +1320,7 @@ impl OutgoingMessageSender {
         let mut active = self.active_connections.lock().await;
         self.component_notification_cache
             .lock()
-            .await
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove_connection(connection_id);
         active.insert(
             connection_id,
@@ -1213,6 +1429,19 @@ impl OutgoingMessageSender {
             .map(ActiveConnection::delivery_route)
     }
 
+    async fn request_delivery_route(
+        &self,
+        request_id: &ConnectionRequestId,
+        context: Option<&RequestContext>,
+    ) -> Option<DeliveryRoute> {
+        // Once a request is registered, route capture cannot introduce another
+        // cancellation point between reading its claim and arming terminal delivery.
+        match context.and_then(|context| context.delivery_route.as_ref()) {
+            Some(route) => (!route.failed.is_cancelled()).then(|| route.clone()),
+            None => self.delivery_route(request_id.connection_id).await,
+        }
+    }
+
     async fn fail_captured_delivery(&self, connection_id: ConnectionId, route: &DeliveryRoute) {
         let active = self.active_connections.lock().await;
         if route.is_current(active.get(&connection_id)) {
@@ -1264,28 +1493,13 @@ impl OutgoingMessageSender {
             self.dynamic_tool_owners
                 .lock()
                 .await
-                .retain(|_, owner| *owner != connection_id);
+                .remove_connection(connection_id);
             let mut request_id_to_callback = self
                 .request_id_to_callback
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let publication_stopped = self.request_publication_stopped.is_cancelled();
-            let orphaned_request_ids = request_id_to_callback
-                .iter_mut()
-                .filter_map(|(request_id, entry)| {
-                    entry.delivered_connection_ids.remove(&connection_id);
-                    let was_authorized = entry.connection_ids.remove(&connection_id);
-                    (was_authorized
-                        && entry.connection_ids.is_empty()
-                        // Once publication is frozen, even a picker can no longer reattach.
-                        && (entry.artifact_picker_deadline.is_none() || publication_stopped))
-                    .then_some(request_id.clone())
-                })
-                .collect::<Vec<_>>();
-            orphaned_request_ids
-                .into_iter()
-                .filter_map(|request_id| request_id_to_callback.remove(&request_id))
-                .collect::<Vec<_>>()
+            request_id_to_callback.remove_connection(connection_id, publication_stopped)
         };
         for entry in orphaned_entries {
             let request_id = entry.request.id().clone();
@@ -1301,13 +1515,13 @@ impl OutgoingMessageSender {
 
     /// Reclaim request metadata after the closed peer's handlers have drained.
     pub async fn finish_connection_closed(&self, connection_id: ConnectionId) {
-        {
-            let mut request_contexts = self.request_contexts.lock().await;
-            request_contexts.retain(|request_id, _| request_id.connection_id != connection_id);
-        }
+        let contexts = self.request_contexts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&connection_id);
+        drop(contexts);
         self.component_notification_cache
             .lock()
-            .await
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove_connection(connection_id);
         self.analytics_events_client
             .track_connection_closed(connection_id.0);
@@ -1325,7 +1539,8 @@ impl OutgoingMessageSender {
         // and failure; generation retirement and route failure are one decision.
         let targets = {
             let active = self.active_connections.lock().await;
-            let mut cache = self.component_notification_cache.lock().await;
+            let mut cache = self.component_notification_cache.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut snapshot = None;
             let mut seen = HashSet::new();
             connection_ids.iter().filter_map(|&id| {
@@ -1333,16 +1548,16 @@ impl OutgoingMessageSender {
                 if connection.delivery_failure.is_cancelled() || !seen.insert(id) {
                     return None;
                 }
-                let generation = cache.begin_publication(id, notification, force, &mut snapshot)?;
-                Some((id, connection.delivery_route(), generation))
+                let owner = cache.begin_publication(&self.component_notification_cache, id, notification, force, &mut snapshot)?;
+                Some((id, connection.delivery_route(), owner))
             }).collect::<Vec<_>>()
         };
         let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
         let mut published = false;
-        for (connection_id, route, generation) in targets {
+        for (connection_id, route, owner) in targets {
             let permit = tokio::select! {
                 biased;
-                _ = generation.cancelled() => continue,
+                _ = owner.generation.cancelled() => continue,
                 _ = route.failed.cancelled() => continue,
                 _ = self.delivery_shutdown.cancelled() => break,
                 result = tokio::time::timeout_at(deadline, self.notification_sender().reserve()) => {
@@ -1351,10 +1566,11 @@ impl OutgoingMessageSender {
             };
             let message = permit.as_ref().map(|_| OutgoingMessage::AppServerNotification(notification.clone()));
             let active = self.active_connections.lock().await;
-            let mut cache = self.component_notification_cache.lock().await;
+            let mut cache = self.component_notification_cache.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !route.is_current(active.get(&connection_id))
                 || self.delivery_shutdown.is_cancelled()
-                || !cache.should_publish(connection_id, notification, &generation, force)
+                || owner.generation.is_cancelled()
             {
                 continue;
             }
@@ -1365,7 +1581,7 @@ impl OutgoingMessageSender {
                         message,
                         write_complete_tx: None,
                     });
-                    cache.record_publication(connection_id, notification);
+                    cache.record_publication(&owner);
                     published = true;
                 }
                 _ => {
@@ -1390,10 +1606,7 @@ impl OutgoingMessageSender {
         &self,
         request_id: &ConnectionRequestId,
     ) -> Option<W3cTraceContext> {
-        let request_contexts = self.request_contexts.lock().await;
-        request_contexts
-            .get(request_id)
-            .and_then(RequestContext::request_trace)
+        self.request_context(request_id).and_then(|context| context.request_trace())
     }
 
     pub async fn record_request_turn_id(
@@ -1401,8 +1614,7 @@ impl OutgoingMessageSender {
         request_id: &ConnectionRequestId,
         turn_id: &str,
     ) {
-        let request_contexts = self.request_contexts.lock().await;
-        if let Some(request_context) = request_contexts.get(request_id) {
+        if let Some(request_context) = self.request_context(request_id) {
             request_context.record_turn_id(turn_id);
         }
     }
@@ -1415,7 +1627,7 @@ impl OutgoingMessageSender {
         thread_id: ThreadId,
         turn_id: &str,
     ) {
-        if let Some(context) = self.request_context(request_id).await {
+        if let Some(context) = self.request_context(request_id) {
             context.record_turn_id(turn_id);
             if let Some(operation) = context.mobile_observation_id() {
                 let kind = if operation.starts_with("local:") {
@@ -1431,23 +1643,39 @@ impl OutgoingMessageSender {
         }
     }
 
-    async fn request_context(
-        &self,
-        request_id: &ConnectionRequestId,
-    ) -> Option<RequestContext> {
-        self.request_contexts.lock().await.get(request_id).cloned()
+    fn request_context(&self, request_id: &ConnectionRequestId) -> Option<RequestContext> {
+        self.request_contexts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&request_id.connection_id)?
+            .get(&request_id.request_id)
+            .cloned()
     }
 
-    async fn finish_request_context(&self, context: Option<&RequestContext>) {
-        let Some(context) = context else {
-            return;
-        };
-        let mut request_contexts = self.request_contexts.lock().await;
-        if let std::collections::hash_map::Entry::Occupied(entry) =
-            request_contexts.entry(context.request_id.clone())
-            && Arc::ptr_eq(&entry.get().generation, &context.generation)
+    fn finish_request_context(&self, context: Option<&RequestContext>) {
+        if let Some(context) = context {
+            self.remove_request_context(context, || {});
+        }
+    }
+
+    fn remove_request_context(&self, context: &RequestContext, before_remove: impl FnOnce()) {
+        let mut contexts = self.request_contexts.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let std::collections::hash_map::Entry::Occupied(mut connection) =
+            contexts.entry(context.request_id.connection_id) else {
+                return;
+            };
+        let requests = connection.get_mut();
+        if let std::collections::hash_map::Entry::Occupied(request) =
+            requests.entry(context.request_id.request_id.clone())
+            && Arc::ptr_eq(&request.get().generation, &context.generation)
         {
-            entry.remove();
+            before_remove();
+            let removed = request.remove();
+            if requests.is_empty() {
+                connection.remove();
+            }
+            drop(contexts);
+            drop(removed);
         }
     }
 
@@ -1466,10 +1694,10 @@ impl OutgoingMessageSender {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.request_publication_stopped.cancel();
-            callbacks
-                .extract_if(|_, entry| entry.retain_published_recipients())
-                .map(|(_, entry)| entry)
-                .collect::<Vec<_>>()
+            let ids = callbacks.entries.keys().cloned().collect::<Vec<_>>();
+            ids.into_iter().filter_map(|id| {
+                callbacks.retain_published_recipients(&id).then(|| callbacks.remove(&id)).flatten()
+            }).collect::<Vec<_>>()
         };
         for entry in unpublished {
             let _ = entry.callback.send(Err(internal_error(
@@ -1520,6 +1748,12 @@ impl OutgoingMessageSender {
         thread_id: Option<ThreadId>,
         artifact_picker_deadline: Option<tokio::time::Instant>,
     ) -> std::result::Result<(RequestId, PendingClientRequest), JSONRPCErrorError> {
+        if let ServerRequestPayload::ToolRequestUserInput(params) = &request {
+            let mut ids = HashSet::with_capacity(params.questions.len());
+            if params.questions.iter().any(|question| !ids.insert(question.id.as_str())) {
+                return Err(internal_error("user input question IDs must be unique"));
+            }
+        }
         let id = self.next_request_id()?;
         let outgoing_message_id = id.clone();
         if matches!(&request, ServerRequestPayload::ExecCommandApproval(_)) {
@@ -1543,20 +1777,25 @@ impl OutgoingMessageSender {
                 .dynamic_tool_owners
                 .lock()
                 .await
+                .owner_by_thread
                 .get(&thread_id)
                 .copied(),
             None => None,
         };
         let mut target_connection_ids = match connection_ids {
-            Some(connection_ids) => connection_ids
-                .iter()
-                .copied()
-                .filter(|connection_id| {
-                    active_connections
-                        .get(connection_id)
-                        .is_some_and(|connection| connection.accepts_request(&request))
-                })
-                .collect::<Vec<_>>(),
+            Some(connection_ids) => {
+                let mut seen = HashSet::new();
+                connection_ids
+                    .iter()
+                    .copied()
+                    .filter(|connection_id| {
+                        seen.insert(*connection_id)
+                            && active_connections
+                                .get(connection_id)
+                                .is_some_and(|connection| connection.accepts_request(&request))
+                    })
+                    .collect::<Vec<_>>()
+            }
             None => active_connections
                 .iter()
                 .filter_map(|(connection_id, connection)| {
@@ -1567,8 +1806,6 @@ impl OutgoingMessageSender {
                 .collect(),
         };
         if matches!(request.as_ref(), ServerRequest::DynamicToolCall { .. }) {
-            target_connection_ids.sort_unstable_by_key(|id| id.0);
-            target_connection_ids.dedup();
             if let Some(owner) = dynamic_owner {
                 target_connection_ids.retain(|id| *id == owner);
             } else if target_connection_ids.len() != 1 {
@@ -1672,7 +1909,7 @@ impl OutgoingMessageSender {
             if self.request_publication_stopped.is_cancelled() {
                 break;
             }
-            let Some(entry) = callbacks.get_mut(&outgoing_message_id) else {
+            let Some(entry) = callbacks.entries.get_mut(&outgoing_message_id) else {
                 break;
             };
             if !entry.connection_ids.contains(&connection_id) || entry.artifact_picker_expired() {
@@ -1686,28 +1923,30 @@ impl OutgoingMessageSender {
                 send_error = Some("request delivery exceeded the resource delivery budget");
                 break;
             }
-            entry.delivered_connection_ids.insert(connection_id);
-            permit.send(envelope);
-            analytics_connection_id.get_or_insert(connection_id);
+            if entry.delivered_connection_ids.insert(connection_id) {
+                permit.send(envelope);
+                analytics_connection_id.get_or_insert(connection_id);
+            }
         }
         if let Some(connection_id) = analytics_connection_id {
             self.analytics_events_client
                 .track_server_request(connection_id.0, &request);
         }
-        let send_result = match send_error {
-            Some(err) => Err(err),
-            None => Ok(()),
-        };
-
-        if let Err(err) = send_result {
+        if let Some(err) = send_error {
             warn!("failed to send request {outgoing_message_id:?} to client: {err:?}");
+        }
+
+        // Eligibility can also disappear without a channel error. Reconcile
+        // ordinary requests even when every initial target was merely skipped.
+        // A picker with no current recipient can wait for replay until expiry,
+        // but an actual delivery failure retains its existing terminal path.
+        if artifact_picker_deadline.is_none() || send_error.is_some() {
             let mut request_id_to_callback = self
                 .request_id_to_callback
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let no_remaining_recipient = request_id_to_callback
-                .get_mut(&outgoing_message_id)
-                .is_some_and(PendingCallbackEntry::retain_published_recipients);
+            let no_remaining_recipient =
+                request_id_to_callback.retain_published_recipients(&outgoing_message_id);
             let undelivered_entry = no_remaining_recipient
                 .then(|| request_id_to_callback.remove(&outgoing_message_id))
                 .flatten();
@@ -1761,8 +2000,10 @@ impl OutgoingMessageSender {
                 .request_id_to_callback
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let requests = callbacks.iter().filter_map(|(request_id, entry)| {
-                if entry.thread_id != Some(thread_id) || entry.artifact_picker_expired() {
+            let requests = callbacks.requests_by_thread.get(&thread_id).into_iter().flatten()
+                .filter_map(|request_id| {
+                let entry = callbacks.get(request_id)?;
+                if entry.artifact_picker_expired() {
                     return None;
                 }
                 // Execution may already have produced effects. Subscription
@@ -1824,7 +2065,7 @@ impl OutgoingMessageSender {
                 if self.delivery_shutdown.is_cancelled() {
                     return Err(ReplayStop::Shutdown);
                 }
-                let Some(entry) = callbacks.get_mut(&request_id) else {
+                let Some(entry) = callbacks.get(&request_id) else {
                     continue;
                 };
                 if entry.artifact_picker_expired() || !connection.accepts_request(&entry.request) {
@@ -1833,8 +2074,7 @@ impl OutgoingMessageSender {
                 if tokio::time::Instant::now() >= delivery_deadline {
                     return Err(ReplayStop::Deadline);
                 }
-                entry.connection_ids.insert(connection_id);
-                entry.delivered_connection_ids.insert(connection_id);
+                callbacks.record_replay(&request_id, connection_id);
                 permit.send(envelope);
                 drop(callbacks);
                 drop(active);
@@ -1968,14 +2208,11 @@ impl OutgoingMessageSender {
                 .request_id_to_callback
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            request_id_to_callback
-                .drain()
-                .map(|(_, entry)| entry)
-                .collect::<Vec<_>>()
+            std::mem::take(&mut *request_id_to_callback).entries
         };
 
         let cancelled = entries.len();
-        for entry in entries {
+        for entry in entries.into_values() {
             self.analytics_events_client
                 .track_server_request_aborted(now_unix_timestamp_ms(), entry.request.id().clone());
             if let Some(error) = error.as_ref()
@@ -2000,10 +2237,8 @@ impl OutgoingMessageSender {
         let Some(entry) = request_id_to_callback.get(id) else {
             return TakeCallbackResult::Missing;
         };
-        if !entry.connection_ids.contains(&connection_id)
-            || (entry.artifact_picker_deadline.is_some()
-                && (!entry.delivered_connection_ids.contains(&connection_id)
-                    || entry.artifact_picker_expired()))
+        if !entry.delivered_connection_ids.contains(&connection_id)
+            || entry.artifact_picker_expired()
         {
             return TakeCallbackResult::Unauthorized;
         }
@@ -2033,27 +2268,14 @@ impl OutgoingMessageSender {
         // ThreadClosed. Do not retain per-thread dedup state until connection shutdown.
         self.component_notification_cache
             .lock()
-            .await
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove_thread(&thread_id.to_string());
         let entries = {
             let mut request_id_to_callback = self
                 .request_id_to_callback
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let request_ids = request_id_to_callback
-                .iter()
-                .filter_map(|(request_id, entry)| {
-                    (entry.thread_id == Some(thread_id)).then_some(request_id.clone())
-                })
-                .collect::<Vec<_>>();
-
-            let mut entries = Vec::with_capacity(request_ids.len());
-            for request_id in request_ids {
-                if let Some(entry) = request_id_to_callback.remove(&request_id) {
-                    entries.push(entry);
-                }
-            }
-            entries
+            request_id_to_callback.remove_thread(thread_id)
         };
 
         for entry in entries {
@@ -2154,14 +2376,15 @@ impl OutgoingMessageSender {
     where
         F: FnOnce() -> G,
     {
-        let request_context = self.request_context(&request_id).await;
-        let Some(route) = self.delivery_route(request_id.connection_id).await
+        let request_context = self.request_context(&request_id);
+        let Some(route) = self.request_delivery_route(&request_id, request_context.as_ref()).await
             .filter(|route| route.initialized.load(Ordering::Acquire))
             .filter(|_| !self.delivery_shutdown.is_cancelled())
         else {
-            self.finish_request_context(request_context.as_ref()).await;
+            self.finish_request_context(request_context.as_ref());
             return false;
         };
+        let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
         let response = ClientResponsePayload::from(response);
         let serialization_start = Self::resume_serialization_start(true);
         let serialized = response.into_jsonrpc_parts_and_payload(request_id.request_id.clone());
@@ -2173,7 +2396,7 @@ impl OutgoingMessageSender {
                     request_context,
                     request_id,
                     internal_error(format!("failed to serialize response: {error}")),
-                    None,
+                    Some(deadline),
                     route,
                 ).await;
                 return false;
@@ -2187,12 +2410,16 @@ impl OutgoingMessageSender {
         if route.remote_control && let Some(error) =
             codex_app_server_transport::remote_control_response_size_error(&mut outgoing_response)
         {
-            let _ = self.send_error_on_route(request_context, request_id, error, None, route).await;
+            let _ = self.send_error_on_route(request_context, request_id, error, Some(deadline), route).await;
             return false;
         }
         Self::record_resume_serialization(request_context.as_ref(), serialization_timing);
         let response_observation = Self::observe_local_resume_response(request_context.as_ref());
-        let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
+        let delivery = TerminalRequestDelivery {
+            outgoing: self,
+            context: request_context.as_ref(),
+            route: &route,
+        };
         #[expect(
             clippy::await_holding_invalid_type,
             reason = "Retain staged subscription and active-route fences until the enqueue"
@@ -2297,7 +2524,7 @@ impl OutgoingMessageSender {
                     thread_originator,
                 );
         }
-        self.finish_request_context(request_context.as_ref()).await;
+        delivery.finish();
         committed
     }
 
@@ -2371,13 +2598,18 @@ impl OutgoingMessageSender {
         cutoff: Option<ResponseEnqueueCutoff>,
     ) -> std::result::Result<bool, ResponseEnqueueDeadlineExpired> {
         let connection_id = request_id.connection_id;
+        let resource_deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
         let (request_context, enqueue_deadline, route) = match cutoff {
-            Some(cutoff) => (cutoff.context, Some(cutoff.deadline), cutoff.route),
-            None => (
-                self.request_context(&request_id).await,
-                None,
-                self.delivery_route(connection_id).await,
+            Some(cutoff) => (
+                cutoff.context,
+                resource_deadline.min(cutoff.deadline),
+                cutoff.route,
             ),
+            None => {
+                let context = self.request_context(&request_id);
+                let route = self.request_delivery_route(&request_id, context.as_ref()).await;
+                (context, resource_deadline, route)
+            }
         };
         // Initialize responses are valid before the route's initialized bit;
         // an absent or retired route is not.
@@ -2387,10 +2619,17 @@ impl OutgoingMessageSender {
             // Analytics consumes only the typed response summary, not the
             // transport projection. Preserve it for undeliverable results.
             self.track_response_payload(&request_id, response.into(), thread_originator);
-            self.finish_request_context(request_context.as_ref()).await;
+            self.finish_request_context(request_context.as_ref());
             return Ok(false);
         };
-        if enqueue_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        if tokio::time::Instant::now() >= enqueue_deadline {
+            let delivery = TerminalRequestDelivery {
+                outgoing: self,
+                context: request_context.as_ref(),
+                route: &route,
+            };
+            self.fail_captured_delivery(connection_id, &route).await;
+            delivery.finish();
             return Err(ResponseEnqueueDeadlineExpired);
         }
         let response = response.into();
@@ -2421,7 +2660,6 @@ impl OutgoingMessageSender {
                     request_context,
                     connection_id,
                     outgoing_message,
-                    "response",
                     receipt,
                     enqueue_deadline,
                     route,
@@ -2433,7 +2671,7 @@ impl OutgoingMessageSender {
                     request_context,
                     request_id,
                     internal_error(format!("failed to serialize response: {err}")),
-                    enqueue_deadline,
+                    Some(enqueue_deadline),
                     route,
                 )
                 .await?;
@@ -2452,16 +2690,25 @@ impl OutgoingMessageSender {
     }
 
     pub async fn reserve_server_notification(&self) -> Option<ServerNotificationPermit> {
+        let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
         let targets = self.broadcast_failure_targets().await;
         let permit = tokio::select! {
             biased;
             _ = self.delivery_shutdown.cancelled() => return None,
-            result = tokio::time::timeout(RESOURCE_DELIVERY_TIMEOUT, self.notification_sender().clone().reserve_owned()) => {
+            result = tokio::time::timeout_at(deadline, self.notification_sender().clone().reserve_owned()) => {
                 result.ok().and_then(std::result::Result::ok)
             }
         };
-        if let Some(permit) = permit {
-            return Some(ServerNotificationPermit(permit));
+        match permit {
+            Some(permit) if tokio::time::Instant::now() < deadline => {
+                return Some(ServerNotificationPermit {
+                    permit,
+                    deadline,
+                    targets,
+                    shutdown: self.delivery_shutdown.clone(),
+                });
+            }
+            permit => drop(permit),
         }
         warn!("server notification reservation failed or exceeded its budget");
         self.fail_captured_broadcast(targets).await;
@@ -2499,12 +2746,13 @@ impl OutgoingMessageSender {
 
     /// Settle terminal broadcast admission within a caller's existing deadline.
     /// The caller can hold generation custody until this returns. A failed
-    /// admission only retires routes captured before the send.
+    /// admission only retires routes captured before the send. The returned
+    /// outcome distinguishes an expired attempt with no route snapshot.
     pub async fn send_terminal_broadcast_until(
         &self,
         notification: ServerNotification,
         deadline: tokio::time::Instant,
-    ) {
+    ) -> TerminalBroadcastOutcome {
         tracing::trace!(targeted_connections = 0, "app-server event: {notification}");
         let observation = notification_route_observation(&[], &notification);
         let mut failure_targets = None;
@@ -2529,22 +2777,30 @@ impl OutgoingMessageSender {
                 None
             } => failure,
         };
-        if let Some(reason) = failure {
+        let outcome = if let Some(reason) = failure {
             let route_snapshot_available = failure_targets.is_some();
-            // Do not acquire another lock after the caller's deadline.
-            if reason != "delivery shutdown" {
-                for (_, route) in failure_targets.into_iter().flatten() {
+            warn!(reason, route_snapshot_available, "failed to enqueue terminal broadcast");
+            if reason == "delivery shutdown" {
+                TerminalBroadcastOutcome::Shutdown
+            } else if let Some(targets) = failure_targets {
+                // Do not acquire another lock after the caller's deadline.
+                for (_, route) in targets {
                     route.fail();
                 }
+                TerminalBroadcastOutcome::FailedWithRouteSnapshot
+            } else {
+                TerminalBroadcastOutcome::FailedBeforeRouteSnapshot
             }
-            warn!(reason, route_snapshot_available, "failed to enqueue terminal broadcast");
-        }
+        } else {
+            TerminalBroadcastOutcome::Enqueued
+        };
         if let Some(observation) = observation {
             observation.finish(
                 if failure.is_none() { "enqueued" } else { "delivery_failed" },
                 serde_json::json!({"broadcast":true}),
             );
         }
+        outcome
     }
 
     // Keep the timed fanout state out of callers that dispatch many notification variants.
@@ -2564,12 +2820,21 @@ impl OutgoingMessageSender {
             let delivery_deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
             if connection_ids.is_empty() {
                 let targets = self.broadcast_failure_targets().await;
-                let sent = tokio::select! {
+                let permit = tokio::select! {
                     biased;
-                    _ = self.delivery_shutdown.cancelled() => false,
-                    result = tokio::time::timeout_at(delivery_deadline, self.notification_sender().send(OutgoingEnvelope::Broadcast {
-                        message: outgoing_message,
-                    })) => matches!(result, Ok(Ok(()))),
+                    _ = self.delivery_shutdown.cancelled() => None,
+                    result = tokio::time::timeout_at(delivery_deadline, self.notification_sender().reserve()) => {
+                        result.ok().and_then(std::result::Result::ok)
+                    }
+                };
+                let sent = if let Some(permit) = permit
+                    && !self.delivery_shutdown.is_cancelled()
+                    && tokio::time::Instant::now() < delivery_deadline
+                {
+                    permit.send(OutgoingEnvelope::Broadcast { message: outgoing_message });
+                    true
+                } else {
+                    false
                 };
                 if !sent && !self.delivery_shutdown.is_cancelled() {
                     warn!("server notification delivery failed or exceeded its budget");
@@ -2583,9 +2848,13 @@ impl OutgoingMessageSender {
                 }
                 return;
             }
+            let mut seen = HashSet::new();
             let targets = {
                 let active = self.active_connections.lock().await;
                 connection_ids.iter().filter_map(|&id| {
+                    if !seen.insert(id) {
+                        return None;
+                    }
                     let route = active.get(&id)?;
                     (!route.delivery_failure.is_cancelled()).then(|| (id, route.delivery_route()))
                 }).collect::<Vec<_>>()
@@ -2604,8 +2873,8 @@ impl OutgoingMessageSender {
             }
             if let Some(observation) = observation {
                 observation.finish(
-                    if delivered == connection_ids.len() { "enqueued" } else { "delivery_failed" },
-                    serde_json::json!({"enqueued":delivered, "expected":connection_ids.len()}),
+                    if delivered == seen.len() { "enqueued" } else { "delivery_failed" },
+                    serde_json::json!({"enqueued":delivered, "expected":seen.len()}),
                 );
             }
         })
@@ -2912,13 +3181,14 @@ impl OutgoingMessageSender {
         request_id: ConnectionRequestId,
         error: impl Into<JSONRPCErrorError>,
     ) {
-        let request_context = self.request_context(&request_id).await;
-        let Some(route) = self.delivery_route(request_id.connection_id).await else {
-            self.finish_request_context(request_context.as_ref()).await;
+        let deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
+        let request_context = self.request_context(&request_id);
+        let Some(route) = self.request_delivery_route(&request_id, request_context.as_ref()).await else {
+            self.finish_request_context(request_context.as_ref());
             return;
         };
         let _ = self
-            .send_error_on_route(request_context, request_id, error.into(), None, route)
+            .send_error_on_route(request_context, request_id, error.into(), Some(deadline), route)
             .await;
     }
 
@@ -2929,14 +3199,19 @@ impl OutgoingMessageSender {
         request_id: ConnectionRequestId,
         error: JSONRPCErrorError,
     ) {
-        let context = self.request_context(&request_id).await;
-        let Some(route) = self.delivery_route(request_id.connection_id).await else {
-            self.finish_request_context(context.as_ref()).await;
+        let context = self.request_context(&request_id);
+        let Some(route) = self.request_delivery_route(&request_id, context.as_ref()).await else {
+            self.finish_request_context(context.as_ref());
             return;
+        };
+        let delivery = TerminalRequestDelivery {
+            outgoing: self,
+            context: context.as_ref(),
+            route: &route,
         };
         let Ok(slot) = Arc::clone(&self.rejection_slots).try_acquire_owned() else {
             self.fail_captured_delivery(request_id.connection_id, &route).await;
-            self.finish_request_context(context.as_ref()).await;
+            delivery.finish();
             return;
         };
         {
@@ -2944,6 +3219,8 @@ impl OutgoingMessageSender {
             let accepting = self.delivery_accepting.lock().await;
             if *accepting {
                 let outgoing = Arc::clone(self);
+                let context = context.clone();
+                let route = route.clone();
                 self.delivery_tasks.spawn(async move {
                     let _slot = slot;
                     // Keep registration until terminal admission/failure, so a second
@@ -2953,13 +3230,14 @@ impl OutgoingMessageSender {
                         _ = route.failed.cancelled() => {}
                         _ = outgoing.send_error_on_route(context.clone(), request_id, error, None, route.clone()) => {}
                     }
-                    outgoing.finish_request_context(context.as_ref()).await;
+                    outgoing.finish_request_context(context.as_ref());
                 });
+                delivery.transfer();
                 return;
             }
         }
         self.fail_captured_delivery(request_id.connection_id, &route).await;
-        self.finish_request_context(context.as_ref()).await;
+        delivery.finish();
     }
 
     /// Claim a rejected envelope too: otherwise an oversized duplicate could
@@ -3002,12 +3280,7 @@ impl OutgoingMessageSender {
         enqueue_deadline: Option<tokio::time::Instant>,
         route: DeliveryRoute,
     ) -> std::result::Result<bool, ResponseEnqueueDeadlineExpired> {
-        if let Some(context) = request_context.as_ref() {
-            let reason: String = error.message.chars().take(200).collect();
-            tracing::info!(target: "codex_request_outcome", parent: &context.span,
-                outcome = "error", code = error.code, elapsed_ms = context.elapsed_ms(), %reason,
-                "app-server request settled");
-        }
+        let resource_deadline = tokio::time::Instant::now() + RESOURCE_DELIVERY_TIMEOUT;
         let outgoing_message = OutgoingMessage::Error(OutgoingError {
             id: request_id.request_id,
             error,
@@ -3016,31 +3289,30 @@ impl OutgoingMessageSender {
             request_context,
             request_id.connection_id,
             outgoing_message,
-            "error",
             None,
-            enqueue_deadline,
+            enqueue_deadline.map_or(resource_deadline, |deadline| deadline.min(resource_deadline)),
             route,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_outgoing_message_to_connection(
         &self,
         request_context: Option<RequestContext>,
         connection_id: ConnectionId,
         message: OutgoingMessage,
-        message_kind: &'static str,
         receipt: Option<OutgoingWriteReceipt>,
-        enqueue_deadline: Option<tokio::time::Instant>,
+        enqueue_deadline: tokio::time::Instant,
         route: DeliveryRoute,
     ) -> std::result::Result<bool, ResponseEnqueueDeadlineExpired> {
+        let delivery = TerminalRequestDelivery {
+            outgoing: self,
+            context: request_context.as_ref(),
+            route: &route,
+        };
         if route.failed.is_cancelled() || self.delivery_shutdown.is_cancelled() {
-            self.finish_request_context(request_context.as_ref()).await;
+            delivery.finish();
             return Ok(false);
-        }
-        if enqueue_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            return Err(ResponseEnqueueDeadlineExpired);
         }
         let message = match message {
             OutgoingMessage::Response(mut response) if route.remote_control => {
@@ -3050,6 +3322,17 @@ impl OutgoingMessageSender {
                 }
             }
             message => message,
+        };
+        let message_kind = if let OutgoingMessage::Error(error) = &message {
+            if let Some(context) = request_context.as_ref() {
+                let reason: String = error.error.message.chars().take(200).collect();
+                tracing::info!(target: "codex_request_outcome", parent: &context.span,
+                    outcome = "error", code = error.error.code, elapsed_ms = context.elapsed_ms(), %reason,
+                    "app-server request settled");
+            }
+            "error"
+        } else {
+            "response"
         };
         let request_span = request_context.as_ref().map(RequestContext::span);
         if let Some(span) = request_span.as_ref() {
@@ -3071,55 +3354,54 @@ impl OutgoingMessageSender {
             message,
             write_complete_tx: receipt,
         };
-        let send_fut = async {
-            match self.sender.reserve().await {
-                Ok(permit) => {
-                    let active = self.active_connections.lock().await;
-                    if !route.is_current(active.get(&connection_id)) || self.delivery_shutdown.is_cancelled() {
-                        return Ok(None);
-                    }
-                    // A timeout can poll its inner future first. Capacity becoming
-                    // available on that poll must not publish an expired response.
-                    if enqueue_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-                        return Err(ResponseEnqueueDeadlineExpired);
-                    }
-                    permit.send(envelope);
-                    Ok(Some(Ok(())))
-                }
-                Err(_) => Ok(Some(Err(mpsc::error::SendError(envelope)))),
+        let send = async {
+            if tokio::time::Instant::now() >= enqueue_deadline {
+                return Err(ResponseEnqueueDeadlineExpired);
             }
+            let Ok(permit) = self.sender.reserve().await else {
+                return Ok(Some(false));
+            };
+            let active = self.active_connections.lock().await;
+            if !route.is_current(active.get(&connection_id)) || self.delivery_shutdown.is_cancelled() {
+                return Ok(None);
+            }
+            // Tokio can poll a ready inner future after expiry. Recheck at
+            // the queue commit, even when there is no caller-provided deadline.
+            if tokio::time::Instant::now() >= enqueue_deadline {
+                return Err(ResponseEnqueueDeadlineExpired);
+            }
+            permit.send(envelope);
+            Ok(Some(true))
         };
-        let send_fut = async {
+        let send = async {
             tokio::select! {
                 biased;
                 _ = route.failed.cancelled() => Ok(None),
                 _ = self.delivery_shutdown.cancelled() => Ok(None),
-                result = tokio::time::timeout(RESOURCE_DELIVERY_TIMEOUT, send_fut) => match result {
-                    Ok(result) => result.map(|result| result.map(Ok)),
-                    Err(error) => Ok(Some(Err(error))),
-                },
+                result = tokio::time::timeout_at(enqueue_deadline, send) => {
+                    result.unwrap_or(Err(ResponseEnqueueDeadlineExpired))
+                }
             }
         };
-        let send_result = if let Some(request_context) = request_context.as_ref() {
-            send_fut.instrument(request_context.span()).await
+        let send_result = if let Some(span) = request_span.as_ref() {
+            send.instrument(span.clone()).await
         } else {
-            send_fut.await
-        }?;
-
+            send.await
+        };
         if let Some(span) = request_span.as_ref() {
             span.record(
                 "app_server.delivery_outcome",
-                match &send_result {
-                    Some(Ok(Ok(()))) => "enqueued",
-                    Some(Ok(Err(_))) => "closed",
-                    Some(Err(_)) => "timeout",
-                    None => "cancelled",
+                match send_result {
+                    Ok(Some(true)) => "enqueued",
+                    Ok(Some(false)) => "closed",
+                    Err(_) => "timeout",
+                    Ok(None) => "cancelled",
                 },
             );
         }
 
-        let enqueued = matches!(&send_result, Some(Ok(Ok(()))));
-        if !enqueued && send_result.is_some() {
+        let enqueued = matches!(send_result, Ok(Some(true)));
+        if matches!(send_result, Ok(Some(false)) | Err(_)) {
             self.fail_captured_delivery(connection_id, &route).await;
         }
         if message_kind == "response"
@@ -3130,20 +3412,14 @@ impl OutgoingMessageSender {
                 outcome = "ok", elapsed_ms = context.elapsed_ms(), enqueued,
                 "app-server request settled");
         }
-        // Keep the claim through admission or route failure. Cleanup from an
-        // older delivery must never erase a same-ID successor after teardown.
-        self.finish_request_context(request_context.as_ref()).await;
+        // Keep the exact claim through either admission or route failure.
+        delivery.finish();
         match send_result {
-            Some(Ok(Ok(()))) => {}
-            Some(Ok(Err(err))) => warn!("failed to send {message_kind} to client: {err:?}"),
-            Some(Err(_)) => warn!(
-                ?connection_id,
-                timeout_ms = RESOURCE_DELIVERY_TIMEOUT.as_millis(),
-                "timed out enqueueing {message_kind}"
-            ),
-            None => {}
+            Ok(Some(false)) => warn!(?connection_id, "output lane closed while enqueueing {message_kind}"),
+            Err(_) => warn!(?connection_id, "timed out enqueueing {message_kind}"),
+            _ => {}
         }
-        Ok(enqueued)
+        send_result.map(|result| result == Some(true))
     }
 }
 

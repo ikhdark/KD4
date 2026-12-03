@@ -1,5 +1,6 @@
 use crate::auth::SharedAuthProvider;
 use crate::endpoint::session::EndpointSession;
+use crate::endpoint::session::process_json_response;
 use crate::endpoint::session::search_deadline_before_dispatch;
 use crate::error::ApiError;
 use crate::provider::Provider;
@@ -74,10 +75,34 @@ impl<T: HttpTransport> SearchClient<T> {
                 Some(deadline),
             )
             .await?;
-        serde_json::from_slice(&resp.body)
-            .map_err(|error| ApiError::invalid_response(crate::responses_stream::decode_diagnostic(
-                "failed to decode search response", &error,
-            )))
+        let decoded = tokio::time::timeout_at(
+            deadline,
+            process_json_response(resp.body, move |body| {
+                if Instant::now() >= deadline {
+                    return Err(search_response_decode_deadline_exceeded());
+                }
+                serde_json::from_slice(&body).map_err(|error| {
+                    ApiError::invalid_response(crate::responses_stream::decode_diagnostic(
+                        "failed to decode search response",
+                        &error,
+                    ))
+                })
+            }),
+        )
+        .await;
+        // timeout_at polls the inner future first; neither an inline decode nor
+        // a worker result ready on that final poll may be accepted past expiry.
+        if Instant::now() >= deadline {
+            return Err(search_response_decode_deadline_exceeded());
+        }
+        decoded.map_err(|_| search_response_decode_deadline_exceeded())?
+    }
+}
+
+fn search_response_decode_deadline_exceeded() -> ApiError {
+    ApiError::ProviderFailure {
+        code: Some("search_response_decode_deadline_exceeded".into()),
+        message: "Search received a response, but decoding did not finish within the operation deadline. Automatic replay was stopped.".into(),
     }
 }
 

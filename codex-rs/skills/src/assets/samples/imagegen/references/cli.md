@@ -84,7 +84,7 @@ python "$IMAGE_GEN" edit \
 - Size: `auto`
 - Quality: `medium`
 - Output format: `png`
-- Default one-off output path: `output/imagegen/output.png`
+- Default one-off output path: `output/imagegen/output` plus the selected format's extension (`.png` by default).
 - Background: unspecified unless `--background` is set
 
 ## gpt-image-2 size and model guidance
@@ -182,11 +182,11 @@ python "$IMAGE_GEN" edit \
 Mask notes:
 - For multi-image edits, pass repeated `--image` flags. Their order is meaningful, so describe each image by index and role in the prompt.
 - The CLI accepts a single `--mask`.
-- Image and mask must be the same size and format and each under 50MB.
+- Supply at most 16 PNG, JPEG, or WebP input images under 50 MB each. The mask must be a PNG under 4 MB with alpha and the same pixel dimensions as the first image; the source image need not be PNG.
 - Masks must include an alpha channel.
 - If multiple input images are provided, the mask applies to the first image.
 - Masking is prompt-guided; do not promise exact pixel-perfect mask boundaries.
-- Use a PNG mask when possible; the script treats mask handling as best-effort and does not perform full preflight validation beyond file checks/warnings.
+- The CLI checks input count, file sizes, and the mask's PNG header before upload. The service validates mask dimensions and contents.
 - In the edit prompt, repeat invariants (`change only the background; keep the subject unchanged`) to reduce drift.
 
 ## Output handling
@@ -240,6 +240,7 @@ rm -f tmp/imagegen/prompts.jsonl
 Notes:
 - `generate-batch` requires `--out-dir`.
 - Use `--concurrency` to control parallelism (default `5`).
+- JSONL supports up to 500 jobs and 1 MiB per line. A job may be a plain-text prompt, a JSON string, or a JSON object.
 - Per-job overrides are supported in JSONL (for example `size`, `quality`, `background`, `output_format`, `output_compression`, `moderation`, `n`, `model`, `out`, and prompt-augmentation fields).
 - `--n` generates multiple variants for a single prompt; `generate-batch` is for many different prompts.
 - In batch mode, per-job `out` is treated as a filename under `--out-dir`.
@@ -249,7 +250,7 @@ Notes:
 - Supported sizes depend on the model. `gpt-image-2` supports flexible constrained sizes; older GPT Image models support `1024x1024`, `1536x1024`, `1024x1536`, or `auto`.
 - True transparent CLI outputs require `output_format` to be `png` or `webp` and are not supported by `gpt-image-2`.
 - Use `--prompt-file` with `generate` or `edit`. For `generate-batch`, supply each job's prompt in JSONL through `--input`.
-- `--output-compression`, `--moderation`, `--force`, and `--no-augment` are shared options. `--max-attempts` (default `3`, range `1–10`) and `--fail-fast` apply only to `generate-batch`; `--concurrency` is also batch-only (default `5`, range `1–25`).
+- `--output-compression`, `--moderation`, `--force`, and `--no-augment` are shared options. `--max-attempts` (default `3`, range `1–10`) and `--fail-fast` apply only to `generate-batch`; fail-fast stops new requests while allowing already admitted jobs to finish. `--concurrency` is also batch-only (default `5`, range `1–25`).
 - This CLI is intended for GPT Image models. Do not assume older non-GPT image-model behavior applies here.
 
 ## See also

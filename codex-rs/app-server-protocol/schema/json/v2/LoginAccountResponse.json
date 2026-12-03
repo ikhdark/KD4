@@ -20,7 +20,13 @@
     {
       "properties": {
         "authUrl": {
-          "description": "URL the client should open in a browser to initiate the OAuth flow.",
+          "description": "HTTP(S) URL the client should open in a browser to initiate the OAuth flow.",
+          "format": "uri",
+          "not": {
+            "pattern": "[\\s\\x00-\\x1F\\x7F]",
+            "type": "string"
+          },
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://(?:[A-Za-z0-9._~!$&'()*+,;=%-]+|\\[[0-9A-Fa-f:.]+\\])(?::[0-9]{1,5})?(?:[/?#][^\\s\\\\]*)?$",
           "type": "string"
         },
         "loginId": {
@@ -59,7 +65,13 @@
           "type": "string"
         },
         "verificationUrl": {
-          "description": "URL the client should open in a browser to complete device code authorization.",
+          "description": "HTTP(S) URL the client should open in a browser to complete device code authorization.",
+          "format": "uri",
+          "not": {
+            "pattern": "[\\s\\x00-\\x1F\\x7F]",
+            "type": "string"
+          },
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://(?:[A-Za-z0-9._~!$&'()*+,;=%-]+|\\[[0-9A-Fa-f:.]+\\])(?::[0-9]{1,5})?(?:[/?#][^\\s\\\\]*)?$",
           "type": "string"
         }
       },

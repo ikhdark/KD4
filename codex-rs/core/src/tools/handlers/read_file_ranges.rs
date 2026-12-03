@@ -58,8 +58,12 @@ pub(super) async fn read_ranges(
         });
     let result = JsonToolOutput::with_success(output.clone(), Some(true)).with_model_value(output);
     crate::tools::context::ensure_exact_model_delivery(&result, invocation)?;
-    if complete_primary_read {
-        crate::session::turn_execution::record_complete_obligation_read(invocation, &args.path).await;
+    if let Some(uri) = result.value()["canonical_uri"].as_str()
+        && !result.value()["unchanged"].as_bool().unwrap_or(false)
+    {
+        crate::session::turn_execution::record_complete_obligation_read(
+            invocation, &args.path, uri, environment_id, complete_primary_read,
+        ).await;
     }
     Ok(result)
 }

@@ -9,6 +9,13 @@ use super::metadata::normalize_code_mode_identifier;
 /// alias name and its declaration cost more than the repetition they remove.
 const FRAGMENT_HOIST_MIN_BYTES: usize = 160;
 
+fn fragment_body(mut rendered: &str) -> &str {
+    while let Some((_, body)) = rendered.strip_prefix("/* ").and_then(|text| text.split_once(" */ ")) {
+        rendered = body;
+    }
+    rendered
+}
+
 fn is_shared_fragment_candidate(rendered: &str) -> bool {
     rendered.len() >= FRAGMENT_HOIST_MIN_BYTES
         || rendered.starts_with("number /*")
@@ -16,7 +23,7 @@ fn is_shared_fragment_candidate(rendered: &str) -> bool {
 }
 
 pub fn render_json_schema_to_typescript(schema: &JsonValue) -> String {
-    render_json_schema_to_typescript_recording(schema).0
+    render_with_budget(schema, &mut RenderBudget::default())
 }
 
 /// Renders the schema and reports the shapes rendered along the way.
@@ -26,12 +33,8 @@ pub fn render_json_schema_to_typescript(schema: &JsonValue) -> String {
 /// rendered shapes lets the declaration builder describe a repeated shape once
 /// through [`hoist_shared_fragments`] instead of repeating it verbatim.
 pub fn render_json_schema_to_typescript_recording(schema: &JsonValue) -> (String, SharedFragments) {
-    let mut budget = RenderBudget::default();
-    let rendered = render_json_schema_to_typescript_inner(schema, schema, &mut budget)
-        .unwrap_or_else(|()| {
-            budget.incomplete = true;
-            "unknown /* schema projection incomplete: rendering limit reached */".to_string()
-        });
+    let mut budget = RenderBudget { fragment_bytes: 128 * 1024, ..RenderBudget::default() };
+    let rendered = render_with_budget(schema, &mut budget);
     (
         rendered,
         SharedFragments {
@@ -39,6 +42,13 @@ pub fn render_json_schema_to_typescript_recording(schema: &JsonValue) -> (String
             incomplete: budget.incomplete,
         },
     )
+}
+
+fn render_with_budget(schema: &JsonValue, budget: &mut RenderBudget) -> String {
+    render_json_schema_to_typescript_inner(schema, schema, budget).unwrap_or_else(|()| {
+        budget.incomplete = true;
+        "unknown /* schema projection incomplete: rendering limit reached */".to_string()
+    })
 }
 
 /// Rendered shapes observed while projecting one schema, with any name hint
@@ -52,12 +62,14 @@ pub struct SharedFragments {
 /// Replaces shapes that occur more than once across `types` with named aliases.
 ///
 /// Returns alias declarations for the caller to emit before its tool contracts.
-/// Recompute savings after each substitution so nested shapes can share aliases.
+/// Rank once by recorded usage; check exact lexical sites before substitution.
 pub fn hoist_shared_fragments(
     fragments: &[&SharedFragments],
     types: &mut [&mut String],
 ) -> Vec<String> {
-    let mut hints: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    // Select plausible repetitions from renderer evidence before ever
+    // scanning the bundle. Unrecorded shapes can safely stay unhoisted.
+    let mut hints: BTreeMap<&str, (Option<&str>, usize)> = BTreeMap::new();
     for fragment in fragments {
         for (hint, rendered) in &fragment.candidates {
             // Repeated numeric bounds can pay for an alias even when short.
@@ -65,94 +77,52 @@ pub fn hoist_shared_fragments(
                 continue;
             }
             let slot = hints.entry(rendered.as_str()).or_default();
-            if slot.is_none() {
-                *slot = hint.as_deref();
+            if slot.0.is_none() {
+                slot.0 = hint.as_deref();
             }
+            slot.1 += 1;
         }
     }
-    let mut remaining: Vec<(String, Option<String>)> = hints
-        .into_iter()
-        .map(|(rendered, hint)| (rendered.to_string(), hint.map(str::to_string)))
-        .collect();
+    let mut candidates = hints.into_iter().filter_map(|(rendered, (hint, count))| {
+        (count > 1).then(|| (rendered.len().saturating_mul(count - 1), rendered, hint))
+    }).collect::<Vec<_>>();
+    candidates.sort_unstable_by(|(left, left_text, _), (right, right_text, _)| {
+        right.cmp(left).then_with(|| left_text.cmp(right_text))
+    });
     let mut used: HashSet<String> = HashSet::from(["CodeModeToolSearchResult".to_string()]);
     let mut declarations: Vec<(String, String)> = Vec::new();
-
-    // Shapes nest, so the best choice is not the largest one: naming a small
-    // shape used at four sites removes more text than naming the container that
-    // holds it at two. Take the largest saving available, apply it everywhere,
-    // then re-count, because that substitution changes what the rest are worth.
-    loop {
-        let best = remaining
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (rendered, hint))| {
-                let occurrences: usize = types
-                    .iter()
-                    .map(|text| type_fragment_count(text, rendered))
-                    .chain(
-                        declarations
-                            .iter()
-                            .filter(|(_, body)| body != rendered)
-                            .map(|(_, body)| type_fragment_count(body, rendered)),
-                    )
-                    .sum();
-                let name = alias_name(hint.as_deref(), declarations.len(), &used);
-                // Include every reference and the alias declaration itself.
-                let removed = occurrences.saturating_sub(1) * rendered.len();
-                let added = (occurrences + 1) * name.len() + 10;
-                removed
-                    .checked_sub(added)
-                    .filter(|saving| *saving > 0)
-                    .map(|saving| (saving, index, name))
-            })
-            .max_by_key(|(saving, _, _)| *saving);
-        let Some((_, index, name)) = best else {
+    const OPTIMIZATION_BYTES: usize = 32 * 1024 * 1024;
+    let mut work = OPTIMIZATION_BYTES.max(types.iter().map(|text| text.len()).sum());
+    for (_, rendered, hint) in candidates {
+        // Charge both counting and replacing. A previous substitution may
+        // make a nested candidate unavailable; verify at actual type sites.
+        let bytes: usize = types.iter().map(|text| text.len())
+            .chain(declarations.iter().map(|(_, body)| body.len())).sum();
+        let Some(remaining) = work.checked_sub(bytes.saturating_mul(2)) else {
             break;
         };
-        let (rendered, _) = remaining.swap_remove(index);
+        work = remaining;
+        let occurrences: usize = types.iter().map(|text| type_fragment_count(text, rendered))
+            .chain(declarations.iter().filter(|(_, body)| body != rendered)
+                .map(|(_, body)| type_fragment_count(body, rendered))).sum();
+        let name = alias_name(hint, declarations.len(), &used);
+        let removed = occurrences.saturating_sub(1).saturating_mul(rendered.len());
+        let added = (occurrences + 1).saturating_mul(name.len()) + 10;
+        if removed <= added {
+            continue;
+        }
         used.insert(name.clone());
         for text in types.iter_mut() {
-            **text = replace_type_fragment(text, &rendered, &name);
-        }
-        for (_, body) in declarations.iter_mut() {
-            if body != &rendered {
-                *body = replace_type_fragment(body, &rendered, &name);
+            if let Some(replaced) = replace_type_fragment(text, rendered, &name) {
+                **text = replaced;
             }
         }
-        // A nested substitution changes every enclosing candidate too. Keeping
-        // the original candidate text loses those later sharing opportunities.
-        for (candidate, _) in &mut remaining {
-            *candidate = replace_type_fragment(candidate, &rendered, &name);
+        for (_, body) in &mut declarations {
+            if body != rendered && let Some(replaced) = replace_type_fragment(body, rendered, &name) {
+                *body = replaced;
+            }
         }
-        declarations.push((name, rendered));
-    }
-
-    // Sharing a parent can reduce its children's reference counts. Inline any
-    // aliases that no longer pay for themselves in the final graph.
-    loop {
-        let redundant = declarations.iter().position(|(name, body)| {
-            let occurrences: usize = types
-                .iter()
-                .map(|text| type_fragment_count(text, name))
-                .chain(
-                    declarations
-                        .iter()
-                        .filter(|(other, _)| other != name)
-                        .map(|(_, text)| type_fragment_count(text, name)),
-                )
-                .sum();
-            occurrences * body.len() <= body.len() + (occurrences + 1) * name.len() + 10
-        });
-        let Some(index) = redundant else {
-            break;
-        };
-        let (name, body) = declarations.remove(index);
-        for text in types.iter_mut() {
-            **text = replace_type_fragment(text, &name, &body);
-        }
-        for (_, text) in &mut declarations {
-            *text = replace_type_fragment(text, &name, &body);
-        }
+        declarations.push((name, rendered.to_owned()));
     }
 
     declarations
@@ -228,16 +198,20 @@ fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
 }
 
-fn replace_type_fragment(text: &str, fragment: &str, alias: &str) -> String {
+fn replace_type_fragment(text: &str, fragment: &str, alias: &str) -> Option<String> {
+    let offsets = type_fragment_offsets(text, fragment);
+    if offsets.is_empty() {
+        return None;
+    }
     let mut rendered = String::with_capacity(text.len());
     let mut start = 0;
-    for offset in type_fragment_offsets(text, fragment) {
+    for offset in offsets {
         rendered.push_str(&text[start..offset]);
         rendered.push_str(alias);
         start = offset + fragment.len();
     }
     rendered.push_str(&text[start..]);
-    rendered
+    Some(rendered)
 }
 
 fn alias_name(hint: Option<&str>, index: usize, used: &HashSet<String>) -> String {
@@ -265,6 +239,7 @@ struct RenderBudget {
     incomplete: bool,
     active_refs: HashSet<String>,
     fragments: Vec<(Option<String>, String)>,
+    fragment_bytes: usize,
     nodes: usize,
     depth: usize,
     bytes: usize,
@@ -276,6 +251,7 @@ impl Default for RenderBudget {
             incomplete: false,
             active_refs: HashSet::new(),
             fragments: Vec::new(),
+            fragment_bytes: 0,
             nodes: 1024,
             depth: 0,
             bytes: 128 * 1024,
@@ -284,6 +260,23 @@ impl Default for RenderBudget {
 }
 
 impl RenderBudget {
+    fn record_fragment(&mut self, rendered: &str) {
+        if !is_shared_fragment_candidate(rendered) {
+            return;
+        }
+        // Hoist the type separately from its position-specific annotation.
+        // The comment stays at each use site in the projected contract.
+        let rendered = fragment_body(rendered);
+        if !is_shared_fragment_candidate(rendered) {
+            return;
+        }
+        let cost = rendered.len().saturating_add(std::mem::size_of::<(Option<String>, String)>());
+        if let Some(remaining) = self.fragment_bytes.checked_sub(cost) {
+            self.fragment_bytes = remaining;
+            self.fragments.push((None, rendered.to_owned()));
+        }
+    }
+
     fn spend(&mut self, bytes: usize) -> Result<(), ()> {
         self.bytes = self.bytes.checked_sub(bytes).ok_or(())?;
         Ok(())
@@ -338,25 +331,18 @@ fn render_schema_position(
         && !description.is_empty()
     {
         let remaining = available_bytes.checked_sub(rendered.len()).ok_or(())?;
-        // A duplicate may already be in the rendered shape even when there
-        // is not enough room to prepend another copy of it.
-        let comment_limit = remaining.saturating_sub(1).max(rendered.len());
-        let comment_len = bounded_block_comment_len(description, comment_limit)?;
-        let mut comment = String::with_capacity(comment_len);
-        comment.push_str("/* ");
-        comment.extend(sanitized_comment_chars(description));
-        comment.push_str(" */");
-        if !rendered.contains(comment.as_str()) {
+        // Only a reference's already-rendered leading annotation can
+        // duplicate this position. A child comment or quoted value cannot.
+        if schema.get("$ref").is_none() || strip_description_prefix(&rendered, description).is_none() {
+            let comment_len = bounded_block_comment_len(description, remaining.saturating_sub(1))?;
             remaining.checked_sub(comment_len + 1).ok_or(())?;
-            rendered = format!("{comment} {rendered}");
+            rendered = format!("/* {} */ {rendered}", sanitize_comment(description));
         }
     }
     // Children have already charged their rendered bytes. The enclosing shape
     // contains those same bytes; charge its final size once, not once per depth.
     budget.bytes = available_bytes.checked_sub(rendered.len()).ok_or(())?;
-    if is_shared_fragment_candidate(&rendered) {
-        budget.fragments.push((None, rendered.clone()));
-    }
+    budget.record_fragment(&rendered);
     Ok(rendered)
 }
 
@@ -616,17 +602,21 @@ fn render_local_schema_ref(
         budget.incomplete = true;
         return Ok("unknown /* recursive $ref */".to_string());
     }
+    let before = budget.fragments.len();
     let rendered = render_json_schema_to_typescript_inner(target, root, budget);
     budget.active_refs.remove(&pointer);
-    // The reference name is the only human-meaningful label available for a
-    // shape that will be described once and used from several sites.
-    if let Ok(rendered) = &rendered
-        && rendered.len() >= FRAGMENT_HOIST_MIN_BYTES
+    // Attach the reference hint to the target's recorded shape, without
+    // retaining a second subtree copy just for its name.
+    if budget.fragments.len() > before
+        && let Ok(rendered) = &rendered
         && let Some(name) = pointer.rsplit('/').next().filter(|name| !name.is_empty())
+        && let Some((hint, candidate)) = budget.fragments.last_mut()
+        && hint.is_none()
+        && candidate == fragment_body(rendered)
+        && let Some(remaining) = budget.fragment_bytes.checked_sub(name.len())
     {
-        budget
-            .fragments
-            .push((Some(name.to_string()), rendered.clone()));
+        budget.fragment_bytes = remaining;
+        *hint = Some(name.to_owned());
     }
     rendered
 }
@@ -725,8 +715,7 @@ fn render_json_schema_type_keyword(
 ) -> Rendered {
     Ok(match schema_type {
         "string" => "string".to_string(),
-        "number" => render_numeric_schema(map, /*integer*/ false),
-        "integer" => render_numeric_schema(map, /*integer*/ true),
+        "number" | "integer" => render_numeric_schema(map, root, schema_type == "integer", budget),
         "boolean" => "boolean".to_string(),
         "null" => "null".to_string(),
         "array" => return render_json_schema_array(map, root, budget),
@@ -735,7 +724,21 @@ fn render_json_schema_type_keyword(
     })
 }
 
-fn render_numeric_schema(map: &serde_json::Map<String, JsonValue>, integer: bool) -> String {
+fn render_numeric_schema(
+    map: &serde_json::Map<String, JsonValue>,
+    root: &JsonValue,
+    integer: bool,
+    budget: &mut RenderBudget,
+) -> String {
+    let draft4 = root.get("$schema").and_then(JsonValue::as_str).is_some_and(|dialect| {
+        matches!(dialect.trim_end_matches('#'),
+            "http://json-schema.org/draft-04/schema" | "https://json-schema.org/draft-04/schema")
+    });
+    if !draft4 && ["exclusiveMinimum", "exclusiveMaximum"]
+        .iter().any(|key| map.get(*key).is_some_and(JsonValue::is_boolean))
+    {
+        budget.incomplete = true;
+    }
     let safe = map
         .get("minimum")
         .or_else(|| map.get("exclusiveMinimum"))
@@ -765,6 +768,13 @@ fn render_numeric_schema(map: &serde_json::Map<String, JsonValue>, integer: bool
         ("multipleOf", "multipleOf"),
     ] {
         if let Some(value) = map.get(keyword).filter(|value| value.is_number()) {
+            let label = match (draft4, keyword) {
+                (true, "minimum") if map.get("exclusiveMinimum").and_then(JsonValue::as_bool) == Some(true) =>
+                    "exclusiveMinimum",
+                (true, "maximum") if map.get("exclusiveMaximum").and_then(JsonValue::as_bool) == Some(true) =>
+                    "exclusiveMaximum",
+                _ => label,
+            };
             constraints.push(format!("{label}: {value}"));
         }
     }
@@ -957,15 +967,14 @@ fn render_json_schema_object(
             None,
             "[key: string]: unknown; /* patternProperties not projected */".to_string(),
         ));
-    } else if additional != &JsonValue::Bool(false)
-        && (map.contains_key("additionalProperties") || properties.is_empty())
-    {
+    } else if additional != &JsonValue::Bool(false) {
         let additional_type = render_json_schema_to_typescript_inner(additional, root, budget)?;
         if names.is_empty() || additional_type == "unknown" {
             lines.push((None, format!("[key: string]: {additional_type};")));
         } else {
             // TS index signatures also govern named fields. An unknown signature
             // is deliberately wider; the annotation preserves the extra-key rule.
+            budget.incomplete = true;
             let annotation = sanitize_comment(&additional_type);
             lines.push((
                 None,
@@ -976,10 +985,15 @@ fn render_json_schema_object(
     if lines.is_empty() {
         return Ok("Record<string, never>".to_string());
     }
-    let (open, separator, close) = if multiline {
-        ("{\n  ", "\n  ", "\n}")
-    } else {
-        ("{ ", " ", " }")
+    let closed = !has_patterns && additional == &JsonValue::Bool(false);
+    // An intersection can widen the named shape; TypeScript cannot express
+    // JSON Schema's branch-local closure. Retain the authoritative schema.
+    budget.incomplete |= closed;
+    let (open, separator, close) = match (multiline, closed) {
+        (true, true) => ("{\n  ", "\n  ", "\n} /* additionalProperties: false */"),
+        (false, true) => ("{ ", " ", " } /* additionalProperties: false */"),
+        (true, false) => ("{\n  ", "\n  ", "\n}"),
+        (false, false) => ("{ ", " ", " }"),
     };
     let parts = || {
         lines.iter().flat_map(|(description, line)| {

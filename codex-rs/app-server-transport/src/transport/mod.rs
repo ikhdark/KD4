@@ -94,6 +94,10 @@ impl<T> ControlReserveSender<T> {
         self.sender.send(message).await
     }
 
+    async fn reserve_unreserved(&self) -> Result<mpsc::Permit<'_, T>, mpsc::error::SendError<()>> {
+        self.sender.reserve().await
+    }
+
     fn try_send_unreserved(&self, message: T) -> Result<(), mpsc::error::TrySendError<T>> {
         self.sender.try_send(message)
     }
@@ -136,6 +140,7 @@ pub use unix_socket::acquire_app_server_startup_lock;
 pub use unix_socket::prepare_control_socket_path;
 pub use unix_socket::start_control_socket_acceptor;
 pub use websocket::start_websocket_acceptor;
+pub use websocket::start_websocket_acceptor_with_local_addr;
 pub use websocket::validate_websocket_listener;
 
 const APP_SERVER_CONTROL_SOCKET_DIR_NAME: &str = "app-server-control";
@@ -293,29 +298,36 @@ fn next_connection_id() -> ConnectionId {
     ConnectionId(CONNECTION_ID_COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
-async fn forward_incoming_message(
+fn prepare_incoming_rpc(payload: &str) -> Result<(JSONRPCMessage, usize), MalformedRpc> {
+    let message = serde_json::from_str::<JSONRPCMessage>(payload)
+        .map_err(|error| inspect_malformed_rpc(payload, &error))?;
+    let bytes = count_ingress_message_bytes(&message);
+    Ok((message, bytes))
+}
+
+fn forward_prepared_rpc(
     transport_event_tx: &ControlReserveSender<TransportEvent>,
     writer: &mpsc::Sender<QueuedOutgoingMessage>,
     connection_id: ConnectionId,
-    payload: &str,
+    prepared: Result<(JSONRPCMessage, usize), MalformedRpc>,
 ) -> bool {
-    match serde_json::from_str::<JSONRPCMessage>(payload) {
-        Ok(message) => {
-            enqueue_incoming_message(transport_event_tx, writer, connection_id, message).await
-        }
-        Err(error) => reject_malformed_rpc(transport_event_tx, connection_id, payload, &error),
+    match prepared {
+        Ok((message, bytes)) => enqueue_incoming_message_with_prepared_size(
+            transport_event_tx, writer, connection_id, message, bytes,
+        ),
+        Err(malformed) => reject_malformed_rpc(transport_event_tx, connection_id, malformed),
     }
 }
 
 /// Reject only a complete, unambiguous request envelope with a safe ID. The
 /// wire protocol has no null-ID error, and a malformed reply must not provoke
 /// an error reply to a coincidentally matching client request.
-fn reject_malformed_rpc(
-    transport_event_tx: &ControlReserveSender<TransportEvent>,
-    connection_id: ConnectionId,
-    payload: &str,
-    error: &serde_json::Error,
-) -> bool {
+struct MalformedRpc {
+    category: serde_json::error::Category,
+    request_id: Option<RequestId>,
+}
+
+fn inspect_malformed_rpc(payload: &str, error: &serde_json::Error) -> MalformedRpc {
     #[derive(serde::Deserialize)]
     struct RequestEnvelope {
         id: RequestId,
@@ -331,8 +343,7 @@ fn reject_malformed_rpc(
         serde::Deserialize::deserialize(deserializer).map(|_: serde::de::IgnoredAny| true)
     }
 
-    warn!(?connection_id, category = ?error.classify(), "malformed inbound RPC frame");
-    if error.is_data()
+    let request_id = if error.is_data()
         && payload
             .trim_start_matches([' ', '\t', '\r', '\n'])
             .starts_with('{')
@@ -340,47 +351,79 @@ fn reject_malformed_rpc(
         && !envelope.result
         && !envelope.error
     {
-        return enqueue_request_rejection(
+        Some(envelope.id)
+    } else {
+        None
+    };
+    MalformedRpc {
+        category: error.classify(),
+        request_id,
+    }
+}
+
+fn reject_malformed_rpc(
+    transport_event_tx: &ControlReserveSender<TransportEvent>,
+    connection_id: ConnectionId,
+    malformed: MalformedRpc,
+) -> bool {
+    warn!(?connection_id, category = ?malformed.category, "malformed inbound RPC frame");
+    malformed.request_id.is_some_and(|request_id| {
+        enqueue_request_rejection(
             transport_event_tx,
             connection_id,
-            envelope.id,
+            request_id,
             JSONRPCErrorError {
                 code: -32600,
                 message: "Invalid request envelope".to_string(),
                 data: None,
             },
-        );
-    }
-    false
+        )
+    })
 }
 
-async fn enqueue_incoming_message(
+const INGRESS_BYTE_BUDGET: usize = 128 * 1024 * 1024;
+
+fn count_ingress_message_bytes(message: &JSONRPCMessage) -> usize {
+    serialized_request_bytes_up_to(message, INGRESS_BYTE_BUDGET)
+}
+
+fn enqueue_incoming_message_with_prepared_size(
     transport_event_tx: &ControlReserveSender<TransportEvent>,
     writer: &mpsc::Sender<QueuedOutgoingMessage>,
     connection_id: ConnectionId,
     message: JSONRPCMessage,
+    bytes: usize,
 ) -> bool {
-    enqueue_incoming_message_with_admission(transport_event_tx, writer, connection_id, message).await.0
+    enqueue_incoming_message_with_admission(
+        transport_event_tx,
+        writer,
+        connection_id,
+        message,
+        bytes,
+    )
+    .0
 }
 
-async fn enqueue_incoming_message_with_admission(
+fn enqueue_incoming_message_with_admission(
     transport_event_tx: &ControlReserveSender<TransportEvent>,
     _writer: &mpsc::Sender<QueuedOutgoingMessage>,
     connection_id: ConnectionId,
     message: JSONRPCMessage,
+    bytes: usize,
 ) -> (bool, bool) {
     use std::sync::LazyLock;
     use tokio::sync::Semaphore;
-    const BYTE_BUDGET: usize = 128 * 1024 * 1024;
     // Shared by every external connection; ordinary traffic cannot borrow the
     // control byte budget any more than it can borrow reserved channel cells.
-    static ORDINARY_BYTES: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(BYTE_BUDGET)));
-    static CONTROL_BYTES: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(BYTE_BUDGET)));
-    let bytes = serialized_request_bytes_up_to(&message, BYTE_BUDGET);
+    static ORDINARY_BYTES: LazyLock<Arc<Semaphore>> =
+        LazyLock::new(|| Arc::new(Semaphore::new(INGRESS_BYTE_BUDGET)));
+    static CONTROL_BYTES: LazyLock<Arc<Semaphore>> =
+        LazyLock::new(|| Arc::new(Semaphore::new(INGRESS_BYTE_BUDGET)));
     let control = ingress_message_is_control(&message, Some(bytes));
     let budget = if control { &CONTROL_BYTES } else { &ORDINARY_BYTES };
-    let permit = u32::try_from(bytes.max(1)).ok()
-        .filter(|_| bytes <= BYTE_BUDGET)
+    let permit = u32::try_from(bytes.max(1))
+        .ok()
+        .filter(|_| bytes <= INGRESS_BYTE_BUDGET)
         .and_then(|bytes| Arc::clone(budget).try_acquire_many_owned(bytes).ok());
     let admitted_bytes = permit.is_some();
     let event = TransportEvent::IncomingMessage {
@@ -435,7 +478,10 @@ fn enqueue_request_rejection(
 ) -> bool {
     // Only the RPC owner can claim the ID, including collisions with live
     // requests. Rejections may consume their own reserve, never control cells.
-    if serialized_request_bytes_up_to(&request_id, MAX_REJECTION_ID_BYTES) > MAX_REJECTION_ID_BYTES
+    // JSON quoting/escaping cannot make a UTF-8 string shorter. Skip a full
+    // scan of a large ID if the raw string already exceeds the rejection bound.
+    if matches!(&request_id, RequestId::String(id) if id.len() > MAX_REJECTION_ID_BYTES)
+        || serialized_request_bytes_up_to(&request_id, MAX_REJECTION_ID_BYTES) > MAX_REJECTION_ID_BYTES
     {
         warn!(
             ?connection_id,

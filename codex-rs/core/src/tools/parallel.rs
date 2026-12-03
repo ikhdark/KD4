@@ -372,11 +372,17 @@ pub(crate) struct WorkspaceExecutionCoordinator {
 
 tokio::task_local! {
     static HOOK_WORKSPACE_LEASE: Option<Arc<OwnedRwLockWriteGuard<()>>>;
+    static TOOL_HOOK_EFFECTS: Arc<std::sync::atomic::AtomicU8>;
     static PRE_HOOK_DISPATCH: ();
 }
 
 /// Arbitrary command hooks have unknown effects. Keep their lease and mutation
 /// accounting alive even if their caller is cancelled; hook timeouts still apply.
+// Poll entry and cancellation close the same admission state. Once entry
+// wins, the retained hook owner may finish, but replay is not certified.
+const TOOL_HOOK_ENTERED: u8 = 1;
+const TOOL_HOOK_CLOSED: u8 = 2;
+
 pub(crate) async fn run_workspace_hook<T: Send + 'static>(
     session: Arc<Session>,
     turn: Arc<TurnContext>,
@@ -414,6 +420,7 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
 ) -> Result<(T, Option<WorkspaceHookMutationReceipt>), FunctionCallError> {
     let inherited = HOOK_WORKSPACE_LEASE.try_with(Clone::clone).ok().flatten();
     let pre_hook_dispatch = PRE_HOOK_DISPATCH.try_with(|_| ()).is_ok();
+    let dispatch_hook_effects = TOOL_HOOK_EFFECTS.try_with(Clone::clone).ok();
     let user_intent = HOOK_USER_INTENT.try_with(Clone::clone).ok().flatten();
     let commit = session.retain_tool_dispatch_commit();
     let terminal_tasks = session.terminal_tasks.clone();
@@ -462,10 +469,21 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
         // construction. Keep the reservation until that boundary so a hold
         // cannot acknowledge between workspace acquisition and hook entry.
         let first_poll = std::future::poll_fn(|cx| {
+            if let Some(effects) = dispatch_hook_effects.as_ref() {
+                use std::sync::atomic::Ordering;
+                if effects.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                    |state| (state & TOOL_HOOK_CLOSED == 0).then_some(state | TOOL_HOOK_ENTERED))
+                    .is_err()
+                {
+                    return std::task::Poll::Ready(Err(FunctionCallError::RespondToModel(
+                        "hook cancelled before execution".into(),
+                    )));
+                }
+            }
             let result = std::future::Future::poll(hook.as_mut(), cx);
             drop(permit.take());
-            std::task::Poll::Ready(result)
-        }).await;
+            std::task::Poll::Ready(Ok(result))
+        }).await?;
         let result = match first_poll {
             std::task::Poll::Ready(result) => result,
             std::task::Poll::Pending => hook.await,
@@ -545,13 +563,26 @@ async fn classify_workspace_call_at_admission(
     payload: ToolPayload,
     step: &StepContext,
 ) -> Result<(crate::tool_history::WorkspaceCallClassification, bool), tokio::task::JoinError> {
+    classify_workspace_call_at_admission_with_scope(tool_identity, payload, step, true).await
+}
+
+async fn classify_workspace_call_at_admission_with_scope(
+    tool_identity: String,
+    payload: ToolPayload,
+    step: &StepContext,
+    expand_native: bool,
+) -> Result<(crate::tool_history::WorkspaceCallClassification, bool), tokio::task::JoinError> {
     let native_cwd = native_workspace_analysis_cwd(step, &payload);
     crate::tool_history::classify_workspace_tool_call_at_admission(
         tool_identity,
         payload,
         native_cwd.as_ref().unwrap_or(&step.turn.config.cwd).to_path_buf(),
-        native_cwd.is_some(),
+        expand_native && native_cwd.is_some(),
     ).await
+}
+
+fn refreshes_native_command_dependencies(tool: &str) -> bool {
+    matches!(tool, "exec_command" | "shell" | "shell_command")
 }
 
 /// Resolve native file dependencies using the same ready environment as the
@@ -563,10 +594,9 @@ async fn native_file_classification(
     step: &StepContext,
     reused_admission_hint: bool,
 ) -> Result<crate::tool_history::WorkspaceCallClassification, FunctionCallError> {
-    if !matches!(
-        tool_identity,
-        "read_file" | "list_files" | "exec_command" | "shell" | "shell_command"
-    ) {
+    if !matches!(tool_identity, "read_file" | "list_files")
+        && !refreshes_native_command_dependencies(tool_identity)
+    {
         return Ok(original);
     }
     let Some(cwd) = native_workspace_analysis_cwd(step, payload) else {
@@ -767,12 +797,18 @@ pub(crate) type WorkspaceEvidenceBaselineSlot =
 
 
 
+type DirectWorkspaceClassifications = Arc<Mutex<Option<(
+    crate::tool_history::WorkspaceCallClassification,
+    Option<crate::tool_history::WorkspaceCallClassification>,
+)>>>;
+
 #[derive(Default)]
 struct ToolCallWorkspaceEvidenceContext {
 
     projection_source_dependencies:
         Option<std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>>,
     workspace_admission_hint: Option<(crate::tool_history::WorkspaceCallClassification, bool)>,
+    direct_workspace_classifications: Option<DirectWorkspaceClassifications>,
     baseline_slot: Option<WorkspaceEvidenceBaselineSlot>,
     history_gate_slot: Option<Arc<Mutex<Option<WorkspaceGateGuard>>>>,
     admitted_revision: Option<Arc<Mutex<Option<u64>>>>,
@@ -1862,20 +1898,23 @@ impl ToolCallRuntime {
             self.ensure_execution_allowed().map_err(|error| CodexErr::Fatal(error.to_string()))?;
             timing.mark_first_poll();
             let _tool_call_timing_guard = tool_call_timing_guard;
-            let reused_admission_hint = admission_hint.is_some();
+            let command_dependencies_at_dispatch =
+                refreshes_native_command_dependencies(semantic_tool_name.name.as_str());
             let (workspace_call_classification, read_only) = match admission_hint {
                 Some(classification) => classification,
-                None => classify_workspace_call_at_admission(
+                None => classify_workspace_call_at_admission_with_scope(
                     call.tool_name.name.to_string(),
                     call.payload.clone(),
                     &self.step_context,
+                    !command_dependencies_at_dispatch,
                 ).await.map_err(|error| CodexErr::Fatal(format!(
                     "workspace admission analysis failed: {error}"
                 )))?,
             };
             let workspace_call_classification = native_file_classification(
                 workspace_call_classification, call.tool_name.name.as_str(), &call.payload,
-                &self.step_context, reused_admission_hint,
+                // Dispatch owns the one late native dependency refresh.
+                &self.step_context, false,
             ).await.map_err(|error| CodexErr::Fatal(error.to_string()))?;
             let pre_tool_use_hook_may_run = self.pre_tool_use_hook_may_run(&call);
             if !pre_tool_use_hook_may_run
@@ -1956,6 +1995,8 @@ impl ToolCallRuntime {
             let error_call = call.clone();
             let owner_tool_name = call.tool_name.clone();
             let owner_payload = call.payload.clone();
+            let direct_workspace_classifications =
+                command_dependencies_at_dispatch.then(|| Arc::new(Mutex::new(None)));
             let evidence_timing = Arc::clone(&timing);
             let dispatch_state = Arc::new(ToolDispatchState::new());
             let future = self.clone().handle_tool_call_with_source_and_timing(
@@ -1965,10 +2006,9 @@ impl ToolCallRuntime {
                 timing,
                 ToolCallWorkspaceEvidenceContext {
 
-                    projection_source_dependencies: Some(
-                        workspace_call_classification.source_dependencies.clone(),
-                    ),
+                    projection_source_dependencies: None,
                     workspace_admission_hint: Some((workspace_call_classification.clone(), read_only)),
+                    direct_workspace_classifications: direct_workspace_classifications.clone(),
                     baseline_slot: workspace_evidence_baseline_slot.clone(),
                     history_gate_slot: history_gate_slot.clone(),
                     admitted_revision: None,
@@ -1976,6 +2016,12 @@ impl ToolCallRuntime {
                 },
             );
             let result = future.await;
+            let (workspace_call_classification, rewritten_classification) =
+                direct_workspace_classifications
+                    .and_then(|slot| {
+                        slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+                    })
+                    .unwrap_or((workspace_call_classification, None));
             let mut history_gate = history_gate_slot.and_then(|slot| {
                 slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
             });
@@ -2053,13 +2099,19 @@ impl ToolCallRuntime {
                             receipts: pending_receipts,
                         });
                     let canonical_artifact_required = response.requires_canonical_artifact();
+                    let rewritten = Some(&response.payload)
+                        .filter(|payload| *payload != &owner_payload);
                     let executed_workspace_call_classification =
-                        executed_workspace_classification(
-                            &workspace_call_classification,
-                            owner_tool_name.name.as_str(),
-                            Some(&response.payload).filter(|payload| *payload != &owner_payload),
-                            &self.step_context,
-                        ).await.map_err(|error| CodexErr::Fatal(error.to_string()))?;
+                        if let Some(classification) = rewritten_classification.filter(|_| rewritten.is_some()) {
+                            classification
+                        } else {
+                            executed_workspace_classification(
+                                &workspace_call_classification,
+                                owner_tool_name.name.as_str(),
+                                rewritten,
+                                &self.step_context,
+                            ).await.map_err(|error| CodexErr::Fatal(error.to_string()))?
+                        };
                     let code_mode_exec = crate::tools::code_mode::is_exec_tool_name(&owner_tool_name);
                     let source_dependencies_override = owner_key.as_deref().and_then(|owner_key| {
                         signal_collector.as_ref().and_then(|collector| {
@@ -2360,6 +2412,7 @@ impl ToolCallRuntime {
 
             projection_source_dependencies,
             workspace_admission_hint,
+            direct_workspace_classifications,
             baseline_slot: workspace_evidence_baseline_slot,
             history_gate_slot,
             admitted_revision,
@@ -2487,8 +2540,10 @@ impl ToolCallRuntime {
             owns_unified_exec_processes,
         );
         let dispatch_commit_watch = speculative_commit.clone();
+        let hook_effects = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let dispatch_hook_effects = Arc::clone(&hook_effects);
         let mut dispatch_handle: AbortOnDropHandle<Result<AnyToolResult, FunctionCallError>> =
-            AbortOnDropHandle::new(tokio::spawn(crate::tools::tool_dispatch_trace::scope_tool_blocking_timing(Arc::clone(&timing), dispatch_commit_watch.scope(Box::pin(async move {
+            AbortOnDropHandle::new(tokio::spawn(TOOL_HOOK_EFFECTS.scope(dispatch_hook_effects, crate::tools::tool_dispatch_trace::scope_tool_blocking_timing(Arc::clone(&timing), dispatch_commit_watch.scope(Box::pin(async move {
                 // Reserve before hooks or any workspace gate; cancellation drops the permit.
                 drop(session.services.elicitations.reserve_dispatch().await);
                 let admission_tool_name = router.semantic_tool_name(&dispatch_call.tool_name);
@@ -2522,11 +2577,14 @@ impl ToolCallRuntime {
                         &step_context,
                         Some(admission),
                     );
+                if let Some(slot) = &direct_workspace_classifications {
+                    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((workspace_admission_classification.clone(), None));
+                }
                 let projection_source_dependencies = projection_source_dependencies.or_else(|| {
-                    workspace_call_classification
-                        .as_ref()
-                        .filter(|classification| classification.observes_workspace)
-                        .map(|classification| classification.source_dependencies.clone())
+                    workspace_admission_classification.observes_workspace.then(|| {
+                        workspace_admission_classification.source_dependencies.clone()
+                    })
                 });
                 let (dispatch_call, hook_notice) = PRE_HOOK_DISPATCH.scope((), HOOK_USER_INTENT
                     .scope(
@@ -2590,7 +2648,15 @@ impl ToolCallRuntime {
                         )
                     };
                 let projection_source_dependencies = if hook_rewrote_input {
-                    None
+                    if let Some(slot) = &direct_workspace_classifications
+                        && let Some((_, rewritten)) =
+                            slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
+                    {
+                        *rewritten = Some(workspace_admission_classification.clone());
+                    }
+                    workspace_admission_classification.observes_workspace.then(|| {
+                        workspace_admission_classification.source_dependencies.clone()
+                    })
                 } else {
                     projection_source_dependencies
                 };
@@ -3069,7 +3135,7 @@ impl ToolCallRuntime {
                     }
                 }
                 result
-            })))));
+            }))))));
 
         let cancellation_owner = terminal_tasks.spawn(
             async move {
@@ -3088,6 +3154,9 @@ impl ToolCallRuntime {
                                 return Self::joined_tool_result(dispatch_handle.await, &dispatch_state).await;
                             }
                         };
+                        let hook_entered = hook_effects.fetch_or(
+                            TOOL_HOOK_CLOSED, std::sync::atomic::Ordering::AcqRel,
+                        ) & TOOL_HOOK_ENTERED != 0;
                         let interrupted =
                             is_ordinary_turn_interruption(abort_source.cancellation_cause());
                         let journal_nested_cancellation = dispatch_state
@@ -3158,7 +3227,12 @@ impl ToolCallRuntime {
                         // handler was dropped mid-read. State what its runtime
                         // guarantees instead, so a cancelled read is not presented as
                         // an effect to inspect.
-                        if !cancelled_before_admission
+                        if hook_entered {
+                            let recovery = cancellation_recovery.get_or_insert_with(|| serde_json::json!({}));
+                            recovery["effects_state"] = "unknown".into();
+                            recovery["retry_safe"] = false.into();
+                            recovery["required_action"] = "A tool hook entered and its effects are not proven absent; inspect owned completion before considering a retry.".into();
+                        } else if !cancelled_before_admission
                             && observational_call
                             && let Some(recovery) = cancellation_recovery.as_mut()
                             && recovery["live_operations"].as_array().is_none_or(|live| live.is_empty())
@@ -3341,15 +3415,15 @@ async fn supervise_cancelled_dispatch_cleanup(
                 output_reference = result.result.projection_metadata()
                     .and_then(|metadata| metadata.essential_inline.get("output_reference").cloned());
                 let value = result.cancellation_result();
-                settlement = if result.success_for_logging() {
-                    CancelledHandlerSettlement::SettledSuccess { call_id: result.call_id, result: value.clone() }
-                } else {
-                    CancelledHandlerSettlement::SettledFailure { call_id: result.call_id, result: Some(value.clone()), error: None }
-                };
                 effects = recovery_for(Some(&value), None);
+                settlement = if result.success_for_logging() {
+                    CancelledHandlerSettlement::SettledSuccess { call_id: result.call_id, result: value }
+                } else {
+                    CancelledHandlerSettlement::SettledFailure { call_id: result.call_id, result: Some(value), error: None }
+                };
                 recovery.push(serde_json::json!({
                     "kind": "handler_result",
-                    "result": value,
+                    "result_pointer": "/handler_settlement/result",
                 }));
             }
             Ok(Err(err)) if err.is_cancelled() => {}

@@ -76,16 +76,31 @@ impl ContextualUserFragment for AdditionalContextUserFragment {
     }
 
     fn body_if_fits(&self, max_bytes: usize) -> Option<std::borrow::Cow<'_, str>> {
-        if max_bytes
-            < EXTERNAL_CONTEXT_OPEN.len()
+        let allowance = max_bytes.checked_sub(
+            EXTERNAL_CONTEXT_OPEN.len()
                 + EXTERNAL_CONTEXT_BODY_START.len()
-                + EXTERNAL_CONTEXT_CLOSE.len()
-        {
-            return None;
+                + EXTERNAL_CONTEXT_CLOSE.len(),
+        )?;
+        let source = escape_attr_value_with_byte_budget(&self.key);
+        let allowance = allowance.checked_sub(source.len())?;
+
+        // When clipping, a full-sized retained window can fall short by
+        // at most four bytes in each half: the largest escaped character costs five.
+        // If the prefix and suffix met, the input would have fit without clipping.
+        const MIN_CLIPPED_BYTES: usize = MAX_ADDITIONAL_CONTEXT_VALUE_BYTES - 8;
+        if allowance < MIN_CLIPPED_BYTES {
+            let remaining = allowance.checked_sub(self.value.len())?;
+            self.value.bytes().try_fold(remaining, |remaining, byte| {
+                remaining.checked_sub(escaped_text_extra_bytes(byte))
+            })?;
         }
 
-        let body = self.body();
-        (body.len() <= max_bytes).then_some(body)
+        let body = escape_text_with_token_budget(&self.value);
+        (body.len() <= allowance).then(|| {
+            std::borrow::Cow::Owned(format!(
+                "{EXTERNAL_CONTEXT_OPEN}{source}{EXTERNAL_CONTEXT_BODY_START}{body}{EXTERNAL_CONTEXT_CLOSE}"
+            ))
+        })
     }
 }
 

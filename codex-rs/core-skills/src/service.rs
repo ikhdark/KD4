@@ -35,6 +35,7 @@ const MAX_CACHED_SKILL_SNAPSHOTS: usize = 64;
 
 struct SnapshotCacheOptions<'a> {
     generation: u64,
+    discovery_errors: Vec<crate::model::SkillError>,
     force_reload: bool,
     cwd_cache_key: Option<&'a AbsolutePathBuf>,
     plugin_skill_preload: Option<&'a PluginSkillSnapshots>,
@@ -190,7 +191,7 @@ impl SkillsService {
         {
             return snapshot;
         }
-        let roots = self.skill_roots_for_config(input, fs).await;
+        let (roots, discovery_errors) = self.skill_roots_for_config_under(input, fs, repository_sandbox).await;
         let root_dependencies = input_cache_key
             .as_ref()
             .map(|_| roots.iter().map(|root| root.path.clone()).collect());
@@ -202,6 +203,7 @@ impl SkillsService {
                 skill_config_rules,
                 SnapshotCacheOptions {
                     generation,
+                    discovery_errors,
                     force_reload: false,
                     cwd_cache_key: None,
                     plugin_skill_preload: None,
@@ -220,20 +222,29 @@ impl SkillsService {
         input: &SkillsLoadInput,
         fs: Option<Arc<dyn ExecutorFileSystem>>,
     ) -> Vec<SkillRoot> {
-        let mut roots = skill_roots(
+        self.skill_roots_for_config_under(input, fs, None).await.0
+    }
+
+    async fn skill_roots_for_config_under(
+        &self,
+        input: &SkillsLoadInput,
+        fs: Option<Arc<dyn ExecutorFileSystem>>,
+        repository_sandbox: Option<&FileSystemSandboxContext>,
+    ) -> (Vec<SkillRoot>, Vec<crate::model::SkillError>) {
+        let (mut roots, discovery_errors) = skill_roots(
             fs,
             &input.config_layer_stack,
             &input.cwd,
             input.effective_skill_roots.clone(),
             self.extra_roots(),
+            repository_sandbox,
         )
         .await;
         if !input.bundled_skills_enabled {
             roots.retain(|root| root.scope != SkillScope::System);
         }
-        roots
+        (roots, discovery_errors)
     }
-
 
     /// Reuse request-local plugin parsing and its publication-bound cache identity.
     /// A cross-process reinstall must invalidate cwd results even before a watcher
@@ -249,22 +260,15 @@ impl SkillsService {
     ) -> HostSkillsSnapshot {
         if force_reload {
             self.clear_cache();
+            if let Some(snapshots) = input.plugin_skill_snapshots.as_ref() {
+                snapshots.invalidate_parsed_roots();
+            }
         }
         let generation = self.cache_generation.load(Ordering::SeqCst);
         let plugin_skill_preload = plugin_skill_preload
             .filter(|(preload_generation, _)| *preload_generation == generation)
             .map(|(_, snapshots)| snapshots);
-        let mut roots = skill_roots(
-            fs,
-            &input.config_layer_stack,
-            &input.cwd,
-            input.effective_skill_roots.clone(),
-            self.extra_roots(),
-        )
-        .await;
-        if !bundled_skills_enabled_from_stack(&input.config_layer_stack) {
-            roots.retain(|root| root.scope != SkillScope::System);
-        }
+        let (roots, discovery_errors) = self.skill_roots_for_config_under(input, fs, None).await;
         let skill_config_rules = skill_config_rules_from_stack(&input.config_layer_stack);
         self.snapshot_for_roots(
             input,
@@ -272,6 +276,7 @@ impl SkillsService {
             skill_config_rules,
             SnapshotCacheOptions {
                 generation,
+                discovery_errors,
                 force_reload,
                 cwd_cache_key: Some(&input.cwd),
                 plugin_skill_preload,
@@ -291,6 +296,7 @@ impl SkillsService {
     ) -> HostSkillsSnapshot {
         let SnapshotCacheOptions {
             generation,
+            discovery_errors,
             force_reload,
             cwd_cache_key,
             plugin_skill_preload,
@@ -300,7 +306,8 @@ impl SkillsService {
             Some(snapshots) => snapshots.is_current_async().await,
             None => true,
         };
-        let cache_key = (plugin_installations_current && !self.cache_reuse_disabled.load(Ordering::Acquire))
+        let cache_key = (discovery_errors.is_empty()
+            && plugin_installations_current && !self.cache_reuse_disabled.load(Ordering::Acquire))
             .then(|| {
                 skills_cache_key(
                     &roots,
@@ -333,16 +340,16 @@ impl SkillsService {
             return snapshot;
         }
 
-        let snapshot = HostSkillsSnapshot::new(Arc::new(
-            self.build_skill_outcome(
-                input,
-                roots,
-                &skill_config_rules,
-                plugin_skill_preload,
-                repository_sandbox,
-            )
-            .await,
-        ));
+        let mut outcome = self.build_skill_outcome(
+            input,
+            roots,
+            &skill_config_rules,
+            plugin_skill_preload,
+            repository_sandbox,
+        ).await;
+        outcome.has_retryable_read_failures |= !discovery_errors.is_empty();
+        outcome.errors.extend(discovery_errors);
+        let snapshot = HostSkillsSnapshot::new(Arc::new(outcome));
         if let Some(cache_key) = cache_key
             && !snapshot.outcome().has_retryable_read_failures
             && !self.cache_reuse_disabled.load(Ordering::Acquire)
@@ -446,7 +453,15 @@ impl SkillsService {
         *inputs = inputs
             .drain()
             .filter_map(|(mut key, value)| {
-                if key.generation != previous_generation || value.roots.iter().any(&affected) {
+                if key.generation != previous_generation {
+                    return None;
+                }
+                if value.roots.iter().any(&affected)
+                    || value.snapshot.outcome().discovery_dependencies.iter().any(&affected)
+                {
+                    if let Some(snapshots) = &value.snapshot.outcome().plugin_installations {
+                        snapshots.invalidate_parsed_roots();
+                    }
                     return None;
                 }
                 key.generation = generation;
@@ -456,9 +471,15 @@ impl SkillsService {
         *snapshots = snapshots
             .drain()
             .filter_map(|(mut key, value)| {
-                if key.generation != previous_generation
-                    || key.roots.iter().any(|root| affected(&root.path))
+                if key.generation != previous_generation {
+                    return None;
+                }
+                if key.roots.iter().any(|root| affected(&root.path))
+                    || value.outcome().discovery_dependencies.iter().any(&affected)
                 {
+                    if let Some(snapshots) = &value.outcome().plugin_installations {
+                        snapshots.invalidate_parsed_roots();
+                    }
                     return None;
                 }
                 key.generation = generation;
@@ -664,12 +685,6 @@ struct SkillRootCacheKey {
     plugin_root: Option<AbsolutePathBuf>,
 }
 
-pub fn bundled_skills_enabled_from_stack(
-    _config_layer_stack: &codex_config::ConfigLayerStack,
-) -> bool {
-    true
-}
-
 fn skills_cache_key(
     roots: &[SkillRoot],
     skill_config_rules: &SkillConfigRules,
@@ -720,9 +735,8 @@ fn finalize_skill_outcome(
         outcome
             .skills
             .iter()
-            .filter(|skill| skill.source.is_none() && outcome.is_skill_enabled(skill))
-            .cloned()
-            .collect(),
+            .enumerate()
+            .filter(|(_, skill)| skill.source.is_none() && outcome.is_skill_enabled(skill)),
     );
     outcome.implicit_skills_by_scripts_dir = Arc::new(by_scripts_dir);
     outcome.implicit_skills_by_doc_path = Arc::new(by_doc_path);

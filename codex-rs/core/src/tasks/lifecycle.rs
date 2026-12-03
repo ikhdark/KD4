@@ -123,39 +123,46 @@ impl Session {
             return;
         }
 
-        // One budget for the whole phase, not one renewed budget per contributor.
-        if bounded_lifecycle(async {
-            for contributor in self.services.extensions.thread_lifecycle_contributors() {
+        let deadline = tokio::time::Instant::now() + LIFECYCLE_BUDGET;
+        for contributor in self.services.extensions.thread_lifecycle_contributors() {
+            if bounded_lifecycle_until(deadline, async {
                 contributor
                     .on_thread_idle(codex_extension_api::ThreadIdleInput {
                         session_store: &self.services.session_extension_data,
                         thread_store: &self.services.thread_extension_data,
                     })
                     .await;
+            })
+            .await
+            .is_err()
+            {
+                tracing::warn!("thread idle lifecycle contributor panicked or exceeded its phase deadline");
             }
-        })
-        .await
-        .is_err()
-        {
-            tracing::warn!("thread idle lifecycle panicked or exceeded its phase deadline");
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
         }
     }
 
     pub(crate) async fn emit_thread_stop_lifecycle(&self) {
-        if bounded_lifecycle(async {
-            for contributor in self.services.extensions.thread_lifecycle_contributors() {
+        let deadline = tokio::time::Instant::now() + LIFECYCLE_BUDGET;
+        for contributor in self.services.extensions.thread_lifecycle_contributors() {
+            if bounded_lifecycle_until(deadline, async {
                 contributor
                     .on_thread_stop(codex_extension_api::ThreadStopInput {
                         session_store: &self.services.session_extension_data,
                         thread_store: &self.services.thread_extension_data,
                     })
                     .await;
+            })
+            .await
+            .is_err()
+            {
+                tracing::warn!("thread stop lifecycle contributor panicked or exceeded its phase deadline");
             }
-        })
-        .await
-        .is_err()
-        {
-            tracing::warn!("thread stop lifecycle panicked or exceeded its phase deadline");
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
         }
     }
 

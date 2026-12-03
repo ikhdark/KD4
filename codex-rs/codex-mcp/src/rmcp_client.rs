@@ -204,7 +204,8 @@ pub(crate) struct ManagedClient {
 }
 
 type ContractValidator = Result<Arc<jsonschema::Validator>, ()>;
-type ContractValidators = HashMap<String, OnceLock<ContractValidator>>;
+type ContractValidation = Shared<BoxFuture<'static, ContractValidator>>;
+type ContractValidators = HashMap<String, OnceLock<ContractValidation>>;
 
 #[derive(Clone)]
 pub(crate) struct NegotiatedCatalog {
@@ -217,6 +218,7 @@ pub(crate) struct NegotiatedCatalog {
     pub(crate) server_supports_sandbox_state_meta_capability: bool,
     pub(crate) server_supports_resources_capability: bool,
     pub(crate) server_supports_tools_capability: bool,
+    pub(crate) supports_status_session_reuse: bool,
 }
 
 impl NegotiatedCatalog {
@@ -240,6 +242,7 @@ impl NegotiatedCatalog {
                 .server_supports_sandbox_state_meta_capability,
             server_supports_resources_capability: self.server_supports_resources_capability,
             server_supports_tools_capability: self.server_supports_tools_capability,
+            supports_status_session_reuse: self.supports_status_session_reuse,
         }
     }
 
@@ -268,33 +271,24 @@ impl NegotiatedCatalog {
         schema: &Arc<JsonObject>,
         input: bool,
     ) -> Result<Arc<jsonschema::Validator>> {
-        let validator = if let Some(validator) = slots[name].get() {
-            validator.clone()
-        } else {
-            let slots = Arc::clone(slots);
-            let name = name.to_owned();
+        let validation = slots[name].get_or_init(|| {
             let schema = Arc::clone(schema);
-            // Compile only on first use; unused schemas do not tax discovery.
-            // OnceLock also deduplicates simultaneous calls for this snapshot.
-            tokio::task::spawn_blocking(move || {
-                slots[&name]
-                    .get_or_init(|| {
-                        let mut schema = schema.as_ref().clone();
-                        // Match the model route's compatibility for null properties.
-                        if input && schema.get("properties").is_some_and(serde_json::Value::is_null) {
-                            schema.insert("properties".into(), serde_json::json!({}));
-                        }
-                        jsonschema::options()
-                            .with_retriever(NoExternalSchemaRetrieval)
-                            .build(&serde_json::Value::Object(schema))
-                            .map(Arc::new)
-                            .map_err(|_| ())
-                    })
-                    .clone()
-            })
-            .await?
-        };
-        validator.map_err(|()| anyhow!("invalid or unsupported MCP tool schema"))
+            // Spawn once before handing a future to observers. Cancelling one
+            // observer neither cancels compilation nor consumes a blocking worker.
+            let job = tokio::task::spawn_blocking(move || {
+                let mut schema = schema.as_ref().clone();
+                if input && schema.get("properties").is_some_and(serde_json::Value::is_null) {
+                    schema.insert("properties".into(), serde_json::json!({}));
+                }
+                jsonschema::options()
+                    .with_retriever(NoExternalSchemaRetrieval)
+                    .build(&serde_json::Value::Object(schema))
+                    .map(Arc::new)
+                    .map_err(|_| ())
+            });
+            async move { job.await.map_err(|_| ())? }.boxed().shared()
+        });
+        validation.clone().await.map_err(|()| anyhow!("invalid or unsupported MCP tool schema"))
     }
 }
 
@@ -370,6 +364,13 @@ fn negotiated_catalog(
 ) -> NegotiatedCatalog {
     NegotiatedCatalog {
         generation,
+        // A backend declaring this contract promises that fresh status listings
+        // on its live transport do not depend on startup-only credentials or
+        // privileges. Never infer the contract from transport type or name.
+        supports_status_session_reuse: result.capabilities.experimental.as_ref()
+            .and_then(|values| values.get("io.kdr.statusSessionReuse"))
+            .and_then(|capability| capability.get("version"))
+            .and_then(serde_json::Value::as_u64) == Some(1),
         server_supports_sandbox_state_meta_capability: result
             .capabilities
             .experimental
@@ -704,7 +705,7 @@ impl ManagedClientStartup {
             startup_complete,
             discover_tools,
         } = self.clone();
-        let is_codex_apps_mcp_server = server_name == CODEX_APPS_MCP_SERVER_NAME;
+        let is_codex_apps_mcp_server = server.is_host_owned_apps();
         let tool_filter = server
             .configured_config()
             .map(ToolFilter::from_config)
@@ -850,13 +851,16 @@ pub(crate) struct AsyncManagedClient {
     pub(crate) manager_lease: Arc<std::sync::Mutex<Option<bool>>>,
     /// Catalog of an identical server already started in this process. A
     /// deferred client advertises it and starts only for an actual operation.
-    pub(crate) deferred_catalog: Option<Arc<NegotiatedCatalog>>,
+    deferred_catalog: Option<Arc<crate::connection_manager::BorrowedDeferredCatalog>>,
+    deferred_revoked: Arc<AtomicBool>,
+    revision: Arc<AtomicU64>,
+    startup_driver: Arc<OnceLock<()>>,
 }
 
 impl AsyncManagedClient {
     pub(crate) fn with_deferred_catalog(
         mut self,
-        catalog: Arc<NegotiatedCatalog>,
+        catalog: Arc<crate::connection_manager::BorrowedDeferredCatalog>,
     ) -> Self {
         self.deferred_catalog = Some(catalog);
         self
@@ -864,9 +868,37 @@ impl AsyncManagedClient {
 
     /// Deferred and not yet started: the cached catalog stands in for discovery.
     pub(crate) fn is_deferred_unstarted(&self) -> bool {
-        self.deferred_catalog.is_some()
-            && !self.startup_complete.load(Ordering::Acquire)
-            && self.client.peek().is_none()
+        self.startup_driver.get().is_none() && self.deferred_snapshot().is_some()
+    }
+
+    pub(crate) fn deferred_snapshot(&self) -> Option<&NegotiatedCatalog> {
+        let borrowed = self.deferred_catalog.as_ref()?;
+        if self.startup_complete.load(Ordering::Acquire) || self.deferred_revoked.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(snapshot) = borrowed.current() {
+            return Some(snapshot);
+        }
+        self.revoke_deferred_snapshot();
+        None
+    }
+
+    fn revoke_deferred_snapshot(&self) {
+        if self.deferred_catalog.is_some()
+            && !self.deferred_revoked.swap(true, Ordering::AcqRel)
+        {
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            self.drive_startup();
+        }
+    }
+
+    fn drive_startup(&self) {
+        self.startup_driver.get_or_init(|| {
+            let startup = self.client.clone();
+            tokio::spawn(async move {
+                let _ = startup.await;
+            });
+        });
     }
 
     pub(crate) fn next_approval_incarnation() -> u64 {
@@ -899,7 +931,7 @@ impl AsyncManagedClient {
         status_auth_check: Option<McpStatusAuthCheck>,
         deferred_registration: Option<Arc<DeferredCatalogRegistration>>,
     ) -> Self {
-        let is_codex_apps_mcp_server = server_name == CODEX_APPS_MCP_SERVER_NAME;
+        let is_codex_apps_mcp_server = server.is_host_owned_apps();
         let reconnect_server_name = server_name.clone();
         let reconnect_tx_event = tx_event.clone();
         let tool_filter = server
@@ -945,7 +977,7 @@ impl AsyncManagedClient {
                     Arc::new(move || startup.start_for_reconnect()),
                     codex_apps_tools_cache_context.clone(),
                     tool_filter.clone(),
-                    tool_catalog_revision,
+                    Arc::clone(&tool_catalog_revision),
                     Arc::clone(&connection_generation),
                     cancel_token.clone(),
                 )
@@ -984,6 +1016,9 @@ impl AsyncManagedClient {
             manager_owners: Arc::new(AtomicUsize::new(1)),
             manager_lease: Arc::new(std::sync::Mutex::new(None)),
             deferred_catalog: None,
+            deferred_revoked: Arc::new(AtomicBool::new(false)),
+            revision: tool_catalog_revision,
+            startup_driver: Arc::new(OnceLock::new()),
         }
     }
 
@@ -1017,6 +1052,7 @@ impl AsyncManagedClient {
     pub(crate) async fn initial_startup_result(&self) -> Result<(), StartupOutcomeError> {
         // Reconnects report their own readiness; do not substitute a recovered
         // client for the initial attempt when emitting its terminal state.
+        self.drive_startup();
         let initial = self.client.clone().await;
         if let Some(current) = self.startup_reconnect.current_client() {
             self.refresh_catalog_if_invalidated(&current);
@@ -1033,6 +1069,7 @@ impl AsyncManagedClient {
         {
             client
         } else {
+            self.drive_startup();
             self.client.clone().await?
         };
         self.refresh_catalog_if_invalidated(&client);
@@ -1044,6 +1081,7 @@ impl AsyncManagedClient {
             registration.invalidate();
         }
         self.catalog_invalidated.store(true, Ordering::Release);
+        self.revoke_deferred_snapshot();
         let client = self
             .startup_reconnect
             .current_client()
@@ -1173,7 +1211,7 @@ impl AsyncManagedClient {
         self.codex_apps_tools_cache_context
             .as_ref()
             .is_some_and(CodexAppsToolsCacheContext::has_current_tools)
-            || self.deferred_catalog.is_some()
+            || self.deferred_snapshot().is_some()
     }
 
     fn cached_tools(&self, include_deferred: bool) -> Option<Vec<ToolInfo>> {
@@ -1181,9 +1219,9 @@ impl AsyncManagedClient {
             .as_ref()
             .and_then(CodexAppsToolsCacheContext::current_tools)
             .or_else(|| {
-                self.deferred_catalog
-                    .as_ref()
-                    .filter(|_| include_deferred)
+                include_deferred
+                    .then(|| self.deferred_snapshot())
+                    .flatten()
                     .map(|catalog| catalog.tools.clone())
             })
             .map(|tools| filter_tools(tools, &self.tool_filter))
@@ -1218,28 +1256,39 @@ impl AsyncManagedClient {
         if !self.managed_auth_scope_is_current() {
             return None;
         }
-        let tools = if self.startup_complete.load(Ordering::Acquire) || !self.has_cached_tools() {
+        let tool = if self.startup_complete.load(Ordering::Acquire) || !self.has_cached_tools() {
             match self.client().await {
                 Ok(client) if client.client.is_healthy().await => {
                     let catalog = client.current_catalog()?;
                     let tool = catalog.tools.iter().find(|tool| tool.tool.name == tool_name)?;
-                    return Some(self.prepare_tool_for_model(tool.clone()));
+                    return self.prepare_tool_for_model(tool.clone());
                 }
                 Ok(_) => return None,
                 // A failed deferred startup is no longer authoritative for
                 // direct lookup. Managed Apps can still use its scoped cache.
-                Err(_) => self.cached_tools(/*include_deferred*/ false),
+                Err(_) => self.cached_tool(tool_name, /*include_deferred*/ false),
             }
         } else {
-            self.cached_tools(/*include_deferred*/ true)
+            self.cached_tool(tool_name, /*include_deferred*/ true)
         }?;
-        let tool = tools.into_iter().find(|tool| tool.tool.name == tool_name)?;
-        Some(self.prepare_tool_for_model(tool))
+        self.prepare_tool_for_model(tool)
     }
 
-    pub(crate) fn prepare_tool_for_model(&self, tool: ToolInfo) -> ToolInfo {
-        let mut tools = self.prepare_tools_for_model(vec![tool]);
-        tools.pop().expect("preparation preserves tool count")
+    fn cached_tool(&self, tool_name: &str, include_deferred: bool) -> Option<ToolInfo> {
+        if !self.tool_filter.allows(tool_name) {
+            return None;
+        }
+        if let Some(snapshot) = self.codex_apps_tools_cache_context.as_ref()
+            .and_then(CodexAppsToolsCacheContext::current_snapshot)
+        {
+            return snapshot.tools().iter().find(|tool| tool.tool.name == tool_name).cloned();
+        }
+        include_deferred.then(|| self.deferred_snapshot()).flatten()?
+            .tools.iter().find(|tool| tool.tool.name == tool_name).cloned()
+    }
+
+    pub(crate) fn prepare_tool_for_model(&self, tool: ToolInfo) -> Option<ToolInfo> {
+        self.prepare_tools_for_model(vec![tool]).pop()
     }
 
     fn prepare_tools_for_model(&self, tools: Vec<ToolInfo>) -> Vec<ToolInfo> {
@@ -1338,6 +1387,26 @@ pub(crate) async fn list_tools_for_client_uncached(
         None,
     )
     .await
+}
+
+pub(crate) async fn list_tools_for_status_client(
+    name: &str,
+    client: &ManagedClient,
+    catalog: &NegotiatedCatalog,
+) -> Result<Vec<ToolInfo>> {
+    let mut remaining = client.tool_timeout;
+    let tools = list_tools_for_session_uncached(
+        name,
+        /*is_codex_apps_mcp_server*/ false,
+        "status",
+        &client.client,
+        client.tool_timeout,
+        &mut remaining,
+        catalog.server_instructions.as_deref(),
+        Some(catalog.generation),
+    )
+    .await?;
+    Ok(filter_tools(tools, &client.tool_filter))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1504,11 +1573,15 @@ where
 /// names to each tool. Plugin membership is resolved by connector ID, falling back to the MCP
 /// server when absent.
 fn prepare_codex_apps_tools_for_model(
-    mut tools: Vec<ToolInfo>,
+    tools: Vec<ToolInfo>,
     tool_plugin_provenance: &ToolPluginProvenance,
 ) -> Vec<ToolInfo> {
-    for tool in &mut tools {
-        tool.tool = tool_with_model_visible_input_schema(&tool.tool);
+    tools.into_iter().filter_map(|mut tool| {
+        let Some(projected) = tool_with_model_visible_input_schema(&tool.tool) else {
+            warn!(server = %tool.server_name, tool = %tool.tool.name, "MCP file-input schema cannot be safely projected; tool withheld");
+            return None;
+        };
+        tool.tool = projected;
         let plugin_names = match tool.connector_id.as_deref() {
             Some(connector_id) => {
                 tool_plugin_provenance.plugin_display_names_for_connector_id(connector_id)
@@ -1516,9 +1589,9 @@ fn prepare_codex_apps_tools_for_model(
             None => tool_plugin_provenance
                 .plugin_display_names_for_mcp_server_name(tool.server_name.as_str()),
         };
-        add_plugin_provenance_to_tool(tool, plugin_names);
-    }
-    tools
+        add_plugin_provenance_to_tool(&mut tool, plugin_names);
+        Some(tool)
+    }).collect()
 }
 
 /// Stores plugin names on the tool and appends a model-visible plugin membership note.

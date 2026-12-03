@@ -136,7 +136,11 @@ pub(crate) fn resolve(
                 Ok(text) => {
                     parse_hunks(text, &mut source, &mut remaining, &mut remaining_hunks)?;
                     for side in [&source.old, &source.new] {
-                        if side.present && projectable_mode(&side.mode) && side.blob_oid.is_none() {
+                        if source.total_hunks != 0
+                            && side.present
+                            && projectable_mode(&side.mode)
+                            && side.blob_oid.is_none()
+                        {
                             return Err("Git did not identify a captured source side".into());
                         }
                     }

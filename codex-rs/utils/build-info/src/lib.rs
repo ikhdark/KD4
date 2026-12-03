@@ -3,7 +3,10 @@
 use std::io;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::time::Duration;
+use std::time::Instant;
 
 use sha2::Digest;
 use sha2::Sha256;
@@ -85,7 +88,10 @@ pub fn file_sha256(path: &Path) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
-        let count = file.read(&mut buffer)?;
+        let count = match file.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if count == 0 {
             break;
         }
@@ -97,12 +103,36 @@ pub fn file_sha256(path: &Path) -> io::Result<String> {
 /// SHA-256 of the running executable, hashed once per process. Commit, dirty
 /// flag, and the reproducible build timestamp cannot tell two dirty builds of
 /// one commit apart; this can. Hashing blocks, so call it off async workers.
-/// Linux opens the pinned running image. Other platforms use a best-effort
-/// current-executable pathname snapshot.
+/// This is a best-effort snapshot of the current executable path.
 pub fn executable_sha256() -> Option<&'static str> {
-    static HASH: OnceLock<Option<String>> = OnceLock::new();
-    HASH.get_or_init(|| running_executable_sha256().ok())
-        .as_deref()
+    static HASH: OnceLock<String> = OnceLock::new();
+    static FAILURE: Mutex<Option<(Instant, io::Error)>> = Mutex::new(None);
+    const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+    if let Some(hash) = HASH.get() {
+        return Some(hash);
+    }
+    // Serializes initialization and throttles repeated reads after a failure.
+    let mut failure = FAILURE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(hash) = HASH.get() {
+        return Some(hash);
+    }
+    if failure
+        .as_ref()
+        .is_some_and(|(failed_at, _)| failed_at.elapsed() < RETRY_INTERVAL)
+    {
+        return None;
+    }
+    match running_executable_sha256() {
+        Ok(hash) => {
+            *failure = None;
+            Some(HASH.get_or_init(|| hash))
+        }
+        Err(error) => {
+            *failure = Some((Instant::now(), error));
+            None
+        }
+    }
 }
 
 /// Byte-bound executable identity for rollout metadata and turn provenance.
@@ -129,12 +159,6 @@ pub fn prehash_executable() {
     });
 }
 
-#[cfg(target_os = "linux")]
-fn running_executable_sha256() -> io::Result<String> {
-    file_sha256(Path::new("/proc/self/exe"))
-}
-
-#[cfg(not(target_os = "linux"))]
 fn running_executable_sha256() -> io::Result<String> {
     file_sha256(&std::env::current_exe()?)
 }

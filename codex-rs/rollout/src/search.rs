@@ -29,10 +29,28 @@ use tokio::process::Command;
 use super::ARCHIVED_SESSIONS_SUBDIR;
 use super::SESSIONS_SUBDIR;
 use super::compression;
+use super::payload_artifact;
 
 const MAX_CONCURRENT_SEARCH_READS: usize = 4;
 const MATCH_CONTEXT_BEFORE_CHARS: usize = 48;
 const MATCH_CONTEXT_AFTER_CHARS: usize = 96;
+
+// A query may only appear after JSON decoding or assembling message parts.
+// Keep alternative slash/Unicode escapes and multi-text records as candidates;
+// the match still has to be proved against the raw text or the decoded preview.
+const ALTERNATE_JSON_ESCAPE: &str = r"\\(?:u|/)";
+const MULTIPLE_TEXT_FIELDS: &str = r#""(?:text|refusal)".*"(?:text|refusal)""#;
+
+fn add_search_patterns(command: &mut Command, json_search_term: &str) {
+    command
+        .arg("-e")
+        .arg(regex::escape(json_search_term))
+        .arg("-e")
+        .arg(ALTERNATE_JSON_ESCAPE)
+        .arg("-e")
+        .arg(MULTIPLE_TEXT_FIELDS);
+}
+
 
 /// Search matches keyed by the canonical `.jsonl` path for each rollout.
 pub type RolloutSearchMatches = HashMap<PathBuf, Option<String>>;
@@ -181,29 +199,11 @@ async fn search_rollout_matches_with_query(
     if !tokio::fs::try_exists(&root).await? {
         return Ok(HashMap::new());
     }
-    // Nearly every rollout starts with a payload reference (session metadata
-    // carries the base instructions), and ripgrep cannot see the body behind
-    // it. Search the retained bodies first so only references to matching
-    // bodies become hydration candidates, rather than every rollout.
-    let started = observation.is_some().then(Instant::now);
-    let payload_patterns = matching_payload_patterns(
-        rg_command,
-        &home.join(super::payload_artifact::PAYLOAD_DIRECTORY),
-        &query.json_search_term,
-    )
-    .await;
-    if let (Some(observation), Some(started)) = (observation.as_mut(), started) {
-        observation.payload_search_us = started.elapsed().as_micros() as u64;
-    }
-    let Some(payload_patterns) = payload_patterns? else {
-        return scan_fallback_matches(root.as_path(), query, detail, observation).await;
-    };
     let started = observation.is_some().then(Instant::now);
     let plain_matches = ripgrep_rollout_paths(
         rg_command,
         root.as_path(),
         &query.json_search_term,
-        &payload_patterns,
         &query.text_matcher,
         detail,
     )
@@ -214,6 +214,21 @@ async fn search_rollout_matches_with_query(
     let Some(mut matches) = plain_matches? else {
         return scan_fallback_matches(root.as_path(), query, detail, observation).await;
     };
+
+    // Search only bodies named by plain rollouts in this collection. Compressed
+    // rollouts already resolve their own references in the canonical scan.
+    let started = observation.is_some().then(Instant::now);
+    let payload_candidates =
+        selected_payload_candidates(rg_command, &root, &query.json_search_term).await;
+    if let (Some(observation), Some(started)) = (observation.as_mut(), started) {
+        observation.payload_search_us = started.elapsed().as_micros() as u64;
+    }
+    let Some(payload_candidates) = payload_candidates? else {
+        return scan_fallback_matches(root.as_path(), query, detail, observation).await;
+    };
+    // A referenced match may precede the inline snippet. Inspect candidates in
+    // rollout order and authenticate their bodies before accepting a match.
+    matches.extend(payload_candidates.into_iter().map(|path| (path, None)));
     // Reuse ripgrep's result table. Keep owned path keys while deferring
     // payload reads until the subprocess and its pipes have settled.
     let mut hydrated_matches = Vec::new();
@@ -275,121 +290,239 @@ async fn scan_fallback_matches(
     result.map(|()| matches)
 }
 
-/// Above this many matching bodies, every payload reference stays a candidate
-/// instead of one literal per digest, bounding the ripgrep command line.
-const MAX_PAYLOAD_DIGEST_PATTERNS: usize = 128;
+// Leave headroom for the query and the executable in Windows' command line.
+const PAYLOAD_ARGUMENT_BYTES: usize = 12 * 1024;
 
-/// Literal patterns naming rollout lines whose retained payload body contains
-/// the search term: the digests of matching bodies, or the payload kind itself
-/// when there are too many to name or the body search cannot complete. `None`
-/// when ripgrep cannot run, so the caller keeps its directory-scan fallback.
-async fn matching_payload_patterns(
-    rg_command: &Path,
-    payload_root: &Path,
-    json_search_term: &str,
-) -> io::Result<Option<Vec<String>>> {
-    if !tokio::fs::try_exists(payload_root).await? {
-        return Ok(Some(Vec::new()));
+type PlainPayloads = HashMap<PathBuf, HashSet<(PathBuf, u64)>>;
+
+#[derive(Default)]
+struct PayloadMembership {
+    plain_bodies: PlainPayloads,
+    inspect: HashSet<PathBuf>,
+}
+
+impl PayloadMembership {
+    fn record(&mut self, path: PathBuf, line: &str) {
+        let Ok(reference) = serde_json::from_str::<Value>(line) else {
+            self.inspect.insert(path);
+            return;
+        };
+        if reference["type"] != payload_artifact::KIND {
+            return;
+        }
+        let payload = &reference["payload"];
+        if let Some(fields) = payload.as_object()
+            && fields.len() == 3
+            && let Some(hash) = payload["sha256"].as_str()
+            && hash.len() == 64
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && let Some(bytes) = payload["bytes"].as_u64()
+            && payload["item_type"].is_string()
+        {
+            let body = payload_artifact::root(&path).join(format!("{hash}.json"));
+            self.plain_bodies
+                .entry(body)
+                .or_default()
+                .insert((path, bytes));
+        } else {
+            // The canonical reader must resolve chunks (including a match
+            // spanning blocks), unknown representations, or malformed stubs.
+            self.inspect.insert(path);
+        }
     }
-    let mut command = Command::new(rg_command);
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+async fn selected_payload_candidates(
+    rg_command: &Path,
+    root: &Path,
+    json_search_term: &str,
+) -> io::Result<Option<HashSet<PathBuf>>> {
+    let mut command = rollout_ripgrep_command(rg_command);
     command
-        .arg("--files-with-matches")
         .arg("--fixed-strings")
-        .arg("--ignore-case")
-        .arg("--no-ignore")
-        .arg("--glob")
-        .arg("*.json")
         .arg("-e")
-        .arg(json_search_term)
+        .arg(payload_artifact::KIND)
         .arg("--")
-        .arg(payload_root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .arg(root);
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| io::Error::other("ripgrep payload search stdout was not captured"))?;
+        .ok_or_else(|| io::Error::other("ripgrep membership stdout was not captured"))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| io::Error::other("ripgrep payload search stderr was not captured"))?;
-    let collect_and_reap = async {
-        let mut stdout = BufReader::new(stdout);
-        let mut digests = HashSet::new();
-        let mut line = Vec::new();
-        while stdout.read_until(b'\n', &mut line).await? != 0 {
-            if let Some(digest) = payload_digest_from_path(&line) {
-                digests.insert(digest);
-                if digests.len() > MAX_PAYLOAD_DIGEST_PATTERNS {
-                    // The conservative fallback is already fixed; kill the scan
-                    // and reap it rather than drain potentially unbounded output.
-                    if let Err(error) = child.start_kill()
-                        && child.try_wait()?.is_none()
-                    {
-                        return Err(error);
-                    }
-                    child.wait().await?;
-                    return Ok((digests, None));
-                }
-            }
-            line.clear();
-        }
-        Ok::<_, io::Error>((digests, Some(child.wait().await?)))
-    };
-    let ((digests, status), stderr_is_empty) =
-        tokio::try_join!(collect_and_reap, drain_and_check_empty(stderr))?;
-    let all_references = vec![super::payload_artifact::KIND.to_string()];
-    let Some(status) = status else {
-        return Ok(Some(all_references));
-    };
-    if !status.success() && !(status.code() == Some(1) && stderr_is_empty) {
-        // An unreadable body must not hide a match: keep every reference.
-        tracing::warn!(
-            root = %payload_root.display(),
-            "rollout payload search failed; inspecting every payload reference"
-        );
-        return Ok(Some(all_references));
+        .ok_or_else(|| io::Error::other("ripgrep membership stderr was not captured"))?;
+    let (membership, stderr_is_empty, status) = tokio::try_join!(
+        read_payload_membership(stdout, root),
+        drain_and_check_empty(stderr),
+        child.wait(),
+    )?;
+    if !stderr_is_empty || !(status.success() || status.code() == Some(1)) {
+        // Partial membership cannot establish a negative body match.
+        return Ok(None);
     }
-    let mut digests = digests.into_iter().collect::<Vec<_>>();
-    digests.sort_unstable();
-    Ok(Some(digests))
+    let Some(PayloadMembership {
+        plain_bodies,
+        mut inspect,
+    }) = membership
+    else {
+        return Ok(None);
+    };
+
+    let mut bodies = plain_bodies.into_iter().peekable();
+    let batches = std::iter::from_fn(move || {
+        let first = bodies.next()?;
+        let mut remaining = PAYLOAD_ARGUMENT_BYTES.saturating_sub(payload_argument_bytes(&first.0));
+        let mut batch = HashMap::from([first]);
+        while let Some((body, owners)) =
+            bodies.next_if(|(path, _)| payload_argument_bytes(path) <= remaining)
+        {
+            remaining -= payload_argument_bytes(&body);
+            batch.insert(body, owners);
+        }
+        Some(batch)
+    });
+    let mut candidates = futures::stream::iter(batches)
+        .map(|batch| search_payload_batch(rg_command, json_search_term, batch))
+        .buffered(MAX_CONCURRENT_SEARCH_READS);
+    while let Some(candidates) = candidates.next().await {
+        inspect.extend(candidates?);
+    }
+    Ok(Some(inspect))
 }
 
-/// Digest named by one `--files-with-matches` output line.
-fn payload_digest_from_path(line: &[u8]) -> Option<String> {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let name = line.rsplit(|byte| *byte == b'/' || *byte == b'\\').next()?;
-    let digest = name.strip_suffix(b".json")?;
-    (digest.len() == 64 && digest.iter().all(u8::is_ascii_hexdigit))
-        .then(|| String::from_utf8_lossy(digest).to_ascii_lowercase())
+fn payload_argument_bytes(path: &Path) -> usize {
+    // Includes separators and quoting; encoded bytes also bound Windows code units.
+    path.as_os_str().len() + 3
+}
+
+async fn read_payload_membership(
+    stdout: impl AsyncRead + Unpin,
+    root: &Path,
+) -> io::Result<Option<PayloadMembership>> {
+    let mut lines = BufReader::new(stdout).lines();
+    let mut result = Some(PayloadMembership::default());
+    while let Some(line) = lines.next_line().await? {
+        let Some(membership) = result.as_mut() else {
+            continue; // Drain even after deciding to use the native fallback.
+        };
+        let event = serde_json::from_str::<RipgrepEvent>(&line);
+        let data = match event {
+            Ok(event) if event.kind == "match" => event.data,
+            Ok(_) => continue,
+            Err(_) => {
+                result = None;
+                continue;
+            }
+        };
+        let (Some(path), Some(line)) = (
+            ripgrep_path(data.path.get("text").and_then(Value::as_str), root),
+            data.lines.get("text").and_then(Value::as_str),
+        ) else {
+            result = None;
+            continue;
+        };
+        let line = match line.strip_suffix('\n') {
+            Some(line) => line.strip_suffix('\r').unwrap_or(line),
+            None => line,
+        };
+        if payload_artifact::may_be_reference(line)
+            && let Some(file) = compression::RolloutFile::from_path_async(path).await
+        {
+            membership.record(file.into_path(), line);
+        }
+    }
+    Ok(result)
+}
+
+async fn search_payload_batch(
+    rg_command: &Path,
+    json_search_term: &str,
+    bodies: PlainPayloads,
+) -> io::Result<HashSet<PathBuf>> {
+    // Do not give rg a symlink or directory from a corrupt selector. A missing
+    // or suspicious object stays a candidate for canonical error handling.
+    let (regular, mut inspect) = tokio::task::spawn_blocking(move || {
+        let mut regular = HashMap::new();
+        let mut inspect = HashSet::new();
+        for (path, owners) in bodies {
+            if std::fs::symlink_metadata(&path).is_ok_and(|metadata| {
+                metadata.is_file() && owners.iter().all(|(_, bytes)| *bytes == metadata.len())
+            }) {
+                regular.insert(path, owners);
+            } else {
+                inspect.extend(owners.into_iter().map(|(path, _)| path));
+            }
+        }
+        (regular, inspect)
+    })
+    .await
+    .map_err(io::Error::other)?;
+    if regular.is_empty() {
+        return Ok(inspect);
+    }
+
+    let mut command = search_ripgrep_command(rg_command);
+    command
+        .arg("--files-with-matches")
+        .arg("--null")
+        .arg("--ignore-case")
+        .arg("--max-depth=0");
+    add_search_patterns(&mut command, json_search_term);
+    command.arg("--").args(regular.keys());
+    let matches = match command.output().await {
+        Ok(output)
+            if output.stderr.is_empty()
+                && (output.status.success() && !output.stdout.is_empty()
+                    || output.status.code() == Some(1) && output.stdout.is_empty()) =>
+        {
+            payload_batch_matches(&output.stdout, &regular)
+        }
+        _ => None,
+    };
+    if let Some(matches) = matches {
+        inspect.extend(matches);
+    } else {
+        // Failed or unrecognized rg output broadens only this selected batch.
+        inspect.extend(regular.into_values().flatten().map(|(path, _)| path));
+    }
+    Ok(inspect)
+}
+
+fn payload_batch_matches(
+    stdout: &[u8],
+    owners: &PlainPayloads,
+) -> Option<HashSet<PathBuf>> {
+    let mut candidates = HashSet::new();
+    if stdout.is_empty() {
+        return Some(candidates);
+    }
+    // NUL framing permits newlines in a parent directory. Non-UTF-8
+    // membership paths already route to the native rollout scan.
+    let paths = stdout.strip_suffix(b"\0")?;
+    for path in paths.split(|byte| *byte == 0) {
+        let path = Path::new(std::str::from_utf8(path).ok()?);
+        candidates.extend(owners.get(path)?.iter().map(|(path, _)| path.clone()));
+    }
+    Some(candidates)
 }
 
 async fn ripgrep_rollout_paths(
     rg_command: &Path,
     root: &Path,
     json_search_term: &str,
-    payload_patterns: &[String],
     search_term: &Regex,
     detail: SearchDetail,
 ) -> io::Result<Option<RolloutSearchMatches>> {
-    // The collection may have disappeared during the payload search.
-    if !tokio::fs::try_exists(root).await? {
-        return Ok(Some(HashMap::new()));
-    }
-
-    let mut command =
-        rollout_ripgrep_command(rg_command, root, json_search_term, payload_patterns);
+    let mut command = rollout_ripgrep_command(rg_command);
+    command.arg("--max-count=1").arg("--ignore-case");
+    add_search_patterns(&mut command, json_search_term);
+    command.arg("--").arg(root);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -422,39 +555,38 @@ async fn ripgrep_rollout_paths(
         )));
     }
 
-    Ok(Some(matches))
+    Ok(matches)
 }
 
-fn rollout_ripgrep_command(
-    rg_command: &Path,
-    root: &Path,
-    json_search_term: &str,
-    payload_patterns: &[String],
-) -> Command {
+fn search_ripgrep_command(rg_command: &Path) -> Command {
     let mut command = Command::new(rg_command);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     command
-        .arg("--json")
-        .arg("--max-count=1")
-        .arg("--fixed-strings")
-        .arg("--ignore-case")
-        .arg("--no-ignore")
-        .arg("--glob")
-        .arg("*.jsonl")
-        .arg("-e")
-        .arg(json_search_term);
-    // A reference to a matching body is a candidate; other references are not.
-    for pattern in payload_patterns {
-        command.arg("-e").arg(pattern);
-    }
-    command
-        .arg("--")
-        .arg(root)
+        .arg("--no-config")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     command
+}
+
+fn rollout_ripgrep_command(rg_command: &Path) -> Command {
+    let mut command = search_ripgrep_command(rg_command);
+    command
+        .arg("--json")
+        .arg("--no-ignore")
+        .arg("--glob")
+        .arg("*.jsonl");
+    command
+}
+
+fn ripgrep_path(path: Option<&str>, root: &Path) -> Option<PathBuf> {
+    let path = PathBuf::from(path?);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    })
 }
 
 async fn read_ripgrep_rollout_matches(
@@ -462,16 +594,35 @@ async fn read_ripgrep_rollout_matches(
     root: &Path,
     search_term: &Regex,
     detail: SearchDetail,
-) -> io::Result<RolloutSearchMatches> {
+) -> io::Result<Option<RolloutSearchMatches>> {
     let mut lines = BufReader::new(stdout).lines();
-    let mut matches = HashMap::new();
+    let mut matches = Some(HashMap::new());
     while let Some(line) = lines.next_line().await? {
-        let Some((path, snippet)) =
-            parse_ripgrep_rollout_match(&line, root, search_term, detail).await
-        else {
+        let Some(results) = matches.as_mut() else {
+            // Drain the subprocess even when its result is unusable.
             continue;
         };
-        insert_rollout_match(&mut matches, path, snippet);
+        let event: RipgrepEvent = match serde_json::from_str(&line) {
+            Ok(event) => event,
+            Err(_) => {
+                matches = None;
+                continue;
+            }
+        };
+        if event.kind != "match" {
+            continue;
+        }
+        if event.data.path.get("text").and_then(Value::as_str).is_none() {
+            // For example, ripgrep sends bytes instead of text for non-UTF-8
+            // paths. The native directory walk can open those names losslessly.
+            matches = None;
+            continue;
+        }
+        if let Some((path, snippet)) =
+            parse_ripgrep_rollout_match(event.data, root, search_term, detail).await
+        {
+            insert_rollout_match(results, path, snippet);
+        }
     }
     Ok(matches)
 }
@@ -491,35 +642,27 @@ async fn drain_and_check_empty(mut reader: impl AsyncRead + Unpin) -> io::Result
 struct RipgrepEvent {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
     data: RipgrepMatchData,
 }
 
 // Deserialize only the fields search consumes. In particular, skip submatches
 // without allocating a JSON tree for their per-match details.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct RipgrepMatchData {
+    #[serde(default)]
     path: Value,
     #[serde(default)]
     lines: Value,
 }
 
 async fn parse_ripgrep_rollout_match(
-    line: &str,
+    data: RipgrepMatchData,
     root: &Path,
     search_term: &Regex,
     detail: SearchDetail,
 ) -> Option<(PathBuf, Option<String>)> {
-    let RipgrepEvent { kind, data } = serde_json::from_str(line).ok()?;
-    if kind != "match" {
-        return None;
-    }
-    let path_text = data.path.get("text")?.as_str()?;
-    let path = PathBuf::from(path_text);
-    let path = if path.is_absolute() {
-        path
-    } else {
-        root.join(path)
-    };
+    let path = ripgrep_path(data.path.get("text").and_then(Value::as_str), root)?;
     let path = compression::RolloutFile::from_path_async(path)
         .await?
         .into_path();
@@ -626,12 +769,19 @@ async fn inspect_rollout_match(
     };
     let mut matched = false;
     while let Some(line) = lines.next_line().await? {
-        if !query.json_matcher.is_match(line.as_str()) {
-            continue;
-        }
-        matched = true;
-        if let Some(snippet) = content_match_preview(line.as_str(), &query.text_matcher, detail) {
-            return Ok((true, Some(snippet)));
+        let line = line.as_str();
+        let raw_match = query.json_matcher.is_match(line);
+        if raw_match
+            || line.contains(r"\u")
+            || line.contains(r"\/")
+            || has_multiple_preview_fields(line)
+        {
+            if let Some(snippet) = content_match_preview(line, &query.text_matcher, detail) {
+                return Ok((true, Some(snippet)));
+            }
+            // Preserve matches outside message previews, e.g. tool output,
+            // but a conservative candidate alone does not establish a match.
+            matched |= raw_match;
         }
     }
     Ok((matched, None))
@@ -658,6 +808,17 @@ fn case_insensitive_literal_regex(search_term: impl AsRef<str>) -> io::Result<Re
         .case_insensitive(true)
         .build()
         .map_err(io::Error::other)
+}
+
+fn has_multiple_preview_fields(line: &str) -> bool {
+    const TEXT: &str = r#""text""#;
+    const REFUSAL: &str = r#""refusal""#;
+    let mut fields = line.match_indices(TEXT);
+    if fields.next().is_some() {
+        fields.next().is_some() || line.contains(REFUSAL)
+    } else {
+        line.match_indices(REFUSAL).nth(1).is_some()
+    }
 }
 
 fn content_match_preview(

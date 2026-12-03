@@ -55,6 +55,13 @@ pub(crate) fn grpc_tls_config(
     endpoint: &str,
     tls: Option<&OtelTlsConfig>,
 ) -> Result<ClientTlsConfig, Box<dyn Error>> {
+    if tls.is_some_and(|tls| tls.client_certificate.is_some() || tls.client_private_key.is_some())
+        && endpoint.parse::<Uri>()?.scheme_str() != Some("https")
+    {
+        return Err(config_error("OTLP gRPC client identity requires an HTTPS endpoint"));
+    }
+    tokio::runtime::Handle::try_current()
+        .map_err(|_| config_error("OTLP gRPC exporter requires an active Tokio runtime"))?;
     ensure_rustls_crypto_provider();
     let tls_config = ClientTlsConfig::new()
         .with_enabled_roots()
@@ -77,7 +84,12 @@ fn build_grpc_tls_config(
         ))
     })?;
 
-    let mut config = tls_config.domain_name(host.to_owned());
+    // URI syntax brackets IPv6 literals, but rustls expects the bare address.
+    let tls_host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let mut config = tls_config.domain_name(tls_host.to_owned());
 
     if let Some(path) = tls.ca_certificate.as_ref() {
         let (pem, _) = read_bytes(path)?;

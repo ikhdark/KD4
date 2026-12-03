@@ -251,10 +251,15 @@ impl WebSearchTool {
             // start. Settle that same future, never replay it or let the
             // terminal item pass it. No provider request is started here.
             let settle_by = Instant::now() + WEB_EVENT_SETTLEMENT_TIMEOUT;
-            if start_polled && tokio::time::timeout_at(settle_by, start).await.is_ok() {
-                publish_terminal(&call, command_action, status, Some(&error), settle_by).await;
+            if !start_polled {
+                return Err(error);
             }
-            return Err(error);
+            let settled = tokio::time::timeout_at(settle_by, start).await.is_ok()
+                && publish_terminal(&call, command_action, status, Some(&error), settle_by).await;
+            if !settled {
+                tracing::warn!(call_id = %call.call_id, "web search start/terminal settlement deadline expired");
+            }
+            return Err(with_settlement_status(error, settled));
         }
         drop(start);
 
@@ -269,19 +274,24 @@ impl WebSearchTool {
         match search_result {
             None => {
                 let error = cancelled_error();
-                publish_terminal(&call, command_action, "cancelled", Some(&error), settle_by).await;
-                Err(error)
+                let settled = publish_terminal(&call, command_action, "cancelled", Some(&error), settle_by).await;
+                Err(with_settlement_status(error, settled))
             }
             Some(Err(err)) => {
                 let error = search_error(&err);
-                publish_terminal(&call, command_action, "failed", Some(&error), settle_by).await;
+                let settled = publish_terminal(&call, command_action, "failed", Some(&error), settle_by).await;
                 // Only relative retry advice needs to be refreshed after publication.
-                Err(search_retry_after(&err)
-                    .map_or(error, |advice| temporary_search_error(Some(advice))))
+                let error = search_retry_after(&err)
+                    .map_or(error, |advice| temporary_search_error(Some(advice)));
+                Err(with_settlement_status(error, settled))
             }
             Some(Ok(response)) => {
-                publish_terminal(&call, command_action, "completed", None, settle_by).await;
-                Ok(Box::new(SearchOutput::new(response.output)))
+                let settled = publish_terminal(&call, command_action, "completed", None, settle_by).await;
+                let mut output = response.output;
+                if !settled {
+                    output.push_str(WEB_SETTLEMENT_UNCONFIRMED);
+                }
+                Ok(Box::new(SearchOutput::new(output)))
             }
         }
     }
@@ -293,11 +303,32 @@ async fn publish_terminal(
     status: &str,
     error: Option<&FunctionCallError>,
     settle_by: Instant,
-) {
+) -> bool {
     let terminal = completed_turn_item(&call.call_id, action, status, error.map(ToString::to_string));
     // The emitter does not return a publication receipt. Never re-emit after
     // a timeout: the terminal event might already be persisted or delivered.
-    let _ = tokio::time::timeout_at(settle_by, call.turn_item_emitter.emit_completed(terminal)).await;
+    let settled = Instant::now() < settle_by
+        && tokio::time::timeout_at(settle_by, call.turn_item_emitter.emit_completed(terminal)).await.is_ok();
+    if !settled {
+        tracing::warn!(call_id = %call.call_id, status, "web search terminal publication did not settle before its deadline");
+    }
+    settled
+}
+
+const WEB_SETTLEMENT_UNCONFIRMED: &str =
+    "\nThe separate web search status update was not confirmed. Do not repeat the search solely for that status.";
+
+fn with_settlement_status(error: FunctionCallError, settled: bool) -> FunctionCallError {
+    if settled {
+        return error;
+    }
+    match error {
+        FunctionCallError::RespondToModel(mut message) => {
+            message.push_str(WEB_SETTLEMENT_UNCONFIRMED);
+            FunctionCallError::RespondToModel(message)
+        }
+        other => other,
+    }
 }
 
 fn cancelled_error() -> FunctionCallError {
@@ -392,6 +423,11 @@ fn search_error(error: &ApiError) -> FunctionCallError {
     let message = match error {
         ApiError::ProviderFailure { code: Some(code), .. } if code == "search_deadline_exceeded" => {
             return search_deadline_error();
+        }
+        ApiError::ProviderFailure { code: Some(code), .. }
+            if code == "search_response_decode_deadline_exceeded" =>
+        {
+            "Web search received a response, but decoding did not finish within the operation deadline. Automatic replay was stopped to avoid duplicating the operation."
         }
         ApiError::ProviderFailure { code: Some(code), .. } if code == "dispatch_outcome_unknown" => {
             "Web search may have run, but no complete response was received. Automatic replay was stopped to avoid duplicating the operation."
