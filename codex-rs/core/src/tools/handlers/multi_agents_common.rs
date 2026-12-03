@@ -12,6 +12,7 @@ use codex_models_manager::manager::RefreshStrategy;
 use codex_models_manager::manager::SharedModelsManager;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
+use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::ResponseInputItem;
@@ -158,9 +159,8 @@ pub(crate) fn build_agent_spawn_config(turn: &TurnContext) -> Result<Config, Fun
     let mut config = build_agent_shared_config(turn)?;
     config.base_instructions = (!turn.model_info.uses_default_base_instructions)
         .then(|| turn.base_instructions.text.clone());
-    // Do not freeze an inherited preference into a local override. None is
-    // persisted as such, so reloaded workers still follow the root. Explicit
-    // per-spawn tiers are validated after the model is resolved.
+    // Resolve the child's own tier after selecting its model. Leave the base
+    // unset rather than freezing the parent's effective tier into the child.
     config.service_tier = None;
     Ok(config)
 }
@@ -310,7 +310,7 @@ pub(crate) async fn worker_startup_preflight(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SpawnAgentModelDefaults {
+pub(crate) enum SpawnAgentDefaults {
     ReadOnly,
     General,
 }
@@ -325,7 +325,7 @@ pub(crate) async fn apply_spawn_agent_model_defaults_and_overrides(
     session: &Session,
     turn: &TurnContext,
     config: &mut Config,
-    defaults: SpawnAgentModelDefaults,
+    defaults: SpawnAgentDefaults,
     requested_model: Option<&str>,
     requested_reasoning_effort: Option<ReasoningEffort>,
 ) -> Result<(), FunctionCallError> {
@@ -359,9 +359,9 @@ pub(crate) async fn apply_spawn_agent_model_defaults_and_overrides(
     // Resolved catalog limits are not configuration overrides. Bounded forks
     // resolve their admission budget from the selected model at admission.
     let reasoning_effort = requested_reasoning_effort.or_else(|| {
-        // The measured read-only effort belongs to the selected read-only model,
+        // The preferred read-only effort belongs to the selected read-only model,
         // not an explicitly chosen different model or a provider fallback.
-        let preferred = if defaults == SpawnAgentModelDefaults::ReadOnly
+        let preferred = if defaults == SpawnAgentDefaults::ReadOnly
             && matches_spawn_model_slug(&selected_model_name, DEFAULT_READ_ONLY_AGENT_MODEL)
         {
             DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT
@@ -404,14 +404,21 @@ pub(crate) async fn apply_spawn_agent_service_tier(
     session: &Session,
     turn: &TurnContext,
     config: &mut Config,
+    defaults: SpawnAgentDefaults,
     requested_service_tier: Option<&str>,
 ) -> Result<(), FunctionCallError> {
+    // `None` follows the root's live tier. Pin Standard for read-only workers
+    // so a root tier change cannot switch these workers to priority or Flex.
+    let default_service_tier = match defaults {
+        SpawnAgentDefaults::ReadOnly => Some(SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string()),
+        SpawnAgentDefaults::General => None,
+    };
     let candidate_service_tiers = [
         requested_service_tier.map(str::to_string),
         config.service_tier.clone(),
     ];
     if candidate_service_tiers.iter().all(Option::is_none) {
-        config.service_tier = None;
+        config.service_tier = default_service_tier;
         return Ok(());
     }
 
@@ -451,7 +458,8 @@ pub(crate) async fn apply_spawn_agent_service_tier(
             .flatten()
             .find(|candidate_service_tier| {
                 spawn_service_tier_is_supported(&model_info, candidate_service_tier.as_str())
-            });
+            })
+            .or(default_service_tier);
     Ok(())
 }
 
@@ -538,7 +546,7 @@ fn find_spawn_agent_model_name(
 fn find_default_spawn_agent_model_name(
     available_models: &[codex_protocol::openai_models::ModelPreset],
     effective_model: Option<&str>,
-    defaults: SpawnAgentModelDefaults,
+    defaults: SpawnAgentDefaults,
 ) -> Result<String, FunctionCallError> {
     let preferred = |slug: &str| {
         available_models
@@ -551,8 +559,8 @@ fn find_default_spawn_agent_model_name(
             })
     };
     let read_only_model = match defaults {
-        SpawnAgentModelDefaults::ReadOnly => preferred(DEFAULT_READ_ONLY_AGENT_MODEL),
-        SpawnAgentModelDefaults::General => None,
+        SpawnAgentDefaults::ReadOnly => preferred(DEFAULT_READ_ONLY_AGENT_MODEL),
+        SpawnAgentDefaults::General => None,
     };
     read_only_model
         .or_else(|| preferred(DEFAULT_SPAWN_AGENT_MODEL))

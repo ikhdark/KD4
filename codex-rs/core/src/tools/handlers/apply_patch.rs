@@ -877,6 +877,9 @@ impl ApplyPatchHandler {
             };
             match verified {
                 codex_apply_patch::MaybeApplyPatchVerified::Body(changes) => {
+                    let (changes, repair_note) = super::source_path_repair::prepare(
+                        changes, &refusal_ctx, turn_environment, &cancellation_token,
+                    ).await;
                     let (file_paths, effective_additional_permissions, file_system_sandbox_policy) =
                         effective_patch_permissions(
                             session.as_ref(),
@@ -923,7 +926,7 @@ impl ApplyPatchHandler {
                                 call_id: call_id.clone(),
                                 tool_name: tool_name.clone(),
                             };
-                            let output = run_owned_patch(
+                            let mut output = run_owned_patch(
                                 req,
                                 tool_ctx,
                                 Some(tracker),
@@ -931,6 +934,7 @@ impl ApplyPatchHandler {
                                 workspace_operation_permit,
                             )
                             .await?;
+                            append_path_repair_note(&mut output, repair_note.as_deref());
                             Ok(output)
                         }
                     }
@@ -1581,6 +1585,8 @@ async fn run_owned_patch(
         use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
         let terminal_failure = if req.cancellation_token.is_cancelled() {
             Some(ToolFailure::new(ToolFailureCode::Cancelled, "Patch operation was cancelled; cancellation is not rollback."))
+        } else if let Err(crate::tools::sandboxing::ToolError::ApprovalRefused(failure)) = &out {
+            Some(failure.as_ref().clone())
         } else if matches!(&out,
             Err(crate::tools::sandboxing::ToolError::Denied(_)) |
             Err(crate::tools::sandboxing::ToolError::Codex(codex_protocol::error::CodexErr::Sandbox(
@@ -1928,6 +1934,10 @@ pub(crate) async fn intercept_apply_patch(
             if !scoped {
                 require_implementation_mode(turn.collaboration_mode.mode, "apply_patch")?;
             }
+            let tool_ctx = refusal_ctx();
+            let (changes, repair_note) = super::source_path_repair::prepare(
+                changes, &tool_ctx, &turn_environment, &cancellation_token,
+            ).await;
             let (approval_keys, effective_additional_permissions, file_system_sandbox_policy) =
                 effective_patch_permissions(
                     session.as_ref(),
@@ -1968,13 +1978,7 @@ pub(crate) async fn intercept_apply_patch(
                             .permissions_preapproved,
                     };
 
-                    let tool_ctx = ToolCtx {
-                        session: session.clone(),
-                        turn: turn.clone(),
-                        call_id: call_id.to_string(),
-                        tool_name: ToolName::plain(tool_name),
-                    };
-                    let output = run_owned_patch(
+                    let mut output = run_owned_patch(
                         req,
                         tool_ctx,
                         tracker.cloned(),
@@ -1982,6 +1986,7 @@ pub(crate) async fn intercept_apply_patch(
                         workspace_operation_permit,
                     )
                     .await?;
+                    append_path_repair_note(&mut output, repair_note.as_deref());
                     if !output.success {
                         return Err(intercepted_patch_failure(
                             output,
@@ -2001,6 +2006,13 @@ pub(crate) async fn intercept_apply_patch(
             Ok(None)
         }
         codex_apply_patch::MaybeApplyPatchVerified::NotApplyPatch => Ok(None),
+    }
+}
+
+fn append_path_repair_note(output: &mut ApplyPatchToolOutput, note: Option<&str>) {
+    if let Some(note) = note {
+        output.text.push('\n');
+        output.text.push_str(note);
     }
 }
 

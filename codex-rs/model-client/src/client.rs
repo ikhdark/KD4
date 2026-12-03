@@ -2603,18 +2603,38 @@ fn omit_response_item_id_from_wire(item: &ResponseItem, strip_all_ids: bool) -> 
     })
 }
 
+/// The Responses API rejects the harness's omitted-result count on a client
+/// tool search result, failing every direct-mode turn that searched. Durable
+/// history keeps the count; `status` still reports an incomplete search.
+fn omit_tool_search_count_from_wire(item: &ResponseItem) -> bool {
+    matches!(
+        item,
+        ResponseItem::ToolSearchOutput { omitted_result_count: Some(_), .. }
+    )
+}
+
+fn clear_tool_search_count(item: &mut ResponseItem) {
+    if let ResponseItem::ToolSearchOutput { omitted_result_count, .. } = item {
+        *omitted_result_count = None;
+    }
+}
+
 fn normalized_websocket_history_item(
     item: &ResponseItem,
     strip_all_ids: bool,
 ) -> std::borrow::Cow<'_, ResponseItem> {
     // Normal and rebuilt requests can reach prefix comparison before or after
-    // wire preparation. An ID neither path can send is not a prefix change.
+    // wire preparation. An ID or count neither path can send is not a prefix change.
     let strip_id = omit_response_item_id_from_wire(item, strip_all_ids);
-    if !strip_id && item.internal_chat_message_metadata_passthrough().is_none() {
+    if !strip_id
+        && item.internal_chat_message_metadata_passthrough().is_none()
+        && !omit_tool_search_count_from_wire(item)
+    {
         return std::borrow::Cow::Borrowed(item);
     }
     let mut normalized = item.clone();
     normalized.clear_internal_chat_message_metadata_passthrough();
+    clear_tool_search_count(&mut normalized);
     if strip_id {
         normalized.set_id(/*new_id*/ None);
     }
@@ -3903,11 +3923,15 @@ impl ModelClient {
         // Keep durable IDs intact in history, including legacy IDs that
         // cannot be sent to the provider.
         input.rewrite_items(|item| {
-            if !omit_response_item_id_from_wire(item, strip_all_ids) {
+            let omit_id = omit_response_item_id_from_wire(item, strip_all_ids);
+            if !omit_id && !omit_tool_search_count_from_wire(item) {
                 return None;
             }
             let mut rewritten = item.clone();
-            rewritten.set_id(/*new_id*/ None);
+            if omit_id {
+                rewritten.set_id(/*new_id*/ None);
+            }
+            clear_tool_search_count(&mut rewritten);
             Some(rewritten)
         });
     }

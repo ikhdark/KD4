@@ -896,7 +896,8 @@ impl CodexThread {
         self.codex.session.token_usage_info().await
     }
 
-    /// Records a user-role session-prefix message without creating a new user turn boundary.
+    /// Records a runtime notification with its legacy user-role wire format.
+    /// The role is not authority to steer or supersede pending user input.
     pub(crate) async fn inject_user_message_without_turn(&self, message: String) {
         let item = ResponseItem::Message {
             id: None,
@@ -908,7 +909,7 @@ impl CodexThread {
         if let Err(error) = self
             .codex
             .session
-            .inject_no_new_turn(vec![item], /*current_turn_context*/ None)
+            .inject_internal_no_new_turn(vec![item], /*current_turn_context*/ None)
             .await
         {
             tracing::warn!(%error, "failed to deliver session-prefix message");

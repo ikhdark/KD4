@@ -5,7 +5,9 @@ use crate::agent::role::DEFAULT_ROLE_NAME;
 use crate::agent::role::resolve_role_config;
 use crate::agent::status::cold_agent_status_from_task;
 use crate::agent::status::is_final;
+use crate::agent::task_coordinator::ActiveTypedFollowup;
 use crate::agent::task_coordinator::AgentTaskCoordinator;
+use crate::agent::task_coordinator::TypedFollowupAttempt;
 use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
 use crate::codex_thread::ThreadConfigSnapshot;
@@ -415,6 +417,7 @@ pub(crate) struct MailboxTaskMessage {
     thread_id: ThreadId,
     preview: Option<String>,
     followup_wake: Option<Arc<FollowupWake>>,
+    typed_followup: Option<(TypedFollowupAttempt, AgentTaskCoordinator)>,
 }
 
 impl std::fmt::Debug for MailboxTaskMessage {
@@ -424,6 +427,20 @@ impl std::fmt::Debug for MailboxTaskMessage {
 }
 
 impl MailboxTaskMessage {
+    pub(crate) fn typed_followup_attempt(&self) -> Option<TypedFollowupAttempt> {
+        self.typed_followup.as_ref().map(|(attempt, _)| *attempt)
+    }
+
+    pub(crate) async fn lock_typed_followup_receiver(
+        &self,
+        recipient: &AgentPath,
+    ) -> codex_agent_task_store::StoreResult<Option<ActiveTypedFollowup>> {
+        let Some((attempt, coordinator)) = &self.typed_followup else {
+            return Ok(None);
+        };
+        coordinator.lock_active_typed_followup(*attempt, recipient, self.thread_id).await
+    }
+
     pub(crate) fn followup_wake(&self) -> Option<Arc<FollowupWake>> {
         self.followup_wake.clone()
     }
@@ -759,6 +776,18 @@ impl AgentControl {
         communication: InterAgentCommunication,
         agent_communication_context: AgentCommunicationContext,
     ) -> CodexResult<String> {
+        self.send_inter_agent_communication_for_attempt(
+            agent_id, communication, agent_communication_context, None,
+        ).await
+    }
+
+    pub(crate) async fn send_inter_agent_communication_for_attempt(
+        &self,
+        agent_id: ThreadId,
+        communication: InterAgentCommunication,
+        agent_communication_context: AgentCommunicationContext,
+        typed_followup: Option<TypedFollowupAttempt>,
+    ) -> CodexResult<String> {
         self.validate_inter_agent_communication(&communication, &agent_communication_context)?;
         let state = self.upgrade()?;
         let followup_wake = if let Some((parent, turn_id)) = agent_communication_context
@@ -785,6 +814,7 @@ impl AgentControl {
             agent_communication_context,
             execution_guard,
             followup_wake,
+            typed_followup,
         )
         .await
     }
@@ -839,6 +869,7 @@ impl AgentControl {
         self.state.remember_input_queue(id, queue);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn submit_inter_agent_communication(
         &self,
         agent_id: ThreadId,
@@ -847,13 +878,14 @@ impl AgentControl {
         context: AgentCommunicationContext,
         execution_guard: Option<AgentExecutionGuard>,
         followup_wake: Option<Arc<FollowupWake>>,
+        typed_followup: Option<TypedFollowupAttempt>,
     ) -> CodexResult<String> {
         let last_task_message = context
             .tracks_last_task_message()
             .then(|| last_task_message_from_communication(&communication))
             .flatten();
         self.submit_inter_agent_communication_with_effects(
-            agent_id, state, None, communication, context, execution_guard, last_task_message, followup_wake,
+            agent_id, state, None, communication, context, execution_guard, last_task_message, followup_wake, typed_followup,
         ).await
     }
 
@@ -869,7 +901,7 @@ impl AgentControl {
         last_task_message: Option<String>,
     ) -> CodexResult<String> {
         self.submit_inter_agent_communication_with_effects(
-            agent_id, state, Some(receiver), communication, context, execution_guard, last_task_message, None,
+            agent_id, state, Some(receiver), communication, context, execution_guard, last_task_message, None, None,
         ).await
     }
 
@@ -884,12 +916,14 @@ impl AgentControl {
         execution_guard: Option<AgentExecutionGuard>,
         last_task_message: Option<String>,
         followup_wake: Option<Arc<FollowupWake>>,
+        typed_followup: Option<TypedFollowupAttempt>,
     ) -> CodexResult<String> {
         let task_message = context.tracks_last_task_message().then(|| MailboxTaskMessage {
             registry: Arc::downgrade(&self.state),
             thread_id: agent_id,
             preview: last_task_message,
             followup_wake,
+            typed_followup: typed_followup.map(|attempt| (attempt, self.task_coordinator.clone())),
         });
         let communication_log_metadata = crate::agent_communication::logging_enabled()
             .then(|| crate::agent_communication::agent_communication_log_metadata(&communication));

@@ -50,6 +50,7 @@ mod shell;
 pub(crate) use shell::validation_diagnostic_range;
 pub(crate) mod shell_spec;
 mod snapshot_freshness;
+mod source_path_repair;
 mod tool_search;
 pub(crate) mod tool_search_spec;
 pub(crate) mod unified_exec;
@@ -493,10 +494,11 @@ pub(crate) fn command_not_started(message: String) -> FunctionCallError {
 
 /// As above, for a request the active approval policy does not allow.
 pub(crate) fn command_permission_refusal(message: String) -> FunctionCallError {
-    FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::no_effects(
-        codex_protocol::tool_failure::ToolFailureCode::PermissionDenied,
+    FunctionCallError::permission_denied_before_execution(
         message,
-    ))
+        "approval_policy",
+        "command_sandbox_override",
+    )
 }
 
 /// Settles a shared helper's legacy text error at such a return; typed errors

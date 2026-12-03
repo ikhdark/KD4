@@ -742,13 +742,12 @@ impl ExecCommandHandler {
             && !allows_inline_sandbox_approval(context.turn.approval_policy.value())
         {
             let approval_policy = context.turn.approval_policy.value();
-            return Err(FunctionCallError::structured(
-                codex_protocol::tool_failure::ToolFailure::no_effects(
-                    codex_protocol::tool_failure::ToolFailureCode::PermissionDenied,
-                    format!(
-                        "approval policy is {approval_policy:?}; reject command — you cannot ask for escalated permissions if the approval policy is {approval_policy:?}"
-                    ),
+            return Err(FunctionCallError::permission_denied_before_execution(
+                format!(
+                    "approval policy is {approval_policy:?}; reject command — you cannot ask for escalated permissions if the approval policy is {approval_policy:?}"
                 ),
+                "approval_policy",
+                "command_sandbox_override",
             ));
         }
 
@@ -952,6 +951,7 @@ impl ExecCommandHandler {
                     }),
                     process_output: None,
                     environment_receipt: None,
+                    sandbox_denied: false,
                     error: None,
                     validation: validation.clone(),
                     event_call_id: String::new(),
@@ -1203,7 +1203,9 @@ impl ExecCommandHandler {
                         &session.thread_id.to_string(),
                     )
                     .await;
-                if let crate::validation_task::ExecValidationOwner::Direct(targets) = validation_owner {
+                if !response.sandbox_denied
+                    && let crate::validation_task::ExecValidationOwner::Direct(targets) = validation_owner
+                {
                     crate::validation_task::retain_exec_compilation(
                         &session, &turn, &call_id, &mut response, &turn_environment, &cwd, targets,
                     ).await;
@@ -1259,6 +1261,7 @@ impl ExecCommandHandler {
                         gap: None,
                     }),
                     process_output: None,
+                    sandbox_denied: true,
                     error: None,
                     validation: validation.clone(),
                     event_call_id: context.call_id.clone(),
@@ -1339,12 +1342,15 @@ impl ExecCommandHandler {
                 ))
             }
             Err(err) => {
-                let retry_failure = matches!(&err, UnifiedExecError::CreateProcess { .. });
+                let proven_launch_refusal = matches!(
+                    &err,
+                    UnifiedExecError::CreateProcess { refusal: Some(_), .. }
+                );
                 // A generic error is not native exit evidence. Once registered,
                 // only the owner/watcher's authoritative outcome may finish it.
                 // A watcher may already have retired a registered identity, so
                 // absence from the live ledger is not proof of a pre-spawn failure.
-                if retry_failure && tracked_execution.is_none() {
+                if proven_launch_refusal && tracked_execution.is_none() {
                     session
                         .services
                         .command_execution
@@ -1535,6 +1541,21 @@ fn exec_command_error_output(
     use codex_protocol::tool_failure::ToolFailure;
     use codex_protocol::tool_failure::ToolFailureCode;
     let failure = match error {
+        UnifiedExecError::ApprovalRefused(failure) => failure.as_ref().clone(),
+        UnifiedExecError::RemoteStart { error } => {
+            if let Some(scope) = error.process_start_permission_scope() {
+                return Err(FunctionCallError::permission_denied_before_execution(
+                    message,
+                    "operating_system",
+                    scope,
+                ));
+            }
+            if error.process_start_was_cancelled_before_launch() {
+                ToolFailure::no_effects(ToolFailureCode::Cancelled, message)
+            } else {
+                ToolFailure::new(ToolFailureCode::UncertainEffects, message)
+            }
+        }
         UnifiedExecError::LaunchInputRefused { kind, .. } if no_process_registered => {
             ToolFailure::handler_refusal(ToolFailureCode::InvalidInput, message, kind)
         }
@@ -1542,7 +1563,9 @@ fn exec_command_error_output(
             refusal: Some(std::io::ErrorKind::PermissionDenied),
             ..
         } if no_process_registered => {
-            ToolFailure::no_effects(ToolFailureCode::PermissionDenied, message)
+            return Err(FunctionCallError::permission_denied_before_execution(
+                message, "operating_system", "local_process_launch",
+            ));
         }
         UnifiedExecError::CreateProcess {
             refusal: Some(std::io::ErrorKind::NotFound),
@@ -1550,8 +1573,13 @@ fn exec_command_error_output(
         } if no_process_registered => {
             ToolFailure::handler_refusal(ToolFailureCode::InvalidInput, message, "launch_not_found")
         }
-        UnifiedExecError::CreateProcess { .. } if no_process_registered => {
+        UnifiedExecError::CreateProcess { refusal: Some(_), .. } if no_process_registered => {
             ToolFailure::no_effects(ToolFailureCode::RetryableFailure, message)
+        }
+        // PTY setup, OS creation, and post-spawn handoff share the untyped
+        // error path. No registered handle does not prove that nothing ran.
+        UnifiedExecError::CreateProcess { .. } => {
+            ToolFailure::new(ToolFailureCode::UncertainEffects, message)
         }
         UnifiedExecError::MissingCommandLine | UnifiedExecError::ForeignPath { .. } => {
             ToolFailure::no_effects(ToolFailureCode::InvalidInput, message)

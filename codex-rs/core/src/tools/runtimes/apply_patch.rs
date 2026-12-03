@@ -7,6 +7,7 @@ use crate::session::turn_context::TurnEnvironment;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::sandboxing::Approvable;
 use crate::tools::sandboxing::ApprovalCtx;
+use crate::tools::sandboxing::ApprovalResolution;
 use crate::tools::sandboxing::ExecApprovalRequirement;
 use crate::tools::sandboxing::PermissionRequestPayload;
 use crate::tools::sandboxing::SandboxAttempt;
@@ -26,7 +27,6 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::exec_output::StreamOutput;
 use codex_protocol::protocol::FileChange;
-use codex_protocol::protocol::ReviewDecision;
 use codex_utils_path_uri::PathUri;
 use futures::future::BoxFuture;
 use std::path::Path;
@@ -210,6 +210,31 @@ impl ApplyPatchRuntime {
         Ok(Some(authorization))
     }
 
+    /// Optional generated edits must not cause a valid explicit patch to be
+    /// refused for crossing a typed assignment boundary. Do not add them in
+    /// that case; runtime assignment validation still checks the final action.
+    pub(crate) async fn automatic_updates_authorized(
+        ctx: &ToolCtx,
+        environment: &TurnEnvironment,
+        paths: Vec<PathUri>,
+    ) -> bool {
+        let mut runtime = Self::new();
+        match runtime.write_authority(ctx, environment).await {
+            Ok(None) => true,
+            Ok(Some(authorization)) => {
+                let endpoints = paths.into_iter().map(|path| AssignmentEndpointCheck {
+                    path,
+                    operation: SourceWriteOperation::Update,
+                    move_path: None,
+                }).collect();
+                tokio::task::spawn_blocking(move || {
+                    Self::check_assignment_endpoints(&authorization, endpoints).is_ok()
+                }).await.unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    }
+
     async fn validate_assignment(&mut self, ctx: &ToolCtx, req: &ApplyPatchRequest) -> Result<(), ToolError> {
         let Some(authorization) = self.write_authority(ctx, &req.turn_environment).await? else {
             return Ok(());
@@ -338,7 +363,7 @@ impl Approvable<ApplyPatchRequest> for ApplyPatchRuntime {
         &'a mut self,
         req: &'a ApplyPatchRequest,
         ctx: ApprovalCtx<'a>,
-    ) -> BoxFuture<'a, ReviewDecision> {
+    ) -> BoxFuture<'a, ApprovalResolution> {
         let session = ctx.session;
         let turn = ctx.turn;
         let call_id = ctx.call_id.to_string();
@@ -347,7 +372,7 @@ impl Approvable<ApplyPatchRequest> for ApplyPatchRuntime {
         let changes = req.changes.clone();
         Box::pin(async move {
             if req.permissions_preapproved && retry_reason.is_none() {
-                return ReviewDecision::Approved;
+                return ApprovalResolution::preapproved();
             }
             if let Some(reason) = retry_reason {
                 let escalation_approval_keys = approval_keys

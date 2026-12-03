@@ -243,21 +243,6 @@ function Initialize-CargoLanesRoot {
     }
 }
 
-function Test-SccacheWrapper {
-    param(
-        [string]$Value
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Value)) {
-        return $false
-    }
-    if ($Value -in @("sccache", "sccache.exe")) {
-        return $true
-    }
-    $leaf = Split-Path -Leaf $Value
-    return $leaf -in @("sccache", "sccache.exe")
-}
-
 function Enable-SccacheEnvironment {
     param(
         [string]$RepoRoot

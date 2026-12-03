@@ -46,11 +46,13 @@ from scripts.common.process_owner import (  # noqa: E402
     operation,
 )
 from scripts.codex_package.targets import BINARY_TARGETS  # noqa: E402
-from scripts.codex_package.layout import sha256_file as file_sha256  # noqa: E402
+from scripts.common.file_digest import sha256_file as file_sha256  # noqa: E402
 
 from scripts.codex_package.stage_npm_archives import (  # noqa: E402
     DEFAULT_GHA_DOWNLOAD_WORKERS,
+    archive_tree_digest,
     download_worker_count_for,
+    gha_enabled as _gha_enabled,
     install_codex_package_archives,
     worker_count_for,
 )
@@ -81,10 +83,6 @@ class StagePackageResult:
     package: str
     pack_output: Path
     log: str
-
-
-def _gha_enabled() -> bool:
-    return os.environ.get("GITHUB_ACTIONS") == "true"
 
 
 def _gha_escape(value: str) -> str:
@@ -780,26 +778,13 @@ def artifact_is_complete(artifact_dir: Path, artifact: WorkflowArtifact) -> bool
 
 
 def artifact_tree_digest(artifact_dir: Path) -> str:
-    digest = hashlib.sha256()
-    digest.update(b"codex-artifact-tree-v3\0")
-    for path in sorted(
-        artifact_dir.rglob("*"),
-        key=lambda item: item.relative_to(artifact_dir).as_posix(),
-    ):
-        if path == artifact_dir / COMPLETE_MARKER:
-            continue
-        relative = path.relative_to(artifact_dir).as_posix().encode("utf-8")
-        if path.is_symlink():
-            raise RuntimeError(f"artifact cache contains a symlink: {path}")
-        kind = b"d" if path.is_dir() else b"f" if path.is_file() else None
-        if kind is None:
-            raise RuntimeError(f"artifact cache contains a special entry: {path}")
-        digest.update(kind)
-        digest.update(len(relative).to_bytes(8, "big"))
-        digest.update(relative)
-        if kind == b"f":
-            digest.update(bytes.fromhex(file_sha256(path)))
-    return digest.hexdigest()
+    return archive_tree_digest(
+        artifact_dir,
+        marker=COMPLETE_MARKER,
+        domain=b"codex-artifact-tree-v3\0",
+        label="artifact cache",
+        include_mode=False,
+    )
 
 
 def write_complete_marker(artifact_dir: Path, artifact: WorkflowArtifact) -> None:

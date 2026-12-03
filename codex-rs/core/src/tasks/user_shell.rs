@@ -257,7 +257,7 @@ pub(crate) async fn execute_user_shell_command(
             let aborted_message = "command aborted by user".to_string();
             persist_user_shell_output(
                 &session,
-                turn_context.as_ref(),
+                &turn_context,
                 &raw_command,
                 -1,
                 Duration::ZERO,
@@ -311,7 +311,7 @@ pub(crate) async fn execute_user_shell_command(
             let persist = || {
                 persist_user_shell_output(
                     &session,
-                    turn_context.as_ref(),
+                    &turn_context,
                     &raw_command,
                     output.exit_code,
                     output.duration,
@@ -324,6 +324,8 @@ pub(crate) async fn execute_user_shell_command(
                 // live completion delivery, as for cancellation before startup.
                 persist().await;
             }
+            let sandbox_denied = output_metadata.as_ref()
+                .is_some_and(|metadata| metadata.sandbox_denied == Some(true));
             session
                 .emit_turn_item_completed(
                     turn_context.as_ref(),
@@ -341,7 +343,7 @@ pub(crate) async fn execute_user_shell_command(
                         parsed_cmd: parsed_cmd.clone(),
                         source: ExecCommandSource::UserShell,
                         interaction_input: None,
-                        status: if output.exit_code == 0 {
+                        status: if output.exit_code == 0 && !sandbox_denied {
                             CommandExecutionStatus::Completed
                         } else {
                             CommandExecutionStatus::Failed
@@ -415,7 +417,7 @@ pub(crate) async fn execute_user_shell_command(
                 .await;
             persist_user_shell_output(
                 &session,
-                turn_context.as_ref(),
+                &turn_context,
                 &raw_command,
                 exec_output.exit_code,
                 exec_output.duration,
@@ -743,6 +745,7 @@ struct RemoteShellCapture {
     aggregated: HeadTailBuffer,
     exit_code: Option<i32>,
     process_exited: bool,
+    sandbox_denied: bool,
     output_drained: bool,
     stream_gaps: [bool; 2],
     log: Option<RemoteShellLog>,
@@ -813,6 +816,9 @@ impl RemoteShellCapture {
         };
         let mut formatted =
             project_exec_output_text(&output, turn_context.model_info.truncation_policy.into());
+        if self.sandbox_denied {
+            formatted.text.push_str("\nThe remote executor reported a sandbox denial.");
+        }
         let incomplete = output_gap || !self.output_drained;
         // Small commands need no artifact. If only the model projection was
         // reduced, the bounded aggregate still owns all received bytes.
@@ -850,6 +856,7 @@ impl RemoteShellCapture {
             decoding_lossy,
             display_reduced: formatted.reduced,
             search_no_match: false,
+            sandbox_denied: self.sandbox_denied.then_some(true),
             failure_cause,
             raw_output_artifact_id,
         };
@@ -935,6 +942,7 @@ async fn collect_remote_user_shell_output(
         let page_start = after_seq.unwrap_or(0);
         capture.exit_code = response.exit_code.or(capture.exit_code);
         capture.process_exited |= response.exited;
+        capture.sandbox_denied |= response.exited && response.sandbox_denied;
         // Promote to the bounded raw-log owner only before the first capture
         // omission. The current aggregate is still the exact received prefix.
         let mut page_bytes = response.chunks.iter().map(|chunk| chunk.chunk.0.len());
@@ -1186,8 +1194,8 @@ fn preserve_user_shell_native_exit_code(
 }
 
 async fn persist_user_shell_output(
-    session: &Session,
-    turn_context: &TurnContext,
+    session: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
     raw_command: &str,
     exit_code: i32,
     duration: Duration,
@@ -1221,8 +1229,10 @@ async fn persist_user_shell_output(
         return;
     }
 
+    // The user explicitly ran the command, but its completed output is
+    // runtime context, not a new user instruction for the active turn.
     if let Err(error) = session
-        .inject_no_new_turn(vec![output_item], Some(turn_context))
+        .inject_internal_no_new_turn(vec![output_item], Some(turn_context))
         .await
     {
         send_user_shell_error(

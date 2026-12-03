@@ -74,18 +74,36 @@ use std::time::Instant;
 
 pub(crate) type ToolTelemetryTags = Vec<(&'static str, String)>;
 
+struct HookInputError {
+    error: FunctionCallError,
+    outcome: ToolCallOutcome,
+}
+
+impl From<FunctionCallError> for HookInputError {
+    fn from(error: FunctionCallError) -> Self {
+        Self {
+            error,
+            outcome: ToolCallOutcome::Blocked,
+        }
+    }
+}
+
 pub(crate) fn require_implementation_mode(
     mode: ModeKind,
     operation: &str,
 ) -> Result<(), FunctionCallError> {
     if mode == ModeKind::Plan {
-        return Err(FunctionCallError::structured(
-            codex_protocol::tool_failure::ToolFailure::no_effects(
-                codex_protocol::tool_failure::ToolFailureCode::PermissionDenied,
-                format!("`{operation}` is not allowed in Plan Mode"),
-            )
-            .with_completed_execution(),
-        ));
+        use codex_protocol::tool_failure::ToolFailure;
+        use codex_protocol::tool_failure::ToolFailureCode;
+        let mut failure = ToolFailure::no_effects(
+            ToolFailureCode::PermissionDenied,
+            format!("`{operation}` is not allowed in Plan Mode"),
+        )
+        .with_completed_execution();
+        failure.details = Some(serde_json::json!({
+            "permission_denial": {"source": "collaboration_mode", "scope": "structured_edit"},
+        }));
+        return Err(FunctionCallError::structured(failure));
     }
     Ok(())
 }
@@ -620,12 +638,27 @@ pub(crate) fn record_tool_result_measurement(
         Ok(result) => result.result.tool_failure(),
         Err(error) => Some(error.failure()),
     };
-    let failure = failure.map(|failure| serde_json::json!({
-        "code": failure.code,
-        "execution_state": failure.execution_state,
-        "effects": failure.effects,
-        "retry_safe": failure.retry_safe,
-    }));
+    let failure = failure.map(|failure| {
+        let mut facts = serde_json::json!({
+            "code": failure.code,
+            "execution_state": failure.execution_state,
+            "effects": failure.effects,
+            "retry_safe": failure.retry_safe,
+        });
+        if failure.code == codex_protocol::tool_failure::ToolFailureCode::PermissionDenied
+            && let Some(denial) = failure.details.as_ref().and_then(|details| details.get("permission_denial"))
+            && let (Some(source), Some(scope)) = (denial["source"].as_str(), denial["scope"].as_str())
+            && source.len() <= 64 && scope.len() <= 64
+        {
+            facts["permission_denial"] = serde_json::json!({"source": source, "scope": scope});
+        }
+        if let Some(kind @ ("tool_not_registered" | "network_policy_amendment")) =
+            failure.details.as_ref().and_then(|details| details["unavailable"].as_str())
+        {
+            facts["unavailable"] = serde_json::json!(kind);
+        }
+        facts
+    });
     timing.record_tool_output_measurement(call_id, execution_id, serde_json::json!({
         "byteAccounting":"canonical_and_rendered_v1",
         "contentSha256":canonical_hash, "originalBytes":original_bytes,
@@ -1743,20 +1776,32 @@ impl ToolRegistry {
 
     pub(crate) async fn prepare_hook_input(
         &self,
-        mut invocation: ToolInvocation,
+        invocation: ToolInvocation,
     ) -> Result<(ToolInvocation, Option<String>), FunctionCallError> {
+        self.prepare_hook_input_with_outcome(invocation)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn prepare_hook_input_with_outcome(
+        &self,
+        mut invocation: ToolInvocation,
+    ) -> Result<(ToolInvocation, Option<String>), HookInputError> {
         if let Some(reason) = invocation.step_context.turn.post_tool_stop_reason.get() {
             return Err(FunctionCallError::RespondToModel(format!(
                 "Tool call not run: a PostToolUse hook stopped this turn: {reason}"
-            )));
+            ))
+            .into());
         }
         let original_name = invocation.tool_name.clone();
         if let Some(registered) = self.tools.get(&invocation.tool_name) {
             invocation = registered.runtime().prepare_invocation(invocation).await?;
             if !self.tools.contains_key(&invocation.tool_name) {
-                return Err(FunctionCallError::RespondToModel(
+                return Err(tool_not_registered_failure(
                     "expanded tool operation is not available in this session".into(),
-                ));
+                    codex_protocol::tool_failure::ToolFailureCode::Failed,
+                )
+                .into());
             }
         }
         // Check the resolved operation before hooks, for direct and nested calls.
@@ -1816,8 +1861,27 @@ impl ToolRegistry {
         .await?;
         record_lifecycle_phase(&invocation, "pre_hooks", started);
         match result {
-            PreToolUseHookResult::Blocked(message) => {
-                Err(FunctionCallError::RespondToModel(message))
+            PreToolUseHookResult::Blocked(message) => Err(
+                FunctionCallError::permission_denied_before_execution(
+                    message,
+                    "pre_tool_use_hook",
+                    "tool_call",
+                )
+                .into(),
+            ),
+            PreToolUseHookResult::ContextRecordingFailed(message) => {
+                use codex_protocol::tool_failure::ToolFailure;
+                use codex_protocol::tool_failure::ToolFailureCode;
+
+                Err(HookInputError {
+                    error: FunctionCallError::structured(ToolFailure::no_effects(
+                        ToolFailureCode::Failed,
+                        message,
+                    )),
+                    outcome: ToolCallOutcome::Failed {
+                        handler_executed: false,
+                    },
+                })
             }
             PreToolUseHookResult::Continue {
                 updated_input: None,
@@ -1984,11 +2048,9 @@ impl ToolRegistry {
                         &base_tool_result_tags,
                         /*extra_trace_fields*/ &[],
                     );
-                    let err = FunctionCallError::structured(
-                        codex_protocol::tool_failure::ToolFailure::no_effects(
-                            codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-                            message,
-                        ),
+                    let err = tool_not_registered_failure(
+                        message,
+                        codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
                     );
                     dispatch_state.try_complete();
                     return Err(err);
@@ -2105,17 +2167,17 @@ impl ToolRegistry {
         let prepared = PREPARED_HOOK_INPUT.try_with(Clone::clone).ok();
         let (prepared_invocation, hook_input_notice) = match prepared {
             Some(notice) => (invocation, notice),
-            None => match self.prepare_hook_input(invocation.clone()).await {
+            None => match self.prepare_hook_input_with_outcome(invocation.clone()).await {
                 Ok(prepared) => prepared,
-                Err(err) => {
+                Err(HookInputError { error, outcome }) => {
                     notify_tool_finish_if_unclaimed(
                         &invocation,
                         dispatch_state.as_ref(),
-                        &err,
-                        ToolCallOutcome::Blocked,
+                        &error,
+                        outcome,
                     )
                     .await?;
-                    return Err(err);
+                    return Err(error);
                 }
             },
         };
@@ -3710,6 +3772,17 @@ fn function_hook_tool_input(arguments: &str) -> Value {
             serde_json::from_str(arguments).unwrap_or_else(|_| Value::String(arguments.to_string()))
         }
     }
+}
+
+fn tool_not_registered_failure(
+    message: String,
+    code: codex_protocol::tool_failure::ToolFailureCode,
+) -> FunctionCallError {
+    // Preserve the calling path's correction category without presenting a
+    // missing registration as a schema error or as an authorization decision.
+    let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(code, message);
+    failure.details = Some(serde_json::json!({"unavailable": "tool_not_registered"}));
+    FunctionCallError::structured(failure)
 }
 
 fn unsupported_tool_call_message(

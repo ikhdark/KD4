@@ -829,6 +829,11 @@ fn map_remote_error(error: ExecServerError) -> io::Error {
         return io::Error::new(kind, message.clone());
     }
     match error {
+        ExecServerError::Server {
+            code: crate::fs_helper::FS_PERMISSION_DENIED_ERROR_CODE,
+            message,
+            ..
+        } => io::Error::new(io::ErrorKind::PermissionDenied, message),
         ExecServerError::Server { code, message, .. } if code == NOT_FOUND_ERROR_CODE => {
             io::Error::new(io::ErrorKind::NotFound, message)
         }

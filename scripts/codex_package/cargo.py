@@ -18,6 +18,7 @@ from pathlib import Path
 
 from scripts.build import rust_tool_env as shared_rust_tool_env
 from scripts.common.atomic_json import write_json_atomic
+from scripts.common.file_digest import sha256_file
 from scripts.common.generated_output_lock import repository_lock
 
 from scripts.common.process_owner import CleanupFailed, run_owned
@@ -1149,6 +1150,7 @@ def build_recipe_fingerprint(
                 REPO_ROOT / "scripts" / "codex_package" / "targets.py",
                 REPO_ROOT / "scripts" / "build" / "rust_tool_env.py",
                 REPO_ROOT / "scripts" / "build" / "common-rust-env.ps1",
+                REPO_ROOT / "scripts" / "common" / "file_digest.py",
             )
         ),
         "profile_config": files_fingerprint(
@@ -1627,14 +1629,10 @@ def source_output_fingerprint(path: Path | None) -> dict | None:
     if path is None or not path.is_file():
         return None
     stat = path.stat()
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        for chunk in iter(lambda: file.read(1024 * 1024), b""):
-            digest.update(chunk)
     return {
         "path": str(path),
         "size": stat.st_size,
-        "sha256": digest.hexdigest(),
+        "sha256": sha256_file(path),
     }
 
 

@@ -1,5 +1,6 @@
 //! Bounded regression context for reads and committed edits, never admission.
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use codex_file_system::{ExecutorFileSystem, FileMetadata, FileSystemSandboxContext, FindUpErrorPolicy};
@@ -18,12 +19,173 @@ use crate::session::turn_context::TurnContext;
 // historical_reversal.INDEX_LIMIT. Ledger views and history are separate inputs.
 const FIX_REGISTRY_BYTES: usize = 1024 * 1024;
 const LEDGER_VIEW_BYTES: usize = 256 * 1024;
+const REPOSITORY_MARKER_BYTES: usize = 4096;
 const HISTORY_BYTES: usize = 512 * 1024;
 const ANCHOR_SCAN_LIMIT: usize = 8;
 const NOTICE_BYTES: usize = 4096;
 const TURN_BYTES: usize = 8192;
 const EVIDENCE_RECHECK: Duration = Duration::from_secs(5);
-const LEDGER_NOTICE_INTRO: &str = "Recorded KDR verification ledger, not fresh source reconciliation. For each repository being analyzed, set `$RepoRoot` (Unix: `repo_root`) to that repository's absolute filesystem root, not a bare name, relative path, or file URI. The ledger URI below is inside that root under .local/evidence/fixes/ or .codex/fix-evidence/. From KDR run `.\\kdr.cmd fix-ledger status --repo $RepoRoot --unresolved --summary` in PowerShell (bare `kdr` is not assumed on PATH) or `sh ./kdr.sh fix-ledger status --repo \"$repo_root\" --unresolved --summary` on Unix. From another directory, invoke the discovered absolute kdr.cmd path with PowerShell's `&`. Status reconciles relevant drift without running behavioral checks. Work on task-relevant unresolved findings. Preserve verified fixes unless relevant changes or new behavioral evidence invalidate their proof. Overlap warnings never refuse edits, lock sessions or restrict normal writes. Only affected proof needs KDR reverification; closure requires passing KDR evidence for the declared contract. Missing coverage is unknown.\n";
+const LEDGER_NOTICE_INTRO: &str = "Recorded KDR verification ledger, not fresh source reconciliation. For each repository being analyzed, set `$RepoRoot` (Unix: `repo_root`) to that repository's absolute filesystem root, not a bare name, relative path, or file URI. Checkout-local ledgers are under .local/evidence/fixes/ or .codex/fix-evidence/. Use the selected source repository, not the ledger URI, to identify its root. When `repo_root` is listed, it gives that source root. From KDR run `.\\kdr.cmd fix-ledger status --repo $RepoRoot --unresolved --summary` in PowerShell (bare `kdr` is not assumed on PATH) or `sh ./kdr.sh fix-ledger status --repo \"$repo_root\" --unresolved --summary` on Unix. From another directory, invoke the discovered absolute kdr.cmd path with PowerShell's `&`. Status reconciles relevant drift without running behavioral checks. Work on task-relevant unresolved findings. Preserve verified fixes unless relevant changes or new behavioral evidence invalidate their proof. Overlap warnings never refuse edits, lock sessions or restrict normal writes. Only affected proof needs KDR reverification; closure requires passing KDR evidence for the declared contract. Missing coverage is unknown.\n";
+
+/// A local KDA checkout retains its source root; only the evidence files move to KDR.
+async fn relocated_kda_store(
+    fs: &dyn ExecutorFileSystem,
+    root: &PathUri,
+    sandbox: &FileSystemSandboxContext,
+) -> std::io::Result<Option<PathUri>> {
+    if !root.basename().is_some_and(|name| same_path(&name, "KDA") || name == "kda") {
+        return Ok(None);
+    }
+    let Some(parent) = root.parent() else { return Ok(None); };
+    let launchers: &[&str] = if cfg!(windows) {
+        &["KDR/kdr.cmd", "kdr/kdr.cmd"]
+    } else {
+        &["KDR/kdr.sh", "kdr/kdr.sh"]
+    };
+    let candidates = launchers
+        .iter()
+        .map(|launcher| parent.join(launcher).map_err(std::io::Error::other))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let Some(kdr) = fs.first_regular_file(&candidates, Some(sandbox)).await?
+        .and_then(|launcher| launcher.parent()) else {
+        return Ok(None);
+    };
+    let kdr = fs.canonicalize(&kdr, Some(sandbox)).await?;
+    if !kdr.basename().is_some_and(|name| same_path(&name, "KDR") || name == "kdr") {
+        return Ok(None);
+    }
+    let Some(parent) = kdr.parent() else { return Ok(None); };
+
+    // Match KDR's installed-peer selection. A second checkout with the other
+    // spelling or a symlink to a different checkout must not share the store.
+    for name in ["KDA", "kda"] {
+        let peer = parent.join(name).map_err(std::io::Error::other)?;
+        let marker = peer.join(".git").map_err(std::io::Error::other)?;
+        match fs.get_metadata(&marker, Some(sandbox)).await {
+            Ok(metadata) if metadata.is_file || metadata.is_directory => {}
+            Ok(_) => continue,
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+            Err(error) => return Err(error),
+        }
+        let resolved = fs.canonicalize(&peer, Some(sandbox)).await?;
+        if resolved.parent().as_ref() != Some(&parent)
+            || !resolved.basename().is_some_and(|resolved_name| same_path(&resolved_name, name))
+        {
+            continue;
+        }
+        if fs.canonicalize(root, Some(sandbox)).await? == resolved {
+            return kdr.join(".local/evidence/fixes/kda").map(Some).map_err(std::io::Error::other);
+        }
+        break;
+    }
+    Ok(None)
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum EvidenceStore {
+    #[default]
+    Local,
+    RelocatedKda(PathUri),
+    BoundKd4(PathUri),
+}
+
+impl EvidenceStore {
+    fn directory(&self) -> Option<&PathUri> {
+        match self {
+            Self::Local => None,
+            Self::RelocatedKda(path) | Self::BoundKd4(path) => Some(path),
+        }
+    }
+
+    fn is_bound_kd4(&self) -> bool {
+        matches!(self, Self::BoundKd4(_))
+    }
+}
+
+async fn evidence_store(
+    fs: &dyn ExecutorFileSystem,
+    root: &PathUri,
+    sandbox: &FileSystemSandboxContext,
+) -> std::io::Result<EvidenceStore> {
+    if let Some(path) = bound_kd4_store(fs, root, sandbox).await {
+        return Ok(EvidenceStore::BoundKd4(path));
+    }
+    Ok(relocated_kda_store(fs, root, sandbox)
+        .await?
+        .map_or(EvidenceStore::Local, EvidenceStore::RelocatedKda))
+}
+
+/// The fixed sibling location is only a candidate. Its marker must name the
+/// source root found by the caller, never merely a checkout of the same name.
+async fn bound_kd4_store(
+    fs: &dyn ExecutorFileSystem,
+    root: &PathUri,
+    sandbox: &FileSystemSandboxContext,
+) -> Option<PathUri> {
+    if !root.basename().is_some_and(|name| name.eq_ignore_ascii_case("kd4")) {
+        return None;
+    }
+    let parent = root.parent()?;
+    for kdr in ["KDR", "kdr"] {
+        let store = parent.join(&format!("{kdr}/.codex/kd4-fix-evidence")).ok()?;
+        if bound_kd4_repository(fs, root, &store, sandbox).await.is_some() {
+            return Some(store);
+        }
+    }
+    None
+}
+
+async fn bound_kd4_repository(
+    fs: &dyn ExecutorFileSystem,
+    root: &PathUri,
+    store: &PathUri,
+    sandbox: &FileSystemSandboxContext,
+) -> Option<()> {
+    let marker_path = store.join("repository.json").ok()?;
+    let (marker, _) = read_json(fs, &marker_path, REPOSITORY_MARKER_BYTES, sandbox).await?;
+    if marker["schema_version"] != 1 {
+        return None;
+    }
+    let repository = Path::new(marker["repository"].as_str()?);
+    if !repository.is_absolute() || repository.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let repository = AbsolutePathBuf::from_absolute_path_checked(repository).ok()?;
+    let native_root = root.to_abs_path().ok()?;
+    if repository.as_path() != native_root.as_path() {
+        if !cfg!(windows)
+            || !same_path(
+                &repository.as_path().to_str()?.replace('\\', "/"),
+                &native_root.as_path().to_str()?.replace('\\', "/"),
+            )
+        {
+            return None;
+        }
+        // Windows can have case-sensitive directories. Confirm an apparent
+        // alias through the same sandbox instead of binding a different root.
+        let repository = PathUri::from_abs_path(&repository);
+        if fs.canonicalize(&repository, Some(sandbox)).await.ok()?
+            != fs.canonicalize(root, Some(sandbox)).await.ok()?
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn evidence_paths(
+    root: &PathUri,
+    relocated_store: Option<&PathUri>,
+    filename: &str,
+) -> std::io::Result<Vec<PathUri>> {
+    if let Some(store) = relocated_store {
+        return Ok(vec![store.join(filename).map_err(std::io::Error::other)?]);
+    }
+    Ok(vec![
+        root.join(&format!(".local/evidence/fixes/{filename}")).map_err(std::io::Error::other)?,
+        root.join(&format!(".codex/fix-evidence/{filename}")).map_err(std::io::Error::other)?,
+    ])
+}
 
 fn bounded_ledger_snapshot(repositories: &[Value], budget: usize) -> Option<String> {
     let full = json!({"repositories": repositories}).to_string();
@@ -101,22 +263,33 @@ pub(crate) async fn ledger_context(step: &crate::session::step_context::StepCont
                 vec![".git".into(), ".local/evidence/fixes/ledger-view.json".into(), ".codex/fix-evidence/ledger-view.json".into()],
                 FindUpErrorPolicy::Propagate, Some(&sandbox)).await?;
             let Some(root) = root else { continue; };
-            let paths = [root.join(".local/evidence/fixes/ledger-view.json").map_err(std::io::Error::other)?,
-                root.join(".codex/fix-evidence/ledger-view.json").map_err(std::io::Error::other)?];
-            let Some(path) = fs.first_regular_file(&paths, Some(&sandbox)).await? else { continue; };
-            let Some((view, _)) = read_json(fs.as_ref(), &path, LEDGER_VIEW_BYTES, &sandbox).await else {
-                repositories.push(json!({"ledger":path.to_string(),"coverage":"unavailable"})); continue;
+            let store = evidence_store(fs.as_ref(), &root, &sandbox).await?;
+            let paths = evidence_paths(&root, store.directory(), "ledger-view.json")?;
+            let path = if store.is_bound_kd4() {
+                // A bound store with no readable view still has a recovery locator.
+                paths.into_iter().next()
+            } else {
+                fs.first_regular_file(&paths, Some(&sandbox)).await?
             };
-            let Some(fixes) = view["fixes"].as_array() else {
-                repositories.push(json!({"ledger":path.to_string(),"coverage":"unavailable"})); continue;
+            let Some(path) = path else { continue; };
+            let view = read_json(fs.as_ref(), &path, LEDGER_VIEW_BYTES, &sandbox).await;
+            let mut repository = if let Some((view, fixes)) = view.as_ref()
+                .and_then(|(view, _)| view["fixes"].as_array().map(|fixes| (view, fixes)))
+            {
+                let unresolved: Vec<Value> = fixes.iter().filter(|f| f["status"] != "verified_closed" && f["status"] != "superseded")
+                    .take(8).map(|f| json!({"id":f["id"],"status":f["status"],"missing_conditions":f["missing_conditions"]})).collect();
+                json!({"ledger":path.to_string(),"revision":view["revision"],
+                    "recorded_at_ns":view["recorded_at_ns"],"unresolved":unresolved,
+                    "unresolved_omitted":fixes.iter().filter(|f| f["status"] != "verified_closed" && f["status"] != "superseded").count().saturating_sub(8),
+                    "closed_count":fixes.iter().filter(|f| f["status"] == "verified_closed").count(),
+                    "evidence_gaps":view["evidence_gaps"]})
+            } else {
+                json!({"ledger":path.to_string(),"coverage":"unavailable"})
             };
-            let unresolved: Vec<Value> = fixes.iter().filter(|f| f["status"] != "verified_closed" && f["status"] != "superseded")
-                .take(8).map(|f| json!({"id":f["id"],"status":f["status"],"missing_conditions":f["missing_conditions"]})).collect();
-            repositories.push(json!({"ledger":path.to_string(),"revision":view["revision"],
-                "recorded_at_ns":view["recorded_at_ns"],"unresolved":unresolved,
-                "unresolved_omitted":fixes.iter().filter(|f| f["status"] != "verified_closed" && f["status"] != "superseded").count().saturating_sub(8),
-                "closed_count":fixes.iter().filter(|f| f["status"] == "verified_closed").count(),
-                "evidence_gaps":view["evidence_gaps"]}));
+            if store.directory().is_some() {
+                repository["repo_root"] = json!(root.to_abs_path()?.as_path().to_string_lossy());
+            }
+            repositories.push(repository);
         }
         if repositories.is_empty() {
             // No captured ledger is not confirmed absence when selected environments
@@ -164,7 +337,8 @@ async fn record_ledger_overlap(req: &ApplyPatchRequest, turn: &TurnContext, chan
     let root = codex_file_system::find_nearest_ancestor_with_markers(fs.as_ref(), &directory,
         vec![".git".into(), ".local/evidence/fixes/ledger-view.json".into(), ".codex/fix-evidence/ledger-view.json".into()],
         FindUpErrorPolicy::Ignore, Some(&sandbox)).await.ok().flatten()?;
-    let paths = [root.join(".local/evidence/fixes/ledger-view.json").ok()?, root.join(".codex/fix-evidence/ledger-view.json").ok()?];
+    let store = evidence_store(fs.as_ref(), &root, &sandbox).await.ok()?;
+    let paths = evidence_paths(&root, store.directory(), "ledger-view.json").ok()?;
     let path = fs.first_regular_file(&paths, Some(&sandbox)).await.ok().flatten()?;
     let (view, _) = read_json(fs.as_ref(), &path, LEDGER_VIEW_BYTES, &sandbox).await?;
     let root_native = root.to_abs_path().ok()?;
@@ -207,6 +381,7 @@ async fn record_ledger_overlap(req: &ApplyPatchRequest, turn: &TurnContext, chan
         "overlaps":overlaps,"affected":affected,"warning_delivery":"patch_diagnostic; provider delivery unmeasured"});
     let bytes = serde_json::to_vec(&observation).ok()?;
     if bytes.len() > 256*1024 { return Some(json!({"kind":"fix_ledger_overlap","advisory_only":true,"persistence":"unavailable_oversized"})); }
+    // The selected view's owner also owns the overlap inbox.
     let destination = path.parent()?.join("overlaps").ok()?;
     let event_path = destination.join(&format!("{}.json",uuid::Uuid::new_v4())).ok()?;
     let saved = async {
@@ -232,6 +407,7 @@ struct Memory {
 
 #[derive(Default)]
 struct RootMemory {
+    store: EvidenceStore,
     index: EvidenceFile,
     ledger: EvidenceFile,
     history: EvidenceFile,
@@ -552,15 +728,28 @@ async fn lookup(
     let root = state.directories.get(&key)?.as_ref()?.clone();
     let root_key = root.to_string();
     if state.roots.len() >= 8 && !state.roots.contains_key(&root_key) { return None; }
+    let store = evidence_store(fs, &root, sandbox).await.ok()?;
+    let bound_kd4 = store.is_bound_kd4();
+    let index_paths = evidence_paths(&root, store.directory(), "index.json").ok()?;
+    let ledger_paths = evidence_paths(&root, store.directory(), "ledger-view.json").ok()?;
     let root_memory = state.roots.entry(root_key.clone()).or_default();
-    let index_paths = [root.join(".local/evidence/fixes/index.json").ok()?,
-        root.join(".codex/fix-evidence/index.json").ok()?];
-    let ledger_paths = [root.join(".local/evidence/fixes/ledger-view.json").ok()?,
-        root.join(".codex/fix-evidence/ledger-view.json").ok()?];
+    if root_memory.store != store {
+        // Do not carry a former owner's availability, inputs or locators
+        // across a marker change; keep the advisory revision monotonic.
+        root_memory.store = store;
+        root_memory.index = EvidenceFile::default();
+        root_memory.ledger = EvidenceFile::default();
+        root_memory.history = EvidenceFile::default();
+        if bound_kd4 {
+            root_memory.index.last_path = index_paths.first().cloned();
+            root_memory.ledger.last_path = ledger_paths.first().cloned();
+        }
+        root_memory.needs_rebuild = true;
+    }
     root_memory.needs_rebuild |= root_memory.index.refresh(fs, &index_paths, FIX_REGISTRY_BYTES, sandbox,
-        |v| v["schema_version"] == 1 && v["fixes"].is_array(), false, false).await;
+        |v| v["schema_version"] == 1 && v["fixes"].is_array(), false, bound_kd4).await;
     root_memory.needs_rebuild |= root_memory.ledger.refresh(fs, &ledger_paths, LEDGER_VIEW_BYTES, sandbox,
-        |v| v["fixes"].is_array(), true, false).await;
+        |v| v["fixes"].is_array(), true, bound_kd4).await;
     let history_path = root_memory.index.current()
         .and_then(|(index, _)| index["benchmark_advisories"].as_str())
         .and_then(|link| root_memory.index.last_path.as_ref()?.parent()?.join(link).ok());

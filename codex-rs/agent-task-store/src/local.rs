@@ -7,6 +7,9 @@ mod dependency_readiness;
 #[path = "edit_intents.rs"]
 mod edit_intents;
 pub use edit_intents::{EditIntent, EditIntentRegion, EditIntentWarning};
+#[path = "followup_coverage.rs"]
+mod followup_coverage;
+pub use followup_coverage::{FollowupCoverage, FollowupSettlement};
 #[path = "partial_results.rs"]
 mod partial_results;
 pub use partial_results::AgentPartialResult;

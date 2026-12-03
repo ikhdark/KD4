@@ -1473,6 +1473,7 @@ impl UnifiedExecProcessManager {
             output_ranges: None,
             process_output,
             error: Some(message.clone()),
+            sandbox_denied: process.sandbox_denied(),
             validation: process.validation(),
             event_call_id: metadata.call_id,
             chunk_id: generate_chunk_id(),
@@ -2018,10 +2019,7 @@ impl UnifiedExecProcessManager {
                     process_id,
                     ..
                 } => (Some(process_id), exit_code, true),
-                ProcessStatus::Exited { exit_code, .. } => {
-                    process.check_for_sandbox_denial_with_text(&text).await?;
-                    (Some(process_id), exit_code, true)
-                }
+                ProcessStatus::Exited { exit_code, .. } => (Some(process_id), exit_code, true),
                 ProcessStatus::Unknown => {
                     return Err(UnifiedExecError::UnknownProcessId { process_id });
                 }
@@ -2054,9 +2052,6 @@ impl UnifiedExecProcessManager {
                 None => completion_pending = true,
             }
 
-            if tool_history_error.is_none() && failure.is_none() {
-                process.check_for_sandbox_denial_with_text(&text).await?;
-            }
             (None, exit_code, true)
         };
 
@@ -2086,6 +2081,7 @@ impl UnifiedExecProcessManager {
                 None
             },
             error: failure.clone(),
+            sandbox_denied: process.sandbox_denied(),
             validation: process.validation(),
             environment_receipt: process.environment_receipt(),
             event_call_id: context.call_id.clone(),
@@ -2677,6 +2673,7 @@ impl UnifiedExecProcessManager {
                 None
             },
             error: input_error,
+            sandbox_denied: process.sandbox_denied(),
             environment_receipt: process.environment_receipt(),
             validation: process.validation(),
             event_call_id,
@@ -2751,6 +2748,7 @@ impl UnifiedExecProcessManager {
         let mut buffer = output_buffer.lock().await;
         let mut store = self.process_store.lock().await;
         response.stream_chunks = stream_chunks;
+        response.sandbox_denied |= response.process_exited && process.sandbox_denied();
         let Some(id) = response.process_id else {
             return;
         };
@@ -2834,6 +2832,7 @@ impl UnifiedExecProcessManager {
         let mut response = ExecCommandToolOutput {
             stream_chunks: snapshot.stream_chunks(stream_ranges.as_ref()),
             process_output: Some(snapshot), error: process.failure_message(),
+            sandbox_denied: process.sandbox_denied(),
             environment_receipt: process.environment_receipt(),
             validation: process.validation(), event_call_id: entry.call_id,
             chunk_id: generate_chunk_id(), wall_time,
@@ -2955,6 +2954,7 @@ impl UnifiedExecProcessManager {
             process_output: None,
             environment_receipt: handles.process.environment_receipt(),
             error,
+            sandbox_denied: handles.process.sandbox_denied(),
             validation: handles.process.validation(),
             event_call_id: handles.call_id.clone(),
             chunk_id: generate_chunk_id(),
@@ -3574,6 +3574,7 @@ impl UnifiedExecProcessManager {
             .map(|result| result.output)
             .map_err(|err| match err {
                 ToolError::Denied(message) => UnifiedExecError::PermissionDenied { message },
+                ToolError::ApprovalRefused(failure) => UnifiedExecError::ApprovalRefused(failure),
                 ToolError::Codex(CodexErr::Io(error))
                     if error.get_ref().is_some_and(<dyn std::error::Error + std::marker::Send + std::marker::Sync + 'static>::is::<UnifiedExecError>) =>
                 {

@@ -110,7 +110,16 @@ impl ToolExecutor<ToolInvocation> for WriteStdinHandler {
 fn completed_process_output(
     mut result: serde_json::Value,
 ) -> Box<dyn crate::tools::context::ToolOutput> {
-    let success = result["success"].as_bool();
+    let executor_sandbox_denial = result
+        .pointer("/tool_failure/details/permission_denial/source")
+        .and_then(serde_json::Value::as_str)
+        == Some("executor_sandbox");
+    let success = if executor_sandbox_denial {
+        result["success"] = false.into();
+        Some(false)
+    } else {
+        result["success"].as_bool()
+    };
     let mut retained_signal = result.as_object_mut()
         .and_then(|result| result.remove("_sampling_request_signal"))
         .or_else(|| (success == Some(false)).then(|| serde_json::json!({
@@ -122,7 +131,7 @@ fn completed_process_output(
     {
         let signal = retained_signal.get_or_insert_with(|| serde_json::json!({}));
         // Do not overwrite the owner's verdict (e.g. confirmed cancellation).
-        if !signal["collected_command_passed"].is_boolean() {
+        if executor_sandbox_denial || !signal["collected_command_passed"].is_boolean() {
             signal["collected_command_passed"] = serde_json::json!(success && result["exit_code"] == 0);
         }
         if result["output_drained"] == false {
@@ -133,6 +142,9 @@ fn completed_process_output(
         // Checkpoint-only recovery proves exit, not success or failure.
         // Preserve the evidence as data without certifying the operation.
         codex_tools::JsonToolOutput::skipped(result).with_code_mode_failure_as_data()
+    } else if executor_sandbox_denial {
+        codex_tools::JsonToolOutput::with_success(result, Some(false))
+            .with_code_mode_failure_as_data()
     } else {
         codex_tools::JsonToolOutput::with_success(result, success)
     };

@@ -259,12 +259,17 @@ impl ResponseLifecycle {
         event: &ResponsesStreamEvent<'_>,
         identity: Option<&ItemIdentity>,
     ) -> Result<(), ResponsesEventError> {
-        let supplied_response_id = event
+        let nested_response_id = event
             .response
             .as_ref()
             .and_then(|response| response.id.as_ref())
-            .and_then(Value::as_str)
-            .or(event.response_id.as_deref());
+            .and_then(Value::as_str);
+        let outer_response_id = event.response_id.as_deref();
+        if matches!((nested_response_id, outer_response_id), (Some(nested), Some(outer)) if nested != outer)
+        {
+            return Err(invalid("event carries conflicting response ids"));
+        }
+        let supplied_response_id = nested_response_id.or(outer_response_id);
         if supplied_response_id.is_some_and(|id| self.connection.responses.contains(id))
             || identity
                 .is_some_and(|item| item.keys().any(|key| self.connection.items.contains(&key)))

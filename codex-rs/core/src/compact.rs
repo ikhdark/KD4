@@ -56,6 +56,7 @@ use std::sync::Arc;
 
 use crate::Prompt;
 use crate::client::ModelClientSession;
+use crate::client_common::ResponseAttemptIdentity;
 use crate::client_common::ResponseEvent;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSnapshot;
@@ -712,6 +713,7 @@ async fn run_compact_task_inner_impl(
                             sess.record_compaction_token_usage(
                                 turn_context.as_ref(),
                                 output.token_usage.as_ref(),
+                                output.attempt_identity.as_ref(),
                             )
                             .await?;
                             let summary_raw =
@@ -958,6 +960,7 @@ fn local_compaction_prompt_items(turn_input: &[ResponseItem]) -> Vec<ResponseIte
 struct LocalCompactionOutput {
     items: Vec<ResponseItem>,
     token_usage: Option<TokenUsage>,
+    attempt_identity: Option<ResponseAttemptIdentity>,
 }
 
 async fn drain_to_completed(
@@ -995,6 +998,7 @@ async fn drain_to_completed(
         sess.update_rate_limits(turn_context, snapshot.clone()).await;
     }
     let mut stream = stream_result?;
+    let attempt_identity = stream.attempt_identity().cloned();
     let mut items = Vec::new();
     let mut model_stream_processing_handoff: Option<crate::turn_timing::TurnTimingGuard> = None;
     loop {
@@ -1022,8 +1026,12 @@ async fn drain_to_completed(
                         .turn_timing_state
                         .record_generation_token_usage(token_usage.as_ref());
                     if let Some(usage) = token_usage.as_ref() {
-                        sess.record_compaction_token_usage(turn_context, Some(usage))
-                            .await?;
+                        sess.record_compaction_token_usage(
+                            turn_context,
+                            Some(usage),
+                            attempt_identity.as_ref(),
+                        )
+                        .await?;
                     }
                 }
                 let error = error.into_response_error();
@@ -1057,7 +1065,11 @@ async fn drain_to_completed(
                 sess.update_rate_limits(turn_context, snapshot).await;
             }
             ResponseEvent::Completed { token_usage, .. } => {
-                return Ok(LocalCompactionOutput { items, token_usage });
+                return Ok(LocalCompactionOutput {
+                    items,
+                    token_usage,
+                    attempt_identity,
+                });
             }
             _ => continue,
         }

@@ -28,6 +28,7 @@ use tracing::warn;
 use crate::agent::AgentRegistry;
 use crate::agent::control::FollowupTurn;
 use crate::agent::control::FollowupWake;
+use crate::agent::task_coordinator::UnscopedFollowupWake;
 use crate::codex_thread::BackgroundTerminalInfo;
 use crate::config::Config;
 use crate::context::ContextualUserFragment;
@@ -790,6 +791,47 @@ impl Session {
         let rebind = self
             .rebind_selected_start_validation(&mut turn_context, selected.validation_origin.as_ref())
             .await?;
+        // The selected envelope owns both wake and validation provenance. A
+        // replacement attempt may use neither. Keep the exact binding through
+        // installation; turn preparation rechecks it before polling the model.
+        let typed_followup = if let Some(mail) = selected.tool_followup_mail.as_ref() {
+            let coordinator = self.services.agent_control.task_coordinator();
+            let qualification = match mail.typed_followup {
+                Some(attempt) => coordinator
+                    .lock_active_typed_followup(attempt, &mail.recipient, self.thread_id)
+                    .await
+                    .map(|active| {
+                        let stale = active.is_none();
+                        (active, stale)
+                    }),
+                None => coordinator
+                    .receiver_has_typed_binding(&mail.recipient, self.thread_id)
+                    .await
+                    .map(|typed| (None, typed)),
+            }.map_err(std::io::Error::other);
+            match qualification {
+                Ok((active, false)) => {
+                    if active.is_none() {
+                        turn_context.extension_data.get_or_init(|| UnscopedFollowupWake);
+                    }
+                    active
+                }
+                checked => {
+                    let result = match checked {
+                        Ok((_, true)) => self.discard_stale_followup(mail).await,
+                        Err(error) => Err(error),
+                        Ok((_, false)) => unreachable!(),
+                    };
+                    self.recover_cancelled_taskless_placeholder(&turn_state).await;
+                    startup_guard.disarm();
+                    result?;
+                    // Let pending-work scheduling select the next valid wake.
+                    return Err(CodexErr::TurnAborted);
+                }
+            }
+        } else {
+            None
+        };
         let publish_validation = rebind
             || (regular && !child && explicit_input
                 && turn_context.validation_root_turn
@@ -852,6 +894,9 @@ impl Session {
                 } else {
                     None
                 };
+                if let Some(active) = typed_followup.as_ref() {
+                    turn_context.agent_task_binding.get_or_init(|| Some(active.binding.clone()));
+                }
                 let task_cancellation_token = cancellation_token.child_token();
                 let lifecycle_token_usage = token_usage_at_turn_start.clone();
                 let (start_tx, start_rx) = oneshot::channel::<()>();
@@ -945,6 +990,7 @@ impl Session {
                 Ok(start_tx)
             }
         };
+        drop(typed_followup);
         let start_tx = match start_tx {
             Ok(start_tx) => start_tx,
             Err(error) => {

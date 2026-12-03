@@ -18,6 +18,8 @@ pub(crate) enum UnifiedExecError {
     LaunchInputRefused { message: String, kind: &'static str },
     #[error("Command denied: {message}")]
     PermissionDenied { message: String },
+    #[error("Command approval did not permit execution: {}", .0.message)]
+    ApprovalRefused(Box<codex_protocol::tool_failure::ToolFailure>),
     /// Cancellation won before the request reached its launch boundary: no
     /// spawn, remote start or prepared-host hand-off was attempted.
     #[error("unified exec cancelled before launch; the command was not started")]
@@ -86,15 +88,4 @@ impl UnifiedExecError {
         }
     }
 
-    pub(crate) fn sandbox_denied_with_artifact(
-        message: String,
-        output: ExecToolCallOutput,
-        raw_output_artifact: Option<RawOutputArtifact>,
-    ) -> Self {
-        Self::SandboxDenied {
-            message,
-            output: Box::new(output),
-            raw_output_artifact,
-        }
-    }
 }

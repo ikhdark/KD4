@@ -11,6 +11,8 @@ use codex_thread_store::LiveThread;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::agent::task_coordinator::TypedFollowupAttempt;
+
 use super::session::SessionStorageOwnership;
 
 // Includes the bounded live mailbox, the transferred prefix, and dedup IDs for
@@ -23,6 +25,12 @@ pub(super) struct MailboxSnapshot {
     generation: Uuid,
     pub(super) pending: Vec<InterAgentCommunication>,
     pub(super) superseded: VecDeque<ResponseItemId>,
+    // Host-only metadata; the pending envelope retains its existing wire shape.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(super) typed_followups: HashMap<ResponseItemId, TypedFollowupAttempt>,
+    // Non-model terminal dispositions are also exact retry fences.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub(super) stale_followups: HashSet<ResponseItemId>,
 }
 
 impl Default for MailboxSnapshot {
@@ -31,6 +39,8 @@ impl Default for MailboxSnapshot {
             generation: Uuid::nil(),
             pending: Vec::new(),
             superseded: VecDeque::new(),
+            typed_followups: HashMap::new(),
+            stale_followups: HashSet::new(),
         }
     }
 }
@@ -50,6 +60,15 @@ pub(super) struct MailboxStorage {
     // across failed writes without giving the envelopes live delivery again.
     reclamation_debt: HashSet<ResponseItemId>,
     pub(super) snapshot: MailboxSnapshot,
+}
+
+#[derive(Default)]
+pub(super) struct MailboxRolloutFacts {
+    pub(super) recorded: HashSet<ResponseItemId>,
+    pub(super) consumed: HashSet<ResponseItemId>,
+    // Only one matching native response item with a stamped receiver turn
+    // can confirm typed coverage. Legacy or ambiguous records cannot.
+    pub(super) typed_turns: HashMap<ResponseItemId, Option<String>>,
 }
 
 impl MailboxStorage {
@@ -101,6 +120,7 @@ impl MailboxStorage {
             next.pending.retain(|mail| {
                 !mail.id.as_ref().is_some_and(|id| self.reclamation_debt.contains(id))
             });
+            next.typed_followups.retain(|id, _| !self.reclamation_debt.contains(id));
         }
         next
     }
@@ -110,36 +130,41 @@ impl MailboxStorage {
     pub(super) async fn recorded_ids(
         &self,
         rollout_path: &Path,
-    ) -> io::Result<(HashSet<ResponseItemId>, HashSet<ResponseItemId>)> {
+    ) -> io::Result<MailboxRolloutFacts> {
         let pending: HashMap<_, _> = self.snapshot.pending.iter()
             .filter_map(|mail| mail.id.as_ref().map(|id| (id, mail)))
             .collect();
-        let mut recorded = HashSet::new();
-        let mut consumed = HashSet::new();
+        let mut facts = MailboxRolloutFacts::default();
         if pending.is_empty() && self.snapshot.generation.is_nil() {
-            return Ok((recorded, consumed));
+            return Ok(facts);
         }
         let (thread_id, _) = codex_rollout::RolloutRecorder::for_each_rollout_item(rollout_path, |item| {
-            let (id, author, recipient) = match &item {
-                RolloutItem::ResponseItem(ResponseItem::AgentMessage { id: Some(id), author, recipient, .. }) => {
-                    (id, author.as_str(), recipient.as_str())
-                }
+            let (id, author, recipient, turn_id) = match &item {
+                RolloutItem::ResponseItem(response @ ResponseItem::AgentMessage {
+                    id: Some(id), author, recipient, ..
+                }) => (id, author.as_str(), recipient.as_str(), response.turn_id()),
                 RolloutItem::InterAgentCommunication(InterAgentCommunication {
                     id: Some(id), author, recipient, ..
-                }) => (id, author.as_str(), recipient.as_str()),
+                }) => (id, author.as_str(), recipient.as_str(), None),
                 _ => return,
             };
-            consumed.insert(id.clone());
-            if pending.get(id).is_some_and(|mail| {
+            facts.consumed.insert(id.clone());
+            let matches = pending.get(id).is_some_and(|mail| {
                 mail.author.as_str() == author && mail.recipient.as_str() == recipient
-            }) {
-                recorded.insert(id.clone());
+            });
+            if matches {
+                facts.recorded.insert(id.clone());
+            }
+            if self.snapshot.typed_followups.contains_key(id) {
+                facts.typed_turns.entry(id.clone())
+                    .and_modify(|turn| *turn = None)
+                    .or_insert_with(|| turn_id.filter(|_| matches).map(str::to_owned));
             }
         }).await?;
         if thread_id != Some(self.id) {
             return Err(io::Error::other("durable mailbox receiver rollout identity changed"));
         }
-        Ok((recorded, consumed))
+        Ok(facts)
     }
 
     pub(super) async fn confirm_current(&mut self) -> io::Result<()> {
@@ -293,6 +318,16 @@ fn read_snapshot(path: &Path) -> io::Result<MailboxSnapshot> {
     let snapshot: MailboxSnapshot = serde_json::from_slice(&bytes)?;
     if snapshot.generation.is_nil() || snapshot.pending.iter().any(|mail| mail.id.is_none()) {
         return Err(io::Error::other("invalid durable mailbox snapshot identity"));
+    }
+    let trigger_ids: HashSet<_> = snapshot.pending.iter()
+        .filter(|mail| mail.trigger_turn)
+        .filter_map(|mail| mail.id.as_ref())
+        .collect();
+    if snapshot.typed_followups.keys().any(|id| !trigger_ids.contains(id))
+        || snapshot.pending.iter().any(|mail| mail.id.as_ref().is_some_and(|id|
+            snapshot.stale_followups.contains(id)))
+    {
+        return Err(io::Error::other("invalid durable follow-up disposition"));
     }
     Ok(snapshot)
 }

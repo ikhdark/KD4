@@ -4,6 +4,7 @@
 //! resulting `InterAgentCommunication` should wake the target immediately.
 
 use super::*;
+use crate::agent::task_coordinator::TypedFollowupAttempt;
 use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
 use crate::tools::context::FunctionToolOutput;
@@ -418,6 +419,7 @@ async fn handle_message_string_tool(
             "Follow-up tasks can't target the root agent".to_string(),
         ).into());
     }
+    let mut typed_followup = None;
     if mode == MessageDeliveryMode::TriggerTurn {
         let coordinator = session.services.agent_control.task_coordinator();
         if let Some(binding) = coordinator
@@ -456,7 +458,19 @@ async fn handle_message_string_tool(
                     ),
                 ).into());
             }
+            if authorization.admission_origin == AssignmentAdmissionOrigin::Typed {
+                typed_followup = Some(TypedFollowupAttempt {
+                    assignment_id: binding.assignment_id,
+                    attempt_id: binding.attempt_id,
+                });
+            }
         }
+    }
+    if cancellation_token.is_cancelled() {
+        return Err(message_refusal(
+            ToolFailureCode::Cancelled,
+            "agent message cancelled before loading the receiver",
+        ).into());
     }
     // Queue-only delivery has an existing retained owner even when the runtime
     // is cold. Reload only when there is no usable queue, or a turn is required.
@@ -476,10 +490,12 @@ async fn handle_message_string_tool(
         ).into());
     }
     let coverage_id = if mode == MessageDeliveryMode::TriggerTurn {
-        session
-            .retain_delegation_coverage(&turn, &call_id, /*standalone_batch*/ false, /*completed_batch*/ None)
-            .await
-            .map_err(|error| {
+        let retained = if typed_followup.is_some() {
+            session.retain_typed_followup_coverage(&turn, &call_id).await
+        } else {
+            session.retain_delegation_coverage(&turn, &call_id, /*standalone_batch*/ false, /*completed_batch*/ None).await
+        };
+        retained.map_err(|error| {
                 FunctionCallError::RespondToModel(format!(
                     "followup_task: parent coverage could not be retained; no worker was woken: {error}"
                 ))
@@ -488,12 +504,63 @@ async fn handle_message_string_tool(
         None
     };
 
+    if cancellation_token.is_cancelled() {
+        let mut failure = ToolFailure::handler_refusal(
+            ToolFailureCode::Cancelled,
+            "agent message cancelled before mailbox admission",
+            "agent_message",
+        );
+        if let Some(coverage_id) = coverage_id {
+            failure.effects = ToolEffectsState::Reported;
+            failure.details = Some(serde_json::json!({ "coverage_id": coverage_id }));
+        }
+        return Err(FunctionCallError::structured(failure).into());
+    }
+
+    if let (Some(attempt), Some(coverage_id)) = (typed_followup, coverage_id.as_deref()) {
+        let coordinator = control.task_coordinator();
+        let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else {
+            return Err(message_refusal(
+                ToolFailureCode::RequiredOperationBlocked,
+                "follow-up coverage owner is unavailable; no message was sent",
+            ).into());
+        };
+        store.register_followup_coverage(codex_agent_task_store::FollowupCoverage {
+            root_session_id: &root,
+            sender_thread_id: &session.thread_id.to_string(),
+            turn_id: &turn.sub_id,
+            call_id: &call_id,
+            coverage_id,
+            receiver_thread_id: &receiver_thread_id.to_string(),
+            assignment_id: attempt.assignment_id,
+            attempt_id: attempt.attempt_id,
+            message_id: &identity,
+        }).await.map_err(|error| message_refusal(
+            ToolFailureCode::RequiredOperationBlocked,
+            format!("follow-up coverage was not bound; no message was sent: {error}"),
+        ))?;
+        // Do not cross the mailbox boundary on an observed cancellation,
+        // including while joining the durable coverage registration.
+        if cancellation_token.is_cancelled() {
+            let mut failure = ToolFailure::handler_refusal(
+                ToolFailureCode::Cancelled,
+                "agent message cancelled after coverage registration but before mailbox admission",
+                "agent_message",
+            );
+            failure.effects = ToolEffectsState::Reported;
+            failure.details = Some(serde_json::json!({ "coverage_id": coverage_id }));
+            return Err(FunctionCallError::structured(failure).into());
+        }
+    }
+
     // Once queued, settle acknowledgement and ownership even if the observer
     // is cancelled. The runtime commit barrier joins this exact handoff.
     let result = session
         .services
         .agent_control
-        .send_inter_agent_communication(receiver_thread_id, communication, context)
+        .send_inter_agent_communication_for_attempt(
+            receiver_thread_id, communication, context, typed_followup,
+        )
         .await
         .map_err(|err| {
             // The queue's InvalidRequest checks are all before envelope ownership.

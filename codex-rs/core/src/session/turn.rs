@@ -73,6 +73,7 @@ use prepared_prompt::prepared_prompt_admission;
 use sampling_retry::SamplingAttemptProgress;
 use sampling_retry::run_sampling_request;
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -1757,7 +1758,12 @@ pub(crate) fn run_turn<'a>(
                                 user_intent_epoch,
                             ) {
                                 ObligationStoppingDecision::Allow => None,
-                                ObligationStoppingDecision::Continue(text) => {
+                                ObligationStoppingDecision::Continue(mut text) => {
+                                    if ordinary_root
+                                        && tool_surface::request_user_input_eligible(turn_context.as_ref())
+                                    {
+                                        text.push_str(" This deferred answer has not been published. If a specific decision or action only the user can provide would advance authorized work, use request_user_input when available.");
+                                    }
                                     if let Some(plan) = turn_execution.unresolved_plan() {
                                         super::turn_execution::hold_exact_read_for_obligation(
                                             sess.as_ref(),
@@ -3647,6 +3653,11 @@ async fn inspect_inputs(
         {
             continue;
         }
+        if let TurnInput::InterAgentCommunication(mail) = input_item
+            && !sess.inspect_inter_agent_followup(turn_context, mail).await?
+        {
+            continue;
+        }
         let hook_outcome = inspect_pending_input(sess, turn_context, input_item).await;
         if hook_outcome.should_stop {
             if let TurnInput::UserInput { identity, .. } = input_item
@@ -3999,6 +4010,7 @@ fn try_run_sampling_request<'a>(
     pending_tool_manifest: Arc<Mutex<Option<codex_protocol::protocol::ToolManifestItem>>>,
     authoring_epoch: u64,
     cancellation_token: CancellationToken,
+    accepted_tool_items: &'a mut HashMap<ResponseItemId, ResponseItem>,
     attempt_progress: &'a mut SamplingAttemptProgress,
 ) -> impl std::future::Future<Output = CodexResult<SamplingRequestResult>> + 'a {
     Box::pin(async move {
@@ -4654,6 +4666,25 @@ fn try_run_sampling_request<'a>(
             match event {
                 ResponseEvent::Created => {}
                 ResponseEvent::OutputItemDone(mut item) => {
+                    // A call ID alone is not replay evidence: a new provider
+                    // response can reuse it, and the recorder remaps collisions.
+                    let provider_item_id = item.id().filter(|id| !id.is_empty());
+                    if let Some(accepted) = provider_item_id.and_then(|id| accepted_tool_items.get(id)) {
+                        active_tool_argument_diff_consumer = None;
+                        if accepted == &item {
+                            continue;
+                        }
+                        break Err(CodexErr::Fatal(
+                            "provider reused an accepted tool item ID with different content".into(),
+                        ));
+                    }
+                    let accepted_tool_candidate = provider_item_id
+                        .filter(|_| match &item {
+                            ResponseItem::FunctionCall { .. } | ResponseItem::CustomToolCall { .. } => true,
+                            ResponseItem::ToolSearchCall { execution, .. } => execution == "client",
+                            _ => false,
+                        })
+                        .map(|id| (id.clone(), item.clone()));
                     attempt_progress.accepted_output = true;
                     assign_missing_streamed_response_item_id(&mut item, active_item.as_ref());
                     if let Some((_, mut consumer)) = active_tool_argument_diff_consumer.take()
@@ -4724,6 +4755,9 @@ fn try_run_sampling_request<'a>(
                         Err(err) => break Err(err),
                     };
                     if let Some(tool_future) = output_result.tool_future {
+                        if let Some((id, item)) = accepted_tool_candidate {
+                            accepted_tool_items.insert(id, item);
+                        }
                         // Poll every accepted call while the response is streaming. The
                         // runtime still owns repository gates, approvals and cancellation;
                         // FuturesOrdered preserves provider order when relaying results.
@@ -4747,6 +4781,10 @@ fn try_run_sampling_request<'a>(
                     tool_result_continuation |= output_result.needs_follow_up;
                 }
                 ResponseEvent::OutputItemAdded(mut item) => {
+                    // A replay still has to finalize and match before it can be ignored.
+                    if item.id().is_some_and(|id| accepted_tool_items.contains_key(id)) {
+                        continue;
+                    }
                     assign_missing_streamed_response_item_id(&mut item, /*active_item*/ None);
                     if !matches!(turn_context.session_source, SessionSource::SubAgent(_))
                         && crate::unified_exec::speculative_shell::announces_shell_work(&item)
@@ -4936,7 +4974,11 @@ fn try_run_sampling_request<'a>(
                         .extension_data
                         .insert(prompt.calibration_basis_for_provider(effective_history, 0, turn_context.provider.info().is_openai()));
                     let budget_result = sess
-                        .record_token_usage_info(&turn_context, token_usage.as_ref())
+                        .record_token_usage_info(
+                            &turn_context,
+                            token_usage.as_ref(),
+                            attempt_identity.as_ref(),
+                        )
                         .await;
                     should_emit_token_count = true;
                     completed_sampling_usage = token_usage;

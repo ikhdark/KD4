@@ -2,7 +2,6 @@
 
 import os
 import gzip
-import hashlib
 import shutil
 import subprocess
 import tarfile
@@ -13,6 +12,7 @@ import zipfile
 from pathlib import Path
 from typing import BinaryIO
 
+from scripts.common.file_digest import sha256_file
 from .layout import MANAGED_PACKAGE_PATHS
 from scripts.common.process_owner import CleanupFailed, check_operation, owned_process
 
@@ -246,7 +246,7 @@ def resolve_zstd_command(
     path = Path(path_value).resolve()
     if not path.is_file():
         raise RuntimeError(f"Pinned zstd executable does not exist: {path}")
-    actual_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    actual_digest = sha256_file(path)
     if actual_digest != expected_digest:
         raise RuntimeError(
             f"Pinned zstd digest mismatch: expected {expected_digest}, got {actual_digest}"

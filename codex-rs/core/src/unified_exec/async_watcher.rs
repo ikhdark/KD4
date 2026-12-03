@@ -971,14 +971,15 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     // The delta relay can finish its grace window before the pipe reader reaches EOF.
     // Only the process-owned reader can attest that capture has drained.
     let output_drained = process.is_some_and(UnifiedExecProcess::output_is_closed);
+    let sandbox_denied = process.is_some_and(UnifiedExecProcess::sandbox_denied);
     let failure_cause =
         failure_cause.or_else(|| process.and_then(UnifiedExecProcess::failure_message));
     let streams_are_exact = snapshot
         .as_ref()
         .is_some_and(|output| output.streams_are_exact)
         && !tty;
-    let search_no_match =
-        crate::tools::context::ExecCommandToolOutput::classified_search_no_match_is_success(
+    let search_no_match = !sandbox_denied
+        && crate::tools::context::ExecCommandToolOutput::classified_search_no_match_is_success(
             classified_search,
             exit_code,
             failure_cause.as_deref(),
@@ -1005,6 +1006,7 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         decoding_lossy: false,
         display_reduced: false,
         search_no_match,
+        sandbox_denied: sandbox_denied.then_some(true),
         failure_cause,
         // Preserve a readable partial command-log locator too. Recovery
         // still reports incomplete capture; the id is not a completeness claim.
@@ -1026,18 +1028,22 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
                 process.session_capabilities(tty).incarnation,
                 exit_code,
                 metadata.failure_cause.as_deref(),
+                sandbox_denied,
                 search_no_match,
                 process_exited,
                 output_drained,
             )
             .await;
         if process_exited && output_drained {
-            let mut signal = serde_json::json!({"outcome": if metadata.failure_cause.is_none()
+            let mut signal = serde_json::json!({"outcome": if !sandbox_denied
+                && metadata.failure_cause.is_none()
                 && (exit_code == Some(0) || search_no_match) { "success" } else { "failure" }});
-            let validation = process.validation();
-            crate::tools::context::attach_command_validation(&mut signal,
-                snapshot.as_ref().map(|output| output.aggregated_output.as_slice()).unwrap_or_default(),
-                validation.as_ref(), exit_code, true);
+            if !sandbox_denied {
+                let validation = process.validation();
+                crate::tools::context::attach_command_validation(&mut signal,
+                    snapshot.as_ref().map(|output| output.aggregated_output.as_slice()).unwrap_or_default(),
+                    validation.as_ref(), exit_code, true);
+            }
             session_ref.services.command_execution.retain_terminal_validation_signal(
                 process_id, parent, process.session_capabilities(tty).incarnation, signal).await;
         }
@@ -1078,6 +1084,11 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     }
     if let Some(failure) = &metadata.failure_cause {
         formatted_output = append_failure_message(formatted_output, failure);
+    }
+    if sandbox_denied {
+        formatted_output = append_failure_message(
+            formatted_output, &crate::tools::context::executor_sandbox_denial_failure().message,
+        );
     }
     let mut event_ctx = ToolEventCtx::new(
         session_ref.as_ref(),

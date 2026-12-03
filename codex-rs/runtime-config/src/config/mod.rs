@@ -181,20 +181,10 @@ pub const DEFAULT_AGENT_MAX_THREADS: Option<usize> = Some(6);
 // Compose role guidance here, including the execution templates;
 // shared audit policy belongs to
 // protocol/src/prompts/base_instructions/default.md.
-const DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT: &str = concat!(
-    include_str!("../../templates/agents/root_execution.md"),
-    "\n",
-    include_str!("../../templates/agents/assignment_contract.md"),
-);
+const DEFAULT_MULTI_AGENT_V2_ROOT_AGENT_USAGE_HINT_TEXT: &str =
+    include_str!("../../templates/agents/root_execution.md");
 const DEFAULT_MULTI_AGENT_V2_SUBAGENT_USAGE_HINT_TEXT: &str =
     include_str!("../../templates/agents/worker_execution.md");
-const DEFAULT_MULTI_AGENT_V2_SHARED_EXECUTION_TEXT: &str = concat!(
-    include_str!("../../templates/agents/dependency_liveness.md"),
-    "\n",
-    include_str!("../../templates/agents/build_handoff.md"),
-    "\n",
-    include_str!("../../templates/agents/campaign_control.md"),
-);
 const DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE: &str = "agents";
 const LEGACY_MULTI_AGENT_V2_TOOL_NAMESPACE: &str = "collaboration";
 const DEFAULT_MULTI_AGENT_V2_SHARED_USAGE_HINT_TEXT: &str =
@@ -204,7 +194,7 @@ fn default_multi_agent_v2_usage_hint_text(
     max_concurrency: usize,
 ) -> String {
     format!(
-        "{usage_hint_text}\n{DEFAULT_MULTI_AGENT_V2_SHARED_EXECUTION_TEXT}\n{DEFAULT_MULTI_AGENT_V2_SHARED_USAGE_HINT_TEXT}\nThere are {max_concurrency} available concurrency slots, meaning that up to {max_concurrency} agents can be active at once, including you."
+        "{usage_hint_text}\n{DEFAULT_MULTI_AGENT_V2_SHARED_USAGE_HINT_TEXT}\nThere are {max_concurrency} available concurrency slots, meaning that up to {max_concurrency} agents can be active at once, including you."
     )
 }
 

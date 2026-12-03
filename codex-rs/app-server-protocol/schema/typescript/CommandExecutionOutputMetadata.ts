@@ -16,6 +16,10 @@ process_exited: boolean, output_drained: boolean, aggregated_output_is_exact: bo
  */
 search_no_match: boolean,
 /**
+ * Explicit post-launch denial from the executor, not inferred from exit or text.
+ */
+sandbox_denied?: boolean,
+/**
  * Harness/observation failure, not a program exit status or stderr bytes.
  */
 failure_cause: string | null,

@@ -54,12 +54,21 @@ from scripts.build.cargo_resources import (  # noqa: E402
     run_build,
 )
 from scripts.common.atomic_json import write_json_atomic  # noqa: E402
+from scripts.common.file_digest import sha256_file as _file_sha256  # noqa: E402
 from scripts.common.generated_output_lock import repository_lock  # noqa: E402
 
 from scripts.common.tool_versions import cargo_lane_patterns  # noqa: E402
 from scripts.build.rust_tool_env import cargo_package_specs, local_rust_env  # noqa: E402
 
 from scripts.build.rust_build_status_support import (  # noqa: E402
+    BYTES_PER_GIB as BYTES_PER_GIB,
+    BYTES_PER_KIB as BYTES_PER_KIB,
+    BYTES_PER_MIB as BYTES_PER_MIB,
+    DEFAULT_LANE_SIZE_WORKERS,
+    DEFAULT_PRUNE_KEEP_WARM_PER_BASE,
+    DEFAULT_PRUNE_MAX_AGE_DAYS,
+    DEFAULT_TARGET_WARN_BYTES,
+    MAX_LANE_SIZE_WORKERS as MAX_LANE_SIZE_WORKERS,
     add_prune_arguments,
     bounded_size_workers,
     bytes_from_gib,
@@ -128,10 +137,6 @@ RUST_PROCESS_CANDIDATE_NAMES = frozenset({
     *RUST_WRAPPER_PROCESS_NAMES,
     "python", "python3", "pythonw", "sh", "bash", "zsh", "cmd",
 })
-BYTES_PER_KIB = 1024
-BYTES_PER_MIB = BYTES_PER_KIB * 1024
-BYTES_PER_GIB = BYTES_PER_MIB * 1024
-DEFAULT_TARGET_WARN_BYTES = 250 * BYTES_PER_GIB
 TIMESTAMPED_LANE_RE = re.compile(r"^(?P<base>.+)-\d{14}$")
 # Reservations create siblings `<base>-2` through `<base>-65` only. A wider
 # match would group names like `cargo-12345678` (an all-digit auto-lane
@@ -144,10 +149,6 @@ WINDOWS_RUST_PROCESS_FILTER = " OR ".join(
     for name in (*RUST_PROCESS_NAMES, *RUST_WRAPPER_PROCESS_NAMES)
 )
 WINDOWS_PROCESS_SCAN_TIMEOUT_SECONDS = 10
-DEFAULT_LANE_SIZE_WORKERS = 2
-MAX_LANE_SIZE_WORKERS = 4
-DEFAULT_PRUNE_KEEP_WARM_PER_BASE = 1
-DEFAULT_PRUNE_MAX_AGE_DAYS = 7.0
 LANE_LAST_USED_STAMP = ".lane-last-used"
 CARGO_LANES_ROOT_MARKER = ".codex-cargo-lanes-root"
 CARGO_LANES_ROOT_MARKER_CONTENT = "codex-kd cargo lanes root v1"
@@ -3479,14 +3480,6 @@ def _cargo_executables(
     return list(executables.values())
 
 
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def freeze_bundle(bundle_dir: Path, executables: Sequence[Path]) -> list[dict[str, object]]:
     """Copy built executables into a new read-only bundle while the lane is held."""
     bundle_dir.mkdir(parents=True, exist_ok=False)
@@ -4575,6 +4568,7 @@ def run_in_cargo_lane(
                         "scripts/build/rust_build_status_support.py",
                         "scripts/build/cargo_resources.py",
                         "scripts/build/rust_tool_env.py",
+                        "scripts/common/file_digest.py",
                         "scripts/common/process_owner.py",
                         "scripts/common/tool_versions.py",
                     )

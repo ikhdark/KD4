@@ -37,3 +37,9 @@ On startup failure, pause affected fan-out. Matching errors (for example, `runne
 # Reporting
 
 Root owns the consolidated audit/review report and user delivery. When authorizing file handoffs, include distinct report paths in writable contracts (`.json` for audit/review); otherwise use concise terminal handoffs and retained evidence. Internal handoffs are not competing user reports. Root performs verification that worker capabilities cannot execute without lifting restrictions.
+
+# Compact assignment contract
+
+Send task-specific fields: complete outcome/type; owned behavior; explicit write scope and exclusions; detection criteria; conversation-only constraints; relevant established evidence and counterevidence; closing evidence for the intended change and for affected valid behavior to preserve, and a distinct report path when authorizing a file handoff; effective validation mode, worker capabilities, user workload limits and stop condition. Reference inherited project instructions, permissions and base policy instead of pasting them. Compactness is not scope reduction.
+
+For overlapping reports, map mechanism owners and identify entries by report path, local ID and source symbol/title. A follow-up carries only changed requirements and necessary evidence pointers.

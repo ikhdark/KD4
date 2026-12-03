@@ -34,6 +34,7 @@ pub use local::PlanWorkerProofTarget;
 pub use local::VerifiedPlanWorkerProof;
 pub use local::{EditIntent, EditIntentRegion, EditIntentWarning};
 pub use local::LocalAgentTaskStore;
+pub use local::{FollowupCoverage, FollowupSettlement};
 pub use local::PartialResultDraft;
 pub use local::PartialResultSource;
 pub use local::PartialResultStatus;

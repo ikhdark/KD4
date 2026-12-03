@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from contextvars import ContextVar
 from scripts.common.process_owner import OwnedThreadPoolExecutor as ThreadPoolExecutor
 from scripts.common.atomic_json import write_json_atomic
+from scripts.common.file_digest import sha256_file
 from scripts.common.generated_output_lock import exclusive_file_lock
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
@@ -38,7 +39,6 @@ from .layout import remove_tree_allow_readonly
 from .layout import validate_package_dir_destination
 from .layout import validate_package_dir
 from .layout import validate_package_input_roles
-from .layout import sha256_file
 from .ripgrep import resolve_rg_bin
 from .targets import PACKAGE_VARIANTS
 from .targets import REPO_ROOT

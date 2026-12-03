@@ -656,6 +656,25 @@ impl ToolEmitter {
                 let result = Err(FunctionCallError::RespondToModel(bounded));
                 (event, result)
             }
+            Err(ToolError::ApprovalRefused(mut failure)) => {
+                let denied = failure.code == codex_protocol::tool_failure::ToolFailureCode::PermissionDenied;
+                let display = match (failure.message.as_str(), self) {
+                    ("rejected by user", Self::Shell { .. } | Self::UnifiedExec { .. }) =>
+                        "exec command rejected by user".to_string(),
+                    ("rejected by user", Self::ApplyPatch { .. }) => "patch rejected by user".to_string(),
+                    _ => std::mem::take(&mut failure.message),
+                };
+                failure.message = self.bound_error_message(display);
+                let event = if denied {
+                    ToolEventStage::Failure(ToolEventFailure::Denied {
+                        message: failure.message.clone(),
+                        applied_patch_delta,
+                    })
+                } else {
+                    ToolEventStage::Failure(ToolEventFailure::Message(failure.message.clone()))
+                };
+                (event, Err(FunctionCallError::Structured(failure)))
+            }
             Err(ToolError::Denied(msg)) => {
                 // Normalize common denial messages for exec tools so users see
                 // a clear, consistent phrase.
@@ -763,7 +782,7 @@ async fn emit_exec_stage(
     let failed = matches!(&stage, ToolEventStage::Failure(_))
         || ctx
             .output_metadata
-            .is_some_and(|metadata| metadata.failure_cause.is_some());
+            .is_some_and(|metadata| metadata.failure_cause.is_some() || metadata.sandbox_denied == Some(true));
     match stage {
         ToolEventStage::Begin => {
 

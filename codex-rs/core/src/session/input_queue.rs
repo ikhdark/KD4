@@ -1,5 +1,6 @@
 use crate::agent::control::FollowupWake;
 use crate::agent::control::MailboxTaskMessage;
+use crate::agent::task_coordinator::TypedFollowupAttempt;
 use crate::state::ActiveTurn;
 use crate::state::MailboxDeliveryPhase;
 use crate::state::TurnState;
@@ -63,6 +64,7 @@ pub(crate) enum TurnInput {
 #[derive(Clone, Debug)]
 pub(crate) struct MailboxInput {
     pub(super) communication: InterAgentCommunication,
+    pub(crate) typed_followup: Option<TypedFollowupAttempt>,
     may_start_turn: bool,
     awaiting_admission_ack: bool,
     followup_wake: Option<Arc<FollowupWake>>,
@@ -70,8 +72,12 @@ pub(crate) struct MailboxInput {
 }
 
 impl MailboxInput {
-    fn new(communication: InterAgentCommunication) -> Self {
+    fn new(
+        communication: InterAgentCommunication,
+        typed_followup: Option<TypedFollowupAttempt>,
+    ) -> Self {
         Self {
+            typed_followup,
             may_start_turn: communication.trigger_turn,
             awaiting_admission_ack: false,
             communication,
@@ -83,6 +89,12 @@ impl MailboxInput {
     fn can_start_turn(&self) -> bool {
         self.may_start_turn && !self.is_recorded()
             && self.followup_wake.as_ref().is_none_or(|wake| wake.can_start())
+    }
+
+    pub(crate) fn is_tool_followup(&self) -> bool {
+        self.typed_followup.is_some()
+            || (self.trigger_turn
+                && self.id.as_ref().is_some_and(|id| id.as_str().starts_with("agent-message-")))
     }
 
     pub(super) fn is_recorded(&self) -> bool {
@@ -104,7 +116,9 @@ impl std::ops::Deref for MailboxInput {
 
 impl PartialEq for MailboxInput {
     fn eq(&self, other: &Self) -> bool {
-        self.communication == other.communication && self.may_start_turn == other.may_start_turn
+        self.communication == other.communication
+            && self.typed_followup == other.typed_followup
+            && self.may_start_turn == other.may_start_turn
     }
 }
 
@@ -163,6 +177,7 @@ struct UserIntentState {
 pub(crate) struct TransferredStartupInput {
     pub(crate) has_start_work: bool,
     pub(crate) followup_wake: Option<Arc<FollowupWake>>,
+    pub(crate) tool_followup_mail: Option<MailboxInput>,
     pub(crate) validation_origin: Option<(String, String)>,
 }
 
@@ -463,6 +478,17 @@ impl InputQueue {
         validation_origin: Option<(String, String)>,
         task_message: Option<MailboxTaskMessage>,
     ) -> Result<bool, codex_protocol::error::CodexErr> {
+        let typed_followup = task_message.as_ref()
+            .and_then(MailboxTaskMessage::typed_followup_attempt);
+        // Qualify before taking the mailbox lock. A known stale fresh send
+        // cannot publish preview or scheduling effects; a retry still belongs
+        // to the envelope that originally acquired the identity.
+        let qualification = match task_message.as_ref() {
+            Some(message) if typed_followup.is_some() => Some(
+                message.lock_typed_followup_receiver(&communication.recipient).await,
+            ),
+            _ => None,
+        };
         let mut mailbox = self.mailbox.lock().await;
         if mailbox.storage.is_some() && communication.id.is_none() {
             let id = codex_protocol::ResponseItemId::new("mail");
@@ -497,6 +523,14 @@ impl InputQueue {
             }
             return Ok(false);
         }
+        let _active_typed_followup = match qualification {
+            Some(result) => Some(result.map_err(io::Error::other)?.ok_or_else(|| {
+                codex_protocol::error::CodexErr::InvalidRequest(
+                    "follow-up's admitted typed attempt is no longer active; recover the current task before sending a correction".into(),
+                )
+            })?),
+            None => None,
+        };
         let progress_query = communication.progress.as_ref().map(|progress| ProgressQuery {
             author: &communication.author, recipient: &communication.recipient,
             task: &progress.task_id, attempt: &progress.attempt_id,
@@ -546,6 +580,9 @@ impl InputQueue {
                     next.superseded.pop_front();
                 }
             }
+            if let (Some(attempt), Some(id)) = (typed_followup, &communication.id) {
+                next.typed_followups.insert(id.clone(), attempt);
+            }
             next.pending.push(communication.clone());
             if let MailboxSaveOutcome::InstalledWithoutParentSync(error) =
                 storage.save(next).await?
@@ -584,7 +621,7 @@ impl InputQueue {
             }
             compact_seen_mailbox_ids(&mut mailbox, self.max_seen_mailbox_communication_ids);
         }
-        let mut mail = MailboxInput::new(communication);
+        let mut mail = MailboxInput::new(communication, typed_followup);
         // Commit preview and retain the exact wake lease at fresh admission,
         // before publishing the mail or acknowledging it. Duplicates and
         // superseded progress never reach this commit.
@@ -621,7 +658,7 @@ impl InputQueue {
     pub(super) async fn attach_mailbox_storage(
         &self,
         home: std::path::PathBuf,
-        id: codex_protocol::ThreadId,
+        session: &super::Session,
         owner: &Arc<super::session::SessionStorageOwnership>,
         rollout: &codex_thread_store::LiveThread,
         needs_materialization: bool,
@@ -629,18 +666,33 @@ impl InputQueue {
     ) -> io::Result<()> {
         let mut recovered = self.startup_recovery_items.lock().await;
         let mut mailbox = self.mailbox.lock().await;
+        let id = session.thread_id;
         let mut storage = MailboxStorage::load(home, id, owner, rollout, needs_materialization).await?;
         let same_generation = mailbox.storage.as_ref().is_some_and(|old| old.same_generation(&storage));
-        let (recorded, consumed) = storage.recorded_ids(rollout_path).await?;
+        let super::mailbox_storage::MailboxRolloutFacts { mut recorded, consumed, typed_turns } =
+            storage.recorded_ids(rollout_path).await?;
+        recorded.extend(storage.snapshot.stale_followups.iter().cloned());
         let was_recorded = |mail: &InterAgentCommunication| {
             mail.id.as_ref().is_some_and(|id| recorded.contains(id))
         };
         let mut next = storage.snapshot.clone();
         next.pending.retain(|mail| !was_recorded(mail));
+        next.typed_followups.retain(|id, _| !recorded.contains(id));
         if next.pending.len() != storage.snapshot.pending.len() {
             // A previous process may have died before its barrier. Make the
             // observed receiver record durable before reclaiming the envelope.
             rollout.flush_durable().await.map_err(io::Error::other)?;
+            // Restore the cutoff between the durable rollout commit and the
+            // task-store update without delivering the accepted envelope again.
+            for (message_id, turn) in typed_turns {
+                if let (Some(turn), Some(attempt)) = (turn, storage.snapshot.typed_followups.get(&message_id)) {
+                    let store = session.services.agent_control.task_coordinator().store()
+                        .ok_or_else(|| io::Error::other("task store unavailable for recorded typed follow-up"))?;
+                    store.confirm_followup_consumption(&id.to_string(), attempt.assignment_id,
+                                                       attempt.attempt_id, message_id.as_str(), &turn)
+                        .await.map_err(io::Error::other)?;
+                }
+            }
             if let MailboxSaveOutcome::InstalledWithoutParentSync(error) =
                 storage.save(next).await?
             {
@@ -664,7 +716,9 @@ impl InputQueue {
                 mailbox.seen_communication_id_order.push_back(id.clone());
                 seed_mailbox_progress(&mut mailbox, communication);
                 let bytes = serialized_size(communication);
-                let mut mail = MailboxInput::new(communication.clone());
+                let mut mail = MailboxInput::new(
+                    communication.clone(), storage.snapshot.typed_followups.get(id).copied(),
+                );
                 // A persisted envelope is not a persisted scheduling permit.
                 // Only a new eligible turn may drain interrupted work.
                 mail.may_start_turn = false;
@@ -687,6 +741,7 @@ impl InputQueue {
             }
         }
         mailbox.consumed_communication_ids.extend(consumed);
+        mailbox.consumed_communication_ids.extend(storage.snapshot.stale_followups.iter().cloned());
         mailbox.storage = Some(storage);
         Ok(())
     }
@@ -714,6 +769,39 @@ impl InputQueue {
         for communication in communications {
             seed_mailbox_progress(&mut mailbox, &communication);
         }
+    }
+
+    /// Dispose of stale acknowledged mail without writing its message to
+    /// conversation history. Keep the retry fence across process recovery.
+    pub(super) async fn discard_stale_followup(&self, mail: &MailboxInput) -> io::Result<()> {
+        let mut mailbox = self.mailbox.lock().await;
+        if mail.is_recorded() {
+            return Ok(());
+        }
+        let id = mail.id.as_ref().ok_or_else(|| io::Error::other("stale follow-up has no identity"))?;
+        if let Some(storage) = &mut mailbox.storage {
+            if storage.snapshot.stale_followups.contains(id) {
+                storage.confirm_current().await?;
+            } else {
+                let mut next = storage.snapshot_for_update();
+                next.pending.retain(|envelope| envelope.id.as_ref() != Some(id));
+                next.typed_followups.remove(id);
+                next.stale_followups.insert(id.clone());
+                if let MailboxSaveOutcome::InstalledWithoutParentSync(error) = storage.save(next).await? {
+                    return Err(error);
+                }
+            }
+        }
+        mail.mark_recorded();
+        mailbox.consumed_communication_ids.insert(id.clone());
+        if let Some(outstanding) = mailbox.seen_communication_ids.get_mut(id) {
+            *outstanding = false;
+        }
+        mailbox.validation_origins.remove(id);
+        mailbox.pending_mails.retain(|(mail, _)| !mail.is_recorded());
+        mailbox.bytes = mailbox.pending_mails.iter().map(|(_, bytes)| *bytes).sum();
+        compact_seen_mailbox_ids(&mut mailbox, self.max_seen_mailbox_communication_ids);
+        Ok(())
     }
 
     pub(super) async fn acknowledge_mailbox_communication(&self, communication: &InterAgentCommunication) {
@@ -875,7 +963,7 @@ impl InputQueue {
             if id.as_ref().is_some_and(|id| receipts.contains(id)) {
                 continue;
             }
-            for (item, bytes) in items.extract_if(.., |(item, _)| !item.is_cancelled_start()) {
+            for (item, bytes) in items.extract_if(.., |(item, _)| item.is_unsettled()) {
                 restored.bytes = restored.bytes.saturating_add(bytes);
                 restored.items.push(item);
             }
@@ -1139,6 +1227,7 @@ impl InputQueue {
         let mut selected = TransferredStartupInput {
             has_start_work: false,
             followup_wake: None,
+            tool_followup_mail: None,
             validation_origin: None,
         };
         if pending_work_start {
@@ -1151,6 +1240,7 @@ impl InputQueue {
                     TurnInput::InterAgentCommunication(mail) if mail.can_start_turn() => {
                         selected.has_start_work = true;
                         selected.followup_wake = mail.followup_wake.clone();
+                        selected.tool_followup_mail = mail.is_tool_followup().then(|| mail.clone());
                         if select_origin {
                             selected.validation_origin = mailbox.as_ref().and_then(|mailbox| {
                                 mail.id.as_ref().and_then(|id| mailbox.validation_origins.get(id))
@@ -1173,6 +1263,7 @@ impl InputQueue {
             }) {
                 selected.has_start_work = true;
                 selected.followup_wake = mail.followup_wake.clone();
+                selected.tool_followup_mail = mail.is_tool_followup().then(|| mail.clone());
             }
         }
         turn_state.pending_input = input;
@@ -1580,7 +1671,7 @@ impl io::Write for ByteCounter {
 
 impl TurnInputQueue {
     fn from_items(mut items: Vec<TurnInput>) -> Self {
-        items.retain(|item| !item.is_cancelled_start());
+        items.retain(TurnInput::is_unsettled);
         let bytes = items
             .iter()
             .map(turn_input_size_bytes)
@@ -1606,12 +1697,12 @@ impl TurnInputQueue {
     }
 
     fn retain_live_starts(&mut self) {
-        self.items.retain(|item| !item.is_cancelled_start());
+        self.items.retain(TurnInput::is_unsettled);
         self.bytes = self.items.iter().map(turn_input_size_bytes).fold(0, usize::saturating_add);
     }
 
     fn iter(&self) -> impl Iterator<Item = &TurnInput> {
-        self.items.iter().filter(|item| !item.is_cancelled_start())
+        self.items.iter().filter(|item| item.is_unsettled())
     }
 
 
@@ -1632,6 +1723,11 @@ impl TurnInput {
     pub(crate) fn is_cancelled_start(&self) -> bool {
         self.start_fence().is_some_and(|fence| fence.cancellation.is_cancelled())
     }
+    fn is_unsettled(&self) -> bool {
+        !self.is_cancelled_start()
+            && !matches!(self, Self::InterAgentCommunication(mail) if mail.is_recorded())
+    }
+
     fn is_steering_input(&self) -> bool {
         if self.is_cancelled_start() { return false; }
         matches!(

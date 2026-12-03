@@ -488,5 +488,10 @@ fn map_fs_error(err: io::Error) -> JSONRPCErrorError {
     if let Some(copy) = codex_file_system::CopyFailure::from_io_error(&err) {
         error.data = Some(serde_json::json!({"copy": copy}));
     }
+    // Keep the existing RPC error code, but preserve the filesystem owner's
+    // refusal on non-metadata calls as well as on fs/getMetadata.
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return with_metadata_error_data(error, "permission_denied", err.raw_os_error());
+    }
     error
 }

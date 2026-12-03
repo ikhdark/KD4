@@ -560,6 +560,7 @@ async fn collect_compaction_output(
     accounting_context: Option<(&Session, &TurnContext)>,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<RemoteCompactionV2Output> {
+    let attempt_identity = stream.attempt_identity().cloned();
     let mut output_item_count = 0usize;
     let mut compaction_count = 0usize;
     let mut compaction_output = None;
@@ -586,8 +587,12 @@ async fn collect_compaction_output(
                     if let (Some((sess, turn)), Some(usage)) =
                         (accounting_context, token_usage.as_ref())
                     {
-                        sess.record_compaction_token_usage(turn, Some(usage))
-                            .await?;
+                        sess.record_compaction_token_usage(
+                            turn,
+                            Some(usage),
+                            attempt_identity.as_ref(),
+                        )
+                        .await?;
                     }
                 }
                 let error = error.into_response_error();
@@ -632,8 +637,12 @@ async fn collect_compaction_output(
                 // Consumption belongs to the physical response, even when its
                 // checkpoint is invalid and must never be installed.
                 if let Some((sess, turn)) = accounting_context {
-                    sess.record_compaction_token_usage(turn, token_usage.as_ref())
-                        .await?;
+                    sess.record_compaction_token_usage(
+                        turn,
+                        token_usage.as_ref(),
+                        attempt_identity.as_ref(),
+                    )
+                    .await?;
                 }
                 saw_completed = true;
                 completed_token_usage = token_usage;

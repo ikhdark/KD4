@@ -29,14 +29,14 @@ import threading
 from typing import Mapping, Sequence
 import uuid
 
-from scripts.codex_package.layout import sha256_file as file_sha256
+from scripts.common.file_digest import sha256_file as file_sha256
 
 COMPLETE_MARKER = ".complete"
 EXTRACTED_CACHE_VERSION = 4
 DEFAULT_GHA_DOWNLOAD_WORKERS = 8
 
 
-def _gha_enabled() -> bool:
+def gha_enabled() -> bool:
     return os.environ.get("GITHUB_ACTIONS") == "true"
 
 
@@ -52,7 +52,7 @@ def worker_count_for(item_count: int, requested: int | None = None) -> int:
 def download_worker_count_for(item_count: int, requested: int | None = None) -> int:
     if requested is not None:
         return worker_count_for(item_count, requested)
-    if _gha_enabled():
+    if gha_enabled():
         return min(item_count, DEFAULT_GHA_DOWNLOAD_WORKERS)
     return worker_count_for(item_count)
 
@@ -298,26 +298,37 @@ def extracted_cache_is_complete(
 
 
 def cache_tree_digest(root: Path) -> str:
-    digest = hashlib.sha256()
-    digest.update(
-        f"codex-extracted-archive-cache-v{EXTRACTED_CACHE_VERSION}\0".encode("ascii")
+    return archive_tree_digest(
+        root,
+        marker=COMPLETE_MARKER,
+        domain=f"codex-extracted-archive-cache-v{EXTRACTED_CACHE_VERSION}\0".encode("ascii"),
+        label="cache",
+        include_mode=True,
     )
+
+
+def archive_tree_digest(
+    root: Path, *, marker: str, domain: bytes, label: str, include_mode: bool
+) -> str:
+    """Hash cache entries using the caller's on-disk format."""
+    digest = hashlib.sha256(domain)
     for path in sorted(
         root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()
     ):
-        if path == root / COMPLETE_MARKER:
+        if path == root / marker:
             continue
         relative = path.relative_to(root).as_posix().encode("utf-8")
         if path.is_symlink():
-            raise RuntimeError(f"cache contains a symlink: {path}")
+            raise RuntimeError(f"{label} contains a symlink: {path}")
         kind = b"d" if path.is_dir() else b"f" if path.is_file() else None
         if kind is None:
-            raise RuntimeError(f"cache contains a special entry: {path}")
+            raise RuntimeError(f"{label} contains a special entry: {path}")
         digest.update(kind)
         digest.update(len(relative).to_bytes(8, "big"))
         digest.update(relative)
-        mode = stat.S_IMODE(path.lstat().st_mode) & 0o777
-        digest.update(mode.to_bytes(4, "big"))
+        if include_mode:
+            mode = stat.S_IMODE(path.lstat().st_mode) & 0o777
+            digest.update(mode.to_bytes(4, "big"))
         if kind == b"f":
             digest.update(bytes.fromhex(file_sha256(path)))
     return digest.hexdigest()

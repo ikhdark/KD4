@@ -485,7 +485,9 @@ impl LocalProcess {
         let preparation_cancelled = start.preparation_cancelled.clone();
         let preparation = tokio::task::spawn_blocking(move || {
             if preparation_cancelled.is_cancelled() {
-                return Err(invalid_request(format!("process {} start was cancelled", params.process_id)));
+                return Err(crate::rpc::process_start_cancelled_before_launch(format!(
+                    "process {} start was cancelled", params.process_id,
+                )));
             }
             prepare_exec_request_cancellable(&params, child_env(&params), runtime_paths.as_ref(), &preparation_cancelled)
                 .map(|prepared| (prepared, params.tty, params.pipe_stdin))
@@ -514,7 +516,7 @@ impl LocalProcess {
                 process_map.get(&process_id),
                 Some(ProcessEntry::Starting(current)) if Arc::ptr_eq(current, &start)
             ) {
-                return Err(invalid_request(format!(
+                return Err(crate::rpc::process_start_cancelled_before_launch(format!(
                     "process {process_id} start was cancelled"
                 )));
             }
@@ -532,7 +534,7 @@ impl LocalProcess {
                     process_map.remove(&process_id);
                 }
                 reservation.active = false;
-                return Err(internal_error(err.to_string()));
+                return Err(err);
             }
         };
 

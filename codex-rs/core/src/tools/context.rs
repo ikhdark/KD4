@@ -14,6 +14,8 @@ use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::function_call_output_content_items_to_text;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::CanonicalToolResult;
 use codex_tools::CodeModeToolSearchStatus;
 use codex_tools::ToolName;
@@ -1860,6 +1862,8 @@ pub struct ExecCommandToolOutput {
     pub(crate) environment_receipt: Option<codex_utils_pty::process_observation::ProcessStartSnapshot>,
     /// Bounded process-owned streams, separate from the display projection.
     pub(crate) process_output: Option<Arc<crate::unified_exec::ProcessOutputSnapshot>>,
+    /// An exited process was explicitly reported as denied by its executor.
+    pub(crate) sandbox_denied: bool,
     pub(crate) error: Option<String>,
     /// Model-declared attribution only; it does not establish successful coverage.
     pub validation: Option<crate::validation::CommandValidation>,
@@ -1902,8 +1906,26 @@ pub struct ExecCommandToolOutput {
     pub pending_deferred_completions: Vec<String>,
 }
 
+pub(crate) fn executor_sandbox_denial_failure() -> ToolFailure {
+    // The executor reported a denial after launch. The command may have
+    // already performed work, so neither rollback nor retry is established.
+    let mut failure = ToolFailure::new(
+        ToolFailureCode::PermissionDenied,
+        "The remote executor reported a sandbox denial.",
+    )
+    .with_completed_execution();
+    failure.details = Some(serde_json::json!({
+        "permission_denial": {"source": "executor_sandbox", "scope": "remote_process"},
+    }));
+    failure
+}
+
 /// A validated negative-search receipt, not a newly executed process or retained streams.
 impl ToolOutput for ExecCommandToolOutput {
+    fn tool_failure(&self) -> Option<ToolFailure> {
+        self.sandbox_denied.then(executor_sandbox_denial_failure)
+    }
+
     fn code_mode_failure_is_error(&self) -> bool {
         false
     }
@@ -1923,7 +1945,8 @@ impl ToolOutput for ExecCommandToolOutput {
             && self.process_id.is_none()
             && self.session_capabilities.as_ref().and_then(|capabilities| capabilities.shutdown)
                 == Some(ExecShutdownStatus::ShutdownConfirmed);
-        if self.error.is_some()
+        if self.sandbox_denied
+            || self.error.is_some()
             || (self.process_exited
                 && self.exit_code != Some(0)
                 && !self.search_no_match_is_success()
@@ -1972,12 +1995,19 @@ impl ToolOutput for ExecCommandToolOutput {
         let shutdown_confirmed = self.session_capabilities.as_ref()
             .and_then(|capabilities| capabilities.shutdown)
             == Some(ExecShutdownStatus::ShutdownConfirmed);
-        if self.process_exited && self.process_id.is_none()
-            && (self.exit_code.is_some() || self.error.is_some() || shutdown_confirmed)
+        if self.process_exited
+            && self.process_id.is_none()
+            && (self.exit_code.is_some()
+                || self.error.is_some()
+                || self.sandbox_denied
+                || shutdown_confirmed)
         {
             // Successful termination acknowledges cancellation, not validation.
             signal["collected_command_passed"] = serde_json::json!(
-                self.exit_code == Some(0) && self.error.is_none() && !shutdown_confirmed
+                self.exit_code == Some(0)
+                    && self.error.is_none()
+                    && !self.sandbox_denied
+                    && !shutdown_confirmed
             );
         }
         // Capture completeness is independent of the exit result and of
@@ -2023,7 +2053,7 @@ impl ToolOutput for ExecCommandToolOutput {
             validation_output,
             self.validation.as_ref(),
             self.exit_code,
-            self.process_exited && self.error.is_none(),
+            self.process_exited && self.error.is_none() && !self.sandbox_denied,
         );
         Some(signal)
     }
@@ -2121,6 +2151,8 @@ impl ToolOutput for ExecCommandToolOutput {
             criterion_evidence: Option<codex_agent_task_store::CriterionEvidenceRef>,
             #[serde(skip_serializing_if = "Option::is_none")]
             environment_receipt: Option<codex_utils_pty::process_observation::ProcessStartSnapshot>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tool_failure: Option<ToolFailure>,
             #[serde(skip_serializing_if = "Option::is_none")]
             quiet_success: Option<bool>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -2257,7 +2289,7 @@ impl ToolOutput for ExecCommandToolOutput {
         // Never offer a truncated or lossy string as JSON. Larger/binary streams
         // remain unavailable here; the combined output artifact is still retained.
         let locator_only = self.exit_code == Some(0) && self.process_id.is_none()
-            && self.error.is_none()
+            && self.error.is_none() && !self.sandbox_denied
             && self.process_exited && self.raw_output_artifact.as_ref().is_some_and(RawOutputArtifact::capture_finalized_complete)
             && !self.raw_output_artifact.as_ref().is_some_and(RawOutputArtifact::retention_limit_hit)
             && raw_output_artifact_id.is_some() && raw_output_artifact_error.is_none()
@@ -2323,8 +2355,13 @@ impl ToolOutput for ExecCommandToolOutput {
             criterion_evidence: self.criterion_evidence.clone(),
             output_reference: RawOutputArtifact::output_reference(self.raw_output_artifact.as_ref()),
             environment_receipt: self.environment_receipt.clone(),
+            tool_failure: self.tool_failure(),
             quiet_success: self.quiet_success_applied().then_some(true),
-            success: self.quiet_success_applied().then_some(true),
+            success: if self.sandbox_denied {
+                Some(false)
+            } else {
+                self.quiet_success_applied().then_some(true)
+            },
             current_chunk_display_complete: !output_reduced,
             rendered_view_bytes: output.len(),
             delivered_view_bytes: exact_view_count(model_output.displayed_source_bytes),
@@ -2911,6 +2948,7 @@ impl ExecCommandToolOutput {
 
     fn quiet_success_candidate(&self) -> bool {
         self.quiet_on_success
+            && !self.sandbox_denied
             && self.process_exited
             && self.process_id.is_none()
             && self.exit_code == Some(0)
@@ -3154,7 +3192,7 @@ impl ExecCommandToolOutput {
 
     pub(crate) fn search_no_match_is_success(&self) -> bool {
         Self::classified_search_no_match_is_success(
-            self.search_no_match,
+            self.search_no_match && !self.sandbox_denied,
             self.exit_code,
             self.error.as_deref(),
             self.process_exited,
@@ -3360,6 +3398,10 @@ impl ExecCommandToolOutput {
                 if let Some(error) = &self.error {
                     metadata["error"] = JsonValue::String(error.clone());
                 }
+                if let Some(failure) = self.tool_failure() {
+                    metadata["tool_failure"] = serde_json::json!(failure);
+                    metadata["success"] = false.into();
+                }
                 if self.original_token_count.is_some() {
                     metadata["original_token_count_is_approximate"] = JsonValue::Bool(true);
                 }
@@ -3427,6 +3469,7 @@ impl ExecCommandToolOutput {
         // Compact only terminal validation with recoverable raw bytes; the
         // authoritative streams and execution-evidence parser stay unchanged.
         let compact_validation = self.process_id.is_none()
+            && !self.sandbox_denied
             && self.process_exited
             && self.exit_code == Some(0)
             && self
@@ -3619,7 +3662,7 @@ impl ExecCommandToolOutput {
         if !self.process_exited
             || self.process_id.is_some()
             || !self.raw_output.is_empty()
-            || self.quiet_on_success
+            || (self.quiet_on_success && !self.sandbox_denied)
             || self.output_ranges.is_none()
         {
             return None;
@@ -3663,6 +3706,10 @@ impl ExecCommandToolOutput {
             fields.insert("quiet_success".into(), true.into());
             fields.insert("success".into(), true.into());
             fields.insert("retained_artifact_complete".into(), true.into());
+        }
+        if let Some(failure) = self.tool_failure() {
+            fields.insert("tool_failure".into(), serde_json::json!(failure));
+            fields.insert("success".into(), false.into());
         }
         if let Some(code) = self.exit_code {
             fields.insert("exit_code".into(), code.into());

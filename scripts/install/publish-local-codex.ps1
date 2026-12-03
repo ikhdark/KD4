@@ -1836,7 +1836,7 @@ function Invoke-ForkFrontendPublish {
     $releaseRuntime = Join-Path $PSScriptRoot "..\..\..\KDR\tools\frontend_release.py"
     $previousReleaseRuntime = $env:KDR_FRONTEND_RELEASE_RUNTIME
     try {
-        if (Test-Path -LiteralPath $releaseRuntime -PathType Leaf) {
+        if ([string]::IsNullOrEmpty($previousReleaseRuntime) -and (Test-Path -LiteralPath $releaseRuntime -PathType Leaf)) {
             $env:KDR_FRONTEND_RELEASE_RUNTIME = (Resolve-Path -LiteralPath $releaseRuntime).Path
         }
         $output = @(& python @arguments)
@@ -2296,32 +2296,41 @@ function Sync-DesktopLocalCliRouting {
     }
 }
 
+function Ensure-LocalCodexDirectory {
+    param(
+        [string]$Path,
+        [string]$DirectoryName,
+        [string]$ProofName,
+        [switch]$DryRun
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "$DirectoryName is empty."
+    }
+
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        Write-ProofLine $ProofName "already exists"
+        return
+    }
+
+    if (Test-Path -LiteralPath $Path) {
+        throw "$DirectoryName exists but is not a directory: $Path"
+    }
+
+    if ($DryRun) {
+        Write-ProofLine $ProofName "would create"
+        return
+    }
+
+    [System.IO.Directory]::CreateDirectory($Path) | Out-Null
+    Write-ProofLine $ProofName "created"
+}
+
 function Ensure-LocalCodexHomeDirectory {
     param(
         [string]$Path,
         [switch]$DryRun
     )
-
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        throw "LocalCodexHome is empty."
-    }
-
-    if (Test-Path -LiteralPath $Path -PathType Container) {
-        Write-ProofLine "localCodexHomeAction" "already exists"
-        return
-    }
-
-    if (Test-Path -LiteralPath $Path) {
-        throw "LocalCodexHome exists but is not a directory: $Path"
-    }
-
-    if ($DryRun) {
-        Write-ProofLine "localCodexHomeAction" "would create"
-        return
-    }
-
-    [System.IO.Directory]::CreateDirectory($Path) | Out-Null
-    Write-ProofLine "localCodexHomeAction" "created"
+    Ensure-LocalCodexDirectory -Path $Path -DirectoryName "LocalCodexHome" -ProofName "localCodexHomeAction" -DryRun:$DryRun
 }
 
 function Ensure-LocalCodexSqliteHomeDirectory {
@@ -2329,27 +2338,7 @@ function Ensure-LocalCodexSqliteHomeDirectory {
         [string]$Path,
         [switch]$DryRun
     )
-
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        throw "LocalCodexSqliteHome is empty."
-    }
-
-    if (Test-Path -LiteralPath $Path -PathType Container) {
-        Write-ProofLine "localCodexSqliteHomeAction" "already exists"
-        return
-    }
-
-    if (Test-Path -LiteralPath $Path) {
-        throw "LocalCodexSqliteHome exists but is not a directory: $Path"
-    }
-
-    if ($DryRun) {
-        Write-ProofLine "localCodexSqliteHomeAction" "would create"
-        return
-    }
-
-    [System.IO.Directory]::CreateDirectory($Path) | Out-Null
-    Write-ProofLine "localCodexSqliteHomeAction" "created"
+    Ensure-LocalCodexDirectory -Path $Path -DirectoryName "LocalCodexSqliteHome" -ProofName "localCodexSqliteHomeAction" -DryRun:$DryRun
 }
 
 function Get-CodexDesktopProcessesForPath {

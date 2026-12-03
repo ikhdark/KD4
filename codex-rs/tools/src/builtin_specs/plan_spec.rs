@@ -188,7 +188,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
                         ..worker_proof
                     }.allow_null()),
                 ]), Some(vec!["id".into(), "status".into(), "evidence".into()]), Some(false.into()))
-            }, Some("Record at most one disposition per registered ID. Use at least one required entry or disposition per call.".into()))),
+            }, Some("Record at most one disposition per registered ID. Use at least one required entry or disposition per call. The native owner settles typed follow-up coverage; a queue acknowledgment or another attempt's receipt cannot close it.".into()))),
         ]), None, Some(false.into()))
     };
     let properties = BTreeMap::from([

@@ -66,6 +66,24 @@ pub(super) fn unsettled_tool_recovery_page(
         "recovery_path": (next < count).then(|| format!("context:unsettled-tools/{next}"))})
 }
 
+/// Cut off recovery before any live work from this turn. An unchanged
+/// world-state baseline has no new TurnContext record before its first call.
+pub(super) fn history_before_active_turn<'a>(
+    items: &'a [RolloutItem],
+    active_turn: &str,
+) -> &'a [RolloutItem] {
+    let boundary = items.iter().position(|item| {
+        let turn = match item {
+            RolloutItem::TurnContext(context) => context.turn_id.as_deref(),
+            RolloutItem::SamplingBoundary(boundary) => boundary.turn_id.as_deref(),
+            RolloutItem::ResponseItem(response) => response.turn_id(),
+            _ => None,
+        };
+        turn == Some(active_turn)
+    });
+    &items[..boundary.unwrap_or(items.len())]
+}
+
 pub(super) fn unsettled_tool_recovery_entries(
     items: &[RolloutItem],
 ) -> impl ExactSizeIterator<Item = serde_json::Value> + '_ {
@@ -136,6 +154,8 @@ pub(super) fn unsettled_tool_recovery_entries(
             _ => continue,
         };
         let call_id = call_id.as_str();
+        // A TurnContext is an accepted baseline, not a delimiter for every turn.
+        let turn = response.turn_id().unwrap_or(turn);
         let key = (turn, kind, call_id);
         if is_call {
             // Match borrowed invocation identities first. Settled calls
@@ -216,14 +236,9 @@ impl Session {
             codex_rollout::RolloutRecorder::load_rollout_items(&path)
                 .await
                 .map_err(|error| error.to_string())?;
-        // Live calls have an owner and are not lost results. Bound all pages
-        // at this turn's first context, including the recovery call itself.
-        if let Some(start) = items.iter().position(|item| {
-            matches!(item,
-            RolloutItem::TurnContext(context) if context.turn_id.as_deref() == Some(active_turn))
-        }) {
-            items.truncate(start);
-        }
+        // Live calls still have an owner, including the recovery call itself.
+        let history_end = history_before_active_turn(&items, active_turn).len();
+        items.truncate(history_end);
         tokio::task::spawn_blocking(move || {
             let mut page = unsettled_tool_recovery_page(&items, offset);
             page["rollout_parse_errors"] = serde_json::json!(parse_errors);

@@ -292,6 +292,7 @@ struct CommandTerminalFacts {
     success: Option<bool>,
     search_no_match: bool,
     failure_cause: Option<String>,
+    sandbox_denied: bool,
     sampling_signal: Option<serde_json::Value>,
 }
 
@@ -622,6 +623,7 @@ impl CommandExecutionLedger {
         incarnation: uuid::Uuid,
         exit_code: Option<i32>,
         failure_cause: Option<&str>,
+        sandbox_denied: bool,
         search_no_match: bool,
         process_exited: bool,
         output_drained: bool,
@@ -629,9 +631,10 @@ impl CommandExecutionLedger {
         let mut facts = CommandTerminalFacts {
             process_exited,
             output_drained,
-            success: (process_exited && (exit_code.is_some() || failure_cause.is_some()))
-                .then_some(failure_cause.is_none() && (exit_code == Some(0) || search_no_match)),
+            success: (process_exited && (sandbox_denied || exit_code.is_some() || failure_cause.is_some()))
+                .then_some(!sandbox_denied && failure_cause.is_none() && (exit_code == Some(0) || search_no_match)),
             search_no_match,
+            sandbox_denied,
             failure_cause: failure_cause.map(|cause| cause.chars().take(2048).collect()),
             sampling_signal: None,
         };
@@ -666,6 +669,7 @@ impl CommandExecutionLedger {
             if let Some(previous) = slot.as_ref() {
                 facts.process_exited |= previous.process_exited;
                 facts.output_drained |= previous.output_drained;
+                facts.sandbox_denied |= previous.sandbox_denied;
                 facts.sampling_signal = previous.sampling_signal.clone();
                 // Exit-only and duplicate observers must not erase a known
                 // late failure merely because they have no diagnostic of their own.
@@ -880,6 +884,9 @@ impl CommandExecutionLedger {
             "retained_artifact_complete": RawOutputArtifact::output_reference(Some(artifact))["capture_complete"],
             "notice": "Retained process receipt, not a live control handle. Retirement alone does not establish exit or complete output capture. Output is not replayed; use the retained output reference. Do not restart the command.",
         });
+        if facts.is_some_and(|facts| facts.sandbox_denied) {
+            result["tool_failure"] = serde_json::json!(crate::tools::context::executor_sandbox_denial_failure());
+        }
         if let Some(signal) = facts.and_then(|facts| facts.sampling_signal.as_ref()) {
             result["_sampling_request_signal"] = signal.clone();
         }

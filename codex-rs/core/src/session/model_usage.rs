@@ -59,8 +59,9 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         token_usage: Option<&TokenUsage>,
+        identity: Option<&crate::client_common::ResponseAttemptIdentity>,
     ) -> CodexResult<()> {
-        self.record_token_usage_with_context(turn_context, token_usage, true, None)
+        self.record_token_usage_with_context(turn_context, token_usage, true, identity)
             .await
     }
 
@@ -68,11 +69,13 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         token_usage: Option<&TokenUsage>,
+        identity: Option<&crate::client_common::ResponseAttemptIdentity>,
     ) -> CodexResult<()> {
         let result = self
-            .record_token_usage_with_context(turn_context, token_usage, false, None)
+            .record_token_usage_with_context(turn_context, token_usage, false, identity)
             .await;
-        self.send_token_count_event(turn_context).await;
+        self.send_token_count_with_attempt(turn_context, identity.zip(token_usage))
+            .await;
         result
     }
 
@@ -179,9 +182,10 @@ impl Session {
             let token_info = {
                 let mut state = self.state.lock().await;
                 // Claim only after acquiring the accounting owner lock.
-                let delivered = update_context.then(|| turn_context.extension_data
-                    .get::<crate::client_common::ResponseAttemptIdentity>()).flatten();
-                if !turn_context.turn_timing_state.claim_current_model_usage(token_usage, attempt_identity.or(delivered.as_deref())) {
+                if !turn_context
+                    .turn_timing_state
+                    .claim_current_model_usage(token_usage, attempt_identity)
+                {
                     return Ok(());
                 }
                 turn_context.record_current_turn_usage(token_usage);

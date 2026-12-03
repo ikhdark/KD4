@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -200,6 +201,9 @@ pub(super) fn run_sampling_request<'a>(
         let mut outer_attempt_ordinal = 0_u64;
         let mut outer_retry_reason = "initial";
         let mut accepted_attempt_input = prepared_input.shared_items();
+        // Keep provider item identities across physical attempts. Ordered
+        // delivery and call ID remapping still belong to each response.
+        let mut accepted_tool_items = HashMap::new();
         // Set once a tool-free terminal request still produced a tool call.
         let mut provider_enforced_tool_ban = false;
         let prompt_construction_guard = turn_context
@@ -263,6 +267,7 @@ pub(super) fn run_sampling_request<'a>(
                 Arc::clone(&pending_tool_manifest),
                 step_context.user_intent_epoch,
                 cancellation_token.child_token(),
+                &mut accepted_tool_items,
                 &mut attempt_progress,
             ))
             .instrument(trace_span!(target: "codex_core::session::turn", "try_run_sampling_request",

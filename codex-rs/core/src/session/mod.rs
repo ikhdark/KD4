@@ -4088,7 +4088,7 @@ impl Session {
     }
 
     pub(crate) async fn record_execpolicy_amendment_message(
-        &self,
+        self: &Arc<Self>,
         sub_id: &str,
         amendment: &ExecPolicyAmendment,
     ) {
@@ -4100,7 +4100,7 @@ impl Session {
             ContextualUserFragment::into(ApprovedCommandPrefixSaved::new(prefixes));
         let turn_context = self.turn_context_for_sub_id(sub_id).await;
         if let Err(error) = self
-            .inject_no_new_turn(vec![message], turn_context.as_deref())
+            .inject_internal_no_new_turn(vec![message], turn_context.as_ref())
             .await
         {
             self.send_event_raw(Event {
@@ -5858,6 +5858,54 @@ impl Session {
         Ok(Arc::new(step_context))
     }
 
+    pub(crate) async fn discard_stale_followup(
+        self: &Arc<Self>,
+        mail: &self::input_queue::MailboxInput,
+    ) -> std::io::Result<()> {
+        let session = Arc::clone(self);
+        let mail = mail.clone();
+        let in_flight = self.retain_tool_dispatch_commit();
+        tokio::spawn(async move {
+            let _in_flight = in_flight;
+            session.input_queue.discard_stale_followup(&mail).await
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    pub(crate) async fn inspect_inter_agent_followup(
+        self: &Arc<Self>,
+        turn: &TurnContext,
+        mail: &self::input_queue::MailboxInput,
+    ) -> CodexResult<bool> {
+        if mail.is_recorded() {
+            return Ok(false);
+        }
+        let typed_turn = turn.extension_data
+            .get::<crate::agent::task_coordinator::TypedFollowupAttempt>();
+        if let Some(attempt) = mail.typed_followup {
+            let active = self.services.agent_control.task_coordinator()
+                .lock_active_typed_followup(attempt, &mail.recipient, self.thread_id)
+                .await
+                .map_err(std::io::Error::other)?;
+            if active.is_some() {
+                if typed_turn.as_deref() == Some(&attempt) {
+                    return Ok(true);
+                }
+                // This is a legitimate new correction, not stale mail. End
+                // the superseded turn and let the existing finalizer recover
+                // its still-unrecorded input and schedule the exact new wake.
+                return Err(CodexErr::TurnAborted);
+            }
+        } else if typed_turn.is_none() || !mail.is_tool_followup() {
+            return Ok(true);
+        }
+        // Pre-upgrade tool follow-ups did not record an attempt. Never infer
+        // authority for them from the typed attempt that happens to be live.
+        self.discard_stale_followup(mail).await?;
+        Ok(false)
+    }
+
     pub(crate) async fn record_inter_agent_communication(
         self: &Arc<Self>,
         turn_context: &Arc<TurnContext>,
@@ -5878,6 +5926,23 @@ impl Session {
             if mail.is_recorded() {
                 return Ok(());
             }
+            let typed_followup = if let Some(attempt) = mail.typed_followup {
+                let Some(active) = session.services.agent_control.task_coordinator()
+                    .lock_active_typed_followup(attempt, &mail.recipient, session.thread_id)
+                    .await
+                    .map_err(std::io::Error::other)?
+                else {
+                    return session.input_queue.discard_stale_followup(&mail).await;
+                };
+                if !turn_context.agent_task_binding.get().and_then(Option::as_ref)
+                    .is_some_and(|binding| attempt.matches(binding))
+                {
+                    return Err(std::io::Error::other("follow-up belongs to a different active typed attempt"));
+                }
+                Some(active)
+            } else {
+                None
+            };
             let mut communication = mail.communication.clone();
             communication.set_turn_id_if_missing(&turn_context.sub_id);
             let response_item = communication.to_model_input_item();
@@ -5904,14 +5969,37 @@ impl Session {
                 );
             }
             mail.mark_recorded();
-            // The canonical receiver item, not the queue transfer or metadata
-            // prefix, witnesses delivery. Never reclaim the durable envelope
-            // unless that item has crossed the rollout's durability barrier.
-            if let Some(rollout) = session.live_thread()
-                && let Err(error) = rollout.flush_durable().await
-            {
-                tracing::warn!(%error, "mailbox history durability barrier failed; envelope retained");
+            // The canonical receiver item, not queue admission, witnesses
+            // delivery. Confirm it after the real rollout durability barrier
+            // while the exact typed attempt is still fenced.
+            let reclaim = if let Some(rollout) = session.live_thread() {
+                match rollout.flush_durable().await {
+                    Ok(()) => {
+                        if let Some(attempt) = mail.typed_followup {
+                            let id = communication.id.as_ref().ok_or_else(|| {
+                                std::io::Error::other("recorded typed follow-up has no message ID")
+                            })?;
+                            let store = session.services.agent_control.task_coordinator().store()
+                                .ok_or_else(|| std::io::Error::other("task store unavailable for recorded typed follow-up"))?;
+                            // If this update fails, leave the envelope for
+                            // startup reconciliation and do not redeliver it.
+                            store.confirm_followup_consumption(
+                                &session.thread_id.to_string(), attempt.assignment_id,
+                                attempt.attempt_id, id.as_str(), &turn_context.sub_id,
+                            ).await.map_err(std::io::Error::other)?;
+                        }
+                        true
+                    }
+                    Err(error) => {
+                        warn!(%error, "mailbox history durability barrier failed; envelope retained");
+                        false
+                    }
+                }
             } else {
+                true
+            };
+            drop(typed_followup);
+            if reclaim {
                 session.input_queue.acknowledge_mailbox_communication(&communication).await;
             }
             drop(_permit);
@@ -7346,16 +7434,35 @@ impl Session {
     }
 
     /// Publish parent coverage before enabling a delegation effect.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Order durable delegation coverage with plan publication and steering"
-    )]
     pub(crate) async fn retain_delegation_coverage(
         self: &Arc<Self>,
         turn: &TurnContext,
         call_id: &str,
         standalone_batch: bool,
         completed_batch: Option<String>,
+    ) -> std::io::Result<Option<String>> {
+        self.retain_delegation_coverage_inner(turn, call_id, standalone_batch, completed_batch, false).await
+    }
+
+    pub(crate) async fn retain_typed_followup_coverage(
+        self: &Arc<Self>,
+        turn: &TurnContext,
+        call_id: &str,
+    ) -> std::io::Result<Option<String>> {
+        self.retain_delegation_coverage_inner(turn, call_id, false, None, true).await
+    }
+
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Order durable delegation coverage with plan publication and steering"
+    )]
+    async fn retain_delegation_coverage_inner(
+        self: &Arc<Self>,
+        turn: &TurnContext,
+        call_id: &str,
+        standalone_batch: bool,
+        completed_batch: Option<String>,
+        native_followup: bool,
     ) -> std::io::Result<Option<String>> {
         if !turn.config.features.enabled(codex_features::Feature::Kd4Runtime)
             || turn.collaboration_mode.mode == codex_protocol::config_types::ModeKind::Plan
@@ -7374,9 +7481,11 @@ impl Session {
             // standalone CSV delivery contract covers only that batch; any
             // previously recorded parent scope remains open.
             let inputs = if worker || standalone_batch { Default::default() } else { inputs };
-            let (id, staged) = store
-                .stage_delegation_coverage(&turn_id, &call_id, inputs, completed_batch.as_deref())
-                .await?;
+            let (id, staged) = if native_followup {
+                store.stage_typed_followup_coverage(&turn_id, &call_id, inputs).await?
+            } else {
+                store.stage_delegation_coverage(&turn_id, &call_id, inputs, completed_batch.as_deref()).await?
+            };
             if let Some(staged) = staged {
                 session.persist_rollout_items_then_sync(&[
                     RolloutItem::ResponseItem(staged.snapshot_item()),
@@ -7463,6 +7572,7 @@ impl Session {
         reason = "Order durable delegation coverage with plan publication and steering"
     )]
     pub(crate) async fn settle_completed_delegations(self: &Arc<Self>) {
+        self.settle_delivered_followups().await;
         let Some(dispatches) = self.services.session_extension_data.get::<DelegationDispatches>() else {
             return;
         };
@@ -7541,6 +7651,58 @@ impl Session {
                     .retain(|entry| entry.coverage_id != dispatch.coverage_id),
                 Err(error) => warn!(%error, "completed delegation coverage could not be settled"),
             }
+        }
+    }
+
+    /// Reconcile this sender's durable follow-up links, including after restart.
+    /// Never use an assignment's current/latest receipt for this operation.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Order exact follow-up settlement with plan publication and steering"
+    )]
+    async fn settle_delivered_followups(self: &Arc<Self>) {
+        let coordinator = self.services.agent_control.task_coordinator();
+        let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else {
+            return;
+        };
+        let sender = self.thread_id.to_string();
+        let ready = match store.pending_followup_settlements(&root, &sender).await {
+            Ok(ready) => ready,
+            Err(error) => {
+                warn!(%error, "follow-up coverage left open: exact settlement evidence is unavailable");
+                return;
+            }
+        };
+        if ready.is_empty() {
+            return;
+        }
+        let session = Arc::clone(self);
+        let result = self.terminal_tasks.spawn(async move {
+            let plan = &session.services.plan_store;
+            let _publication = plan.publication_guard().await;
+            for settlement in ready {
+                if let Some(evidence) = settlement.evidence {
+                    // Restore the sender's plan as of the original delegated turn.
+                    let (_history, _inputs) = session
+                        .plan_scope_inputs_for_turn(Some(&settlement.turn_id)).await?;
+                    if let Some(staged) = plan.stage_delivered_followup(
+                        &settlement.turn_id, &settlement.call_id, &evidence,
+                    ).await? {
+                        session.persist_rollout_items_then_sync(&[
+                            RolloutItem::ResponseItem(staged.snapshot_item()),
+                        ]).await?;
+                        staged.commit_published();
+                    }
+                }
+                // Nonqualifying immutable receipts leave the row open; a
+                // newer attempt must not get another try at this old row.
+                store.mark_followup_reviewed(&root, &sender, &settlement.message_id)
+                    .await.map_err(std::io::Error::other)?;
+            }
+            Ok::<_, std::io::Error>(())
+        }).await.map_err(std::io::Error::other).and_then(|result| result);
+        if let Err(error) = result {
+            warn!(%error, "durable follow-up coverage settlement failed");
         }
     }
 

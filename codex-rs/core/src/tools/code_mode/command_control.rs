@@ -88,6 +88,16 @@ pub(super) fn command_control_receipts(
                     // Rollout reconstruction recognizes the JSON session_id.
                     // Keep the owned handle and state together in one item.
                     receipt["execution_state"] = state["execution_state"].clone();
+                    // Only non-PTY exits are delivered at the next ordered
+                    // tool-result boundary; close_stdin is the non-PTY marker.
+                    // The continuation omits yield_time_ms, so it already waits
+                    // for output or exit. A short explicit yield is floored to
+                    // an idle poll that returns this same running state.
+                    if state.pointer("/session_capabilities/close_stdin")
+                        == Some(&JsonValue::Bool(true))
+                    {
+                        receipt["completion"] = "Exit is attached automatically to a later tool result; polling for status is unnecessary. To wait idle, call continuation unchanged: it returns on output or exit, and an added yield_time_ms only bounds it.".into();
+                    }
                 }
                 items.push(FunctionCallOutputContentItem::InputText { text: receipt.to_string() });
             }

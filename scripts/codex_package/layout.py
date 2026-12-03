@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 from pathlib import PureWindowsPath
 
+from scripts.common.file_digest import sha256_file as sha256_file
 from scripts.common.process_owner import CleanupFailed
 from scripts.common.process_owner import run_owned
 
@@ -350,14 +351,6 @@ def write_json(path: Path, value: object) -> None:
     with open(path, "w", encoding="utf-8") as out:
         json.dump(value, out, indent=2)
         out.write("\n")
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        for chunk in iter(lambda: file.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def package_file_roles(*, variant: PackageVariant, spec: TargetSpec) -> dict[str, str]:

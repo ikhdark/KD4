@@ -1,5 +1,3 @@
-use std::io;
-
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use codex_exec_server_protocol::JSONRPCErrorError;
@@ -12,6 +10,7 @@ use crate::ExecutorFileSystem;
 use crate::RemoveOptions;
 use crate::connection::MAX_FILE_PAYLOAD_BYTES;
 use crate::file_read::FileReadHandleManager;
+use crate::fs_helper::map_fs_error;
 use crate::local_file_system::LocalFileSystem;
 use crate::protocol::FS_WRITE_FILE_METHOD;
 use crate::protocol::FsCanonicalizeParams;
@@ -42,9 +41,7 @@ use crate::protocol::FsWalkParams;
 use crate::protocol::FsWalkResponse;
 use crate::protocol::FsWriteFileParams;
 use crate::protocol::FsWriteFileResponse;
-use crate::rpc::internal_error;
 use crate::rpc::invalid_request;
-use crate::rpc::not_found;
 
 const MAX_FILE_READ_HANDLE_ID_BYTES: usize = 32;
 const MAX_DIRECTORY_ENTRIES: usize = 16_384;
@@ -411,25 +408,5 @@ fn directory_rpc_entry(entry: codex_file_system::ReadDirectoryEntry) -> FsReadDi
         is_directory: entry.is_directory,
         is_file: entry.is_file,
     }
-}
-
-fn map_fs_error(err: io::Error) -> JSONRPCErrorError {
-    let mut error = match err.kind() {
-        io::ErrorKind::NotFound => not_found(err.to_string()),
-        io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied => {
-            invalid_request(err.to_string())
-        }
-        _ => internal_error(err.to_string()),
-    };
-    let mut data = codex_exec_server_protocol::file_system_error_data(err.kind());
-    // `CopyFailure` holds only integers, booleans and strings, so it serializes;
-    // the error message already carries the same recovery text regardless.
-    if let Some(copy) = codex_file_system::CopyFailure::from_io_error(&err)
-        && let Ok(copy) = serde_json::to_value(copy)
-    {
-        data["copy"] = copy;
-    }
-    error.data = Some(data);
-    error
 }
 

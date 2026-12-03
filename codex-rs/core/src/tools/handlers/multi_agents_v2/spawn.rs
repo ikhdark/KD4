@@ -7,7 +7,7 @@ use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
 use crate::context::ContextualUserFragment;
 use crate::context::TaskCapsuleFragment;
-use crate::tools::handlers::multi_agents_common::SpawnAgentModelDefaults;
+use crate::tools::handlers::multi_agents_common::SpawnAgentDefaults;
 use crate::tools::handlers::multi_agents_spec::SpawnAgentToolOptions;
 use crate::tools::handlers::multi_agents_spec::create_spawn_agent_tool_v2;
 use crate::tools::handlers::multi_agents_v2::message_tool::message_content;
@@ -280,13 +280,15 @@ async fn spawn_agent_with_coverage(
     let typed_role = args.assignment.as_ref()
         .and_then(|assignment| assignment.role)
         .unwrap_or(AgentRole::Worker);
+    let independent_verification = args.independent_verification
+        || matches!(typed_role, AgentRole::Reviewer | AgentRole::Verifier);
     let fork_mode = args.fork_mode(turn.config.multi_agent_v2.allow_full_history_forks)?;
-    // History forks do not attach a capsule, but still need the task's explicit
-    // file/symbol pointers. They are hints, not authority beyond the task scopes.
-    let history_relevant_handles = args.assignment.as_ref()
-        .filter(|_| !matches!(fork_mode, SpawnAgentForkMode::TaskCapsule))
-        .map(|assignment| assignment.relevant_handles.clone())
-        .unwrap_or_default();
+    if independent_verification && !matches!(fork_mode, SpawnAgentForkMode::TaskCapsule) {
+        return Err(pre_effect_refusal(
+            "spawn_agent_fork_turns",
+            "spawn_agent: independent review or verification cannot inherit parent conversation. Use fork_turns=\"none\" and provide the review scope and source-bound evidence references in the assignment.",
+        ));
+    }
 
     let legacy_message = match (args.message.take(), args.assignment.is_some()) {
         (Some(_), true) => {
@@ -444,9 +446,9 @@ async fn spawn_agent_with_coverage(
         .as_ref()
         .is_none_or(|assignment| assignment.write_scope.is_empty())
     {
-        SpawnAgentModelDefaults::ReadOnly
+        SpawnAgentDefaults::ReadOnly
     } else {
-        SpawnAgentModelDefaults::General
+        SpawnAgentDefaults::General
     };
     apply_spawn_agent_model_defaults_and_overrides(
         &session,
@@ -462,6 +464,7 @@ async fn spawn_agent_with_coverage(
         &session,
         turn.as_ref(),
         &mut config,
+        defaults,
         args.service_tier.as_deref(),
     )
     .await
@@ -630,7 +633,7 @@ async fn spawn_agent_with_coverage(
                 Vec::new(),
             ),
         };
-        draft.independent_verification = args.independent_verification;
+        draft.independent_verification = independent_verification;
         if cancellation_token.is_cancelled() {
             return Err(FunctionCallError::RespondToModel(
                 "spawn_agent cancelled".to_string(),
@@ -834,7 +837,7 @@ async fn spawn_agent_with_coverage(
         let communication = communication_from_plaintext_message(
             author,
             new_agent_path.clone(),
-            typed_assignment_message(assignment, attempt, &history_relevant_handles),
+            typed_assignment_message(assignment, attempt),
         );
         let context =
             AgentCommunicationContext::new(AgentCommunicationKind::Spawn, session.thread_id);
@@ -1642,11 +1645,7 @@ fn typed_receipt_arguments(assignment: &Assignment, attempt: &Attempt) -> String
     )
 }
 
-fn typed_assignment_message(
-    assignment: &Assignment,
-    attempt: &Attempt,
-    relevant_handles: &[RelevantHandle],
-) -> String {
+fn typed_assignment_message(assignment: &Assignment, attempt: &Attempt) -> String {
     if matches!(
         assignment.admission_origin,
         AssignmentAdmissionOrigin::LegacyMessage { .. }
@@ -1671,6 +1670,13 @@ fn typed_assignment_message(
         }
     };
     let effective = assignment.effective_contract(attempt.amendment.as_ref());
+    // History forks deliver a task message instead of a capsule. Use the same
+    // normalized handles and source baseline that were admitted for the task.
+    let capsule = assignment.task_capsule.as_deref()
+        .and_then(|value| serde_json::from_str::<TaskCapsuleV1>(value).ok());
+    let relevant_handles = capsule.as_ref()
+        .map_or(&[][..], |capsule| capsule.relevant_handles.as_slice());
+    let source_manifest = capsule.as_ref().and_then(|capsule| capsule.source_manifest.as_ref());
     let contract = serde_json::json!({
         "assignment_id": assignment.assignment_id,
         "attempt_id": attempt.attempt_id,
@@ -1690,9 +1696,7 @@ fn typed_assignment_message(
         "architecture_contract_ref": assignment.architecture_contract_ref,
         "integration_plan": assignment.integration_plan,
         "relevant_handles": relevant_handles,
-        "source_manifest": assignment.task_capsule.as_deref()
-            .and_then(|value| serde_json::from_str::<TaskCapsuleV1>(value).ok())
-            .and_then(|capsule| capsule.source_manifest),
+        "source_manifest": source_manifest,
     });
     let contract = model_capsule_payload(contract.to_string());
     format!(

@@ -1365,7 +1365,7 @@ fn retry_exit_code(out: &Result<ExecToolCallOutput, ToolError>) -> Option<i32> {
             Some(output.exit_code)
         }
         Err(ToolError::Codex(_)) => Some(-1),
-        Err(ToolError::Denied(_)) => None,
+        Err(ToolError::Denied(_) | ToolError::ApprovalRefused(_)) => None,
         Err(ToolError::Rejected(_)) => Some(-1),
     }
 }

@@ -17,12 +17,12 @@ from pathlib import Path
 from pathlib import PurePosixPath
 from urllib.parse import urlparse
 from scripts.common.atomic_json import write_json_atomic
+from scripts.common.file_digest import sha256_file
 from scripts.common.generated_output_lock import exclusive_file_lock
 from scripts.common.process_owner import check_operation
 from scripts.common.process_owner import run_owned
 
 from .targets import TargetSpec
-from .layout import sha256_file
 
 
 DOWNLOAD_TIMEOUT_SECS = 60
@@ -259,12 +259,7 @@ def verify_archive(
             f"expected {artifact.size}"
         )
 
-    digest = hashlib.sha256()
-    with open(archive_path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(HASH_CHUNK_BYTES), b""):
-            digest.update(chunk)
-
-    actual_digest = digest.hexdigest()
+    actual_digest = sha256_file(archive_path, chunk_size=HASH_CHUNK_BYTES)
     if actual_digest != artifact.digest:
         raise RuntimeError(
             f"{artifact_label} archive {archive_path} has sha256 {actual_digest}, "

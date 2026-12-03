@@ -20,6 +20,8 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::SandboxErr;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::ReviewDecision;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use std::time::Instant;
 
 pub(crate) struct ToolOrchestrator;
@@ -81,8 +83,12 @@ impl ToolOrchestrator {
                     ToolDecisionSource::Config,
                 );
             }
-            ExecApprovalRequirement::Forbidden { reason } => {
-                return Err(ToolError::Denied(reason.clone()));
+            ExecApprovalRequirement::Forbidden { reason, source } => {
+                otel.tool_decision(&otel_tn, otel_ci, &ReviewDecision::Denied, ToolDecisionSource::Config);
+                return Err(approval_denial(reason.clone(), source));
+            }
+            ExecApprovalRequirement::ClassificationFailed { reason } => {
+                return Err(approval_refusal(ToolFailureCode::Failed, reason.clone()));
             }
             ExecApprovalRequirement::NeedsApproval { reason, .. } => {
                 let approval_ctx = ApprovalCtx {
@@ -167,7 +173,7 @@ impl ToolOrchestrator {
                         tool_name.as_ref(),
                         &tool_ctx.call_id,
                         &decision,
-                        ToolDecisionSource::Config,
+                        ToolDecisionSource::PermissionHook,
                     );
                     return Ok(decision);
                 }
@@ -177,38 +183,53 @@ impl ToolOrchestrator {
                         tool_name.as_ref(),
                         &tool_ctx.call_id,
                         &decision,
-                        ToolDecisionSource::Config,
+                        ToolDecisionSource::PermissionHook,
                     );
-                    return Err(ToolError::Denied(message));
+                    return Err(approval_denial(message, "permission_request_hook"));
                 }
                 None => {}
             }
         }
 
-        let otel_source = ToolDecisionSource::User;
-        let decision = tool.start_approval_async(req, approval_ctx).await;
+        let resolution = tool.start_approval_async(req, approval_ctx).await;
         let tool_name = flat_tool_name(&tool_ctx.tool_name);
         otel.tool_decision(
             tool_name.as_ref(),
             &tool_ctx.call_id,
-            &decision,
-            otel_source,
+            &resolution.decision,
+            resolution.source,
         );
-        Ok(decision)
+        Ok(resolution.decision)
     }
 
     async fn reject_if_not_approved(decision: ReviewDecision) -> Result<(), ToolError> {
         match decision {
-            ReviewDecision::Denied => Err(ToolError::Denied("rejected by user".to_string())),
-            ReviewDecision::Abort => Err(ToolError::Denied("approval was aborted".to_string())),
+            ReviewDecision::Denied => Err(approval_denial("rejected by user", "approval_response")),
+            ReviewDecision::Abort => Err(approval_refusal(ToolFailureCode::Cancelled, "approval was aborted")),
             ReviewDecision::Approved
             | ReviewDecision::ApprovedExecpolicyAmendment { .. }
             | ReviewDecision::ApprovedForSession => Ok(()),
-            ReviewDecision::NetworkPolicyAmendment { .. } => Err(ToolError::Denied(
-                "managed network proxy support was removed; network policy amendments cannot be enforced".to_string(),
-            )),
+            ReviewDecision::NetworkPolicyAmendment { .. } => {
+                let mut failure = ToolFailure::no_effects(
+                    ToolFailureCode::RequiredOperationBlocked,
+                    "managed network proxy support was removed; network policy amendments cannot be enforced",
+                );
+                failure.details = Some(serde_json::json!({"unavailable": "network_policy_amendment"}));
+                Err(ToolError::ApprovalRefused(Box::new(failure)))
+            }
         }
     }
+}
+
+fn approval_refusal(code: ToolFailureCode, message: impl Into<String>) -> ToolError {
+    ToolError::ApprovalRefused(Box::new(ToolFailure::no_effects(code, message)))
+}
+
+fn approval_denial(message: impl Into<String>, source: &'static str) -> ToolError {
+    let failure = codex_tools::FunctionCallError::permission_denied_before_execution(
+        message, source, "tool_execution_approval",
+    ).failure();
+    ToolError::ApprovalRefused(Box::new(failure))
 }
 
 fn sandbox_outcome_from_tool_error(err: &ToolError) -> Option<&'static str> {
@@ -216,6 +237,6 @@ fn sandbox_outcome_from_tool_error(err: &ToolError) -> Option<&'static str> {
         ToolError::Codex(CodexErr::Sandbox(SandboxErr::Denied { .. })) => Some("denied"),
         ToolError::Codex(CodexErr::Sandbox(SandboxErr::Timeout { .. })) => Some("timed_out"),
         ToolError::Codex(CodexErr::Sandbox(SandboxErr::Signal(_))) => Some("signal"),
-        ToolError::Denied(_) | ToolError::Rejected(_) | ToolError::Codex(_) => None,
+        _ => None,
     }
 }

@@ -357,6 +357,28 @@ impl PlanHandler {
                 None
             };
             if let Some(inventory) = &requested_args.inventory {
+                // Old snapshots may have a typed follow-up ownership row in
+                // the task store but no native marker in the sender plan.
+                // Resolve the actual inventory key before taking that fence.
+                let coordinator = session.services.agent_control.task_coordinator();
+                if let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) {
+                    let sender = session.thread_id.to_string();
+                    let ids = cancellation_token.run_until_cancelled(
+                        session.services.plan_store.closing_delegation_ids(inventory)
+                    ).await.ok_or_else(cancelled)?;
+                    for id in ids {
+                        let owned = cancellation_token.run_until_cancelled(
+                            store.owns_followup_coverage(&root, &sender, &id)
+                        ).await.ok_or_else(cancelled)?
+                            .map_err(|error| no_effects(format!("cannot resolve native follow-up ownership: {error}; no changes were made")))?;
+                        if owned {
+                            return Err(no_effects(format!(
+                                "inventory ID {id:?}: exact native follow-up settlement is owner-managed; no changes were made"
+                            )));
+                        }
+                    }
+                }
+
                 use crate::session::turn_execution::load_plan_validation_receipt;
                 use crate::session::turn_execution::verify_plan_validation_receipt;
 

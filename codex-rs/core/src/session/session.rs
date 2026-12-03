@@ -2084,7 +2084,7 @@ impl Session {
                 sess.input_queue
                     .attach_mailbox_storage(
                         config.codex_home.to_path_buf(),
-                        thread_id,
+                        &sess,
                         &storage_ownership,
                         rollout,
                         !matches!(&initial_history, InitialHistory::Resumed(_)),

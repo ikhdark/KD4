@@ -27,18 +27,13 @@ use codex_exec_server::ExecProcessEvent;
 use codex_exec_server::ProcessSignal as ExecServerProcessSignal;
 use codex_exec_server::StartedExecProcess;
 use codex_exec_server::WriteStatus;
-use codex_protocol::exec_output::ExecToolCallOutput;
-use codex_protocol::exec_output::StreamOutput;
 use codex_protocol::protocol::ExecOutputStream;
-use codex_protocol::protocol::TruncationPolicy;
 use codex_sandboxing::SandboxType;
-use codex_utils_output_truncation::formatted_truncate_text;
 use codex_utils_pty::ExecCommandSession;
 use codex_utils_pty::ProcessSignal as PtyProcessSignal;
 use codex_utils_pty::SpawnedPty;
 
 use super::PendingSpawnRegistration;
-use super::UNIFIED_EXEC_OUTPUT_MAX_TOKENS;
 use super::UnifiedExecError;
 use super::async_watcher::lagged_output_marker;
 use super::head_tail_buffer::HeadTailBuffer;
@@ -1310,77 +1305,14 @@ impl UnifiedExecProcess {
         self.terminate_confirmed().await
     }
 
-    pub(super) async fn snapshot_output(&self) -> Vec<u8> {
-        let buffer = self.output_buffer.lock().await;
-        let raw = buffer.to_bytes_with_loss_notice(&[]);
-        match buffer.display_bytes(&raw) {
-            Cow::Borrowed(_) => raw,
-            Cow::Owned(projected) => projected,
-        }
-    }
-
-
     pub(super) fn failure_message(&self) -> Option<String> {
         self.state_rx.borrow().failure_message.clone()
     }
 
-    async fn check_for_executor_sandbox_denial(&self) -> Result<(), UnifiedExecError> {
-        if self.has_exited() {
-            let closed = self.output_closed_notify.notified();
-            tokio::pin!(closed);
-            closed.as_mut().enable();
-            if !self.output_is_closed() {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(crate::exec::IO_DRAIN_TIMEOUT_MS),
-                    closed,
-                )
-                .await;
-            }
-        } else {
-            let _ = tokio::time::timeout(Duration::from_millis(20), self.output_notify.notified())
-                .await;
-        }
-
-        let aggregated = self.snapshot_output().await;
-        let aggregated_text = String::from_utf8_lossy(&aggregated);
-        self.check_for_sandbox_denial_with_text(&aggregated_text)
-            .await?;
-
-        Ok(())
-    }
-
-    pub(super) async fn check_for_sandbox_denial_with_text(
-        &self,
-        text: &str,
-    ) -> Result<(), UnifiedExecError> {
-        // KD4 never sandboxes local processes; only an executor peer that
-        // explicitly reports a denial can produce this compatibility error.
-        let executor_reported_denial = self.state_rx.borrow().sandbox_denied;
-        if !self.has_exited() || !executor_reported_denial {
-            return Ok(());
-        }
-
-        let exit_code = self.exit_code().unwrap_or(-1);
-        let exec_output = ExecToolCallOutput {
-            exit_code,
-            stderr: StreamOutput::new(text.to_string()),
-            aggregated_output: StreamOutput::new(text.to_string()),
-            ..Default::default()
-        };
-        let snippet = formatted_truncate_text(
-            text,
-            TruncationPolicy::Tokens(UNIFIED_EXEC_OUTPUT_MAX_TOKENS),
-        );
-        let message = if snippet.is_empty() {
-            format!("Process exited with code {exit_code}")
-        } else {
-            snippet
-        };
-        Err(UnifiedExecError::sandbox_denied_with_artifact(
-            message,
-            exec_output,
-            self.raw_output_artifact().await,
-        ))
+    /// Only the remote executor's typed notification can establish denial.
+    pub(super) fn sandbox_denied(&self) -> bool {
+        let state = self.state_rx.borrow();
+        state.has_exited && state.sandbox_denied
     }
 
     pub(super) async fn from_spawned(
@@ -1521,11 +1453,8 @@ impl UnifiedExecProcess {
         let managed = Arc::new(managed);
         pending_spawns.register(Arc::clone(&managed));
 
-        let state = managed.state_rx.borrow().clone();
-        if state.has_exited || state.failure_message.is_some() {
-            managed.check_for_executor_sandbox_denial().await?;
-        }
-
+        // Already-exited peers still use the normal process owner, so denial
+        // cannot bypass stream custody or the start/end receipt.
         Ok(managed)
     }
 

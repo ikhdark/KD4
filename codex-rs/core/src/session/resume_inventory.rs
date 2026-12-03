@@ -176,6 +176,7 @@ fn command_records(items: &[RolloutItem]) -> BTreeMap<String, Value> {
                 json!({"source": "durable_command_lifecycle", "exit_code": command.exit_code,
                     "output_drained": metadata.output_drained,
                     "search_no_match": metadata.search_no_match,
+                    "sandbox_denied": metadata.sandbox_denied,
                     "failure_cause": metadata.failure_cause,
                     "raw_output_artifact_id": metadata.raw_output_artifact_id})).or(previous),
             "raw_output_artifact_id": metadata.and_then(|metadata| metadata.raw_output_artifact_id.as_deref()),
@@ -405,8 +406,9 @@ impl Session {
         ))?;
         let receipt = &record["terminal_receipt"];
         let detailed = receipt["source"] == "durable_command_lifecycle";
-        let success = (detailed && (receipt["exit_code"].is_i64() || receipt["failure_cause"].is_string()))
-            .then(|| receipt["failure_cause"].is_null()
+        let sandbox_denied = receipt["sandbox_denied"] == true;
+        let success = (detailed && (sandbox_denied || receipt["exit_code"].is_i64() || receipt["failure_cause"].is_string()))
+            .then(|| !sandbox_denied && receipt["failure_cause"].is_null()
             && (receipt["exit_code"] == 0 || receipt["search_no_match"] == true));
         let artifact_id = receipt["raw_output_artifact_id"].clone();
         let mut result = json!({
@@ -419,7 +421,7 @@ impl Session {
             },
             "execution_state": "exited", "process_exited": true,
             "exit_code": receipt["exit_code"], "output_drained": receipt["output_drained"],
-            "success": success, "search_no_match": receipt["search_no_match"] == true,
+            "success": success, "search_no_match": !sandbox_denied && receipt["search_no_match"] == true,
             "error": receipt["failure_cause"], "terminal_facts_available": detailed,
             "output": "", "output_complete": false, "output_reduced": true,
             "raw_output_artifact_retention_limit_hit": null, "retained_artifact_complete": false,
@@ -432,6 +434,9 @@ impl Session {
             },
             "notice": "Durable terminal evidence reused; no live handle was queried. Recover output through the original artifact owner; exit does not prove complete capture or delivery.",
         });
+        if sandbox_denied {
+            result["tool_failure"] = json!(crate::tools::context::executor_sandbox_denial_failure());
+        }
         if let Some(id) = artifact_id.as_str() {
             let recovery = json!({"tool": "read_tool_output", "arguments": {
                 "artifact_id": id, "selectors": [{"kind": "tail", "lines": 200, "max_bytes": 4096}]
@@ -467,11 +472,9 @@ impl Session {
             let records = command_records(&items);
             // In-flight calls in this turn still have their original owner.
             // Do not classify the inventory call itself as a lost result.
-            let boundary = items.iter().position(|item| matches!(item,
-                RolloutItem::TurnContext(context) if context.turn_id.as_deref() == Some(&active_turn)))
-                .unwrap_or(items.len());
+            let history = super::rollout_reconstruction::history_before_active_turn(&items, &active_turn);
             let mut budget = InventoryWriter::new(io::sink());
-            let unresolved = super::rollout_reconstruction::unsettled_tool_recovery_entries(&items[..boundary])
+            let unresolved = super::rollout_reconstruction::unsettled_tool_recovery_entries(history)
                 .filter(|record| invocation_filter.as_ref().is_none_or(|filter| filter.matches(record)))
                 .map(|record| {
                     budget.write_json(&record)?;

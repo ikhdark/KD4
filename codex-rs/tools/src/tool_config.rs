@@ -10,7 +10,7 @@ pub const DEFAULT_SPAWN_AGENT_MODEL: &str = "gpt-6.2-sol";
 pub const DEFAULT_SPAWN_AGENT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 
 pub const DEFAULT_READ_ONLY_AGENT_MODEL: &str = "gpt-6.1-terra";
-pub const DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::Low;
+pub const DEFAULT_READ_ONLY_AGENT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum UnifiedExecFeatureMode {

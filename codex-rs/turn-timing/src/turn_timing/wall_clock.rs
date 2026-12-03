@@ -1359,7 +1359,7 @@ pub(super) fn snapshot(timing: &TurnTiming) -> Value {
     json!({
         "schemaVersion": SCHEMA_VERSION,
         "basis": "derived_from_this_terminal_turn_timing",
-        "contract": "codex-rs/turn-timing/WALL_CLOCK_PROFILE.md",
+        "contract": "codex-rs/turn-timing/src/turn_timing/wall_clock.rs",
         "clockDomainId": timeline.and_then(|timeline| timeline.clock_domain_id.clone()),
         "turnDurationNs": duration,
         "coverage": {

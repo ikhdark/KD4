@@ -4247,15 +4247,13 @@ impl TurnTimingState {
     pub fn claim_current_model_usage(
         &self, usage: &TokenUsage, delivered: Option<&codex_api::ResponseAttemptIdentity>,
     ) -> bool {
-        let identity = delivered.map(|identity| (
-            identity.sampling_request_id.clone(), identity.physical_attempt_id.clone(),
-        )).or_else(|| {
-            let state = self.state();
-            state.model_requests.last().and_then(|request| Some((
-                request.sampling_request_id.clone()?, request.physical_attempt_ids.last()?.clone(),
-            )))
-        });
-        let Some(identity) = identity else { return true; }; // legacy/manual accounting
+        // Unidentified legacy usage must not claim another attempt's receipt or
+        // be discarded because an unrelated request already used that identity.
+        let Some(delivered) = delivered else { return true; };
+        let identity = (
+            delivered.sampling_request_id.clone(),
+            delivered.physical_attempt_id.clone(),
+        );
         self.model_usage_receipts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .claim(identity, usage)
     }

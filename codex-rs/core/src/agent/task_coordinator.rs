@@ -136,6 +136,30 @@ impl AttemptDiagnosticWindow {
 type AssignmentUpdates = HashMap<AssignmentId, Arc<tokio::sync::Mutex<()>>>;
 type ReconciledTerminalOutcomes = HashMap<(AttemptId, String), i64>;
 
+/// Host-only identity of the typed attempt that authorized a follow-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct TypedFollowupAttempt {
+    pub(crate) assignment_id: AssignmentId,
+    pub(crate) attempt_id: AttemptId,
+}
+
+impl TypedFollowupAttempt {
+    pub(crate) fn matches(self, binding: &AgentTaskBinding) -> bool {
+        self.assignment_id == binding.assignment_id && self.attempt_id == binding.attempt_id
+    }
+}
+
+/// A legacy or unscoped tool follow-up must not take on a typed binding
+/// that appeared after the wake was selected.
+pub(crate) struct UnscopedFollowupWake;
+
+pub(crate) struct ActiveTypedFollowup {
+    pub(crate) binding: AgentTaskBinding,
+    // Drop the guard before releasing the indexed slot owner.
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _update: AssignmentUpdate,
+}
+
 /// Keeps the exact assignment entry alive across cancellation and queued acquisition.
 struct AssignmentUpdate {
     assignment_id: AssignmentId,
@@ -1069,6 +1093,50 @@ impl AgentTaskCoordinator {
             .await
     }
 
+    pub(crate) async fn receiver_has_typed_binding(
+        &self,
+        agent_path: &AgentPath,
+        thread_id: ThreadId,
+    ) -> StoreResult<bool> {
+        let thread_id = thread_id.to_string();
+        let Some(binding) = self.binding_for_agent_path(agent_path)
+            .filter(|binding| binding.thread_id.as_deref() == Some(thread_id.as_str()))
+        else {
+            return Ok(false);
+        };
+        let auth = self.get_agent_task_authorization(binding.assignment_id).await?;
+        Ok(auth.admission_origin == AssignmentAdmissionOrigin::Typed)
+    }
+
+    /// Qualify the original receiver and attempt, never the path's successor.
+    /// The returned lease excludes local amendments while the owner publishes
+    /// the mailbox, the turn reservation, or the model-visible history item.
+    pub(crate) async fn lock_active_typed_followup(
+        &self,
+        attempt: TypedFollowupAttempt,
+        agent_path: &AgentPath,
+        thread_id: ThreadId,
+    ) -> StoreResult<Option<ActiveTypedFollowup>> {
+        let update = self.assignment_update(attempt.assignment_id);
+        let guard = Arc::clone(update.lock.as_ref().expect("assignment update slot is owned"))
+            .lock_owned()
+            .await;
+        let thread_id = thread_id.to_string();
+        let Some(binding) = self.binding_for_agent_path(agent_path).filter(|binding| {
+            attempt.matches(binding) && binding.thread_id.as_deref() == Some(thread_id.as_str())
+        }) else {
+            return Ok(None);
+        };
+        let authorization = self.get_agent_task_authorization(attempt.assignment_id).await?;
+        if authorization.admission_origin != AssignmentAdmissionOrigin::Typed
+            || authorization.current_attempt.attempt_id != attempt.attempt_id
+            || authorization.current_attempt.state != AttemptState::Active
+        {
+            return Ok(None);
+        }
+        Ok(Some(ActiveTypedFollowup { binding, _guard: guard, _update: update }))
+    }
+
     pub(crate) async fn get_agent_task_authorization(
         &self,
         assignment_id: AssignmentId,
@@ -1444,6 +1512,20 @@ impl AgentTaskCoordinator {
             let active = authorization.current_attempt.attempt_id == binding.attempt_id
                 && authorization.current_attempt.state == AttemptState::Active;
             let typed_obligations = matches!(authorization.admission_origin, AssignmentAdmissionOrigin::Typed);
+            if typed_obligations
+                && (turn.extension_data.get::<UnscopedFollowupWake>().is_some()
+                    || (captured.is_some()
+                        && (!active || !current_binding().is_some_and(|current| {
+                            current.assignment_id == binding.assignment_id
+                                && current.attempt_id == binding.attempt_id
+                        }))))
+            {
+                // The exact wake was superseded at the install-to-worker
+                // boundary. Abort before sampling and recover unrecorded
+                // mail through the existing finalizer.
+                cancellation_token.cancel();
+                return Ok(());
+            }
             if !active {
                 // Typed attempts cannot be renewed implicitly. Reject before sampling,
                 // rather than spending a model request whose first tool must be blocked.
@@ -1470,6 +1552,10 @@ impl AgentTaskCoordinator {
             }
             turn.agent_task_binding.get_or_init(|| Some(binding.clone()));
             if typed_obligations {
+                turn.extension_data.get_or_init(|| TypedFollowupAttempt {
+                    assignment_id: binding.assignment_id,
+                    attempt_id: binding.attempt_id,
+                });
                 turn.extension_data
                     .get_or_init(super::task_capabilities::CapabilityRefusals::default)
                     .use_typed_obligations();

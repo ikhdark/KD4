@@ -9,7 +9,9 @@ use codex_utils_pty::TerminalSize;
 
 use crate::ExecServerRuntimePaths;
 use crate::protocol::ExecParams;
+use crate::rpc::internal_error;
 use crate::rpc::invalid_params;
+use crate::rpc::process_start_refused;
 
 pub(crate) struct PreparedExecRequest {
     pub(crate) command: Vec<String>,
@@ -20,42 +22,44 @@ pub(crate) struct PreparedExecRequest {
 }
 
 impl PreparedExecRequest {
-    pub(crate) async fn spawn(self, tty: bool, pipe_stdin: bool) -> Result<SpawnedProcess, String> {
+    pub(crate) async fn spawn(self, tty: bool, pipe_stdin: bool) -> Result<SpawnedProcess, JSONRPCErrorError> {
         let mut request = self;
         // Canonicalize the final map before either pipe or PTY launch consumes it.
         codex_protocol::shell_environment::apply_env_overlay(&mut request.env, HashMap::new());
         request.spawn_direct(tty, pipe_stdin).await
     }
 
-    async fn spawn_direct(self, tty: bool, pipe_stdin: bool) -> Result<SpawnedProcess, String> {
+    async fn spawn_direct(self, tty: bool, pipe_stdin: bool) -> Result<SpawnedProcess, JSONRPCErrorError> {
         let (program, args) = self
             .command
             .split_first()
-            .ok_or_else(|| "argv must not be empty".to_string())?;
+            .ok_or_else(|| internal_error("argv must not be empty".to_string()))?;
         let cwd_metadata = tokio::fs::metadata(self.cwd.as_path())
             .await
             .map_err(|error| {
-                format!(
+                let message = format!(
                     "process not started: stage=cwd_metadata cwd={} program={program:?}: {error}",
                     self.cwd.as_path().display()
-                )
+                );
+                process_launch_io_error(error.kind(), "remote_process_cwd", message)
             })?;
         if !cwd_metadata.is_dir() {
-            return Err(format!(
+            return Err(internal_error(format!(
                 "process not started: stage=cwd_metadata cwd={} is not a directory",
                 self.cwd.as_path().display()
-            ));
+            )));
         }
         if std::path::Path::new(program).is_absolute() {
             let metadata = tokio::fs::metadata(program).await.map_err(|error| {
-                format!(
+                let message = format!(
                     "process not started: stage=executable_metadata program={program:?}: {error}"
-                )
+                );
+                process_launch_io_error(error.kind(), "remote_process_executable", message)
             })?;
             if !metadata.is_file() {
-                return Err(format!(
+                return Err(internal_error(format!(
                     "process not started: stage=executable_metadata program={program:?} is not a file"
-                ));
+                )));
             }
         }
         let spawned = if tty {
@@ -88,12 +92,35 @@ impl PreparedExecRequest {
             .await
         };
         spawned.map_err(|err| {
-            format!(
+            let message = format!(
                 "process spawn failed: stage=spawn program={program:?} cwd={} tty={tty}: {err}",
                 self.cwd.as_path().display()
-            )
+            );
+            // The Windows pipe scope is the OS creation call, not setup or
+            // cleanup after process creation. Other spawn errors lack that proof.
+            #[cfg(windows)]
+            if let Some(error) = err.downcast_ref::<codex_utils_pty::pipe::PipeSpawnError>() {
+                return process_launch_io_error(error.0.kind(), "remote_process_launch", message);
+            }
+            internal_error(message)
         })
     }
+}
+
+fn process_launch_io_error(
+    kind: std::io::ErrorKind,
+    scope: &'static str,
+    message: String,
+) -> JSONRPCErrorError {
+    if kind != std::io::ErrorKind::PermissionDenied {
+        return internal_error(message);
+    }
+    let mut error = process_start_refused(message);
+    error.data = Some(serde_json::json!({
+        "reason": "process_start_permission_denied",
+        "scope": scope,
+    }));
+    error
 }
 
 pub(crate) fn prepare_exec_request_cancellable(
@@ -104,7 +131,9 @@ pub(crate) fn prepare_exec_request_cancellable(
 ) -> Result<PreparedExecRequest, JSONRPCErrorError> {
     let check_cancelled = || {
         if cancelled.is_cancelled() {
-            Err(crate::rpc::invalid_request(format!("process {} start was cancelled", params.process_id)))
+            Err(crate::rpc::process_start_cancelled_before_launch(format!(
+                "process {} start was cancelled", params.process_id,
+            )))
         } else {
             Ok(())
         }

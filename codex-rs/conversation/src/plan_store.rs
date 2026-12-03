@@ -121,6 +121,10 @@ impl WorkerEvidenceRequirement {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct InventoryItem {
+    // The typed follow-up owner, not model-supplied inventory evidence,
+    // settles this row. Persist before accepting the mailbox side effect.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_followup: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disposition: Option<InventoryDisposition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,6 +141,12 @@ enum InventoryStatus {
     NotApplicable,
     Blocked,
     Unverified,
+}
+
+impl InventoryStatus {
+    fn closes(self) -> bool {
+        matches!(self, Self::Verified | Self::NoDefect | Self::NotApplicable)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,7 +442,7 @@ impl PlanLineage {
                 status: StepStatus::Pending,
                 source: None,
                 superseded_reason: None,
-                inventory: Some(InventoryItem { validation_argv, worker_evidence, disposition: None }),
+                inventory: Some(InventoryItem { validation_argv, worker_evidence, ..Default::default() }),
             });
         }
         seen.clear();
@@ -456,6 +466,9 @@ impl PlanLineage {
             let Some(item) = requirement.inventory.as_mut().filter(|_| requirement.superseded_reason.is_none()) else {
                 return Err(format!("inventory ID {id:?} is not active; no changes were made"));
             };
+            if item.native_followup && (status.closes() || requirement.status == StepStatus::Completed) {
+                return Err(format!("inventory ID {id:?}: exact native follow-up settlement is owner-managed; no changes were made"));
+            }
             let worker_proof = match (&item.worker_evidence, status, worker_proof) {
                 (Some(expected), InventoryStatus::Verified, Some(target))
                     if !declared_here.contains(&key) && validation_receipt_id.is_none() =>
@@ -1875,7 +1888,35 @@ impl PlanStore {
         completed_batch: Option<&str>,
     ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
         let settled = completed_batch.map(|evidence| (InventoryStatus::Verified, evidence));
-        self.stage_delegation(turn_id, call_id, inputs, settled).await
+        self.stage_delegation(turn_id, call_id, inputs, settled, false, false).await
+    }
+
+    /// Resolve existing delegation IDs with the same alias precedence as
+    /// inventory reconciliation. Used for pre-marker durable rows.
+    pub async fn closing_delegation_ids(&self, update: &InventoryUpdate) -> Vec<String> {
+        let current = self.current.lock().await;
+        let requirements = &current.lineage.requirements;
+        update.dispositions.iter().filter(|row| row.status.closes()).filter_map(|row| {
+            let full = format!("{INVENTORY_ID_PREFIX}{}", row.id);
+            let key = if requirements.contains_key(&full) {
+                full.as_str()
+            } else if requirements.get(&row.id).is_some_and(|value| value.inventory.is_some()) {
+                row.id.as_str()
+            } else {
+                return None;
+            };
+            key.strip_prefix(INVENTORY_ID_PREFIX)
+                .filter(|id| id.starts_with(DELEGATION_ID_PREFIX)).map(str::to_owned)
+        }).collect()
+    }
+
+    pub async fn stage_typed_followup_coverage(
+        &self,
+        turn_id: &str,
+        call_id: &str,
+        inputs: PlanScopeInputs,
+    ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
+        self.stage_delegation(turn_id, call_id, inputs, None, false, true).await
     }
 
     /// A dispatch that launched no worker, or whose worker the parent withdrew
@@ -1888,7 +1929,20 @@ impl PlanStore {
         evidence: &str,
     ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
         let settled = Some((InventoryStatus::NotApplicable, evidence));
-        self.stage_delegation(turn_id, call_id, Default::default(), settled).await
+        self.stage_delegation(turn_id, call_id, Default::default(), settled, false, false).await
+    }
+
+    /// Settle an existing sender row, but never resurrect coverage removed by
+    /// a branch change or rollback when late evidence arrives.
+    pub async fn stage_delivered_followup(
+        &self,
+        turn_id: &str,
+        call_id: &str,
+        evidence: &str,
+    ) -> Result<Option<StagedPlanUpdate<'_>>, serde_json::Error> {
+        self.stage_delegation(
+            turn_id, call_id, Default::default(), Some((InventoryStatus::Verified, evidence)), true, true,
+        ).await.map(|(_, staged)| staged)
     }
 
     async fn stage_delegation(
@@ -1897,11 +1951,16 @@ impl PlanStore {
         call_id: &str,
         inputs: PlanScopeInputs,
         settled: Option<(InventoryStatus, &str)>,
+        existing_only: bool,
+        native_followup: bool,
     ) -> Result<(String, Option<StagedPlanUpdate<'_>>), serde_json::Error> {
         let dispatch = serde_json::to_vec(&(turn_id, call_id))?;
         let id = format!("{DELEGATION_ID_PREFIX}{}", hex::encode(Sha256::digest(dispatch)));
         let key = format!("{INVENTORY_ID_PREFIX}{id}");
         let current = self.current.lock().await;
+        if existing_only && !current.lineage.requirements.contains_key(&key) {
+            return Ok((id, None));
+        }
         let mut next = current.clone();
         // Creating a plan here must not suppress the first-plan anchor for the
         // user's original scope, including parts not assigned to any worker.
@@ -1917,8 +1976,11 @@ impl PlanStore {
             status: StepStatus::Pending,
             source: None,
             superseded_reason: None,
-            inventory: Some(InventoryItem::default()),
+            inventory: Some(InventoryItem { native_followup, ..Default::default() }),
         });
+        if native_followup && let Some(item) = requirement.inventory.as_mut() {
+            item.native_followup = true;
+        }
         // A provisional blocked or unverified disposition still leaves this
         // row open. A final export can settle it without rewriting a closed
         // disposition or an accepted supersession.

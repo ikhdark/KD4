@@ -15,7 +15,7 @@ use crate::DEFAULT_SPAWN_AGENT_REASONING_EFFORT;
 
 
 const SPAWN_AGENT_SERVICE_TIER_OVERRIDE_DESCRIPTION: &str =
-    "Optional worker service tier: omit to inherit the root's live tier when supported. `default` selects Standard, `priority` selects Fast. Set only when requested; an explicit override remains local to this worker.";
+    "Optional worker service tier: omit for Standard on read-only workers or to inherit the root's live tier on writable workers when supported. `default` selects Standard; `priority` selects Fast. Set only when requested; an explicit override remains local to this worker.";
 // JSON Schema patterns use ECMAScript syntax; these are the Unicode White_Space
 // characters removed by Rust's str::trim (not ECMAScript's different \s set).
 const TRIM_WHITESPACE: &str =
@@ -757,7 +757,7 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
         ),
         (
             "independent_verification".to_string(),
-            JsonSchema::boolean(Some("Default false. Record that the task is intentionally independent verification. Does not change write-conflict warnings, permissions, runtime profile, or acceptance.".into())),
+            JsonSchema::boolean(Some("Default false for ordinary workers; typed reviewers and verifiers are always independent. Independent work does not inherit the parent conversation. Use fork_turns=\"none\" and supply source-bound evidence references. This does not change permissions or acceptance.".into())),
         ),
         (
             "message".to_string(),

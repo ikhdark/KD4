@@ -372,7 +372,7 @@ impl ExecPolicyManager {
             )
         })
         .await
-        .unwrap_or_else(|error| ExecApprovalRequirement::Forbidden {
+        .unwrap_or_else(|error| ExecApprovalRequirement::ClassificationFailed {
             reason: format!("exec approval classification failed: {error}"),
         })
     }
@@ -486,6 +486,7 @@ impl ExecPolicyManager {
         match evaluation.decision {
             Decision::Forbidden => ExecApprovalRequirement::Forbidden {
                 reason: derive_forbidden_reason(policy_command, &evaluation),
+                source: "exec_policy",
             },
             Decision::Prompt => {
                 let prompt_is_rule = evaluation.matched_rules.iter().any(|rule_match| {
@@ -494,6 +495,7 @@ impl ExecPolicyManager {
                 match prompt_is_rejected_by_policy(approval_policy, prompt_is_rule) {
                     Some(reason) => ExecApprovalRequirement::Forbidden {
                         reason: reason.to_string(),
+                        source: "approval_policy",
                     },
                     None => ExecApprovalRequirement::NeedsApproval {
                         reason: derive_prompt_reason(policy_command, &evaluation),

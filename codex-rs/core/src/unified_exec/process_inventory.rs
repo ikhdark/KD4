@@ -39,6 +39,7 @@ fn finished_has_compaction_recovery(output: &ExecCommandToolOutput) -> bool {
     let clean_empty = output.process_exited
         && output.exit_code == Some(0)
         && output.error.is_none()
+        && !output.sandbox_denied
         && output.validation.is_none()
         && output.repair_notice.is_none()
         && output.session_capabilities.is_none_or(|caps| caps.shutdown.is_none())
@@ -178,7 +179,7 @@ impl UnifiedExecProcessManager {
         incarnation: uuid::Uuid,
     ) -> Result<Value, String> {
         let store = self.process_store.lock().await;
-        let (status, exit_code, error, output_drained) = if let Some(entry) = store.processes.get(&process_id) {
+        let (status, exit_code, error, output_drained, sandbox_denied) = if let Some(entry) = store.processes.get(&process_id) {
             if entry.process.incarnation() != incarnation {
                 return Err("stale process incarnation; no status observed".into());
             }
@@ -189,6 +190,7 @@ impl UnifiedExecProcessManager {
                 exited.then(|| entry.process.exit_code()).flatten(),
                 error,
                 Some(entry.process.output_is_closed()),
+                entry.process.sandbox_denied(),
             )
         } else {
             if store.issued_process_incarnation(process_id) != Some(incarnation) {
@@ -200,12 +202,13 @@ impl UnifiedExecProcessManager {
                     output.process_exited.then_some(output.exit_code).flatten(),
                     output.error.clone(),
                     output.output_drained(),
+                    output.sandbox_denied,
                 ),
                 // An issued ID alone is not evidence that a process exited.
-                None => ("unavailable", None, None, None),
+                None => ("unavailable", None, None, None, false),
             }
         };
-        Ok(serde_json::json!({
+        let mut result = serde_json::json!({
             "status_only": true,
             "session_id": process_id,
             "incarnation": incarnation,
@@ -217,7 +220,12 @@ impl UnifiedExecProcessManager {
                 .or_else(|| store.finished.iter().find(|(id, _, _)| *id == process_id)
                     .and_then(|(_, output, _)| output.session_capabilities.and_then(|capabilities| capabilities.shutdown))),
             "shutdown_error": store.processes.get(&process_id).and_then(|entry| entry.process.shutdown_error()),
-        }))
+        });
+        if sandbox_denied {
+            result["tool_failure"] =
+                serde_json::json!(crate::tools::context::executor_sandbox_denial_failure());
+        }
+        Ok(result)
     }
 
     /// Observe, but never poll, drain, terminate, reserve, or transfer a process.

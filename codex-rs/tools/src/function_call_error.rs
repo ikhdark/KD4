@@ -27,6 +27,19 @@ impl FunctionCallError {
         Self::Structured(Box::new(failure))
     }
 
+    /// A pre-execution denial whose decision owner and scope are known.
+    pub fn permission_denied_before_execution(
+        message: impl Into<String>,
+        source: &'static str,
+        scope: &'static str,
+    ) -> Self {
+        let mut failure = ToolFailure::no_effects(ToolFailureCode::PermissionDenied, message);
+        failure.details = Some(serde_json::json!({
+            "permission_denial": {"source": source, "scope": scope},
+        }));
+        Self::structured(failure)
+    }
+
     /// Preserve legacy diagnostics without guessing effect certainty from text.
     pub fn failure(&self) -> ToolFailure {
         match self {

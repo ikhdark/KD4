@@ -19,6 +19,7 @@ use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::request_permissions::UriAdditionalPermissionProfile;
+use codex_protocol::tool_failure::ToolFailure;
 use codex_sandboxing::SandboxCommand;
 use codex_sandboxing::SandboxExecRequest;
 use codex_sandboxing::SandboxType;
@@ -74,7 +75,32 @@ impl ApprovalStore {
     }
 }
 
-/// Takes a vector of approval keys and returns a ReviewDecision.
+pub(crate) struct ApprovalResolution {
+    pub decision: ReviewDecision,
+    pub source: codex_otel::ToolDecisionSource,
+}
+
+impl ApprovalResolution {
+    pub(crate) fn preapproved() -> Self {
+        Self {
+            decision: ReviewDecision::Approved,
+            source: codex_otel::ToolDecisionSource::Config,
+        }
+    }
+
+    fn response(decision: ReviewDecision) -> Self {
+        // Abort can be synthesized by a lost approval receiver; it does not
+        // demonstrate a decision by the user.
+        let source = if matches!(decision, ReviewDecision::Abort) {
+            codex_otel::ToolDecisionSource::ApprovalChannel
+        } else {
+            codex_otel::ToolDecisionSource::User
+        };
+        Self { decision, source }
+    }
+}
+
+/// Takes approval keys and returns both the decision and its origin.
 /// There will be one key in most cases, but apply_patch can modify multiple files at once.
 ///
 /// - If all keys are already approved for session, we skip prompting.
@@ -86,7 +112,7 @@ pub(crate) async fn with_cached_approval<K, F, Fut>(
     tool_name: &str,
     keys: Vec<K>,
     fetch: F,
-) -> ReviewDecision
+) -> ApprovalResolution
 where
     K: Serialize,
     F: FnOnce() -> Fut,
@@ -94,7 +120,7 @@ where
 {
     // To be defensive here, don't bother with checking the cache if keys are empty.
     if keys.is_empty() {
-        return fetch().await;
+        return ApprovalResolution::response(fetch().await);
     }
 
     // Reuse each serialized key if the user grants session approval. Keep failed
@@ -114,7 +140,10 @@ where
     };
 
     if already_approved {
-        return ReviewDecision::ApprovedForSession;
+        return ApprovalResolution {
+            decision: ReviewDecision::ApprovedForSession,
+            source: codex_otel::ToolDecisionSource::CachedApproval,
+        };
     }
 
     let decision = fetch().await;
@@ -135,7 +164,7 @@ where
         }
     }
 
-    decision
+    ApprovalResolution::response(decision)
 }
 
 #[derive(Clone)]
@@ -191,7 +220,9 @@ pub(crate) enum ExecApprovalRequirement {
         proposed_execpolicy_amendment: Option<ExecPolicyAmendment>,
     },
     /// Execution forbidden for this tool call.
-    Forbidden { reason: String },
+    Forbidden { reason: String, source: &'static str },
+    /// The classifier itself failed; no policy decision or execution occurred.
+    ClassificationFailed { reason: String },
 }
 
 impl ExecApprovalRequirement {
@@ -249,6 +280,7 @@ pub(crate) fn default_exec_approval_requirement(
     {
         ExecApprovalRequirement::Forbidden {
             reason: "approval policy disallowed sandbox approval prompt".to_string(),
+            source: "approval_policy",
         }
     } else if needs_approval {
         ExecApprovalRequirement::NeedsApproval {
@@ -299,7 +331,7 @@ pub(crate) trait Approvable<Req> {
         &'a mut self,
         req: &'a Req,
         ctx: ApprovalCtx<'a>,
-    ) -> BoxFuture<'a, ReviewDecision>;
+    ) -> BoxFuture<'a, ApprovalResolution>;
 }
 
 pub(crate) struct ToolCtx {
@@ -311,7 +343,9 @@ pub(crate) struct ToolCtx {
 
 #[derive(Debug)]
 pub(crate) enum ToolError {
-    /// A deliberate user, reviewer, hook, or policy denial.
+    /// The approval owner refused, cancelled, or failed before the attempt.
+    ApprovalRefused(Box<ToolFailure>),
+    /// A denial from the execution path; effects may already exist.
     Denied(String),
     /// An operational failure that prevents the tool request from running.
     Rejected(String),

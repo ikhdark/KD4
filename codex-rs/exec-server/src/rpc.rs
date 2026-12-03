@@ -41,6 +41,15 @@ pub(crate) fn process_start_refused(message: String) -> JSONRPCErrorError {
         data: None,
     }
 }
+
+/// Only use before entering the native launch attempt. A cancellation that
+/// races a successful spawn must keep the existing cleanup/uncertainty path.
+pub(crate) fn process_start_cancelled_before_launch(message: String) -> JSONRPCErrorError {
+    let mut error = process_start_refused(message);
+    error.data = Some(serde_json::json!({"reason": "process_start_cancelled"}));
+    error
+}
+
 const MAX_IN_FLIGHT_REGULAR_CALLS: usize = 1024;
 const RESERVED_CLEANUP_CALLS: usize = 1;
 

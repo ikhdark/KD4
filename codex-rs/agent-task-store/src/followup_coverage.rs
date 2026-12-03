@@ -1,0 +1,209 @@
+//! Durable owner joins for follow-up coverage. Admission, consumption and a
+//! qualifying worker seal are separate facts; never substitute the latest attempt.
+
+use super::*;
+use crate::AssignmentAdmissionOrigin;
+
+pub struct FollowupCoverage<'a> {
+    pub root_session_id: &'a str,
+    pub sender_thread_id: &'a str,
+    pub turn_id: &'a str,
+    pub call_id: &'a str,
+    pub coverage_id: &'a str,
+    pub receiver_thread_id: &'a str,
+    pub assignment_id: AssignmentId,
+    pub attempt_id: AttemptId,
+    pub message_id: &'a str,
+}
+
+pub struct FollowupSettlement {
+    pub turn_id: String,
+    pub call_id: String,
+    pub message_id: String,
+    pub evidence: Option<String>,
+}
+
+impl LocalAgentTaskStore {
+    /// Register custody before mailbox admission. The same identity can be
+    /// retried, but never rebound to a different receiver or attempt.
+    pub async fn register_followup_coverage(&self, record: FollowupCoverage<'_>) -> StoreResult<()> {
+        let assignment_id = record.assignment_id.to_string();
+        let attempt_id = record.attempt_id.to_string();
+        let inserted = sqlx::query(
+            "INSERT INTO followup_coverage (
+                root_session_id, sender_thread_id, turn_id, call_id, coverage_id,
+                receiver_thread_id, assignment_id, attempt_id, message_id)
+             SELECT s.root_session_id, ?, ?, ?, ?, ?, a.assignment_id, a.attempt_id, ?
+             FROM attempts a JOIN assignments s ON s.assignment_id = a.assignment_id
+             WHERE a.attempt_id = ? AND a.assignment_id = ? AND s.root_session_id = ?
+               AND a.state = ?
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(record.sender_thread_id)
+        .bind(record.turn_id)
+        .bind(record.call_id)
+        .bind(record.coverage_id)
+        .bind(record.receiver_thread_id)
+        .bind(record.message_id)
+        .bind(&attempt_id)
+        .bind(&assignment_id)
+        .bind(record.root_session_id)
+        .bind(encode(&AttemptState::Active)?)
+        .execute(&self.pool)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            let same: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM followup_coverage WHERE message_id = ?
+                 AND root_session_id = ? AND sender_thread_id = ? AND turn_id = ?
+                 AND call_id = ? AND coverage_id = ? AND receiver_thread_id = ?
+                 AND assignment_id = ? AND attempt_id = ?)",
+            )
+            .bind(record.message_id)
+            .bind(record.root_session_id)
+            .bind(record.sender_thread_id)
+            .bind(record.turn_id)
+            .bind(record.call_id)
+            .bind(record.coverage_id)
+            .bind(record.receiver_thread_id)
+            .bind(&assignment_id)
+            .bind(&attempt_id)
+            .fetch_one(&self.pool)
+            .await?;
+            if !same {
+                return Err(StoreError::InvalidAssignment(
+                    "follow-up coverage no longer belongs to this active attempt".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Only the receiver's durable history commit can publish this fact. The
+    /// active-state predicate is part of the write: a receipt already sealed
+    /// before this commit cannot qualify, even under another runtime process.
+    pub async fn confirm_followup_consumption(
+        &self,
+        receiver_thread_id: &str,
+        assignment_id: AssignmentId,
+        attempt_id: AttemptId,
+        message_id: &str,
+        receiver_turn_id: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE followup_coverage SET consumed_turn_id = ?
+             WHERE message_id = ? AND receiver_thread_id = ?
+               AND assignment_id = ? AND attempt_id = ? AND consumed_turn_id IS NULL
+               AND EXISTS (SELECT 1 FROM attempts a
+                           WHERE a.attempt_id = followup_coverage.attempt_id
+                             AND a.state = ?)",
+        )
+        .bind(receiver_turn_id)
+        .bind(message_id)
+        .bind(receiver_thread_id)
+        .bind(assignment_id.to_string())
+        .bind(attempt_id.to_string())
+        .bind(encode(&AttemptState::Active)?)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Read only consumed rows belonging to this sender and sealed against the
+    /// exact attempt. The relational receipt loader validates its native seal.
+    pub async fn pending_followup_settlements(
+        &self,
+        root_session_id: &str,
+        sender_thread_id: &str,
+    ) -> StoreResult<Vec<FollowupSettlement>> {
+        let rows = sqlx::query(
+            "SELECT f.turn_id, f.call_id, f.message_id, f.consumed_turn_id,
+                    f.assignment_id, f.attempt_id
+             FROM followup_coverage f JOIN attempts a ON a.attempt_id = f.attempt_id
+             WHERE f.root_session_id = ? AND f.sender_thread_id = ?
+               AND f.consumed_turn_id IS NOT NULL AND f.reviewed = 0
+               AND a.state = ?
+             ORDER BY f.message_id LIMIT 64",
+        )
+        .bind(root_session_id)
+        .bind(sender_thread_id)
+        .bind(encode(&AttemptState::Completed)?)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut results = Vec::with_capacity(rows.len());
+        for row in rows {
+            let assignment_id = AssignmentId::parse(row.try_get::<&str, _>("assignment_id")?)?;
+            let attempt_id = AttemptId::parse(row.try_get::<&str, _>("attempt_id")?)?;
+            let mut tx = self.pool.begin().await?;
+            let assignment = load_assignment_tx(&mut tx, assignment_id).await?;
+            let attempt = load_attempt_tx(&mut tx, attempt_id).await?;
+            if attempt.assignment_id != assignment_id {
+                return Err(StoreError::CorruptData(
+                    "follow-up coverage attempt belongs to another assignment".into(),
+                ));
+            }
+            let receipt = load_receipt_tx(&mut tx, &attempt).await?;
+            let required = assignment.effective_criteria(attempt.amendment.as_ref());
+            tx.commit().await?;
+            let message_id: String = row.try_get("message_id")?;
+            let consumed_turn_id: String = row.try_get("consumed_turn_id")?;
+            let evidence = receipt.filter(|(receipt, _)|
+                assignment.admission_origin == AssignmentAdmissionOrigin::Typed
+                    && attempt.state == AttemptState::Completed
+                    && receipt.status == AgentStatusClaim::Completed
+                    && receipt.blockers.is_empty()
+                    && !required.is_empty()
+                    && receipt.criterion_results.len() == required.len()
+                    && required.iter().all(|criterion|
+                        receipt.criterion_results.iter().any(|result|
+                            result.criterion_id == criterion.id && result.status == CriterionStatus::Passed))
+            ).map(|(receipt, _)| format!(
+                "Worker assignment {assignment_id} attempt {attempt_id} durably consumed follow-up {message_id} in receiver turn {consumed_turn_id} before sealing a completed receipt with all {} criteria passed.",
+                receipt.criterion_results.len(),
+            ));
+            results.push(FollowupSettlement {
+                turn_id: row.try_get("turn_id")?,
+                call_id: row.try_get("call_id")?,
+                message_id,
+                evidence,
+            });
+        }
+        Ok(results)
+    }
+
+    /// Compatibility fence for a retained sender plan from before the
+    /// native-follow-up marker was included in plan snapshots.
+    pub async fn owns_followup_coverage(
+        &self,
+        root_session_id: &str,
+        sender_thread_id: &str,
+        coverage_id: &str,
+    ) -> StoreResult<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM followup_coverage
+                            WHERE root_session_id = ? AND sender_thread_id = ? AND coverage_id = ?)",
+        )
+        .bind(root_session_id)
+        .bind(sender_thread_id)
+        .bind(coverage_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn mark_followup_reviewed(
+        &self,
+        root_session_id: &str,
+        sender_thread_id: &str,
+        message_id: &str,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE followup_coverage SET reviewed = 1
+             WHERE root_session_id = ? AND sender_thread_id = ? AND message_id = ?",
+        )
+        .bind(root_session_id)
+        .bind(sender_thread_id)
+        .bind(message_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}

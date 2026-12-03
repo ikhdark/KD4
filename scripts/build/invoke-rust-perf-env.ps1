@@ -59,22 +59,6 @@ function Format-EnvProofValue {
     return $value
 }
 
-function Test-SccacheWrapper {
-    param(
-        [AllowNull()]
-        [string]$Value
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Value)) {
-        return $false
-    }
-    if ($Value -in @("sccache", "sccache.exe")) {
-        return $true
-    }
-    $leaf = Split-Path -Leaf $Value
-    return $leaf -in @("sccache", "sccache.exe")
-}
-
 function Test-ProgramArgsHaveCargoTargetDir {
     param(
         [string[]]$CommandArgs

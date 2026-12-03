@@ -469,7 +469,7 @@ fn derive_tool_exposure_identity(
     }
 }
 
-fn request_user_input_eligible(turn_context: &TurnContext) -> bool {
+pub(super) fn request_user_input_eligible(turn_context: &TurnContext) -> bool {
     let available_modes = request_user_input_available_modes(turn_context.config.features.get());
     turn_context.config.experimental_request_user_input_enabled
         && available_modes.contains(&turn_context.collaboration_mode.mode)

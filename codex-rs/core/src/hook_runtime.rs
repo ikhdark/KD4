@@ -80,6 +80,7 @@ pub(crate) struct HookRuntimeOutcome {
 pub(crate) enum PreToolUseHookResult {
     Continue { updated_input: Option<Value> },
     Blocked(String),
+    ContextRecordingFailed(String),
 }
 
 #[derive(Debug, Default)]
@@ -213,12 +214,16 @@ pub(crate) async fn run_pre_tool_use_hooks(
     } else {
         None
     };
-    if let Err(error) = record_additional_contexts(sess, turn_context, additional_contexts).await {
-        return PreToolUseHookResult::Blocked(format!("Could not record hook context: {error}"));
-    }
-
+    let context_error = record_additional_contexts(sess, turn_context, additional_contexts)
+        .await
+        .err();
     if !should_block {
-        return PreToolUseHookResult::Continue { updated_input };
+        return match context_error {
+            Some(error) => PreToolUseHookResult::ContextRecordingFailed(format!(
+                "Could not record hook context: {error}"
+            )),
+            None => PreToolUseHookResult::Continue { updated_input },
+        };
     }
 
     let reason = block_reason
@@ -226,18 +231,22 @@ pub(crate) async fn run_pre_tool_use_hooks(
         .filter(|reason| !reason.trim().is_empty())
         .unwrap_or("no reason was provided by the hook");
 
-    if (tool_name.name() == "Bash" || tool_name.name() == "apply_patch")
+    let message = if (tool_name.name() == "Bash" || tool_name.name() == "apply_patch")
         && let Some(command) = tool_input.get("command").and_then(Value::as_str)
     {
-        PreToolUseHookResult::Blocked(format!(
-            "Command blocked by PreToolUse hook: {reason}. Command: {command}"
-        ))
+        format!("Command blocked by PreToolUse hook: {reason}. Command: {command}")
     } else {
-        PreToolUseHookResult::Blocked(format!(
+        format!(
             "Tool call blocked by PreToolUse hook: {reason}. Tool: {}",
             tool_name.name()
-        ))
-    }
+        )
+    };
+    // An optional context failure must not mask the hook's policy decision.
+    let message = match context_error {
+        Some(error) => format!("{message}\nCould not record hook context: {error}"),
+        None => message,
+    };
+    PreToolUseHookResult::Blocked(message)
 }
 
 // PermissionRequest hooks share the same preview/start/completed event flow as

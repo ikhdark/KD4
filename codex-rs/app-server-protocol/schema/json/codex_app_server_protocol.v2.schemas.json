@@ -5356,6 +5356,13 @@
             "null"
           ]
         },
+        "sandbox_denied": {
+          "description": "Explicit post-launch denial from the executor, not inferred from exit or text.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "search_no_match": {
           "description": "Conservative owner-classified search miss; the raw exit code remains 1.",
           "type": "boolean"
