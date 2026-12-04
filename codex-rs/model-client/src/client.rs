@@ -26,6 +26,11 @@
 mod logical_context_hash;
 mod request_measurements;
 
+#[cfg(test)]
+mod prompt_cache_comparison_tests;
+#[cfg(test)]
+mod prompt_cache_key_tests;
+
 use request_measurements::LogicalInputMeasurementCache;
 use request_measurements::MATCHED_TASK_CACHE_COVERAGE_BASELINE_BPS;
 use request_measurements::ModelRequestMeasurements;
@@ -185,6 +190,15 @@ const WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY: &str =
 const X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER: &str =
     "x-openai-internal-codex-responses-lite";
 const RESPONSES_ENDPOINT: &str = "/responses";
+const KDR_PROMPT_CACHE_KEY: &str = "KDR_PROMPT_CACHE_KEY";
+
+fn kdr_prompt_cache_key() -> Option<Arc<str>> {
+    // Accept only an unambiguous wire value; do not trim or rewrite the key.
+    std::env::var(KDR_PROMPT_CACHE_KEY)
+        .ok()
+        .filter(|key| !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()))
+        .map(Arc::from)
+}
 fn new_sampling_request_id() -> String {
     Uuid::now_v7().to_string()
 }
@@ -264,7 +278,7 @@ fn is_service_tier_label(tier: &str) -> bool {
 #[derive(Debug, Default)]
 struct ModelAttemptOffsets {
     provider_observations: Option<ProviderObservations>,
-    prompt_cache_comparison_response_id: Option<String>,
+    prompt_cache_comparison_response_id: Option<Option<String>>,
     request_model: Option<String>,
     request_dialect: Option<&'static str>,
     selected_service_tier: Option<Option<String>>,
@@ -327,8 +341,12 @@ impl ModelAttemptClock {
             .filter(|tier| is_service_tier_label(tier))
             .map(str::to_owned);
         offsets.request_dialect = Some(if use_responses_lite { "responses_lite" } else { "responses" });
-        offsets.prompt_cache_comparison_response_id = request.prompt_cache_options.as_ref()
-            .map(|options| options.comparison_response_id.clone());
+        offsets.prompt_cache_comparison_response_id = Some(
+            request
+                .prompt_cache_options
+                .as_ref()
+                .map(|options| options.comparison_response_id.clone()),
+        );
     }
 
     /// `carrier` names who sent the hint; `None` means that carrier sent no hint.
@@ -841,8 +859,10 @@ struct ModelStreamDelivery {
     routing_hint_carrier: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     routing_hint: Option<String>,
+    /// Null means the projected request carried no comparison; omission means the
+    /// projection was not recorded (including captures from older producers).
     #[serde(skip_serializing_if = "Option::is_none")]
-    prompt_cache_comparison_response_id: Option<String>,
+    prompt_cache_comparison_response_id: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     token_receipts: Option<ModelTokenReceipts>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2028,6 +2048,7 @@ struct ModelClientState {
     provider: SharedModelProvider,
     auth_env_telemetry: AuthEnvTelemetry,
     exec_cache_group: Option<Uuid>,
+    kdr_prompt_cache_key: Option<Arc<str>>,
     session_source: SessionSource,
     originator: String,
     model_verbosity: Option<VerbosityConfig>,
@@ -2295,6 +2316,7 @@ struct CurrentClientSetup {
     api_auth: SharedAuthProvider,
     include_attestation: bool,
     agent_identity_telemetry: Option<AgentIdentityTelemetry>,
+    kdr_prompt_cache_key: Option<Arc<str>>,
 }
 
 impl CurrentClientSetup {
@@ -2316,15 +2338,17 @@ impl CurrentClientSetup {
         Some(Uuid::new_v5(&installation, name.as_bytes()).to_string())
     }
 
-    /// The `session-id` header. The provider routes prompt-cache lookups by this
-    /// header, not by `prompt_cache_key`: a thread that sends a new value reaches
-    /// a route that has not seen the shared policy and tool prefix, so its first
-    /// request is uncached even when the body repeats a warm one. Within the
-    /// shared accounting scope every thread therefore sends one value. A
-    /// connection keeps its handshake value, so this does not depend on the
-    /// request kind. `thread-id` and the request metadata still carry the
-    /// caller's own session and thread.
+    /// The Responses `session-id` header is a cache-affinity input on the
+    /// ChatGPT route. A distinct value can still get a warm prefix; it does not
+    /// guarantee a cache miss. Within the shared accounting scope KD4 sends one
+    /// value across threads. A WebSocket keeps its handshake value, so this
+    /// policy does not depend on the request kind. The explicit KDR cache key
+    /// takes precedence on this carrier. `thread-id` and request metadata still
+    /// carry the caller's own identities.
     fn transport_session_id(&self, model: &str, metadata: &CodexResponsesMetadata) -> String {
+        if let Some(key) = self.kdr_prompt_cache_key.as_deref() {
+            return key.to_owned();
+        }
         match self.shared_cache_scope(model, metadata) {
             Some((installation, identity)) => {
                 let name = format!("codex:shared-transport-session:v1:{identity}");
@@ -3223,6 +3247,8 @@ impl ModelClient {
                 } else {
                     None
                 },
+                // Snapshot the harness input once for all clones, turns, and retries.
+                kdr_prompt_cache_key: kdr_prompt_cache_key(),
                 session_source,
                 originator,
                 model_verbosity,
@@ -3871,7 +3897,8 @@ impl ModelClient {
             include.push("message.output_text.logprobs".to_string());
         }
         let prompt_cache_key = Some(
-            named_cache_key
+            setup.kdr_prompt_cache_key.as_deref().map(str::to_owned)
+                .or(named_cache_key)
                 .or_else(|| {
                     if is_openai {
                         setup.shared_prompt_cache_key(&model_info.slug, responses_metadata)
@@ -3918,7 +3945,15 @@ impl ModelClient {
         model_info: &ModelInfo,
         request: &mut ResponsesApiRequest,
     ) -> Option<CacheComparisonCompletion> {
-        if !self.state.provider.info().is_openai() || model_info.use_responses_lite {
+        if !self.state.provider.info().is_openai() {
+            return None;
+        }
+        // The first-party Codex route accepts Lite comparisons on HTTP and WebSocket.
+        // Keep the prior Lite behavior for arbitrary endpoint overrides.
+        if model_info.use_responses_lite
+            && setup.api_provider.base_url.trim_end_matches('/')
+                != codex_model_provider_info::CHATGPT_CODEX_BASE_URL
+        {
             return None;
         }
         let version = model_info.slug.strip_prefix("gpt-")?.split('-').next()?;
@@ -4004,7 +4039,17 @@ impl ModelClient {
         // Setup can await login/refresh. Do not publish results for a new
         // identity; an accepted managed setup also carries its epoch at send.
         self.check_expected_managed_auth_epoch()?;
+        let provider = self.state.provider.info();
         let include_attestation = self.state.provider.supports_attestation_for_auth(setup.auth.as_ref());
+        // Never forward the harness value to API-key endpoints or compatible proxies.
+        let kdr_prompt_cache_key = if provider.is_openai()
+            && setup.api_provider.base_url.trim_end_matches('/')
+                == codex_model_provider_info::CHATGPT_CODEX_BASE_URL
+        {
+            self.state.kdr_prompt_cache_key.clone()
+        } else {
+            None
+        };
         Ok(CurrentClientSetup {
             auth: setup.auth,
             include_attestation,
@@ -4012,6 +4057,7 @@ impl ModelClient {
             api_auth: setup.resolved_auth.auth,
             auth_policy_epoch: setup.resolved_auth.policy_epoch,
             agent_identity_telemetry: setup.resolved_auth.agent_identity_telemetry,
+            kdr_prompt_cache_key,
         })
     }
 

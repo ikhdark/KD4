@@ -39,7 +39,6 @@ pub use pastey::paste;
 pub use rmcp_macros::*;
 #[cfg(feature = "schemars")]
 pub use schemars;
-#[cfg(feature = "macros")]
+// Exported model macros use these paths even without the optional proc macros.
 pub use serde;
-#[cfg(feature = "macros")]
 pub use serde_json;

@@ -357,6 +357,7 @@ pub struct CoreBPE {
     regex_tls: Vec<Regex>,
     special_regex_tls: Vec<Regex>,
     special_token_lengths: Vec<usize>,
+    attaches_o200k_contractions: bool,
     sorted_token_bytes: Vec<Vec<u8>>,
 }
 
@@ -423,6 +424,7 @@ impl CoreBPE {
             regex_tls: (0..MAX_NUM_THREADS).map(|_| regex.clone()).collect(),
             special_regex_tls,
             special_token_lengths,
+            attaches_o200k_contractions: pattern == crate::O200K_BASE_PAT_STR,
             sorted_token_bytes,
         })
     }
@@ -647,6 +649,23 @@ impl CoreBPE {
         matches
     }
 
+    // O200k's ordinary regex attaches completed contractions to the preceding
+    // word. A trailing apostrophe (or the start of 'll, 're, or 've) has
+    // instead been split into a later piece until the contraction is complete.
+    fn partial_o200k_contraction(&self, text: &str) -> Option<(usize, &'static [&'static str])> {
+        if !self.attaches_o200k_contractions {
+            return None;
+        }
+        let (len, completions): (usize, &[_]) = match text.as_bytes() {
+            [.., b'\''] => (1, &["s", "t", "re", "ve", "m", "ll", "d"]),
+            [.., b'\'', b'l' | b'L'] => (2, &["l"]),
+            [.., b'\'', b'r' | b'R'] => (2, &["e"]),
+            [.., b'\'', b'v' | b'V'] => (2, &["e"]),
+            _ => return None,
+        };
+        Some((text.len() - len, completions))
+    }
+
     fn unstable_prefix(
         &self, text: &str, allowed_special: &HashSet<&str>, partial_special_start: Option<usize>,
     ) -> Result<(Vec<Rank>, usize, usize), EncodeError> {
@@ -661,7 +680,9 @@ impl CoreBPE {
         let special_cut = partial_special_start.map_or(text.len(), |start| {
             trailing_whitespace_start(&text[..start]).min(start.saturating_sub(1))
         });
-        let cut = whitespace_cut.min(special_cut);
+        let contraction_cut = self.partial_o200k_contraction(text)
+            .map_or(text.len(), |(start, _)| start.saturating_sub(1));
+        let cut = whitespace_cut.min(special_cut).min(contraction_cut);
 
         let mut tokens = Vec::new();
         let mut piece_start = 0;
@@ -720,7 +741,11 @@ impl CoreBPE {
         }
         completions.insert(tokens.split_off(stable_len));
 
-        for (_, remainder) in partial_specials {
+        let contraction_suffixes = self.partial_o200k_contraction(text)
+            .into_iter().flat_map(|(_, endings)| endings.iter().copied());
+        for remainder in partial_specials.into_iter().map(|(_, remainder)| remainder)
+            .chain(contraction_suffixes)
+        {
             let completed = [unstable_text, remainder].concat();
             if let Ok((encoded, _)) = self.encode(&completed, allowed_special) {
                 completions.insert(encoded);
@@ -934,6 +959,37 @@ mod tests {
                     let encoded = bpe.encode_ordinary(&[prefix.as_str(), suffix].concat());
                     assert!(encoded.starts_with(stable), "bad stable prefix for {prefix:?}+{suffix:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn unstable_o200k_keeps_the_word_before_an_incomplete_contraction() {
+        // A synthetic vocabulary guarantees that the completed regex piece
+        // can change the token before the apostrophe.
+        let mut ranks = bytes_vocabulary();
+        ranks.insert(b"what's".to_vec(), 256);
+        let custom = CoreBPE::build(ranks, HashMap::default(), crate::O200K_BASE_PAT_STR).unwrap();
+        let neither = HashSet::new();
+        assert_eq!(custom.encode_ordinary("what's"), [256]);
+        let (stable, completions) = custom.try_encode_unstable("what'", &neither).unwrap();
+        assert!(stable.is_empty(), "the unfinished contraction can change {stable:?}");
+        assert!(completions.contains(&vec![256]));
+
+        for bpe in [o200k_base_singleton(), o200k_harmony_singleton()] {
+            for (prefix, suffix) in [
+                ("what'", "s"),
+                ("we'R", "E"),
+                ("they'v", "e"),
+                ("we'l", "l"),
+                ("it'", "d"),
+            ] {
+                let text = format!("Keep this prefix: {prefix}");
+                let complete = bpe.encode_ordinary(&format!("{text}{suffix}"));
+                let (stable, completions) = bpe.try_encode_unstable(&text, &neither).unwrap();
+                assert!(!stable.is_empty(), "the unrelated prefix should stay stable");
+                assert!(complete.starts_with(&stable), "{text:?}+{suffix:?}: {stable:?} is not a prefix of {complete:?}");
+                assert!(completions.contains(&complete[stable.len()..]), "missing {text:?}+{suffix:?}");
             }
         }
     }

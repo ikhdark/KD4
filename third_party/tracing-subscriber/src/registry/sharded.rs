@@ -1407,28 +1407,48 @@ mod tests {
         use crate::layer::SubscriberExt;
         use std::panic::{catch_unwind, AssertUnwindSafe};
 
-        struct PanicInMiddle;
-        impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for PanicInMiddle {
+        struct PanicAtRoot;
+        impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for PanicAtRoot {
             fn on_close(&self, id: Id, ctx: Context<'_, S>) {
-                assert_ne!(ctx.span(&id).unwrap().name(), "panic_middle");
+                assert_ne!(ctx.span(&id).unwrap().name(), "panic_root");
             }
         }
 
-        let dispatch = Dispatch::new(Registry::default().with(PanicInMiddle));
+        let events = CloseEvents::default();
+        let dispatch = Dispatch::new(
+            Registry::default()
+                .with(PanicAtRoot)
+                .with(TraceOrder(events.clone())),
+        );
         let registry = dispatch.downcast_ref::<Registry>().unwrap();
         dispatcher::with_default(&dispatch, || {
             let root = tracing::info_span!("panic_root");
             let root_id = root.id().unwrap();
-            let middle = tracing::info_span!(parent: &root, "panic_middle");
-            let middle_id = middle.id().unwrap();
-            let leaf = tracing::info_span!(parent: &middle, "panic_leaf");
+            let upper = tracing::info_span!(parent: &root, "panic_upper");
+            let upper_id = upper.id().unwrap();
+            let lower = tracing::info_span!(parent: &upper, "panic_lower");
+            let lower_id = lower.id().unwrap();
+            let leaf = tracing::info_span!(parent: &lower, "panic_leaf");
             let leaf_id = leaf.id().unwrap();
             drop(root);
-            drop(middle);
+            drop(upper);
+            drop(lower);
             assert!(catch_unwind(AssertUnwindSafe(|| drop(leaf))).is_err());
-            for id in [root_id, middle_id, leaf_id] {
+            for id in [root_id, upper_id, lower_id, leaf_id] {
                 assert!(registry.span(&id).is_none());
             }
+            // Both intermediate slots are already in the drain when the root
+            // callback panics. Their extensions must still be dropped LIFO.
+            let intermediate_destruction: Vec<_> = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    CloseEvent::Destroy(name @ ("panic_upper" | "panic_lower")) => Some(*name),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(intermediate_destruction, ["panic_upper", "panic_lower"]);
             let next = tracing::info_span!("after_panic");
             let next_id = next.id().unwrap();
             drop(next);

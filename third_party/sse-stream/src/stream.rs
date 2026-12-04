@@ -334,15 +334,48 @@ mod tests {
 
     use super::*;
 
+    struct WakeCounter(AtomicUsize);
+    impl ArcWake for WakeCounter {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn large_body_frame_yields_without_losing_events_in_its_tail() {
+        let first = Bytes::from_static(b"data: first\r\n\r");
+        let mut tail = b"\n".to_vec();
+        // One valid body frame can contain more bytes than a poll's budget.
+        // End the final comment with CR to exercise CRLF across Buf segments.
+        for _ in 0..8_192 {
+            tail.extend_from_slice(b": keepalive\r\n");
+        }
+        tail.extend_from_slice(b": end\r");
+        let last = Bytes::from_static(b"\ndata: liveness\r\n\r\ndata: last\n\n");
+        let data = first.chain(Bytes::from(tail)).chain(last);
+        let source = stream::iter([Ok::<_, std::io::Error>(data)]);
+        let mut sse = std::pin::pin!(SseStream::from_bytes_stream(source));
+        let wakes = Arc::new(WakeCounter(AtomicUsize::new(0)));
+        let waker = futures_util::task::waker_ref(&wakes);
+        let mut cx = Context::from_waker(&waker);
+
+        let Poll::Ready(Some(Ok(first))) = sse.as_mut().poll_next(&mut cx) else {
+            panic!("the first event was held back by later comments");
+        };
+        assert_eq!(first.data.as_deref(), Some("first"));
+        assert!(sse.as_mut().poll_next(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        for expected in ["liveness", "last"] {
+            let Poll::Ready(Some(Ok(event))) = sse.as_mut().poll_next(&mut cx) else {
+                panic!("missing event after resuming a body frame");
+            };
+            assert_eq!(event.data.as_deref(), Some(expected));
+        }
+        assert!(matches!(sse.as_mut().poll_next(&mut cx), Poll::Ready(None)));
+    }
+
     #[test]
     fn ready_comments_yield_without_losing_the_following_event() {
-        struct WakeCounter(AtomicUsize);
-        impl ArcWake for WakeCounter {
-            fn wake_by_ref(arc_self: &Arc<Self>) {
-                arc_self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
         let reads = AtomicUsize::new(0);
         let source = stream::poll_fn(|_| {
             let next = match reads.fetch_add(1, Ordering::Relaxed) {

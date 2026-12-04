@@ -65,30 +65,34 @@ struct TestServer {
     task: JoinHandle<()>,
 }
 
+fn server_endpoint() -> quinn::Endpoint {
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(STANDARD.decode(LEAF).unwrap())],
+        PrivatePkcs8KeyDer::from(STANDARD.decode(KEY).unwrap()).into(),
+    )
+    .unwrap()
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let config = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(config)),
+        (Ipv4Addr::LOCALHOST, 0).into(),
+    )
+    .unwrap();
+}
+
 impl TestServer {
     fn bind() -> Self {
         Self::bind_with_stream_reset(None)
     }
 
     fn bind_with_stream_reset(reset: Option<(h3::error::Code, Arc<AtomicUsize>)>) -> Self {
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(STANDARD.decode(LEAF).unwrap())],
-            PrivatePkcs8KeyDer::from(STANDARD.decode(KEY).unwrap()).into(),
-        )
-        .unwrap();
-        tls.alpn_protocols = vec![b"h3".to_vec()];
-        let config = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
-        let endpoint = quinn::Endpoint::server(
-            quinn::ServerConfig::with_crypto(Arc::new(config)),
-            (Ipv4Addr::LOCALHOST, 0).into(),
-        )
-        .unwrap();
+        let endpoint = server_endpoint();
         let addr = endpoint.local_addr().unwrap();
         let accepted = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(Notify::new());
@@ -223,6 +227,52 @@ impl Drop for TestServer {
         self.endpoint.close(0u32.into(), b"test complete");
         self.task.abort();
     }
+}
+
+#[tokio::test]
+async fn quinn_receive_keeps_identity_and_can_stop_after_pending() {
+    use h3::quic::{Connection as _, OpenStreams as _, RecvStream as _, SendStreamUnframed as _};
+
+    time::timeout(LIMIT, async {
+        let server = server_endpoint();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(STANDARD.decode(CA).unwrap().into()).unwrap();
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut client = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(tls)));
+        let (client, peer) = tokio::join!(
+            client.connect(server.local_addr().unwrap(), "localhost").unwrap(),
+            async { server.accept().await.unwrap().await.unwrap() },
+        );
+        let mut connection = h3_quinn::Connection::new(client.unwrap());
+        let mut streams = <h3_quinn::Connection as h3::quic::Connection<Bytes>>::opener(&mut connection);
+        let mut stream = future::poll_fn(|cx| streams.poll_open_bidi(cx)).await.unwrap();
+
+        let mut ping = Bytes::from_static(b"?");
+        assert_eq!(future::poll_fn(|cx| stream.poll_send(cx, &mut ping)).await.unwrap(), 1);
+        let (mut peer_send, mut peer_recv) = peer.accept_bi().await.unwrap();
+        assert_eq!(peer_recv.read_chunk(1, true).await.unwrap().unwrap().bytes, "?");
+        let id = stream.recv_id();
+        assert!(future::poll_fn(|cx| Poll::Ready(stream.poll_data(cx))).await.is_pending());
+        assert_eq!(stream.recv_id(), id);
+
+        peer_send.write_all(b"!").await.unwrap();
+        assert_eq!(future::poll_fn(|cx| stream.poll_data(cx)).await.unwrap().unwrap(), "!");
+        assert!(future::poll_fn(|cx| Poll::Ready(stream.poll_data(cx))).await.is_pending());
+        let code = h3::error::Code::H3_REQUEST_CANCELLED.value();
+        stream.stop_sending(code);
+        assert_eq!(peer_send.stopped().await.unwrap().unwrap().into_inner(), code);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -600,6 +650,39 @@ impl reqwest::dns::Resolve for NeverResolve {
     fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(future::pending())
     }
+}
+
+#[tokio::test]
+async fn connect_timeout_bounds_shared_budget_without_blocking_reuse() {
+    let cached = TestServer::bind();
+    let queued = TestServer::bind();
+    let budget = Arc::new(tokio::sync::Semaphore::new(1));
+    let client = client()
+        .timeout(LIMIT * 2)
+        .connect_budget(budget.clone())
+        .connect_timeout(Duration::from_millis(250))
+        .build()
+        .unwrap();
+
+    let request = |server: &TestServer| client.get(server.url("/ok")).send();
+    assert_eq!(request(&cached).await.unwrap().bytes().await.unwrap(), "abcdef");
+    let permit = budget.acquire().await.unwrap();
+    let (leader, waiter) = time::timeout(LIMIT, async {
+        tokio::join!(request(&queued), request(&queued))
+    })
+    .await
+    .expect("connect timeout must also bound time waiting for a permit");
+    for result in [leader, waiter] {
+        let err = result.unwrap_err();
+        assert!(err.is_timeout(), "{err:?}");
+    }
+    assert_eq!(queued.count(), 0);
+    assert_eq!(request(&cached).await.unwrap().bytes().await.unwrap(), "abcdef");
+    assert_eq!(cached.count(), 1);
+
+    drop(permit);
+    assert_eq!(request(&queued).await.unwrap().bytes().await.unwrap(), "abcdef");
+    assert_eq!(queued.count(), 1);
 }
 
 #[tokio::test]

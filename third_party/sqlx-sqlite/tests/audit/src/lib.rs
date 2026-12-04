@@ -22,6 +22,31 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn numbered_and_positional_parameters_share_sqlite_slots() {
+        test_block_on(async {
+            let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+            for (sql, expected) in [
+                ("SELECT ?1, ?, ?", (11, 22, 33)),
+                ("SELECT ?3, ?, ?1", (33, 44, 11)),
+                ("SELECT ?, ?, ?", (11, 22, 33)),
+                ("SELECT ?2, ?1, ?2", (22, 11, 22)),
+                ("SELECT $2, $1, $2", (22, 11, 22)),
+            ] {
+                let actual = query_as::<Sqlite, (i64, i64, i64)>(sql)
+                    .bind(11_i64)
+                    .bind(22_i64)
+                    .bind(33_i64)
+                    .bind(44_i64)
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap();
+                assert_eq!(actual, expected, "{sql}");
+            }
+            conn.close().await.unwrap();
+        });
+    }
+
+    #[test]
     fn nested_begin_error_and_drop_preserve_parent_and_remove_savepoint() {
         test_block_on(async {
             let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();

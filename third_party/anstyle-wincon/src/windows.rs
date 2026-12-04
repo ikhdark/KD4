@@ -5,6 +5,7 @@
 use std::io::{self, Write};
 use std::os::windows::io::{AsHandle, AsRawHandle, RawHandle};
 use std::sync::{Mutex, MutexGuard};
+use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
 
 type StdioColorResult = io::Result<(anstyle::AnsiColor, anstyle::AnsiColor)>;
 
@@ -83,9 +84,19 @@ pub(crate) fn write_colored<S: AsRawHandle + Write>(
     bg: Option<anstyle::AnsiColor>,
     data: &[u8],
 ) -> io::Result<usize> {
-    write_with_console(stream, fg, bg, data, |stream| {
-        NativeConsole(stream.as_raw_handle())
-    })
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let handle = stream.as_raw_handle();
+    if fg.is_none()
+        && bg.is_none()
+        && matches!(unsafe { GetFileType(handle) }, FILE_TYPE_DISK | FILE_TYPE_PIPE)
+    {
+        // A redirected write can block indefinitely. It cannot change a console
+        // screen buffer and must not hold the lock needed by console writers.
+        return stream.write(data);
+    }
+    write_with_console(stream, fg, bg, data, |_| NativeConsole(handle))
 }
 
 fn write_with_console<S: Write, C: Console>(
@@ -100,7 +111,8 @@ fn write_with_console<S: Write, C: Console>(
     }
     let _guard = console_lock();
     if fg.is_none() && bg.is_none() {
-        // A redirected stream needs no Win32 console calls or extra flushes.
+        // A plain write to the console still needs to wait for any temporary
+        // color change on the same screen buffer to be restored.
         return stream.write(data);
     }
 
@@ -587,10 +599,36 @@ mod tests {
         assert!(stderr_initial_colors().is_err());
         let stdout_bytes = b"plain-to-stdout-pipe\n";
         let stderr_bytes = b"plain-to-stderr-pipe\n";
-        assert_eq!(
-            stdout.write_colored(None, None, stdout_bytes).unwrap(),
-            stdout_bytes.len()
-        );
+
+        struct ObserveLock<S> {
+            stream: S,
+            console_locked: bool,
+        }
+        impl<S: AsRawHandle> AsRawHandle for ObserveLock<S> {
+            fn as_raw_handle(&self) -> RawHandle {
+                self.stream.as_raw_handle()
+            }
+        }
+        impl<S: Write> Write for ObserveLock<S> {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.console_locked = CONSOLE.try_lock().is_err();
+                self.stream.write(data)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.stream.flush()
+            }
+        }
+        {
+            let mut observed = ObserveLock {
+                stream: stdout.lock(),
+                console_locked: false,
+            };
+            assert_eq!(
+                write_colored(&mut observed, None, None, stdout_bytes).unwrap(),
+                stdout_bytes.len()
+            );
+            assert!(!observed.console_locked, "pipe I/O must not hold the console lock");
+        }
         assert_eq!(
             stderr.write_colored(None, None, stderr_bytes).unwrap(),
             stderr_bytes.len()
@@ -606,6 +644,19 @@ mod tests {
         NativeConsole(screen_handle)
             .set_attributes(baseline)
             .unwrap();
+
+        let old = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        assert_ne!(unsafe { SetStdHandle(STD_OUTPUT_HANDLE, screen_handle) }, 0);
+        {
+            let mut observed = ObserveLock {
+                stream: stdout.lock(),
+                console_locked: false,
+            };
+            assert_eq!(write_colored(&mut observed, None, None, b"p").unwrap(), 1);
+            assert!(observed.console_locked, "console I/O must hold the console lock");
+            observed.flush().unwrap();
+        }
+        assert_ne!(unsafe { SetStdHandle(STD_OUTPUT_HANDLE, old) }, 0);
 
         for (number, fg, desired) in [
             (STD_OUTPUT_HANDLE, Red, 0x34),

@@ -32,8 +32,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED,
-    ERROR_SUCCESS, FARPROC, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOTIFY_ENUM_DIR, ERROR_SUCCESS, FARPROC, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
@@ -880,11 +880,6 @@ unsafe extern "system" fn handle_event(
     }
 
     match error_code {
-        ERROR_OPERATION_ABORTED => {
-            // Cancellation ends this read; the request can now be released.
-            unsafe { ReleaseSemaphore(request.data.complete_sem, 1, ptr::null_mut()) };
-            return;
-        }
         ERROR_ACCESS_DENIED => {
             // ReadDirectoryChangesW returns ERROR_ACCESS_DENIED both when the handle
             // has been invalidated (usually because the watched dir was deleted) and
@@ -916,6 +911,9 @@ unsafe extern "system" fn handle_event(
             // Continue below to rearm the watch before classifying and delivering events.
         }
         _ => {
+            // A cancellation initiated by stop_watch has already returned above.
+            // An unsolicited ERROR_OPERATION_ABORTED (like any other terminal
+            // completion) leaves no read pending: report the loss and retire it.
             data.unwatch();
             let error = Error::io(io::Error::from_raw_os_error(error_code as i32))
                 .add_path(data.watch_path.clone())
@@ -1492,9 +1490,9 @@ mod tests {
         healthy.unwatch(&scratch.0).unwrap();
     }
 
-    // Read on a real directory handle, but replace the status in its first APC
-    // to exercise the permission failure without changing filesystem ACLs.
-    unsafe extern "system" fn read_with_denied_completion(
+    // Read on a real directory handle, but inject a terminal status into a
+    // successful APC without affecting any other handle or filesystem state.
+    unsafe extern "system" fn read_with_terminal_completion<const CODE: u32>(
         handle: HANDLE,
         buffer: *mut c_void,
         buffer_size: u32,
@@ -1505,17 +1503,13 @@ mod tests {
         _: LPOVERLAPPED_COMPLETION_ROUTINE,
         _: i32,
     ) -> windows_sys::core::BOOL {
-        unsafe extern "system" fn denied(code: u32, bytes: u32, overlapped: *mut OVERLAPPED) {
+        unsafe extern "system" fn terminal<const CODE: u32>(
+            code: u32,
+            bytes: u32,
+            overlapped: *mut OVERLAPPED,
+        ) {
             unsafe {
-                handle_event(
-                    if code == ERROR_SUCCESS {
-                        ERROR_ACCESS_DENIED
-                    } else {
-                        code
-                    },
-                    bytes,
-                    overlapped,
-                )
+                handle_event(if code == ERROR_SUCCESS { CODE } else { code }, bytes, overlapped)
             }
         }
         unsafe {
@@ -1527,7 +1521,7 @@ mod tests {
                 flags,
                 bytes,
                 overlapped,
-                Some(denied),
+                Some(terminal::<CODE>),
             )
         }
     }
@@ -1542,7 +1536,7 @@ mod tests {
             EventKindMask::CORE,
             WindowsPathSeparatorStyle::Auto,
             Some(meta_tx),
-            Some(read_with_denied_completion),
+            Some(read_with_terminal_completion::<ERROR_ACCESS_DENIED>),
         )
         .unwrap();
         watcher
@@ -1562,6 +1556,50 @@ mod tests {
         await_retirement(&meta_rx);
         assert!(watcher.watched_paths().unwrap().is_empty());
         assert!(scratch.0.is_dir());
+    }
+
+    #[test]
+    fn unexpected_cancellation_reports_loss_and_allows_restart() {
+        use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
+
+        let scratch = Scratch::new();
+        let (meta_tx, meta_rx) = unbounded();
+        let (tx, rx) = mpsc::channel();
+        let mut watcher = ReadDirectoryChangesWatcher::create_inner(
+            Arc::new(Mutex::new(move |event| drop(tx.send(event)))),
+            EventKindMask::CREATE,
+            WindowsPathSeparatorStyle::Auto,
+            Some(meta_tx),
+            Some(read_with_terminal_completion::<ERROR_OPERATION_ABORTED>),
+        )
+        .unwrap();
+        for user_data in [41, 42] {
+            watcher
+                .watch_with(
+                    &scratch.0,
+                    crate::WatchPathConfig::new(RecursiveMode::NonRecursive)
+                        .with_user_data(user_data),
+                )
+                .unwrap();
+            fs::write(scratch.0.join(user_data.to_string()), b"new").unwrap();
+            let error = rx.recv_timeout(TIMEOUT).unwrap().unwrap_err();
+            assert_eq!(error.paths, [scratch.0.clone()]);
+            assert_eq!(error.user_data(), Some(user_data));
+            let crate::ErrorKind::Io(io) = error.kind else {
+                panic!("expected IO error");
+            };
+            assert_eq!(io.raw_os_error(), Some(ERROR_OPERATION_ABORTED as i32));
+            await_retirement(&meta_rx);
+            assert!(watcher.watched_paths().unwrap().is_empty());
+        }
+        watcher.watch(&scratch.0, RecursiveMode::NonRecursive).unwrap();
+        watcher.unwatch(&scratch.0).unwrap();
+        await_retirement(&meta_rx);
+        assert!(watcher.watched_paths().unwrap().is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
     }
 
     #[test]

@@ -154,7 +154,9 @@ expression alternation. See `MatchKind` in the docs for more details.
 
 ### Minimum Rust version policy
 
-This crate's minimum supported `rustc` version is `1.60.0`.
+The default dependency set requires `rustc` 1.61.0 or later.
+With the `logging` feature, the version required by the selected `log`
+release may be higher (1.71.0 for `log` 0.4.35).
 
 The current policy is that the minimum Rust version required to use this crate
 can be increased in minor version updates. For example, if `crate 1.0` requires
